@@ -425,14 +425,14 @@ class RobotRuntime:
                                        for stream, frame in frames.items()]
 
     async def archive_information(self, name, args, data, images, requested_ns, returned_ns):
-        """Hand actual returned phone and radar pictures to the persistent bridge worker.
+        """Hand returned phone and local radar pictures to the persistent bridge worker.
 
         Only an enqueue acknowledgement is awaited. No second sensor read,
         image conversion or local disk write happens in the model client.
         """
         selected = [{**frame, "image_index": index} for index, frame in enumerate(images)
                     if isinstance(frame, dict) and frame.get("source") in {
-                        "phone", "phone_hd", "route_map", "route_screen", "map_local", "map_overview"}
+                        "phone", "phone_hd", "route_map", "route_screen", "map_local"}
                     and frame.get("data")]
         if not selected:
             return None
@@ -446,7 +446,7 @@ class RobotRuntime:
             reply = await asyncio.wait_for(self.rpc(payload, 800), timeout=0.8)
             description = reply.get("information_archive")
             if isinstance(description, dict) and description.get("status") in {
-                    "queued", "saved", "error", "dropped", "partial"}:
+                    "queued", "saved", "skipped", "error", "dropped", "partial"}:
                 return {"observation_id": observation_id, **description}
             error = reply.get("error", "invalid_archive_reply")
             if error in {"unknown request", "unknown_operation"}:

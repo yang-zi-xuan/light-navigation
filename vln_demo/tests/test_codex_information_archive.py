@@ -84,6 +84,17 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(returned, frames)
             self.assertEqual(calls, [])
 
+    async def test_overview_is_returned_without_archival_rpc(self):
+        runtime, calls = self.runtime()
+        frames = [picture("map_overview")]
+        original = {"ok": True, "observations": [{"source": "map_overview", "image_indices": [0]}]}
+        runtime.observe = AsyncMock(return_value=(original, frames))
+        result, returned = await runtime.call("robot_observe", {"sources": ["map_overview"]})
+        self.assertEqual(returned, frames)
+        self.assertEqual(result["observations"], original["observations"])
+        self.assertNotIn("information_archive", result)
+        self.assertEqual(calls, [])
+
     async def test_errors_do_not_replace_the_original_read_or_its_image(self):
         cases = [
             ({"ok": False, "error": "unknown request"}, "error", "information_archive_unsupported"),
@@ -169,7 +180,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[0]["data"], "cGhvbmU=")
         self.assertEqual(data["observations"][0]["stamp_ns"], 999)
 
-    async def test_radar_reads_save_exact_returned_images_beside_phone_images(self):
+    async def test_radar_reads_save_only_local_images_beside_phone_images(self):
         encoded = {}
         for source, color in (("phone", "red"), ("local", "green"), ("overview", "blue")):
             raw = io.BytesIO()
@@ -194,7 +205,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
                 runtime = RobotRuntime(request=request, task_id="same-task")
                 results = []
-                for sources in (["phone", "map_local", "map_overview"], ["map_local"]):
+                for sources in (["phone", "map_overview", "map_local"], ["map_local"]):
                     data, frames = await runtime.call("robot_observe", {"sources": sources})
                     self.assertTrue(data["ok"])
                     self.assertEqual([frame["source"] for frame in frames], sources)
@@ -209,7 +220,11 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(saved["status"], "saved")
                 record = json.loads(Path(saved["record_path"]).read_text())
                 self.assertEqual(record["result"]["observations"], data["observations"])
-                for index, (frame, image) in enumerate(zip(frames, saved["images"])):
+                self.assertEqual(len(saved["images"]), sum(frame["source"] != "map_overview" for frame in frames))
+                for image in saved["images"]:
+                    index = image["image_index"]
+                    frame = frames[index]
+                    self.assertNotEqual(frame["source"], "map_overview")
                     path = Path(image["path"])
                     paths.append(path)
                     self.assertEqual(path.read_bytes(), base64.b64decode(frame["data"]))
@@ -219,8 +234,9 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(observation["geometry"], geometry)
                         self.assertEqual(observation["map_session_id"], "map-one")
                         self.assertTrue(observation["observation_token"])
-            self.assertEqual(len(paths), 4)
-            self.assertEqual(len(set(paths)), 4)
+            self.assertEqual(len(paths), 3)
+            self.assertEqual(len(set(paths)), 3)
+            self.assertFalse(list(Path(directory).rglob("*map_overview*")))
             self.assertEqual(len({path.parent for path in paths}), 1)
             self.assertEqual(paths[0].parent.name, "提取信息")
             self.assertEqual(calls.count("phone_image"), 1)

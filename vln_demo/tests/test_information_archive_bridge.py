@@ -38,6 +38,14 @@ class InformationBridgeTests(unittest.TestCase):
             self.assertEqual(response["information_archive"]["error"], expected)
             self.assertNotIn("command_outcome_unknown", response)
 
+    def test_excluded_overview_is_a_successful_skip(self):
+        description = {"status": "skipped", "reason": "overview_not_archived", "observation_id": "one"}
+        node = SimpleNamespace(information_archive=SimpleNamespace(enqueue=Mock(return_value=description)))
+        response = server.dispatch_request('{"op":"archive_information"}', node, None, None,
+                                           SimpleNamespace(motion_backend="lidar"))
+        self.assertTrue(response["ok"])
+        self.assertEqual(response["information_archive"], description)
+
     def test_capabilities_are_independent_of_motion_backend(self):
         for backend in ("direct", "lidar"):
             cfg = SimpleNamespace(motion_backend=backend)

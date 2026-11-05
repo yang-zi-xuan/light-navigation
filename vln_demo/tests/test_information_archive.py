@@ -57,7 +57,7 @@ class InformationArchiveTests(unittest.TestCase):
         return json.loads(Path(description["record_path"]).read_text())
 
     def test_preserves_original_bytes_dimensions_source_indices_and_times(self):
-        value = payload(sources=("phone", "phone_hd", "route_map", "route_screen", "map_local", "map_overview"))
+        value = payload(sources=("phone", "phone_hd", "route_map", "route_screen", "map_local"))
         # The tools may return either PNG screenshots or JPEG camera frames.
         value["images"][0].update(mime_type="image/jpeg", data=base64.b64encode(image_bytes("JPEG")).decode("ascii"))
         before = copy.deepcopy(value)
@@ -77,6 +77,32 @@ class InformationArchiveTests(unittest.TestCase):
             self.assertEqual(metadata["image_index"], frame["image_index"])
         self.assertNotIn('"data":', Path(saved["record_path"]).read_text())
         self.assertEqual(value, before)
+
+    def test_mixed_legacy_request_saves_local_and_phone_but_never_overview(self):
+        value = payload(sources=("map_overview", "phone", "map_local"))
+        # Excluded frames must not be decoded or prevent the useful images saving.
+        value["images"][0]["data"] = "not base64"
+        before = copy.deepcopy(value)
+        self.assertEqual(self.archive.enqueue(value)["status"], "queued")
+        saved = self.completed()
+        self.assertEqual(saved["status"], "saved")
+        self.assertEqual([(image["source"], image["image_index"]) for image in saved["images"]],
+                         [("phone", 2), ("map_local", 3)])
+        for frame, image in zip(value["images"][1:], saved["images"]):
+            self.assertEqual(Path(image["path"]).read_bytes(), base64.b64decode(frame["data"]))
+        self.assertEqual(self.record(saved)["result"], value["result"])
+        self.assertEqual(len(list(Path(self.temp.name).rglob("*.png"))), 2)
+        self.assertFalse(list(Path(self.temp.name).rglob("*map_overview*")))
+        self.assertEqual(value, before)
+
+    def test_overview_only_request_writes_nothing(self):
+        result = self.archive.enqueue(payload(sources=("map_overview",)))
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["reason"], "overview_not_archived")
+        self.assertIsNone(self.archive.lookup("observation-one"))
+        self.assertEqual(self.archive._active_count, 0)
+        self.assertEqual(self.archive._active_bytes, 0)
+        self.assertEqual(list(Path(self.temp.name).rglob("*")), [])
 
     def test_each_call_records_identical_bytes_separately_without_overwrite(self):
         first = payload()

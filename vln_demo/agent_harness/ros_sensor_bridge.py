@@ -68,7 +68,7 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                 except Exception as exc:
                     description = {"status": "error", "error": "information_archive_enqueue_failed",
                                    "exception": type(exc).__name__}
-            return {"ok": description.get("status") in {"queued", "saved"},
+            return {"ok": description.get("status") in {"queued", "saved", "skipped"},
                     "information_archive": description}
         if op in {"lidar_state", "observe_lidar", "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "query_lidar_goal", "cancel_lidar_goal"}:
             return lidar.request(payload) if lidar else {"ok": False, "error": "lidar_backend_disabled"}
