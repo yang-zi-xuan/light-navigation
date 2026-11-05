@@ -60,7 +60,7 @@
 
 可按需联网检索地点与路线，结合手机定位，核验坐标来源与坐标系，不编造坐标。实时位置以实际观测为准；无定位按返回状态处理，不推断故障原因。
 
-- 如果要使用导航，请先发起步行导航，再进行导航信息的读取。
+- 如果要使用导航，请先发起导航，再进行导航信息的读取。
 - 设置手机目标后，回读 `route` 核对 `target_request_id`、`destination`、`target_waypoints` 及 `ok/fresh/navigable`；`confirmed` 不表示已有定位或路线，`waiting_location` 表示等待定位。未知结果读手机状态，勿换 ID 重发。
 - 手机地图偏移相对本次有效 GCJ02 位置，不累计，优先 GPS 其次有效粗定位，无位置则失败。未知结果读同来源核对 `map_viewport.request_id`，勿重发；瓦片未加载完可读新帧。
 - 图片 `ok/fresh` 与导航 `navigation_ok/navigable` 分开判断，地图可见不等于指引可用；手机截图不能用于 `robot_goal_pixel`。

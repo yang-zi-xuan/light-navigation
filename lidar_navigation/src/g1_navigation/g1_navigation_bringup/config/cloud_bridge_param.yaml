@@ -30,7 +30,7 @@
       image_resolution_m_per_pixel: 0.1 # 图像像素边长，单位 m/pixel
       map_resolution_m_per_cell: 0.1 # SDF 栅格边长，单位 m/cell
       rolling_enabled: true # 开启当前位置中心滚动工作地图；false使用600m静态全图，重启节点生效
-      rolling_size_m: 100.0 # 滚动工作地图XY边长m；100m×100m在0.1m下为1000×1000格，越窗目标拒绝，重启地图节点生效
+      rolling_size_m: 150.0 # 滚动工作地图XY边长m；100m×100m在0.1m下为1000×1000格，越窗目标拒绝，重启地图节点生效
       rolling_guard_margin_m: 25.0 # 接纳后台窗口时当前位置至边界最小余量m，覆盖局部障碍半范围；中心跳变超余量丢弃候选
       rolling_update_period_s: 10.0 # 后台占据快照重建与移窗最短间隔s；初次立即准备，动态障碍仍按ROG 5Hz更新
       odom_child_frame: g1_base_link # 高度参考里程计 child frame，必须与 LIO 输出一致
@@ -38,15 +38,15 @@
       ground_z_m: 0.0 # 仅 ground_z 模式使用，须填写实际地面在 map 中的 z，不能由启动姿态推定
       odom_topic: /Odometry_to_base_link # 相对窗口的机体参考位姿，map 到 g1_base_link，SensorDataQoS
       odom_timeout_s: 1.0 # 相对窗口里程计的 ROS 时间戳和单调接收有效期，单位 s，失活保留上一张 SDF
-      obstacle_min_height_m: -0.4 # 相对所选参考 z 的窗口下界，单位 m；按用户要求为-0.4，平地地面约在参考下0.93m，需抬升约0.53m才进窗，重启地图节点生效
+      obstacle_min_height_m: -0.50 # 相对所选参考 z 的窗口下界，单位 m；按用户要求为-0.4，平地地面约在参考下0.93m，需抬升约0.53m才进窗，重启地图节点生效
       obstacle_max_height_m: 0.5 # 相对所选参考 z 的窗口上界，单位 m；窗口内地面同样视为占据，不自动判别平面
-      obstacle_min_points: 1 # 每个 XY 格的最少占据体素数；1 保留只有单层回波的水平桌面
+      obstacle_min_points: 3 # 每个 XY 格的最少占据体素数；1 保留只有单层回波的水平桌面
       history:
         enabled: true # 单次进程内保留长期静态障碍；重启清空，不写磁盘
         evidence_topic: /rog_map/ray_evidence # map系单扫描真实hit/free三维体素证据，不接受occ缺失代替free
         voxel_resolution_m: 0.1 # 必须匹配ROG占据体素分辨率m，中心按round(world/resolution)定位
-        promote_frames: 6 # 同一绝对XYZ晋升所需真实hit扫描数，至少2；按用户要求为7，重启地图节点生效
-        promote_span_s: 2.0 # 首末hit最小跨度s；按用户要求为2.0且须同时满足帧数，长期静止人车也可晋升
+        promote_frames: 1000 # 同一绝对XYZ晋升所需真实hit扫描数，至少2；按用户要求为7，重启地图节点生效
+        promote_span_s: 3.0 # 首末hit最小跨度s；按用户要求为2.0且须同时满足帧数，长期静止人车也可晋升
         clear_frames: 12 # 撤销单个历史XYZ所需连续真实ray-free扫描数；由8上调，其他高度支持保留
         clear_span_s: 3.0 # 连续free首末最小跨度s；由2上调且须同时满足帧数，hit立即重置累计
         free_max_gap_s: 0.5 # 相邻free证据最大间隔s，超过后重新累计，FOV外或遮挡不清除
