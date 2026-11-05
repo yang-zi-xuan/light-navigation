@@ -76,8 +76,6 @@ install(TARGETS navigation_bridge_node relative_goal_bridge waypoint_queue
   DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY include launch config
   DESTINATION share/${PROJECT_NAME})
-install(FILES README.md WAYPOINT_QUEUE_DESIGN.md
-  DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)

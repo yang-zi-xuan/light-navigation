@@ -4,7 +4,7 @@ from setuptools import find_packages, setup
 package_name = "g1_console"
 data_files = [
     ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
-    ("share/" + package_name, ["package.xml", "README.md", "DESIGN.md", "PARAMETERS.md", "requirements-foxy.txt", "SOURCE_SNAPSHOT.json", "MIGRATION_SOURCE_20261105.json", "LOCAL_DEPLOYMENT.md"]),
+    ("share/" + package_name, ["package.xml", "README.md", "DESIGN.md", "requirements-foxy.txt"]),
     ("share/" + package_name + "/config", [str(p) for p in Path("config").glob("*.yaml")]),
     ("share/" + package_name + "/launch", [str(p) for p in Path("launch").glob("*.launch.py")]),
 ]

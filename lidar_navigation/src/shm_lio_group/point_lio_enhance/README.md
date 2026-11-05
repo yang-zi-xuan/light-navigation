@@ -1,30 +1,9 @@
-# point-lio-enhance G1 迁移说明
+# point_lio_enhance
 
-本目录为 point-lio-enhance 的 G1 Foxy 迁移版本，来源是 BPX 中原名 batch_lio 的定位代码。当前 ROS 包和节点名为 point_lio_enhance，可执行文件为 point_lio_enhance_node。直接订阅 `/utlidar/cloud_livox_mid360` 与 `/utlidar/imu_livox_mid360`，由进程内 `SensorInput` 统一采样时钟并将加速度从 g 转成 SI，再交给 LIO 同步器。默认入口不启动独立 bridge，不依赖 livox_ros_driver2 消息和驱动。任意静止初始姿态通过 IMU 重力建立 map 水平方向，起始参考点 XYZ 默认为零，后续保留完整三维位移；地面可见性不参与启动判断。权威参数为本包 [config/g1_lio.yaml](config/g1_lio.yaml)，完整启动入口见 [g1_navigation_bringup](../../g1_navigation/g1_navigation_bringup/README.md)。
+提供雷达与 IMU 融合定位，源自 BPX 中的 batch_lio / Point-LIO。设备配置与启动统一见[工作区启动指南](../../../../WORKSPACE_STARTUP.md)。
 
-G1 使用用户指定的合肥重力加速度 9.7947 m/s²。mapping.gravity 默认 [0,0,-9.7947]，SI 输入对应的 mapping.acc_norm 默认 9.7947。Estimator 中 G_m_s2 在首帧按配置重力模长赋值，IMU 初始化、零偏计算、观测与状态输出沿用同一换算比例 G_m_s2 / acc_norm，G1 配置下该比例为 1。
+下方保留上游说明、作者与论文引用；其中示例不是本机启动流程。版权与许可见 [LICENSE](LICENSE)。
 
-/g1/odometry/gravity_aligned 为同雷达参考位置的固定朝向输出，g1_world_base 的轴始终平行 map，保留完整 XYZ 和 map 基底线速度。现有六自由度里程计与传感器 TF 继续表示机器人姿态，接口与坐标初始化约定见 G1 入口说明。
-
-定位诊断话题为 /point_lio_enhance/lio_info 和 /point_lio_enhance/lio_state，对应 point_lio_enhance/msg/LioInfo 与 point_lio_enhance/msg/LioState。
-
-`LioState.acc_body_norm` 记录 `acc_body` 三轴向量的模长。此前版本误写为加速度偏置模长，历史 CSV 应忽略该标量并从 `acc_body_x/y/z` 重新计算；三轴向量字段保持可用。本次只修正诊断赋值，滤波状态和算法保持原实现。
-
-## G1 启动与日志约定
-
-G1 定位使用本包 `config/g1_lio.yaml` 作为唯一维护参数。完整定位入口是 `ros2 launch g1_navigation_bringup localization.launch.py`，只启动 LIO。也可使用 `ros2 launch point_lio_enhance independent_mapping_mid360.launch.py`；该入口默认读取同一 G1 参数，可用 `config_file:=/absolute/path/config.yaml` 指定参数。两个入口任选一个，均直接接收原始雷达输入，保留 YAML 中的参数值。
-
-`/g1/lidar/points` 与 `/g1/lidar/imu` 仅作为有订阅者时发布的兼容调试输出。时间映射、QoS、回放配置与故障处理见 [G1_SENSOR_TIME_DESIGN.md](../../../docs/G1_SENSOR_TIME_DESIGN.md)。独立 NTP 线程不占用 ROS 回调；两个原始订阅和同步定时器串行访问输入队列，累计点云发布使用独立回调组。工作线程忙时只更新尚未交接的点云到最新终点，IMU 与速度样本完整保留。惯性队列按 4096 条限制容量，超限明确停止定位，不静默丢样本。
-
-`ros_output.log_enable` 默认开启，`ros_output.log_rate_hz` 默认为 5.0 Hz，仅在启动时读取，取有限正数且不超过纳秒时间分辨率对应的 1e9 Hz。三份 CSV 独立按消息的 ROS 采样时间选择真实样本，每个 0.2 秒时隙最多写一行，输入不足时不补行，重复时间戳跳过，时间倒退时重新建立采样相位。固定相位允许输入抖动下保持长期 5 Hz，相邻行间隔随输入采样时刻变化。日志限采样不改变里程计、诊断话题和 TF 的发布频率。
-
-`ros_output.log_file_path` 默认为 `./lio_log`。每次启动在此目录下建立 `YYYYMMDD_HHMMSS` 子目录，保存 BPX 沿用的 `lio_info_log.csv`、`lio_state_log.csv` 和 `Odometry_to_base_link_log.csv`。三份 CSV 分别记录每帧处理统计、滤波状态及雷达参考点的六自由度里程计；固定轴输出的位置与该参考点相同。`runtime_pos_log_enable` 是旧逐点日志开关，继续关闭。
-
-相对日志路径按进程工作目录解析。通过 `scripts/run_g1_debug.sh localization` 启动时，日志位于工作区 `lio_log`。直接执行 ROS launch 时，日志位于调用终端当前目录的 `lio_log`。节点启动会打印实际绝对目录，目录创建或文件打开失败会明确报告；启动时磁盘可用空间不足 10% 会停止创建日志文件；写入阶段继续检查磁盘余量，不足时跳过写入并告警。
-
-CSV 容量受 `ros_output.log_max_session_mb` 和 `ros_output.log_max_total_mb` 限制，默认分别为 64 MiB 和 512 MiB，均为启动时读取的有限正数。前者约束本次三表合计，后者在启动时扫描 `log_file_path` 内已有 CSV，再叠加当前三表大小。达到上限时关闭 CSV 并告警，保留已有文件，定位输出继续；边界最多超出一行。不协调其它进程同时写入同一目录。
-
-本文下方保留 Point-LIO 上游算法介绍和历史操作说明。部署本迁移时使用上述 G1 入口。迁移来源的 [BPX 历史参数](../../../archive/bpx_lio_config/mid360.yaml) 含原 BPX 安装值，当前 launch 不加载该文件。
 # Point-LIO
 ## Point-LIO: Robust High-Bandwidth Lidar-Inertial Odometry
 
@@ -70,7 +49,7 @@ sudo apt-get install ros-xxx-pcl-conversions
 ```
 
 ## **3.2 Eigen**
-Following the official [Eigen installation](eigen.tuxfamily.org/index.php?title=Main_Page), or directly install Eigen by:
+Following the official [Eigen installation](https://eigen.tuxfamily.org/index.php?title=Main_Page), or directly install Eigen by:
 ```
 sudo apt-get install libeigen3-dev
 ```
