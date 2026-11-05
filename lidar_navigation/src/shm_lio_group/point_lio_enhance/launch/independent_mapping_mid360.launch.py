@@ -22,6 +22,6 @@ def generate_launch_description():
             executable="point_lio_enhance_node",
             name="point_lio_enhance",
             parameters=[LaunchConfiguration("config_file")],
-            output="screen",
+            output="both",
         ),
     ])

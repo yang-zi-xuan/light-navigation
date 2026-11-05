@@ -1,0 +1,13 @@
+{
+  "file": "phone-gps-helper-latest.apk",
+  "package": "org.robotworkspace.phonegps",
+  "entry_activity": ".NavigationActivity",
+  "bytes": 90546,
+  "sha256": "42c877111394d9fba7a461e6708a107df38706d867878b8e8c571aff86270ef3",
+  "upstream_built_at": "2026-11-04T14:46:25+08:00",
+  "source_commit": "cc616aa21f4d2f019162e05f4c66f732749dfde0",
+  "android_version_note": "Existing manifest has no explicit versionCode/versionName; identify this release by SHA-256.",
+  "certificate_sha256": "c78401da268e74e6ae0cf696de313135b83aebe921880e7bd31fdb861de5ddf5",
+  "validation": "Final signed APK verified; embedded map HTML matches current source; latest GPS stream policy, heartbeat, target and viewport protocol present. APK matches old-machine integrated release byte for byte.",
+  "git_policy": "APK binary is local deployment asset and not committed; source and this checksum manifest are versioned."
+}

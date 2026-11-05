@@ -16,6 +16,9 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 def _critical_process_exited(event, context):
     # Includes the optional legacy MPC launch; map consumers stop together.
+    # Passive diagnostic failures must never terminate navigation.
+    if getattr(event.action, "node_name", "").rsplit("/", 1)[-1] == "navigation_diagnostics":
+        return []
     if context.is_shutdown:
         return []
     return [EmitEvent(event=Shutdown(reason="Navigation process exited, code " + str(event.returncode)))]
@@ -34,9 +37,9 @@ def _navigation_nodes(context):
     mpc_share = get_package_share_directory("mpc_tracking")
     planner = Node(package="gcopter", executable="global_planning", name="g1_gcopter",
                    parameters=[os.path.join(share, "config", "gcopter_param.yaml"),
-                               {"fusion_mode": fusion, "queue.enabled": queue_enabled}], output="screen")
+                               {"fusion_mode": fusion, "queue.enabled": queue_enabled}], output="both")
     relative = Node(package="navigation_bridge", executable="relative_goal_bridge", name="relative_goal_bridge",
-                    parameters=[{"relative_goal.output_observation_stamp": queue_enabled}], output="screen")
+                    parameters=[{"relative_goal.output_observation_stamp": queue_enabled}], output="both")
     if backend == "legacy":
         return [relative, planner,
             IncludeLaunchDescription(PythonLaunchDescriptionSource(os.path.join(
@@ -54,11 +57,11 @@ def _navigation_nodes(context):
         {"fusion_mode": fusion, "queue.enabled": queue_enabled},
     ]
     return [relative] + ([
-        Node(package="navigation_bridge", executable="waypoint_queue", name="waypoint_queue", output="screen"),
+        Node(package="navigation_bridge", executable="waypoint_queue", name="waypoint_queue", output="both"),
     ] if queue_enabled else []) + [
         planner,
         Node(package="mpc_tracking", executable="forward_path_tracking", name="g1_forward_path_tracking",
-             parameters=parameters, output="screen", condition=IfCondition(LaunchConfiguration("mpc"))),
+             parameters=parameters, output="both", condition=IfCondition(LaunchConfiguration("mpc"))),
     ]
 
 
@@ -73,7 +76,7 @@ def generate_launch_description():
     bridge["cloud_bridge"]["prior_free_map_path"] = ""
     container = ComposableNodeContainer(
         name="g1_map_components", namespace="", package="rclcpp_components",
-        executable="component_container_mt", output="screen",
+        executable="component_container_mt", output="both",
         composable_node_descriptions=[
             ComposableNode(package="rog_map", plugin="rog_map::Component_ROGMap", name="g1_rog_map",
                            parameters=[rog_parameters, {"fusion_grid_enabled": ParameterValue(

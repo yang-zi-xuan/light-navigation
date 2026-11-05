@@ -1,8 +1,8 @@
 # 版本与工程边界
 
-本目录是统一Git仓库的开发工作树，管理 `vln_demo`、`lidar_navigation`、`hiking_deploy_g1`、`zixuan.yang-dev`、`g1_sensor_recorder` 及其已跟踪依赖。子目录不使用嵌套 `.git`、gitlink或共享外部索引。
+本目录是 Astra Navigation 的独立 Git 仓库，不继承老机历史，管理 `vln_demo`、`lidar_navigation`、`hiking_deploy_g1`、`zixuan.yang-dev`、`g1_sensor_recorder` 及其已跟踪依赖。子目录不使用嵌套 `.git`、gitlink或共享外部索引。
 
-- `dev` 开发，`master` 保留稳定版。Git worktree共享历史，工作树和索引独立；不为提交切换运行目录的分支。
+- 当前只使用 `dev` 开发分支；新机独立保存后续历史，不与老机共享 `.git`、索引或工作树。不为提交切换运行目录。
 - 测试通过后做中文正式提交，只提交本任务源码、测试、配置模板和当前说明。检查暂存清单，不混入并行修改。备份和标签不能代替正式提交。
 - 部署对应正式提交；提交、构建、部署与实机移动是不同操作。文档修改不需重建或重启服务。
 - 外部 `/home/unitree/pihai`、`/home/unitree/jiarun/G1_of_Astra_ws`、`/home/unitree/zixuan.yang` 和 `/home/unitree/zixuan.yang-dev` 为独立工程，不写入、覆盖或重启。

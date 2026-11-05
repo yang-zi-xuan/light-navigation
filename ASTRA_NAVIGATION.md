@@ -1,0 +1,40 @@
+# Astra Navigation
+
+新机器人（15号）使用独立Git仓库，开发分支为 `dev`，不继承老机历史。工程目录保留 `/home/unitree/longan-codex-dev`，避免现有服务、overlay及构建产物中的绝对路径失效。VS Code可打开 `Astra Navigation.code-workspace`。
+
+## 本次同步
+
+来源为3号机 `/home/unitree/longan-codex-dev` 的 `dev` 提交 `cc616aa21f4d2f019162e05f4c66f732749dfde0`（2026-11-05）。本次同步 Codex导航、雷达核心、手机采集源码及对应文档；相对首次迁移的 `b2dc594`，补齐LIO修复、退化处理、近期历史恢复和有界诊断记录。
+
+jiarun约定雷达包的最新LIO与诊断实现已集成到上述版本；保留Longan目标、队列和回执接口，不额外引入jiarun网页控制台及其整机自启动脚本。逐文件来源与哈希见 `MIGRATION_SOURCE.json`。
+
+## 新机适配
+
+- 独立Mid360s驱动发布本机ROS epoch时间；`g1_lio.yaml` 保持 `sensor_input.use_ntp: false`，其余LIO配置采用此次最新源码。
+- 保留新机DDS配置、Livox SDK/驱动、雷达采集脚本与ROS消息包。
+- 保留 `odometry_node.py` 的源QoS适配，以及 `realsense_node.py` 和共享相机的接口适配。
+- 15号传感器profile维持现有选择；手机/Pocket未在本次开启。仅准备最新APK，不安装ADB、不连接手机安装。
+
+## 最新APK
+
+安装文件：`releases/phone-gps-helper-latest.apk`。
+
+SHA-256：`42c877111394d9fba7a461e6708a107df38706d867878b8e8c571aff86270ef3`。
+
+APK共90546字节，与老机Longan集成版最终签名包一致。它包含统一地图/GPS页面、GPS采集心跳、目标及视野命令；不要用独立zixuan工程的旧包或unsigned/aligned中间产物替换。
+
+## 验证与运行边界
+
+本次进行编译与离线测试，不启动雷达采集、不重启Codex桥、传感器或运控，不发送实机运动。构建及测试结果见 `MIGRATION_VALIDATION.json`。正在运行的进程不会因源码更新自动重启。
+
+15号硬件启动以 `G1_15_DEPLOYMENT.md` 和 `lidar_navigation/docs/G1_15_MID360S_DEPLOYMENT.md` 为准；`WORKSPACE_STARTUP.md` 为同步来的通用/源机指南，涉及网卡、雷达时间和手机启用时优先遵循本机专用配置。
+
+本机可独立查看版本：
+
+```bash
+cd /home/unitree/longan-codex-dev
+git status
+git log --oneline -5
+```
+
+运行日志、构建产物、APK、模型及私密配置不进入Git；源代码、新机配置模板、部署说明和APK校验清单纳入版本管理。此次改动前的文件副本留在 `.migration_backups/astra_navigation_20261105_102144/`。

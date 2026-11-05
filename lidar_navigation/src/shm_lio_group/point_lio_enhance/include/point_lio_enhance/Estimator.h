@@ -3,6 +3,7 @@
 
 #include "common_lib.h"
 #include "point_lio_enhance/parameters.h"
+#include "point_lio_enhance/stationary_update.h"
 #include <pcl_conversions/pcl_conversions.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -10,6 +11,7 @@
 // #include <ikd-Tree/ikd_Tree.h>
 #include <pcl/io/pcd_io.h>
 #include <unordered_set>
+#include <cstdint>
 
 extern PointCloudXYZI::Ptr normvec; //(new PointCloudXYZI(100000, 1));
 extern std::vector<int> time_seq;
@@ -19,6 +21,20 @@ extern std::vector<PointVector> Nearest_Points;
 extern std::shared_ptr<OctVoxMapType> octvox_; // localmap in octvox
 extern std::vector<float> pointSearchSqDis;
 extern int effct_feat_num;
+// Per-scan geometry attempts and accepted plane fits, reduced from TBB locals.
+extern std::uint64_t plane_fit_attempts, plane_fit_accepted;
+// Sum of accepted world-frame plane-normal information over the current scan.
+extern Eigen::Matrix3d lidar_translation_information;
+// Full scan pose information, both translation and rotation expressed in world axes.
+extern Eigen::Matrix<double, 6, 6> lidar_pose_information;
+// Previous complete scan governs every batch in the current scan. The projector
+// is in world XYZ. Translation and rotation have independent strong subspaces.
+// They restrict observation columns; nuisance states retain joint Kalman updates.
+// Unavailable rotational geometry must leave its projector zero.
+extern bool lidar_degenerate;
+extern Eigen::Matrix3d lidar_strong_translation_projection;
+extern Eigen::Matrix3d lidar_strong_rotation_projection_world;
+extern double lidar_huber_delta_m;
 extern int k;
 extern int idx;
 extern V3D angvel_avr, acc_avr, acc_avr_norm;

@@ -8,15 +8,21 @@ G1 使用用户指定的合肥重力加速度 9.7947 m/s²。mapping.gravity 默
 
 定位诊断话题为 /point_lio_enhance/lio_info 和 /point_lio_enhance/lio_state，对应 point_lio_enhance/msg/LioInfo 与 point_lio_enhance/msg/LioState。
 
+`LioState.acc_body_norm` 记录 `acc_body` 三轴向量的模长。此前版本误写为加速度偏置模长，历史 CSV 应忽略该标量并从 `acc_body_x/y/z` 重新计算；三轴向量字段保持可用。该字段修复仅影响诊断赋值，本轮滤波修改见下方运动检查与局部恢复说明。
+
 ## G1 启动与日志约定
 
 G1 定位使用本包 `config/g1_lio.yaml` 作为唯一维护参数。完整定位入口是 `ros2 launch g1_navigation_bringup localization.launch.py`，只启动 LIO。也可使用 `ros2 launch point_lio_enhance independent_mapping_mid360.launch.py`；该入口默认读取同一 G1 参数，可用 `config_file:=/absolute/path/config.yaml` 指定参数。两个入口任选一个，均直接接收原始雷达输入，保留 YAML 中的参数值。
 
 `/g1/lidar/points` 与 `/g1/lidar/imu` 仅作为有订阅者时发布的兼容调试输出。时间映射、QoS、回放配置与故障处理见 [G1_SENSOR_TIME_DESIGN.md](../../../docs/G1_SENSOR_TIME_DESIGN.md)。独立 NTP 线程不占用 ROS 回调；两个原始订阅和同步定时器串行访问输入队列，累计点云发布使用独立回调组。工作线程忙时只更新尚未交接的点云到最新终点，IMU 与速度样本完整保留。惯性队列按 4096 条限制容量，超限明确停止定位，不静默丢样本。
 
-`ros_output.log_enable` 默认开启，`ros_output.log_file_path` 默认为 `./lio_log`。每次启动在此目录下建立 `YYYYMMDD_HHMMSS` 子目录，保存 BPX 沿用的 `lio_info_log.csv`、`lio_state_log.csv` 和 `Odometry_to_base_link_log.csv`。三份 CSV 分别记录每帧处理统计、滤波状态及雷达参考点的六自由度里程计；固定轴输出的位置与该参考点相同。`runtime_pos_log_enable` 是旧逐点日志开关，继续关闭。
+`ros_output.log_enable` 默认开启，`ros_output.log_rate_hz` 默认为 5.0 Hz，仅在启动时读取，取有限正数且不超过纳秒时间分辨率对应的 1e9 Hz。三份 CSV 独立按消息的 ROS 采样时间选择真实样本，每个 0.2 秒时隙最多写一行，输入不足时不补行，重复时间戳跳过，时间倒退时重新建立采样相位。固定相位允许输入抖动下保持长期 5 Hz，相邻行间隔随输入采样时刻变化。日志限采样不改变里程计、诊断话题和 TF 的发布频率。
 
-相对日志路径按进程工作目录解析。通过 `scripts/run_g1_debug.sh localization` 启动时，日志位于工作区 `lio_log`。直接执行 ROS launch 时，日志位于调用终端当前目录的 `lio_log`。节点启动会打印实际绝对目录，目录创建或文件打开失败会明确报告；启动时磁盘可用空间不足 10% 会停止创建日志文件。
+`ros_output.log_file_path` 默认为 `./lio_log`。每次启动在此目录下建立 `YYYYMMDD_HHMMSS` 子目录，保存 BPX 沿用的 `lio_info_log.csv`、`lio_state_log.csv` 和 `Odometry_to_base_link_log.csv`。三份 CSV 分别记录每帧处理统计、滤波状态及雷达参考点的六自由度里程计；固定轴输出的位置与该参考点相同。`runtime_pos_log_enable` 是旧逐点日志开关，继续关闭。
+
+相对日志路径按进程工作目录解析。通过 `scripts/run_g1_debug.sh localization` 启动时，日志位于工作区 `lio_log`。直接执行 ROS launch 时，日志位于调用终端当前目录的 `lio_log`。节点启动会打印实际绝对目录，目录创建或文件打开失败会明确报告；启动时磁盘可用空间不足 10% 会停止创建日志文件；写入阶段继续检查磁盘余量，不足时跳过写入并告警。
+
+CSV 容量受 `ros_output.log_max_session_mb` 和 `ros_output.log_max_total_mb` 限制，默认分别为 64 MiB 和 512 MiB，均为启动时读取的有限正数。前者约束本次三表合计，后者在启动时扫描 `log_file_path` 内已有 CSV，再叠加当前三表大小。达到上限时关闭 CSV 并告警，保留已有文件，定位输出继续；边界最多超出一行。不协调其它进程同时写入同一目录。
 
 本文下方保留 Point-LIO 上游算法介绍和历史操作说明。部署本迁移时使用上述 G1 入口。迁移来源的 [BPX 历史参数](../../../archive/bpx_lio_config/mid360.yaml) 含原 BPX 安装值，当前 launch 不加载该文件。
 # Point-LIO
@@ -214,3 +220,34 @@ PULSAR is a self-rotating actuated by only one motor, [PULSAR](https://github.co
 
 ## 7. Contact us
 If you have any questions about this work, please feel free to contact me <hdj65822ATconnect.hku.hk> and Dr. Fu Zhang <fuzhangAThku.hk> via email.
+
+
+## G1 运动检查与局部恢复
+
+2026-11-05 增加原始 IMU 静止窗纠偏与恢复种子几何检查。`tracking.stationary_update_enabled=true` 表示启用 G1 正常步行具有惯性激励的工况先验：完整一秒原始 IMU 窗低角速度、低散布且比力接近重力时，以最多 5 Hz 施加零速度、零世界加速度和零角速度先验，同时更新协方差。原始 IMU 仍由原观测模型使用，静止先验通过交叉协方差参与姿态与零偏联合修正，位置、配置重力和外参均值保持固定，不引入绝对 yaw 观测。新运动立即撤销静止更新。平滑匀速搬运、滑行和部分恒定加速度无法由 IMU 与静止区分，此开关应在这些工况关闭。
+
+仅在完整静止 IMU 窗成立时，一秒滤波或路径均速超过 `tracking.stationary_max_mean_speed_m_s=1.5`，或比力倾斜超过 `tracking.trusted_tilt_limit_deg=2.5`，提前进入保留地图的历史状态恢复。静止恢复使用历史世界位置、零速和比力重力对齐，并为新先验增加协方差。普通行走继续使用 6/8 m/s 的一秒均速状态机，瞬时速度峰值不触发该检测。
+
+点面残差采用 `mapping.lidar_huber_delta_m=0.1` 的 Huber 权重降低大残差影响。`mapping.degeneracy_guard_enabled=true` 使用上一完整扫描筛选下一扫描的直接观测信息，保护强转弱存在一帧延迟。平移、速度和加速度的观测列保留强平移方向，姿态和角速度的观测列保留强旋转方向，普通 Kalman 更新继续保留跨状态联合修正。旋转信息由世界系位姿信息矩阵消去自由平移后的 Schur 补确定，当前姿态将世界系旋转投影换到滤波器局部扰动坐标。信息矩阵与信息向量同时投影，全扫描几何诊断继续累计投影前的信息。该检查未消去全部动态状态，角速度使用同一旋转方向属于工程筛选，不能证明完整动态状态可观测。该保护不能识别所有低残差动态点。
+
+初始化比力方向不能独立区分横向加速度零偏和倾斜。`init.initial_accel_bias_std_m_s2=0.1` 表示未知零偏的每轴工程先验标准差，并向初始协方差增加相关的 tilt/bias 不确定性。该值没有使用场景真值或设备标定拟合，后续观测继续联合更新相关状态。
+
+按用户要求，`mapping.imu_meas_acc_cov` 从 0.01 减半到 0.005，`mapping.imu_meas_omg_cov` 从 0.0004 减半到 0.0002，分别为每轴加速度与角速度观测方差，对应标准差约 0.071 m/s² 和 0.014 rad/s。该工程调整提高 IMU 观测权重，未代表原始噪声标定结果，过程噪声与偏置随机游走保留原值。
+
+检查点晋升要求连续匹配质量、低均速、独立陀螺倾斜一致性与三向平移信息。`tracking.min_translation_eigen_ratio=0.01` 是有效平面法向信息矩阵最小与最大特征值比的工程初值；弱方向持续时保留较早检查点。它只检查平移几何，不能证明动态点为静态或保证完整六自由度可观测。原始陀螺出现时间缺口后，可信参考可以在连续静止和充分几何约束下重新建立。无外部速度和静态轴向特征时，长时间隧道行走的位移仍缺少独立约束。
+
+`tracking_status` 低频记录静止窗统计、纠偏次数、平移信息谱、弱方向及种子倾斜差异。初始化等待原因每五秒输出。launch 的 `output="both"` 保存 stdout/stderr 到主 launch 日志，三份 CSV 仍为各 5 Hz 并沿用容量限制。设计与验证边界见 [DRIFT_REPAIR_DESIGN.md](DRIFT_REPAIR_DESIGN.md)。
+
+当前同输入合成回放只在 S1、S4 显示局部漂移改善，S2 存在明确回归，整体漂移验收未通过。三组均完整输出并正常关闭；回放没有触发自动恢复，不能据此认定严重故障恢复成功。近期连续性候选的补充另做定向检查，健康阶段的数值滤波路径保持上述回放版本。
+
+`tracking.max_speed_m_s=6.0` 按完整 XYZ 检查机体参考点的一秒滑动均速。滤波线速度加上角速度与外参杆臂产生的速度后，对模长按真实传感器采样时间积分；独立检查同窗内位置路径长度除以时间，往返位移不抵消。滑窗满一秒后才检查均速，6 m/s 是本次工程初值，4 m/s 不参与异常判断或恢复验收；瞬时峰值不直接触发。采样稀疏时采用相邻样本间线性插值，输入缺口内的实际运动没有观测。finite 和时间单调性检查始终生效。
+
+Healthy 阶段记录约五秒的 x/P/采样时间健康缓存，另外保留最多 32 份独立认可的恢复检查点及初始化锚点，每 0.5 s 最多新增一份。独立 gyro 参考持续积分，不随每次点云检查点晋升重置。均速异常进入 Suspect，停止里程计、动态 TF、Path、注册点云、累计云和地图插入。明显异常均速超过 `tracking.recovery_speed_m_s=8.0` 连续 `tracking.recovery_persistence_s=0.3` 后进入 Recovering；6 至 8 m/s 的 Suspect 持续一秒也进入恢复。连续 0.5 s 零匹配、非有限状态或非法采样时序进入 Recovering。源码当前仅实现帧末里程计，所有输出受同一有效性控制。
+
+恢复保留原世界系和全部 octvox 体素，从低均速且连续匹配良好的健康 checkpoint 生成当前候选。`tracking.trusted_seed_max_speed_m_s=1.5` 同时要求种子瞬时速度及两种一秒均速低于该值，只控制种子选择，依据用户正常平均速率低于 1 m/s 的现场条件，不限制正常运动。位置按健康速度最多外推 0.5 s；健康姿态通过连续原始 gyro 减健康 bias 独立积分，重力与 bias 沿用健康值。真实 gyro 缺口或饱和时，候选降级使用历史健康姿态先验，诊断明确记录 `healthy_attitude_prior`，不把它当作当前姿态测量。健康 P 作为候选先验，按现有过程模型传播最多 0.5 s 的不确定度。候选初始加速度设零只用于匹配先验，后续仍由新 IMU 更新。
+
+候选期间不发布定位和点云、不插入地图。首次进入恢复时下一扫描立即尝试种子。最近五秒历史中，匹配足量、独立 gyro 倾斜一致且低均速的快照可以作为 `recent_continuity` 候选，不要求三向平移可观测。进入恢复后冻结最后接受时刻至少前 0.5 s 的最新合格快照，只优先尝试一次，失败后轮换最新可信种子、较早检查点和初始化锚点，历史位置先验方差随年龄增加。`recent_continuity` 保留故障前位置连续性，不晋升 trusted，也不消除先前弱轴慢漂移。候选至少连续三帧具有 30 个有效点且有效点比例至少 0.1，并形成完整一秒有效运动窗口后才能接受；同时用原最后接受位置与所选历史位置检查跨时间净位移均速。短暂失配保留候选，持续 0.5 s 才重取种子。失败后按 `tracking.retry_seconds=1.0` 等待再自动尝试，重复错误不会推迟预约时间，旧 checkpoint 年龄不关闭重试入口，不自动清地图。缓存和 octvox 体素保留在进程内，手动退出后的重启重新执行一秒 IMU 窗口初始化。该流程使用现有局部 scan matcher，0.1 m 体素及既有六十体素分组局部检索不提供全局重定位能力。慢于阈值的漂移、错误的旧地图和超出局部捕获范围的姿态或位置错误仍会限制恢复。
+
+`/point_lio_enhance/tracking_status` 发布标准 `diagnostic_msgs/DiagnosticArray`，entry 为 `g1_lio_tracking`，按状态原因变化及每秒心跳记录窗口均速、恢复次数、种子来源和当前时刻、gyro 连续性、匹配支持及接受结果。LioInfo 消息 ABI 保持不变，`tracking_valid` 同时反映地图匹配与运动恢复状态。无效期间没有带新时间戳的冻结里程计；CSV 状态仅作诊断。定向验证入口为 `test_motion_recovery` 和 `test_ros_output_retention` 的 `InvalidLocalizationDiscardsQueuedCloudAndSuppressesOdom`。
+
+局部平面拟合使用最多二十个近邻和至少八个支撑点，采用相对坐标 double PCA。mapping.plane_max_eigen_ratio 控制厚度比，mapping.plane_min_tangent_std_m 控制第二切向支撑，原 mapping.plane_thr 继续限制全部支撑点到平面的距离。plane_fit_attempts 和 plane_fit_accepted 记录每帧拟合尝试与几何通过数。

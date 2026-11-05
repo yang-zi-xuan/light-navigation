@@ -21,6 +21,7 @@
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
 #include <mutex>
+#include <atomic>
 #include <fstream>
 #include <string>
 
@@ -94,6 +95,8 @@ class RosOutput
      */
     void publishAccumulatedMap(float filter_size);
 
+    // Suppression also discards queued incremental cloud; accepted historical PCD stays intact.
+    void setLocalizationValid(bool valid);
     void publishPath(const geometry_msgs::msg::Pose &pose, double timestamp);
     // =========================================================================
     // LIO 信息发布接口
@@ -104,6 +107,12 @@ class RosOutput
     void shutdownRosInterfaces();
 
   private:
+    struct CsvLogSchedule
+    {
+        int64_t last_stamp_ns = -1;
+        long double next_stamp_ns = 0;
+    };
+    bool sampleCsvLog(const builtin_interfaces::msg::Time &stamp, CsvLogSchedule &schedule);
     void closeLogFiles();
     bool hasEnoughLogStorage();
     void writeLioInfoToLog(const point_lio_enhance::msg::LioInfo &info);
@@ -151,6 +160,7 @@ class RosOutput
     pcl::PointCloud<pcl::PointXYZI>::Ptr cloud_world_accumulated_;
     pcl::PointCloud<pcl::PointXYZI>::Ptr pcl_wait_save_;
     std::mutex acc_pub_mtx_;
+    std::atomic<bool> localization_valid_{true};
     double accumulated_timestamp_ = 0.0; // 与累计点云由 acc_pub_mtx_ 一同保护。
     mutable std::mutex pcl_wait_mtx_; // 保护 pcl_wait_save_
     nav_msgs::msg::Path path_;
@@ -169,4 +179,10 @@ class RosOutput
     std::string log_space_check_path_;
     bool log_low_space_warned_ = false;
     bool log_space_check_failed_warned_ = false;
+    double log_max_session_bytes_ = 64.0 * 1024.0 * 1024.0;
+    double log_max_total_bytes_ = 512.0 * 1024.0 * 1024.0;
+    uintmax_t log_existing_total_bytes_ = 0;
+    // 三个输出独立选择真实样本；采样时隙固定相位，漏掉的时隙不补行。
+    long double log_period_ns_ = 200000000.0L;
+    CsvLogSchedule info_log_schedule_, state_log_schedule_, odom_log_schedule_;
 };

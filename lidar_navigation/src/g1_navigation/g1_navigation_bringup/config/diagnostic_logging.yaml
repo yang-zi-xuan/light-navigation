@@ -1,0 +1,9 @@
+navigation_diagnostics:
+  ros__parameters:
+    rate_hz: 1.0 # Active-session snapshot rate, Hz, finite and within (0, 5].
+    idle_period_s: 60.0 # Heartbeat period without fresh sources, seconds, at least 1.
+    active_timeout_s: 5.0 # A source remains active this many monotonic seconds after receipt.
+    directory: ~/.local/state/longan-codex/navigation_diagnostics # Home-expanded absolute directory, independent of launch working directory; only diagnostic JSONL is stored.
+    file_bytes: 20971520 # Maximum bytes per JSONL file, at least 65536; default 20 MiB.
+    file_count: 5 # Current file plus rotated files, integer 2 through 20; default total at most 100 MiB.
+    min_free_bytes: 1073741824 # Pause logging below this free-byte threshold; 1 GiB, zero disables threshold.

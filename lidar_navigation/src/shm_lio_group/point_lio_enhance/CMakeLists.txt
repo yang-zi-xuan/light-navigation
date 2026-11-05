@@ -136,6 +136,10 @@ install(
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_motion_recovery test/test_motion_recovery.cpp)
+  ament_add_gtest(test_lidar_observability test/test_lidar_observability.cpp)
+  ament_add_gtest(test_lidar_correction test/test_lidar_correction.cpp)
+  ament_add_gtest(test_plane_geometry test/test_plane_geometry.cpp)
   ament_add_gtest(test_sensor_time_alignment
     test/test_sensor_time_alignment.cpp src/time_alignment.cpp)
   ament_add_gtest(test_sensor_imu_conversion test/test_sensor_imu_conversion.cpp)

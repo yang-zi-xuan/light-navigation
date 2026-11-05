@@ -42,7 +42,10 @@
       gravity_aligned_position_variance: [0.0001, 0.0001, 0.0001] # map XYZ 固定位置方差先验，m²，三个有限正数；沿用 BPX 初始 P，仅启动时读取。
       gravity_aligned_linear_velocity_variance: [0.0001, 0.0001, 0.0001] # map XYZ 固定线速度方差先验，m²/s²，三个有限正数；沿用 BPX 初始 P，仅启动时读取。
       primary_pcl_topic: /cloud_registered # 注册到 map 的当前点云。
-      log_enable: false # 关闭逐帧 CSV，避免磁盘写入进入定位实时路径。
+      log_enable: true # 保存 LIO 信息、状态和机体里程计 CSV，磁盘余量不足时跳过写入。
+      log_rate_hz: 5.0 # 三个 CSV 各自按 ROS 采样时间以固定相位限采样，单位 Hz，有限正数且不超过 1e9；每时隙最多写一个真实新样本，缺样不补行，仅启动读取，不改变话题发布频率。
+      log_max_session_mb: 64.0 # 本次启动三份 CSV 合计容量上限，单位 MiB，有限正数；达到后关闭 CSV 并告警，保留文件，最多超出一行。
+      log_max_total_mb: 512.0 # log_file_path 内已有 CSV 与当前会话合计上限，单位 MiB，有限正数；达到后停止 CSV，保留历史，不自动删除，仅启动扫描已有文件，不协调其它进程同时写入。
       log_file_path: ./lio_log # 相对节点工作目录解析，按启动时间建子目录；启动时打印绝对路径。
     system:
       tbb_max_thread_global: 1 # G1 小点批采用单 TBB 工作线程，减少并发任务争用；ROS 接收与 NTP 仍独立运行。
@@ -60,9 +63,10 @@
       initial_base_link_T: [0.0, 0.0, 0.0] # 雷达参考 XYZ 初值，单位 m；默认启动原点为零，地面绝对高度未知。
       pre_build_map_yaw: 0.0 # 预建地图中的初始偏航，单位 degree。
       frames_skip_before_mapping: -200 # 沿用在线地图更新配置。
-      stationary_duration_s: 1.0 # 连续静止窗口时长，单位 s，站立和躺卧采用相同判据。
-      stationary_gyro_rad_s: 0.08 # 静止窗口允许的角速度模长，单位 rad/s。
-      stationary_accel_ratio: 0.04 # 加速度相对窗口均值的最大偏差占重力模长比例。
+      stationary_duration_s: 1.0 # 原始IMU完整统计窗口时长，单位s；初始化与运行静止先验共用，站立和躺卧采用相同判据。
+      stationary_gyro_rad_s: 0.08 # 静止窗及近期0.1s角速度RMS上限，rad/s；末样本超过两倍时立即撤销quiet。
+      stationary_accel_ratio: 0.04 # 加速度向量相对窗口均值的RMS上限占重力模长比例；近期运动立即撤销quiet。
+      initial_accel_bias_std_m_s2: 0.1 # 未标定加速度零偏每轴先验标准差，m/s²，有限正数；保留横向零偏与倾斜的相关不确定性。
     mapping:
       imu_en: true # 使用 IMU 初始化和状态观测。
       vel_en: false # 未接入 G1 机身速度控制或轮速约束。
@@ -71,21 +75,35 @@
       satu_gyro: 32.0 # 角速度饱和幅度，单位 rad/s。
       acc_norm: 9.7947 # SensorInput 已按合肥重力转为 m/s^2，与 gravity 模长相等，使后续缩放系数为 1。
       lidar_meas_cov: 0.001 # 点面观测协方差。
+      lidar_huber_delta_m: 0.1 # 点面残差Huber转折距离，单位m，有限正数；超过后按delta/绝对残差降权。
+      degeneracy_guard_enabled: true # 使用上一完整扫描筛除弱平移/旋转方向的直接点云信息，保留完整滤波增益与跨状态联合修正。
       jerk_cov_output: 100.0 # 沿用 LIO 加加速度过程参数。
       acc_cov_output: 0.0 # 沿用 LIO 加速度过程参数。
       gyr_cov_output: 4.0 # 沿用 LIO 角速度过程参数。
       b_acc_cov: 0.0000001 # 加速度零偏随机游走系数。
       b_gyr_cov: 0.0000001 # 陀螺零偏随机游走系数。
       gravity_cov: 0.0000001 # 重力状态随机游走系数。
-      imu_meas_acc_cov: 0.01 # 加速度观测协方差。
-      imu_meas_omg_cov: 0.0004 # 角速度观测协方差。
+      imu_meas_acc_cov: 0.005 # 加速度每轴观测方差，单位(m/s²)²，有限正数；按用户要求由0.01减半，标准差约0.071m/s²，非标定值。
+      imu_meas_omg_cov: 0.0002 # 角速度每轴观测方差，单位(rad/s)²，有限正数；按用户要求由0.0004减半，标准差约0.014rad/s，非标定值。
       plane_thr: 0.1 # LIO 局部平面拟合距离阈值，单位 m。
+      plane_max_eigen_ratio: 0.1 # 最多20近邻平面厚度上限，最小与中间协方差特征值之比，范围 (0,1]。
+      plane_min_tangent_std_m: 0.02 # 平面第二切向标准差下限，单位 m；拒绝近线状点集，取正数。
       match_s: 81.0 # 点面匹配门限系数。
       gravity: [0.0, 0.0, -9.7947] # 用户指定的合肥重力，map 为重力水平坐标，单位 m/s^2。
       extrinsic_T_pl_wrt_base_link: [0.0, 0.0, 0.30] # 雷达原点在 G1 机体坐标中的位置，单位 m。
       extrinsic_R_pl_wrt_base_link: [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0] # 雷达倒置安装，p_base=R*p_lidar+T，行主序。
       extrinsic_T_pl_wrt_imu: [-0.011, -0.02329, 0.04412] # MID360 内置 IMU 到点云原点的厂家名义外参，单位 m。
       extrinsic_R_pl_wrt_imu: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] # 内置 IMU 与点云轴的名义旋转。
+    tracking:
+      max_speed_m_s: 6.0 # 工程初值；真实采样时间1s滑窗内，机体XYZ速度模长均值与位置路径均速上限，m/s；瞬时峰值不触发。
+      recovery_speed_m_s: 8.0 # 同一1s滑窗明显异常均速阈值，m/s；超过后累计持续时间。
+      recovery_persistence_s: 0.3 # 明显异常均速连续超过阈值后进入局部恢复，单位s。
+      retry_seconds: 1.0 # 恢复失败后等待再自动尝试，按传感器采样时间，单位s。
+      trusted_seed_max_speed_m_s: 1.5 # 仅选择近期低均速且连续匹配良好的恢复种子，m/s；不限制正常运动。
+      stationary_update_enabled: true # G1步行工况先验；原始IMU静止窗口成立时以5Hz施加零速度/零加速度/零角速度先验，平滑搬运不适用。
+      min_translation_eigen_ratio: 0.01 # 平移法向与独立旋转信息各自的强轴/最大特征值比阈值，范围(0,1]；兼作恢复种子的必要几何检查。
+      trusted_tilt_limit_deg: 2.5 # 独立陀螺与滤波倾斜的种子一致性上限，degree，范围(0,90)；静止时比力倾斜超限进入恢复。
+      stationary_max_mean_speed_m_s: 1.5 # 仅完整IMU静止窗成立时的一秒滤波/路径均速矛盾阈值，m/s，有限正数；不以单点瞬时速度触发。
     odometry:
       publish_odometry_without_downsample: false # 每帧末发布里程计。
     publish:

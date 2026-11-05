@@ -1,0 +1,158 @@
+{
+  "date": "2026-11-05",
+  "source_commit": "cc616aa21f4d2f019162e05f4c66f732749dfde0",
+  "scope_files_verified": 1074,
+  "missing_files": [],
+  "intentional_local_changes": [
+    ".gitignore",
+    "AGENTS.md",
+    "README.md",
+    "VERSIONING.md",
+    "lidar_navigation/src/shm_lio_group/point_lio_enhance/config/g1_lio.yaml",
+    "zixuan.yang-dev/sensor_hub/sensor_hub/odometry_node.py",
+    "zixuan.yang-dev/sensor_hub/sensor_hub/realsense_node.py"
+  ],
+  "build": {
+    "packages": [
+      "point_lio_enhance",
+      "g1_navigation_bringup"
+    ],
+    "exit_code": 0,
+    "duration_seconds_approx": 419,
+    "parallel_jobs": 2,
+    "warnings": "Optional PCL pcap/png/libusb I/O features unavailable; PointCloud2 build and all tests passed."
+  },
+  "lidar_tests": {
+    "suites": [
+      {
+        "tests": 10,
+        "failures": 0,
+        "errors": 0,
+        "disabled": 0,
+        "suite": "test_g1_initialization.gtest.xml"
+      },
+      {
+        "tests": 10,
+        "failures": 0,
+        "errors": 0,
+        "disabled": 0,
+        "suite": "test_imu_initialization.gtest.xml"
+      },
+      {
+        "tests": 6,
+        "failures": 0,
+        "errors": 0,
+        "disabled": 0,
+        "suite": "test_lidar_correction.gtest.xml"
+      },
+      {
+        "tests": 10,
+        "failures": 0,
+        "errors": 0,
+        "disabled": 0,
+        "suite": "test_lidar_observability.gtest.xml"
+      },
+      {
+        "tests": 9,
+        "failures": 0,
+        "errors": 0,
+        "disabled": 0,
+        "suite": "test_motion_recovery.gtest.xml"
+      },
+      {
+        "tests": 4,
+        "failures": 0,
+        "errors": 0,
+        "disabled": 0,
+        "suite": "test_plane_geometry.gtest.xml"
+      },
+      {
+        "tests": 12,
+        "failures": 0,
+        "errors": 0,
+        "disabled": 0,
+        "suite": "test_ros_output_retention.gtest.xml"
+      },
+      {
+        "tests": 2,
+        "failures": 0,
+        "errors": 0,
+        "disabled": 0,
+        "suite": "test_sensor_imu_conversion.gtest.xml"
+      },
+      {
+        "tests": 2,
+        "failures": 0,
+        "errors": 0,
+        "disabled": 0,
+        "suite": "test_sensor_input.gtest.xml"
+      },
+      {
+        "tests": 12,
+        "failures": 0,
+        "errors": 0,
+        "disabled": 0,
+        "suite": "test_sensor_sync.gtest.xml"
+      },
+      {
+        "tests": 18,
+        "failures": 0,
+        "errors": 0,
+        "disabled": 0,
+        "suite": "test_sensor_time_alignment.gtest.xml"
+      }
+    ],
+    "suite_count": 11,
+    "case_count": 95,
+    "failures": 0
+  },
+  "diagnostic_tests": {
+    "pytest_passed": 9,
+    "launch_contract_assertions": "passed; two mocked sleep subprocesses only"
+  },
+  "installed_artifacts": [
+    {
+      "source": "build/point_lio_enhance/point_lio_enhance_node",
+      "installed": "install/point_lio_enhance/lib/point_lio_enhance/point_lio_enhance_node",
+      "source_sha256": "d43983ccb079f0df17681e53826667e2eea14ebb241890d10c5dc54a659d1e64",
+      "installed_sha256": "828d4bbab93ced3eea3419abe71c0414e367bf34d47d00193c7f574daeed4cd6",
+      "build_id": "e95e6800e58875a9b20800a65cb968689a6b3beb",
+      "note": "CMake removes build RUNPATH at install; matching ELF build ID confirms the same build."
+    },
+    {
+      "source": "src/shm_lio_group/point_lio_enhance/config/g1_lio.yaml",
+      "installed": "install/point_lio_enhance/share/point_lio_enhance/config/g1_lio.yaml",
+      "source_sha256": "e31535e9c7af94bd38d88a7edf3e38c51edb91832240836e649a30722f2d38b0",
+      "installed_sha256": "e31535e9c7af94bd38d88a7edf3e38c51edb91832240836e649a30722f2d38b0"
+    },
+    {
+      "source": "src/g1_navigation/g1_navigation_bringup/scripts/navigation_diagnostics.py",
+      "installed": "install/g1_navigation_bringup/lib/g1_navigation_bringup/navigation_diagnostics.py",
+      "source_sha256": "86f49070e22f78ec6c87a98ff0466afa90afa270b9d27b1044c7492db657874c",
+      "installed_sha256": "86f49070e22f78ec6c87a98ff0466afa90afa270b9d27b1044c7492db657874c"
+    }
+  ],
+  "apk": {
+    "file": "phone-gps-helper-latest.apk",
+    "package": "org.robotworkspace.phonegps",
+    "entry_activity": ".NavigationActivity",
+    "bytes": 90546,
+    "sha256": "42c877111394d9fba7a461e6708a107df38706d867878b8e8c571aff86270ef3",
+    "upstream_built_at": "2026-11-04T14:46:25+08:00",
+    "source_commit": "cc616aa21f4d2f019162e05f4c66f732749dfde0",
+    "android_version_note": "Existing manifest has no explicit versionCode/versionName; identify this release by SHA-256.",
+    "certificate_sha256": "c78401da268e74e6ae0cf696de313135b83aebe921880e7bd31fdb861de5ddf5",
+    "validation": "Final signed APK verified; embedded map HTML matches current source; latest GPS stream policy, heartbeat, target and viewport protocol present. APK matches old-machine integrated release byte for byte.",
+    "git_policy": "APK binary is local deployment asset and not committed; source and this checksum manifest are versioned."
+  },
+  "runtime": {
+    "services_restarted": false,
+    "sensor_collection_started": false,
+    "robot_motion_sent": false,
+    "bridge_pid_before_and_after": 2528
+  },
+  "limitations": [
+    "No on-robot motion or phone installation acceptance test performed.",
+    "Current G1 15 sensor profile keeps phone and Pocket disabled."
+  ]
+}

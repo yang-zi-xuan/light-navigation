@@ -9,6 +9,8 @@
 #include <rclcpp/rclcpp.hpp>
 #include <Eigen/Eigen>
 #include "common_lib.h"
+#include "point_lio_enhance/stationary_imu.h"
+#include <chrono>
 #include <pcl/common/io.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -47,12 +49,21 @@ class ImuProcess
     // 由静止比力方向和 gravity_ 计算 IMU 到 map 的初始姿态，yaw 单位为弧度。
     // 先在重力水平参考中施加 yaw，再旋转到配置的 map 重力方向。
     void Set_init(const Eigen::Vector3d &tmp_gravity, Eigen::Matrix3d &rot, double initial_yaw_rad);
+    // Static specific force cannot independently calibrate transverse bias and tilt.
+    // Add their correlated prior in IMU error coordinates, preserving the base P.
+    void AddInitialBiasUncertainty(Eigen::Matrix<double, 30, 30> &covariance,
+                                    const Eigen::Matrix3d &rotation) const;
     // 检查初始化窗口的加速度和角速度，出现运动或无效样本时重新积累。
     bool stationary(const MeasureGroup &meas) const;
+    // Statistics use the same input units as mean_acc. Quiet IMU alone cannot
+    // authorize a runtime zero-velocity update; the caller enables the G1 gait prior.
+    g1_lio::StationaryImuSummary stationarySummary() const;
+    g1_lio::StationaryImuSummary stationarySummary(double end_stamp) const;
     double expected_acc_norm = 9.7947;
     double stationary_duration_s = 1.0;
     double stationary_gyro_rad_s = 0.08;
     double stationary_accel_ratio = 0.04;
+    double initial_accel_bias_std_m_s2 = 0.1; // Unknown per-axis bias prior, m/s^2; not a calibration.
 
     MD(12, 12) state_cov = MD(12, 12)::Identity();  // 当前源码没有使用
     int lidar_type;  // 由 main 赋值为 preprocess.lidar_type，当前没有读取
@@ -74,5 +85,7 @@ class ImuProcess
     int init_iter_num = 0;
     double first_static_stamp_ = -1.0;
     double last_static_stamp_ = -1.0;
+    g1_lio::StationaryImuWindow stationary_window_;
+    std::chrono::steady_clock::time_point last_init_warning_{};
     rclcpp::Logger logger;
 };

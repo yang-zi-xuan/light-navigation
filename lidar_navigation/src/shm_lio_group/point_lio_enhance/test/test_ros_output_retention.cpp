@@ -9,6 +9,7 @@
 #include <cmath>
 #include <filesystem>
 #include <functional>
+#include <fstream>
 #include <limits>
 #include <thread>
 #include <unistd.h>
@@ -263,6 +264,26 @@ class RosOutputRetentionTest : public ::testing::Test
     std::vector<OdometryMessage> gravity_aligned_messages_;
 };
 
+TEST_F(RosOutputRetentionTest, InvalidLocalizationDiscardsQueuedCloudAndSuppressesOdom)
+{
+    accumulate_publish_en = true;
+    publishFrame(40.0F, 100.0);
+    ASSERT_TRUE(spinUntil([&] { return primary_messages_.size() == 1; }));
+    output_.setLocalizationValid(false);
+    output_.publishAccumulatedMap(0.1F);
+    publishFrame(80.0F, 101.0);
+    OdometryMessage odom;
+    odom.pose.pose.orientation.w = 1;
+    output_.publishVehicleOdom(odom, 101.0);
+    EXPECT_FALSE(spinUntil([&] { return primary_messages_.size() > 1 ||
+        !accumulated_messages_.empty() || !vehicle_messages_.empty(); }, 100ms));
+    output_.setLocalizationValid(true);
+    publishFrame(90.0F, 102.0);
+    output_.publishAccumulatedMap(0.1F);
+    ASSERT_TRUE(spinUntil([&] { return accumulated_messages_.size() == 1; }));
+    EXPECT_EQ(xCoordinates(accumulated_messages_.front()), (std::vector<float>{90,91,92}));
+}
+
 // 固定朝向输出沿用 reference 的三维位置和 world 线速度，原六自由度输出继续随姿态变化。
 TEST_F(RosOutputRetentionTest, GravityAlignedOdometryKeepsIdentityThroughTiltLyingAndYaw)
 {
@@ -374,6 +395,146 @@ TEST_F(RosOutputRetentionTest, InvalidWorldVariancePriorIsRejectedBeforePublishi
             RosOutput invalid_output;
             EXPECT_THROW(invalid_output.init(invalid_node), std::invalid_argument);
         }
+}
+
+TEST_F(RosOutputRetentionTest, InvalidCsvSamplingRateIsRejectedBeforePublishing)
+{
+    for (const double rate : {0.0, -1.0, 1e10, std::numeric_limits<double>::infinity(),
+                               std::numeric_limits<double>::quiet_NaN()})
+    {
+        rclcpp::NodeOptions options;
+        options.parameter_overrides({rclcpp::Parameter("ros_output.log_rate_hz", rate)});
+        auto invalid_node = std::make_shared<rclcpp::Node>("invalid_csv_rate_test", options);
+        RosOutput invalid_output;
+        EXPECT_THROW(invalid_output.init(invalid_node), std::invalid_argument);
+    }
+}
+
+// 高频话题保留每次真实输入，三个文件各自每个 0.2 s 时隙选择一个样本。
+TEST_F(RosOutputRetentionTest, CsvSamplingKeepsFiveHzPhaseWithoutThrottlingOdometry)
+{
+    const auto directory = std::filesystem::path("/tmp") /
+        ("g1_csv_phase_" + std::to_string(getpid()));
+    ASSERT_FALSE(std::filesystem::exists(directory));
+    const auto info_path = directory / "session/info.csv";
+    const auto state_path = directory / "session/state.csv";
+    const auto odom_path = directory / "session/odom.csv";
+    output_.initLogFiles(info_path.string(), state_path.string(), odom_path.string());
+    const std::vector<double> times{1.0, 1.101, 1.201, 1.299, 1.401, 1.499, 1.601};
+    for (std::size_t index = 0; index < times.size(); ++index)
+    {
+        point_lio_enhance::msg::LioInfo info;
+        point_lio_enhance::msg::LioState state;
+        info.header.stamp = state.header.stamp = get_ros_time(times[index]);
+        output_.publishLioInfo(info);
+        output_.publishLioState(state);
+        nav_msgs::msg::Odometry odom;
+        odom.pose.pose.orientation.w = 1.0;
+        output_.publishVehicleOdom(odom, times[index]);
+        ASSERT_TRUE(spinUntil([this, index]() { return vehicle_messages_.size() >= index + 1; }));
+    }
+    EXPECT_EQ(vehicle_messages_.size(), times.size());
+    output_.shutdownRosInterfaces();
+    for (const auto &path : {info_path, state_path, odom_path})
+    {
+        std::ifstream input(path);
+        std::string line;
+        int rows = -1; // 表头不计为数据。
+        while (std::getline(input, line)) ++rows;
+        EXPECT_EQ(rows, 4) << path.string();
+    }
+    std::filesystem::remove_all(directory);
+}
+
+TEST_F(RosOutputRetentionTest, CsvSamplingSkipsDuplicatesAndMissingSlotsAndResetsOnRewind)
+{
+    const auto directory = std::filesystem::path("/tmp") /
+        ("g1_csv_rewind_" + std::to_string(getpid()));
+    ASSERT_FALSE(std::filesystem::exists(directory));
+    const auto info_path = directory / "session/info.csv";
+    const auto state_path = directory / "session/state.csv";
+    const auto odom_path = directory / "session/odom.csv";
+    output_.initLogFiles(info_path.string(), state_path.string(), odom_path.string());
+    for (const double time : {1.0, 1.0, 1.1, 1.201, 5.001, 5.001, 4.001, 4.001, 4.101, 4.202})
+    {
+        point_lio_enhance::msg::LioInfo info;
+        point_lio_enhance::msg::LioState state;
+        info.header.stamp = state.header.stamp = get_ros_time(time);
+        output_.publishLioInfo(info);
+        output_.publishLioState(state);
+        nav_msgs::msg::Odometry odom;
+        odom.pose.pose.orientation.w = 1.0;
+        output_.publishVehicleOdom(odom, time);
+    }
+    output_.shutdownRosInterfaces();
+    for (const auto &path : {info_path, state_path, odom_path})
+    {
+        std::ifstream input(path);
+        std::string line;
+        int rows = -1;
+        while (std::getline(input, line)) ++rows;
+        EXPECT_EQ(rows, 5) << path.string();
+    }
+    std::filesystem::remove_all(directory);
+}
+
+TEST_F(RosOutputRetentionTest, CsvSessionCapacityStopsFilesAndKeepsPublishing)
+{
+    const auto directory = std::filesystem::path("/tmp") /
+        ("g1_csv_capacity_" + std::to_string(getpid()));
+    ASSERT_FALSE(std::filesystem::exists(directory));
+    rclcpp::NodeOptions options;
+    options.parameter_overrides({rclcpp::Parameter("ros_output.log_max_session_mb", 0.0025)});
+    auto limited_node = std::make_shared<rclcpp::Node>("csv_capacity_test", options);
+    RosOutput limited;
+    limited.init(limited_node);
+    const auto info_path = directory / "session/info.csv";
+    const auto state_path = directory / "session/state.csv";
+    const auto odom_path = directory / "session/odom.csv";
+    limited.initLogFiles(info_path.string(), state_path.string(), odom_path.string());
+    for (int sample = 0; sample < 100; ++sample)
+    {
+        point_lio_enhance::msg::LioState state;
+        state.header.stamp = get_ros_time(1.0 + sample);
+        limited.publishLioState(state);
+    }
+    const auto size_after_cap = std::filesystem::file_size(state_path);
+    point_lio_enhance::msg::LioState final_state;
+    final_state.header.stamp = get_ros_time(200.0);
+    limited.publishLioState(final_state);
+    EXPECT_EQ(std::filesystem::file_size(state_path), size_after_cap);
+    const auto total = std::filesystem::file_size(info_path) + size_after_cap +
+        std::filesystem::file_size(odom_path);
+    EXPECT_GE(total, 0.0025 * 1024 * 1024);
+    EXPECT_LT(total, 0.0025 * 1024 * 1024 + 1024); // 最多一行。
+    nav_msgs::msg::Odometry odom;
+    odom.pose.pose.orientation.w = 1.0;
+    limited.publishVehicleOdom(odom, 201.0);
+    ASSERT_TRUE(spinUntil([this]() { return !vehicle_messages_.empty(); }));
+    limited.shutdownRosInterfaces();
+    std::filesystem::remove_all(directory);
+}
+
+TEST_F(RosOutputRetentionTest, CsvTotalCapacityRetainsExistingFilesAndRefusesNewLogs)
+{
+    const auto directory = std::filesystem::path("/tmp") /
+        ("g1_csv_total_" + std::to_string(getpid()));
+    ASSERT_FALSE(std::filesystem::exists(directory));
+    std::filesystem::create_directories(directory);
+    const auto history = directory / "old.csv";
+    { std::ofstream file(history); file << std::string(4096, 'a'); }
+    rclcpp::NodeOptions options;
+    options.parameter_overrides({rclcpp::Parameter("ros_output.log_max_total_mb", 0.002)});
+    auto limited_node = std::make_shared<rclcpp::Node>("csv_total_capacity_test", options);
+    RosOutput limited;
+    limited.init(limited_node);
+    const auto info = directory / "new/info.csv";
+    limited.initLogFiles(info.string(), (directory / "new/state.csv").string(),
+                         (directory / "new/odom.csv").string());
+    EXPECT_FALSE(std::filesystem::exists(info));
+    EXPECT_EQ(std::filesystem::file_size(history), 4096U);
+    limited.shutdownRosInterfaces();
+    std::filesystem::remove_all(directory);
 }
 
 TEST_F(RosOutputRetentionTest, DisabledAccumulationKeepsOnlyPerFrameOutput)

@@ -1,5 +1,6 @@
 // #include <../include/IKFoM/IKFoM_toolkit/esekfom/esekfom.hpp>
 #include "point_lio_enhance/Estimator.h"
+#include "point_lio_enhance/lidar_correction.h"
 #include <tbb/task_arena.h>
 #include <tbb/parallel_for.h>
 #include <tbb/blocked_range.h>
@@ -13,6 +14,15 @@ std::vector<PointVector> Nearest_Points;
 std::shared_ptr<OctVoxMapType> octvox_ = nullptr; // localmap in octvox
 std::vector<float> pointSearchSqDis(NUM_MATCH_POINTS);
 int effct_feat_num = 0;
+std::uint64_t plane_fit_attempts = 0, plane_fit_accepted = 0;
+static_assert(OctVoxMapType::KNNHeapType::capacity >= NUM_MATCH_POINTS,
+              "nearest-neighbor capacity must cover minimum plane support");
+Eigen::Matrix3d lidar_translation_information = Eigen::Matrix3d::Zero();
+Eigen::Matrix<double, 6, 6> lidar_pose_information = Eigen::Matrix<double, 6, 6>::Zero();
+bool lidar_degenerate = false;
+Eigen::Matrix3d lidar_strong_translation_projection = Eigen::Matrix3d::Identity();
+Eigen::Matrix3d lidar_strong_rotation_projection_world = Eigen::Matrix3d::Identity();
+double lidar_huber_delta_m = 0.1;
 int k = 0;
 int idx = -1;
 esekfom::esekf<state_output, 30, input_ikfom> kf_output;
@@ -135,6 +145,7 @@ struct LinearSystemAccumulator
     Eigen::Matrix<double, 21, 21> HTRH;
     Eigen::Matrix<double, 21, 1> HTRz;
     int count;
+    std::uint64_t plane_attempts = 0, plane_accepted = 0;
 
     LinearSystemAccumulator()
     {
@@ -149,6 +160,8 @@ struct LinearSystemAccumulator
         HTRH += other.HTRH;
         HTRz += other.HTRz;
         count += other.count;
+        plane_attempts += other.plane_attempts;
+        plane_accepted += other.plane_accepted;
     }
 };
 
@@ -216,15 +229,18 @@ void h_model_output(state_output &s, esekfom::dyn_share_modified<double> &ekfom_
                         bool is_valid_point = false;
                         if (points_near.size() >= NUM_MATCH_POINTS)
                         {
-                            if (esti_plane(pabcd_local, points_near, plane_thr))
+                            ++acc.plane_attempts;
+                            if (esti_plane(pabcd_local, points_near, plane_thr,
+                                           plane_max_eigen_ratio, plane_min_tangent_std_m))
                             {
-                                float pd2 = fabs(pabcd_local(0) * point_world_j.x +
-                                                 pabcd_local(1) * point_world_j.y +
-                                                 pabcd_local(2) * point_world_j.z + pabcd_local(3));
+                                ++acc.plane_accepted;
+                                const double pd2 = std::abs(static_cast<double>(pabcd_local(0)) * point_world_j.x +
+                                                 static_cast<double>(pabcd_local(1)) * point_world_j.y +
+                                                 static_cast<double>(pabcd_local(2)) * point_world_j.z +
+                                                 static_cast<double>(pabcd_local(3)));
                                 if (p_norm > match_s * pd2 * pd2)
                                 {
                                     is_valid_point = true;
-                                    acc.count++; // 增加有效点计数
                                 }
                             }
                         }
@@ -266,7 +282,10 @@ void h_model_output(state_output &s, esekfom::dyn_share_modified<double> &ekfom_
                               norm_vec(2) * point_world_j.z + pabcd_local(3));
 
                         // 4. 计算权重 R_inv
-                        double weight = 1.0 / laser_point_cov;
+                        const double robust_weight = g1_lio::lidarHuberWeight(residual, lidar_huber_delta_m);
+                        if (robust_weight <= 0.0) continue;
+                        const double weight = robust_weight / laser_point_cov;
+                        ++acc.count;
 
                         // 5. 累加到局部 Information Matrix 和 Vector
                         // 使用 rankUpdate 进行上三角更新: HTRH += weight * H_T_col * H_T_col^T
@@ -284,6 +303,8 @@ void h_model_output(state_output &s, esekfom::dyn_share_modified<double> &ekfom_
                     ekfom_data.H_T_R_inv_H += local.HTRH;
                     ekfom_data.H_T_R_inv_z += local.HTRz;
                     ekfom_data.effect_feat_num += local.count;
+                    plane_fit_attempts += local.plane_attempts;
+                    plane_fit_accepted += local.plane_accepted;
                 });
         });
 
@@ -296,6 +317,27 @@ void h_model_output(state_output &s, esekfom::dyn_share_modified<double> &ekfom_
         ekfom_data.valid = true;
 
     effct_feat_num += ekfom_data.effect_feat_num;
+    lidar_translation_information += ekfom_data.H_T_R_inv_H.block<3, 3>(0, 0);
+    Eigen::Matrix<double, 6, 6> world_from_pose_error = Eigen::Matrix<double, 6, 6>::Identity();
+    world_from_pose_error.block<3, 3>(3, 3) = s.rot;
+    lidar_pose_information.noalias() += world_from_pose_error *
+        ekfom_data.H_T_R_inv_H.block<6, 6>(0, 0) * world_from_pose_error.transpose();
+
+    if (lidar_degenerate)
+    {
+        // Project observation columns, preserving all legitimate cross-covariance
+        // updates. The full-scan geometry above always accumulates raw information.
+        Eigen::Matrix<double, 21, 21> projection = Eigen::Matrix<double, 21, 21>::Identity();
+        for (const int offset : {0, 12, 18})
+            projection.block<3, 3>(offset, offset) = lidar_strong_translation_projection;
+        const Eigen::Matrix3d local_rotation_projection =
+            s.rot.transpose() * lidar_strong_rotation_projection_world * s.rot;
+        for (const int offset : {3, 15})
+            projection.block<3, 3>(offset, offset) = local_rotation_projection;
+        if (!g1_lio::projectLidarInformation(ekfom_data.H_T_R_inv_H,
+                                            ekfom_data.H_T_R_inv_z, projection))
+            ekfom_data.valid = false;
+    }
 }
 
 void h_model_IMU_output(state_output &s, esekfom::dyn_share_modified<double> &ekfom_data)

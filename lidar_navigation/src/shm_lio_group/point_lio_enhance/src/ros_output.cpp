@@ -39,6 +39,18 @@ V3D readWorldVariancePrior(rclcpp::Node &node, const std::string &name,
 
 constexpr double kMinLogFreeSpaceRatio = 0.10;
 
+double readCsvLimitBytes(rclcpp::Node &node, const std::string &name, double default_mb)
+{
+    rcl_interfaces::msg::ParameterDescriptor descriptor;
+    descriptor.description = "Positive CSV storage limit in MiB; read at startup, existing files are retained";
+    descriptor.read_only = true;
+    const double mb = node.declare_parameter<double>(name, default_mb, descriptor);
+    const double bytes = mb * 1024.0 * 1024.0;
+    if (!std::isfinite(bytes) || bytes <= 0.0)
+        throw std::invalid_argument(name + " must be finite and positive");
+    return bytes;
+}
+
 std::string makeCurrentTimeString()
 {
     const auto now = std::chrono::system_clock::now();
@@ -112,6 +124,17 @@ void writeOdometryToStream(std::ofstream &log_file, const nav_msgs::msg::Odometr
 void RosOutput::init(std::shared_ptr<rclcpp::Node> &node,
                      std::unique_ptr<tf2_ros::TransformBroadcaster> *tf_br)
 {
+    rcl_interfaces::msg::ParameterDescriptor log_rate_descriptor;
+    log_rate_descriptor.description = "CSV sampling rate in Hz; positive and at most 1e9, read at startup";
+    log_rate_descriptor.read_only = true;
+    const double log_rate_hz = node->declare_parameter<double>(
+        "ros_output.log_rate_hz", 5.0, log_rate_descriptor);
+    if (!std::isfinite(log_rate_hz) || log_rate_hz <= 0.0 || log_rate_hz > 1e9)
+        throw std::invalid_argument("ros_output.log_rate_hz must be finite and in (0, 1e9]");
+    log_period_ns_ = std::ceil(1e9L / log_rate_hz);
+    log_max_session_bytes_ = readCsvLimitBytes(*node, "ros_output.log_max_session_mb", 64.0);
+    log_max_total_bytes_ = readCsvLimitBytes(*node, "ros_output.log_max_total_mb", 512.0);
+
     gravity_aligned_position_variance_ = readWorldVariancePrior(
         *node, "ros_output.gravity_aligned_position_variance", "m^2");
     gravity_aligned_linear_velocity_variance_ = readWorldVariancePrior(
@@ -205,6 +228,9 @@ void RosOutput::initLogFiles(const std::string &info_log_path, const std::string
     log_space_check_path_ = current_log_dir.string();
     log_low_space_warned_ = false;
     log_space_check_failed_warned_ = false;
+    info_log_schedule_ = CsvLogSchedule{};
+    state_log_schedule_ = CsvLogSchedule{};
+    odom_log_schedule_ = CsvLogSchedule{};
 
     std::error_code ec;
     std::filesystem::create_directories(current_log_dir, ec);
@@ -220,6 +246,29 @@ void RosOutput::initLogFiles(const std::string &info_log_path, const std::string
         return;
     }
 
+    // 只在启动时统计已有 CSV，运行时用三流当前位置累加，避免逐行遍历目录。
+    log_existing_total_bytes_ = 0;
+    const auto log_root = current_log_dir.parent_path().empty() ?
+        std::filesystem::path(".") : current_log_dir.parent_path();
+    auto entries = std::filesystem::recursive_directory_iterator(log_root, ec);
+    const auto end = std::filesystem::recursive_directory_iterator();
+    while (!ec && entries != end)
+    {
+        if (entries->path().extension() == ".csv" && entries->is_regular_file(ec))
+        {
+            const auto bytes = entries->file_size(ec);
+            if (!ec) log_existing_total_bytes_ += bytes;
+        }
+        if (!ec) entries.increment(ec);
+    }
+    if (ec || log_existing_total_bytes_ >= log_max_total_bytes_)
+    {
+        RCLCPP_WARN(rclcpp::get_logger("RosOutput"),
+                    "CSV logging not started: total storage limit reached or scan failed under %s: %s",
+                    log_root.string().c_str(), ec ? ec.message().c_str() : "total CSV limit reached");
+        return;
+    }
+
     if (!openCsvLogFile(lio_info_log_file_, info_full_path) ||
         !openCsvLogFile(lio_state_log_file_, state_full_path) ||
         !openCsvLogFile(base_link_odom_log_file_, base_link_odom_full_path))
@@ -230,8 +279,8 @@ void RosOutput::initLogFiles(const std::string &info_log_path, const std::string
 
     RCLCPP_INFO(rclcpp::get_logger("RosOutput"),
                 "LIO CSV directory: %s; files: lio_info_log.csv, lio_state_log.csv, "
-                "Odometry_to_base_link_log.csv",
-                current_log_dir.string().c_str());
+                "Odometry_to_base_link_log.csv; sampling rate %.3f Hz",
+                current_log_dir.string().c_str(), static_cast<double>(1e9L / log_period_ns_));
 
     // 输出表头
     if (lio_info_log_file_.is_open())
@@ -341,6 +390,7 @@ size_t RosOutput::getPclWaitSaveSize() const
 
 void RosOutput::publishPrimaryOdom(const nav_msgs::msg::Odometry &odom_imu, double timestamp)
 {
+    if (!localization_valid_.load()) return;
     // 在发布副本中转换 twist，不改变随后 Vehicle 发布使用的内部滤波状态。
     nav_msgs::msg::Odometry odom_pl =
         transform_odom_to_new_frame(odom_imu, Lidar_R_wrt_IMU, Lidar_T_wrt_IMU);
@@ -366,6 +416,7 @@ void RosOutput::publishPrimaryOdom(const nav_msgs::msg::Odometry &odom_imu, doub
 
 void RosOutput::publishVehicleOdom(const nav_msgs::msg::Odometry &odom_imu, double timestamp)
 {
+    if (!localization_valid_.load()) return;
     // base_link 与 IMU、雷达刚性连接，位姿由 IMU 里程计经 base_link 外参直接得到。
     nav_msgs::msg::Odometry odom_base_link_wrt_world =
         transform_odom_to_new_frame(odom_imu, Vehicle_R_wrt_IMU, Vehicle_T_wrt_IMU);
@@ -392,6 +443,7 @@ void RosOutput::publishPrimaryPointcloud(const PointCloudXYZI::Ptr &feats_down_w
                                          const PointCloudXYZI::Ptr &discarded_points,
                                          double timestamp)
 {
+    if (!localization_valid_.load()) return;
     if (!scan_pub_en && !pcd_save_en)
     {
         return;
@@ -456,6 +508,7 @@ void RosOutput::publishPrimaryPointcloud(const PointCloudXYZI::Ptr &feats_down_w
 
 void RosOutput::publishPath(const geometry_msgs::msg::Pose &pose, double timestamp)
 {
+    if (!localization_valid_.load()) return;
 
     geometry_msgs::msg::PoseStamped pose_stamped;
     pose_stamped.header.stamp = get_ros_time(timestamp);
@@ -471,6 +524,13 @@ void RosOutput::publishPath(const geometry_msgs::msg::Pose &pose, double timesta
     pub_path_->publish(path_);
 }
 
+void RosOutput::setLocalizationValid(bool valid)
+{
+    std::lock_guard<std::mutex> lock(acc_pub_mtx_);
+    localization_valid_ = valid;
+    if (!valid && cloud_world_accumulated_) cloud_world_accumulated_->clear();
+}
+
 void RosOutput::publishAccumulatedMap(float filter_size)
 {
     pcl::PointCloud<pcl::PointXYZI>::Ptr cloud_to_pub(new pcl::PointCloud<pcl::PointXYZI>());
@@ -478,7 +538,7 @@ void RosOutput::publishAccumulatedMap(float filter_size)
 
     {
         std::lock_guard<std::mutex> lock(acc_pub_mtx_);
-        if (cloud_world_accumulated_->points.size() == 0)
+        if (!localization_valid_.load() || cloud_world_accumulated_->points.size() == 0)
             return;
 
         std::swap(cloud_to_pub, cloud_world_accumulated_);
@@ -496,6 +556,9 @@ void RosOutput::publishAccumulatedMap(float filter_size)
     pcl::toROSMsg(*cloud_to_pub, laserCloudmsg);
     laserCloudmsg.header.stamp = get_ros_time(timestamp);
     laserCloudmsg.header.frame_id = world_frame;
+    // Linearize with suppression after expensive downsampling; no queued cloud escapes a fault.
+    std::lock_guard<std::mutex> lock(acc_pub_mtx_);
+    if (!localization_valid_.load()) return;
     pub_accumulated_pointcloud_->publish(laserCloudmsg);
 
     cloud_to_pub->clear();
@@ -527,6 +590,28 @@ void RosOutput::closeLogFiles()
 
 bool RosOutput::hasEnoughLogStorage()
 {
+    uintmax_t session_bytes = 0;
+    for (auto *stream : {&lio_info_log_file_, &lio_state_log_file_, &base_link_odom_log_file_})
+    {
+        if (!stream->is_open()) continue;
+        const auto offset = stream->tellp();
+        if (offset < 0)
+        {
+            RCLCPP_WARN(rclcpp::get_logger("RosOutput"), "CSV write failed; closing session logs");
+            closeLogFiles();
+            return false;
+        }
+        session_bytes += static_cast<uintmax_t>(offset);
+    }
+    if (session_bytes >= log_max_session_bytes_ ||
+        log_existing_total_bytes_ + session_bytes >= log_max_total_bytes_)
+    {
+        RCLCPP_WARN(rclcpp::get_logger("RosOutput"),
+                    "CSV capacity reached; closing session logs and retaining files: session=%ju bytes, total=%ju bytes",
+                    session_bytes, log_existing_total_bytes_ + session_bytes);
+        closeLogFiles();
+        return false;
+    }
     if (log_space_check_path_.empty())
     {
         return true;
@@ -566,9 +651,26 @@ bool RosOutput::hasEnoughLogStorage()
     return true;
 }
 
+bool RosOutput::sampleCsvLog(const builtin_interfaces::msg::Time &stamp,
+                             CsvLogSchedule &schedule)
+{
+    const int64_t stamp_ns = static_cast<int64_t>(stamp.sec) * 1000000000LL + stamp.nanosec;
+    if (stamp_ns <= 0 || stamp.nanosec >= 1000000000U || stamp_ns == schedule.last_stamp_ns)
+        return false;
+    // 采样时间倒退时开启新的相位，避免等待旧时间线；相同时间戳从不重复写。
+    const bool reset = schedule.last_stamp_ns < 0 || stamp_ns < schedule.last_stamp_ns;
+    schedule.last_stamp_ns = stamp_ns;
+    if (reset) schedule.next_stamp_ns = stamp_ns;
+    if (stamp_ns < schedule.next_stamp_ns) return false;
+    // 按固定相位前进，跳过空时隙，单次调用最多写当前一行。
+    schedule.next_stamp_ns = stamp_ns + log_period_ns_ -
+        std::fmod(static_cast<long double>(stamp_ns) - schedule.next_stamp_ns, log_period_ns_);
+    return hasEnoughLogStorage();
+}
+
 void RosOutput::writeLioInfoToLog(const point_lio_enhance::msg::LioInfo &info)
 {
-    if (!lio_info_log_file_.is_open())
+    if (!lio_info_log_file_.is_open() || !sampleCsvLog(info.header.stamp, info_log_schedule_))
         return;
     lio_info_log_file_ << info.header.stamp.sec << "," << info.header.stamp.nanosec << ","
                        << info.lidar_size << "," << info.downsample_lidar_size << ","
@@ -582,7 +684,7 @@ void RosOutput::writeLioInfoToLog(const point_lio_enhance::msg::LioInfo &info)
 
 void RosOutput::writeLioStateToLog(const point_lio_enhance::msg::LioState &state)
 {
-    if (!lio_state_log_file_.is_open())
+    if (!lio_state_log_file_.is_open() || !sampleCsvLog(state.header.stamp, state_log_schedule_))
         return;
     lio_state_log_file_ << state.header.stamp.sec << "," << state.header.stamp.nanosec << ","
                         << state.cnt << "," << state.vel_world[0] << "," << state.vel_world[1]
@@ -606,6 +708,8 @@ void RosOutput::writeLioStateToLog(const point_lio_enhance::msg::LioState &state
 
 void RosOutput::writeBaseLinkOdomToLog(const nav_msgs::msg::Odometry &odom)
 {
+    if (!base_link_odom_log_file_.is_open() || !sampleCsvLog(odom.header.stamp, odom_log_schedule_))
+        return;
     writeOdometryToStream(base_link_odom_log_file_, odom);
 }
 

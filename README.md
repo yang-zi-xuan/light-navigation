@@ -1,9 +1,12 @@
-# Longan 机器人工作区
+# Astra Navigation
+
+新机器人独立工作区，开发分支 `dev`。部署与版本说明见 [ASTRA_NAVIGATION.md](ASTRA_NAVIGATION.md)。15号硬件启动优先参考 [G1_15_DEPLOYMENT.md](G1_15_DEPLOYMENT.md)；保留现有目录路径以兼容服务和构建产物。
 
 Codex 通过 MCP 或 JSON CLI 调用手机、雷达和运控工具。高层负责理解任务与选择路线，雷达负责局部规划、避障和跟踪；工具本身不调用模型API。
 
 | 入口 | 内容 |
 | --- | --- |
+| [工作区启动与使用指南](WORKSPACE_STARTUP.md) | 启动顺序、网络切换、新模型交接、导航指令和工具速查 |
 | [Codex工具](vln_demo/CODEX.md) | 接入、参数、回执、导航图片归档 |
 | [本地图片知识库](shared_knowledge/README.md) | 存放参考图片、图片索引和场景说明 |
 | [传感器](zixuan.yang-dev/README.md) | 本地采集与手机导航 |

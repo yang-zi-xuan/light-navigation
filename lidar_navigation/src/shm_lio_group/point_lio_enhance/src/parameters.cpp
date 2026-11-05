@@ -33,6 +33,7 @@ bool use_imu_as_input = false, space_down_sample = true,
 int init_map_size = 10, con_frame_num = 1;
 double match_s = 81, satu_acc, satu_gyro;
 float plane_thr = 0.1f;
+double plane_max_eigen_ratio = 0.1, plane_min_tangent_std_m = 0.02;
 double filter_size_surf_min = 0.5, filter_size_map_min = 0.5, fov_deg = 180;
 // double cube_len = 2000;
 float DET_RANGE = 450;
@@ -87,6 +88,8 @@ void readParameters(shared_ptr<rclcpp::Node> &nh)
     p_imu->stationary_duration_s = nh->declare_parameter<double>("init.stationary_duration_s", 1.0);
     p_imu->stationary_gyro_rad_s = nh->declare_parameter<double>("init.stationary_gyro_rad_s", 0.08);
     p_imu->stationary_accel_ratio = nh->declare_parameter<double>("init.stationary_accel_ratio", 0.04);
+    p_imu->initial_accel_bias_std_m_s2 =
+        nh->declare_parameter<double>("init.initial_accel_bias_std_m_s2", 0.1);
 
     nh->declare_parameter<int>("system.tbb_max_thread_global", 1);
     nh->declare_parameter<double>("system.imu_wait_timeout_s", 2.0);
@@ -99,6 +102,8 @@ void readParameters(shared_ptr<rclcpp::Node> &nh)
     nh->declare_parameter<double>("mapping.satu_gyro", 35.0);
     nh->declare_parameter<double>("mapping.acc_norm", 9.7947);
     nh->declare_parameter<float>("mapping.plane_thr", 0.05f);
+    nh->declare_parameter<double>("mapping.plane_max_eigen_ratio", 0.1);
+    nh->declare_parameter<double>("mapping.plane_min_tangent_std_m", 0.02);
     nh->declare_parameter<int>("point_filter_num", 2);
     nh->declare_parameter<double>("down_curve_rate_threshold", 0.0);
     nh->declare_parameter<std::string>("common.lid_topic", "/livox/lidar");
@@ -190,6 +195,8 @@ void readParameters(shared_ptr<rclcpp::Node> &nh)
     nh->get_parameter("mapping.satu_gyro", satu_gyro);
     nh->get_parameter("mapping.acc_norm", acc_norm);
     nh->get_parameter("mapping.plane_thr", plane_thr);
+    nh->get_parameter("mapping.plane_max_eigen_ratio", plane_max_eigen_ratio);
+    nh->get_parameter("mapping.plane_min_tangent_std_m", plane_min_tangent_std_m);
     nh->get_parameter("point_filter_num", p_pre->point_filter_num);
     nh->get_parameter("common.lid_topic", lid_topic);
     nh->get_parameter("common.imu_topic", imu_topic);
@@ -292,8 +299,14 @@ void readParameters(shared_ptr<rclcpp::Node> &nh)
     p_imu->gravity_ << VEC_FROM_ARRAY(gravity);
     p_imu->expected_acc_norm = acc_norm;
     const auto positive = [](double value) { return std::isfinite(value) && value > 0.0; };
+    if (!positive(p_imu->initial_accel_bias_std_m_s2))
+        throw std::invalid_argument("init.initial_accel_bias_std_m_s2 must be finite and positive");
     if (!positive(imu_wait_timeout_s))
         throw std::invalid_argument("system.imu_wait_timeout_s must be finite and positive");
+    if (!positive(plane_thr) || !positive(plane_max_eigen_ratio) || plane_max_eigen_ratio > 1.0 ||
+        !positive(plane_min_tangent_std_m))
+        throw std::invalid_argument("mapping plane thresholds require finite positive distance/support "
+                                    "and plane_max_eigen_ratio in (0,1]");
     if (imu_frame.empty() || lidar_frame.empty() || reference_frame.empty() ||
         imu_frame == lidar_frame || imu_frame == reference_frame || lidar_frame == reference_frame ||
         !positive(acc_norm) || !positive(p_pre->max_scan_ms) ||

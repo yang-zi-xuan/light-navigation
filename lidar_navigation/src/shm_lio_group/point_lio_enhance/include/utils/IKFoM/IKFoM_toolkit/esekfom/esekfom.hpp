@@ -168,17 +168,32 @@ public:
 			return false;
 		}
 		
-		Matrix<scalar_type, n, n> P_inv = P_.inverse();
-
-		P_inv.template block<meas_dim, meas_dim>(0, 0) += dyn_share.H_T_R_inv_H;
-
-		Matrix<scalar_type, n, n> P_new = P_inv.inverse();
-
-		Matrix<scalar_type, n, 1> dx_ = P_new.template block<n, meas_dim>(0, 0) * dyn_share.H_T_R_inv_z;
-
-		x_.boxplus(dx_);
+		if (!P_.allFinite() || !P_.isApprox(P_.transpose(), 1e-8) ||
+		    !dyn_share.H_T_R_inv_H.allFinite() || !dyn_share.H_T_R_inv_z.allFinite()) return false;
+		const cov prior = 0.5 * (P_ + P_.transpose());
+		Eigen::LLT<cov> prior_solver(prior);
+		if (prior_solver.info() != Eigen::Success) return false;
+		cov information = prior_solver.solve(cov::Identity());
+		information.template block<meas_dim, meas_dim>(0, 0) += dyn_share.H_T_R_inv_H;
+		information = (0.5 * (information + information.transpose())).eval();
+		Eigen::LLT<cov> posterior_solver(information);
+		if (posterior_solver.info() != Eigen::Success) return false;
+		cov P_new = posterior_solver.solve(cov::Identity());
+		P_new = (0.5 * (P_new + P_new.transpose())).eval();
+		vectorized_state dx_ = P_new.template block<n, meas_dim>(0, 0) * dyn_share.H_T_R_inv_z;
+		if (!dx_.allFinite()) return false;
+		// Retraction and validity checks use temporary state/covariance. A failed
+		// update cannot leave the mean changed while retaining the old covariance.
+		P_retractor(dx_, P_new);
+		P_new = (0.5 * (P_new + P_new.transpose())).eval();
+		if (!P_new.allFinite() || Eigen::LLT<cov>(P_new).info() != Eigen::Success) return false;
+		state candidate = x_;
+		candidate.boxplus(dx_);
+		vectorized_state injected_delta;
+		candidate.boxminus(injected_delta, x_);
+		if (!injected_delta.allFinite()) return false;
+		x_ = candidate;
 		P_ = P_new;
-		P_retractor(dx_, P_);
 
 		return true;
 	}
