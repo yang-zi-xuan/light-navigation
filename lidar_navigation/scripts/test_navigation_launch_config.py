@@ -27,39 +27,50 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / 'src/g1_navigation'
         cls.navigation = load_launch('checked_navigation_launch', root / 'g1_navigation_bringup/launch/navigation.launch.py')
         cls.bridge = load_launch('checked_bridge_launch', root / 'navigation_bridge/launch/navigation_bridge.launch.py')
+        cls.fusion = load_launch('checked_fusion_launch', root / 'g1_navigation_bringup/launch/fusion.launch.py')
 
-    def nodes(self, fusion, backend='classic'):
+    def nodes(self, codex, backend='classic'):
         context = LaunchContext()
-        context.launch_configurations.update(fusion_mode=str(fusion).lower(), navigation_backend=backend)
+        context.launch_configurations.update(codex_adapter=str(codex).lower(), navigation_backend=backend)
         with patch.object(self.navigation, 'get_package_share_directory', side_effect=lambda name: '/unused/' + name), \
                 patch.object(self.navigation, 'Node', side_effect=lambda **kwargs: SimpleNamespace(**kwargs)), \
                 patch.object(self.navigation, 'IncludeLaunchDescription', return_value=SimpleNamespace(executable='legacy_include')):
             return {node.executable: node for node in self.navigation._navigation_nodes(context)}
 
-    def test_fusion_has_one_owned_goal_chain_and_retains_control_epoch_mode(self):
+    def test_codex_uses_the_single_native_queue_and_controller(self):
         nodes = self.nodes(True)
-        self.assertNotIn('waypoint_queue', nodes)
+        self.assertTrue(nodes['waypoint_queue'].parameters[0]['codex_adapter'])
         for executable in ('global_planning', 'forward_path_tracking'):
             flags = nodes[executable].parameters[-1]
-            self.assertTrue(flags['fusion_mode'])
-            self.assertFalse(flags['queue.enabled'])
-        self.assertFalse(nodes['relative_goal_bridge'].parameters[0]['relative_goal.output_observation_stamp'])
-
-    def test_standalone_classic_enables_queue_and_observation_stamp_fence(self):
-        nodes = self.nodes(False)
-        self.assertIn('waypoint_queue', nodes)
-        for executable in ('global_planning', 'forward_path_tracking'):
-            flags = nodes[executable].parameters[-1]
-            self.assertFalse(flags['fusion_mode'])
+            self.assertNotIn('fusion_mode', flags)
             self.assertTrue(flags['queue.enabled'])
         self.assertTrue(nodes['relative_goal_bridge'].parameters[0]['relative_goal.output_observation_stamp'])
 
-    def test_legacy_does_not_acquire_queue_or_fusion_goal_owner(self):
+    def test_standalone_classic_enables_queue_and_observation_stamp_fence(self):
+        nodes = self.nodes(False)
+        self.assertFalse(nodes['waypoint_queue'].parameters[0]['codex_adapter'])
+        for executable in ('global_planning', 'forward_path_tracking'):
+            flags = nodes[executable].parameters[-1]
+            self.assertNotIn('fusion_mode', flags)
+            self.assertTrue(flags['queue.enabled'])
+        self.assertTrue(nodes['relative_goal_bridge'].parameters[0]['relative_goal.output_observation_stamp'])
+
+    def test_legacy_does_not_acquire_queue_or_codex_goal_owner(self):
         nodes = self.nodes(False, 'legacy')
         self.assertNotIn('waypoint_queue', nodes)
         self.assertFalse(nodes['global_planning'].parameters[-1]['queue.enabled'])
         with self.assertRaises(ValueError):
             self.nodes(True, 'legacy')
+
+    def test_codex_launch_retains_sdk_manual_priority_with_native_execution(self):
+        with patch.object(self.fusion, 'get_package_share_directory', side_effect=lambda name: '/unused/' + name):
+            launch = self.fusion.generate_launch_description()
+        includes = [dict(action.launch_arguments) for action in launch.entities
+                    if isinstance(action, self.fusion.IncludeLaunchDescription)]
+        self.assertIn({'codex_adapter': 'true', 'navigation_backend': 'classic'}, includes)
+        # The SDK switch enables its original handheld subscription/latch. It
+        # does not select a planner/tracker or add a manager heartbeat lease.
+        self.assertIn({'fusion_mode': 'true'}, includes)
 
     def test_duplicate_bridge_pair_does_not_acquire_same_launch_socket(self):
         with tempfile.TemporaryDirectory() as directory:

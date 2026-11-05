@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | 底层运控 | `hiking_deploy_g1/run_d435_cpp.sh` | 运行已有策略与机器人控制，复用或启动本地共享 D435 深度采集 |
 | 手机与传感器采集 | `zixuan.yang-dev/sensor_hub/scripts/start_sensor_hub.sh` | 提供手机画面、GPS、导航信息，以及所选配置启用的传感器流 |
-| 雷达导航 | `lidar_navigation/scripts/fusion_control.sh` | 启动本地定位、建图、规划、跟踪与目标队列；`--actuate` 才启用实机输出 |
+| 雷达导航 | `lidar_navigation/scripts/fusion_control.sh` | 启动本地定位、建图、原生队列、规划与跟踪；默认启用 SDK 输出，`--no-actuate` 显式关闭 |
 | 持久工具桥 | `vln_demo/run_codex.sh --bridge-service ...` | 订阅已有数据、转发目标、保存回执；不启动设备或模型 |
 | 模型工具接口 | `.codex/config.toml`、`vln_demo/run_codex.sh` | 通过原生 MCP 向模型提供观测和导航工具 |
 | 参考资料 | `shared_knowledge/` | 保存地点、入口、外观等静态参考资料 |
@@ -26,7 +26,7 @@
 ### 2.1 环境与设备前提
 
 - 本机已配置 ROS 2 Foxy、CycloneDDS、Unitree 通信环境，以及本工作区的底层 Python 环境和模型资产。`hiking_deploy_g1/setup_g1_foxy.sh` 会加载现有 ROS/DDS 与本地 `.venv`。
-- 原始 Livox 发布端已由操作员准备，提供 `/utlidar/cloud_livox_mid360` 和 `/utlidar/imu_livox_mid360`。本工作区的 Sensor Hub、fusion 和工具桥都不负责启动这个原始驱动；本文不提供未经确认的驱动启动命令。
+- 原始 Livox 发布端提供 `/utlidar/cloud_livox_mid360` 和 `/utlidar/imu_livox_mid360`。新 G1 #15 由 `robot_stack.sh` 调用专属 `start_g1_15_mid360s.sh` 启动独立驱动；Sensor Hub、fusion 和工具桥自身不启动原始驱动。保留本机 Mid360s 网络及 `sensor_input.use_ntp=false`，避免重复转换已经是本机时间的采样戳。
 - 手机通过 USB 连接，开启 USB 调试并确认 ADB 授权；已安装导航助手、授予精确定位权限，并准备好手机自身的网络。
 - 涉及地图和步行路线时，手机导航助手已配置高德 Web JSAPI Key 与 securityJsCode，保持导航页面前台可见。配置与安装细节见[手机定位与导航](zixuan.yang-dev/phone_gps/README.md)和[Android 助手](zixuan.yang-dev/phone_gps/android-helper/README.md)。
 - 所有组件使用一致的 ROS 域与通信配置。雷达默认域为 `0`；单纯切换上网 Wi-Fi 不需要改 ROS 域。
@@ -123,16 +123,20 @@ bash sensor_hub/scripts/start_sensor_hub.sh \
 
 ```bash
 cd /home/unitree/astra-navigation/lidar_navigation
-bash scripts/fusion_control.sh start --actuate
+G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh start --actuate
 ```
 
-`--actuate` 启用雷达运动输出；底层运控和数据发布端仍需已运行。只需定位、建图和规划时，用下面这条替代命令：
+新版雷达默认启用 SDK 运动输出，`--actuate` 保留兼容；底层运控和数据发布端仍需已运行。只需定位、建图和规划时，显式使用 `--no-actuate`：
 
 ```bash
-bash scripts/fusion_control.sh start
+G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh start --no-actuate
 ```
 
-不带 `--actuate` 时，即使目标受理、状态显示 `tracking`，也不会通过该桥驱动机器人。已有本工作区雷达实例时，不要再次启动；需要切换启动模式时，由操作员在原终端退出后再启动。不能把这个流程用于绕过手柄、急停或暂停。
+`--no-actuate` 时，即使目标受理、状态显示 `tracking`，也不会通过该桥驱动机器人。新机 `robot_stack.sh start` 的 `start_g1_15_observe.sh` 已固定传入这一参数，因此联合采集入口仍不启动 SDK 运动输出。已有本工作区雷达实例时，不要再次启动；需要切换启动模式时，由操作员在原终端退出后再启动。不能把这个流程用于绕过手柄、急停或暂停。
+
+本地执行链为原生 `waypoint_queue` → GCOPTER/MINCO → 前向跟踪器；Codex 兼容层接收目标和提供回执，`navigation_manager` 只汇总观测。定位、规划和跟踪均使用当前工作区安装产物，不加载外部 jiarun 的运行进程或安装目录。启动前检查包和可执行文件是否齐全。
+
+`fusion_control.sh restart [--no-actuate]` 重建本工作区雷达组，`shutdown` 退出该组，`lifecycle-status` 查看管理状态。`restart` 默认启用 SDK 输出，观察模式仍须显式传入 `--no-actuate`；旧地图目标不会自动重发。生命周期说明见 [G1_LIFECYCLE.md](lidar_navigation/docs/G1_LIFECYCLE.md)。
 
 ### 3.4 终端 D：持久工具桥
 
@@ -391,8 +395,8 @@ robot_remove_waypoints({"request_id":"queue01_remove01","ids":["gate"],"reason":
 - `x,y` 是本次定位会话的 map 绝对坐标，单位米。map `+X` 向图右、`+Y` 向图上，不等于地理东/北或机身前/左。可选 `yaw_deg` 从 map `+X` 逆时针计角。
 - map 米制目标与按 ID 编辑不需要 token，也不要求提交前做额外状态查询。图外目标必须有可靠 map 坐标依据；坐标系实际重置后重新建立依据。
 - GPS 是 WGS84；手机路线和目标是 GCJ02。两者都不能直接充当 map 坐标，手机像素也不能充当雷达像素。
-- 雷达图黑白灰底图来自 `/esdf_map`，黑色叠加当前占据和已确认 XYZ 历史；蓝色是已走轨迹，黄色是规划路径，绿色是起点。浅色仅表示规划距离场间隙，不证明实测已知空闲。
-- 未知不是空闲，画布范围不是规划覆盖。默认规划滚动窗 100×100 米，局部更新 50×50 米，分辨率 0.1 米。显示层发布时间不能代替实际观测时间；来源和年龄按返回字段判断。
+- 雷达图黑白灰底图来自 `/esdf_map`，橙色叠加 `/dynamic_obstacles` 当前障碍，紫色叠加 `/static_history_obstacles` 已确认 XYZ 历史；颜色表示来源，不表示运动状态。蓝色是已走轨迹，黄色是规划路径，绿色是起点。浅色仅表示规划距离场间隙，不证明实测已知空闲。局部图是机器人中心半径参数 8 米的矩形视口，短边 16 米；总览图保留全局范围，像素目标必须使用对应原图几何与 token。
+- 未知不是空闲，画布范围不是规划覆盖。默认规划滚动窗 200×200 米，局部更新 50×50 米，分辨率 0.1 米。显示层发布时间不能代替实际观测时间；来源和年龄按返回字段判断。
 
 ## 7. 工具和观测来源速查
 

@@ -72,7 +72,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(set(self.selected(direct, launch(), unrelated)), {10, 20})
 
     def test_wrapper_modes_preserve_web_and_non_start_actions(self):
-        for mode in ('all', 'service', 'localization', 'navigation', 'bridge'):
+        for mode in ('all', 'passive', 'service', 'localization', 'navigation', 'bridge'):
             with self.subTest(mode=mode):
                 self.assertEqual(guard.classify(process(1, ['bash', '/other/scripts/run_g1_debug.sh', mode])), 'radar_wrapper')
         for argv in (['bash', '/other/scripts/run_g1_debug.sh', 'web'],
@@ -80,6 +80,10 @@ class SelectionTests(unittest.TestCase):
                      ['bash', '/longan/lidar_navigation/scripts/fusion_control.sh', 'build']):
             self.assertIsNone(guard.classify(process(1, argv)))
         self.assertEqual(guard.classify(process(1, ['python3', '/other/scripts/g1_stack_supervisor.py'])), 'radar_supervisor')
+        self.assertEqual(guard.classify(process(1, ['python3', '/work/scripts/g1_process_lifecycle.py',
+                                                   '--run-owned', '/work', '--', 'ros2'])), 'radar_supervisor')
+        self.assertIsNone(guard.classify(process(1, ['python3', '/work/scripts/g1_process_lifecycle.py',
+                                                    '--shutdown-owned', '/work'])))
 
     def test_stops_radar_tree_but_preserves_camera_motion_and_astra_siblings(self):
         owner = launch(10)
@@ -149,6 +153,12 @@ class World:
 
 
 class ShutdownTests(unittest.TestCase):
+    def test_stopped_owner_gets_interrupt_then_continue(self):
+        world = World(lidar(state='T'))
+        world.after_send = lambda item, number: world.items.pop(item.pid, None) if number == signal.SIGCONT else None
+        world.stop()
+        self.assertEqual([number for _, _, number in world.signals], [INT, signal.SIGCONT])
+
     def test_graceful_launch_receives_only_one_initial_interrupt(self):
         world = World(launch(10), lidar(11, ppid=10))
         def exit_tree(item, number):

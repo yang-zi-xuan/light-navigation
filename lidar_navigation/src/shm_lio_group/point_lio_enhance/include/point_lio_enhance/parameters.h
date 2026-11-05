@@ -48,7 +48,6 @@ extern bool extrinsic_est_en, publish_odometry_without_downsample;
 extern int init_map_size, con_frame_num;
 extern double match_s, satu_acc, satu_gyro;
 extern float plane_thr;
-extern double plane_max_eigen_ratio, plane_min_tangent_std_m;
 extern double filter_size_surf_min, filter_size_map_min, fov_deg;
 // extern double cube_len;
 extern float DET_RANGE;

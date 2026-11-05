@@ -1,0 +1,129 @@
+{
+  "status": "passed",
+  "build": {
+    "packages": 11,
+    "exit_code": 0,
+    "elapsed": "17min 55s",
+    "activity": "build only; no real navigation/SDK/collector launch"
+  },
+  "ctest": {
+    "unique_entries": 53,
+    "passed": 53,
+    "suites": {
+      "ctest_point_lio_enhance": 8,
+      "ctest_gcopter": 6,
+      "ctest_navigation_bridge": 7,
+      "ctest_mpc_tracking": 11,
+      "ctest_rog_map": 12,
+      "ctest_map_bridge": 7,
+      "ctest_fusion_map_renderer": 2
+    }
+  },
+  "python": {
+    "startup_scripts": {
+      "run": 60,
+      "passed": 60
+    },
+    "bringup": {
+      "run": 9,
+      "passed": 9
+    },
+    "fusion_discovery": {
+      "run": 123,
+      "passed": 102,
+      "skipped": 21
+    },
+    "native_queue": {
+      "run": 2,
+      "passed": 2,
+      "domain": 191
+    },
+    "native_control": {
+      "run": 1,
+      "passed": 1,
+      "domain": 192
+    }
+  },
+  "remaining_distinct_skips": {
+    "count": 18,
+    "reason": "Legacy fusion queue / ROS contract (17) and legacy ROS pipeline (1) require explicit opt-in; unchanged documented validation leaves these disabled. Native queue/control replacements were explicitly exercised."
+  },
+  "renderer_golden": {
+    "view_geometries": 72,
+    "failures": 0
+  },
+  "resolved_initial_failures": [
+    {
+      "test": "test_bridge_socket_claim",
+      "reason": "Artifact TMPDIR made a Unix socket exceed pathname limit",
+      "resolution": "Short /proc/<validation shell>/fd/3 alias to the same artifact/tmp directory",
+      "source_changed": false,
+      "recheck": "test-logs/ctest_navigation_socket_recheck.log"
+    },
+    {
+      "test": "g1_history_fusion",
+      "reason": "Fixture hardcodes 1000x1000/1M cells but inherited production 200m rolling window",
+      "resolution": "Parent-authorized test-only rolling_size_m=100.0; rebuilt test_history_fusion target only",
+      "production_configuration_changed": false,
+      "recheck": "test-logs/ctest_map_history_recheck.log"
+    }
+  ],
+  "raw_initial_suite_exit_code_preserved": true,
+  "finished_unix_ns": 1793872971980873700,
+  "runtime_library_resolution": {
+    "executables": 6,
+    "missing_libraries": 0,
+    "environment": "Foxy + local Cyclone + artifact install"
+  },
+  "remaining_artifact_nodes": [],
+  "source_robot_commit": "475835cfeacc173c446dafdc0f9a1a1585301d6f",
+  "target_robot_serial": "1421426022480",
+  "target_workspace": "/home/unitree/astra-navigation",
+  "build_artifact": "/home/unitree/astra-navigation/.runtime/lidar-sync-20261105/artifact",
+  "model_tool_regression": [
+    {
+      "pattern": "test_codex*.py",
+      "returncode": 0,
+      "summary": [
+        "Ran 112 tests in 46.658s",
+        "OK (skipped=1)"
+      ]
+    },
+    {
+      "pattern": "test_information_archive*.py",
+      "returncode": 0,
+      "summary": [
+        "Ran 19 tests in 1.465s",
+        "OK"
+      ]
+    },
+    {
+      "pattern": "test_lidar*archive*.py",
+      "returncode": 0,
+      "summary": [
+        "Ran 26 tests in 1.615s",
+        "OK"
+      ]
+    },
+    {
+      "pattern": "test_lidar_goal_trace.py",
+      "returncode": 0,
+      "summary": [
+        "Ran 20 tests in 3.333s",
+        "OK"
+      ]
+    },
+    {
+      "pattern": "test_phone_navigation_map.py",
+      "returncode": 0,
+      "summary": [
+        "Ran 11 tests in 0.873s",
+        "OK"
+      ]
+    }
+  ],
+  "runtime_activation_receipt": "/home/unitree/astra-navigation/.runtime/lidar-sync-20261105/activation.json",
+  "no_physical_motion_test": true,
+  "source_test_adaptation": "Historical-map fixture explicitly uses its designed 100 m window; production remains 200 m.",
+  "validation_used_separate_install": true
+}

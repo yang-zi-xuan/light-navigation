@@ -20,9 +20,6 @@
 #include "nav_msgs/msg/odometry.hpp"
 #include "plan_interfaces/msg/minco_trajectory.hpp"
 #include "plan_interfaces/msg/navigation_goal.hpp"
-#include "plan_interfaces/msg/navigation_control.hpp"
-#include "plan_interfaces/msg/navigation_event.hpp"
-#include <mutex>
 #include "plan_interfaces/navigation_identity.hpp"
 #include "plan_interfaces/srv/preview_navigation_segment.hpp"
 #include <std_msgs/msg/int32_multi_array.hpp>
@@ -296,15 +293,11 @@ class GlobalPlanner
     void CheckTrajSpacity(MincoTraj_Params &trajParams, const double safeDis);
 
   private:
-    void navigationGoal(const plan_interfaces::msg::NavigationGoal &msg);
-    void navigationControl(const plan_interfaces::msg::NavigationControl &msg);
-    void navigationEvent(const std::string &state, const std::string &reason,
-                         bool endpoint = false);
     void queueGoal(const plan_interfaces::msg::NavigationGoal::SharedPtr msg);
     void previewSegment(const std::shared_ptr<plan_interfaces::srv::PreviewNavigationSegment::Request> request,
                         std::shared_ptr<plan_interfaces::srv::PreviewNavigationSegment::Response> response);
     plan_interfaces::NavigationIdentityGate queue_identity_gate_;
-    bool queue_enabled_{false}, pending_queue_goal_{false};
+    bool queue_enabled_{false}, pending_queue_goal_{false}, queue_has_yaw_{true};
     std::string navigation_session_;
     uint64_t navigation_generation_{0}, map_revision_{0};
     geometry_msgs::msg::PoseStamped queued_pose_;
@@ -324,18 +317,6 @@ class GlobalPlanner
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr trajectory_odom_pub;
     rclcpp::TimerBase::SharedPtr timer_;
 
-    bool fusion_mode_{false}, fusion_plan_succeeded_{false};
-    std::mutex fusion_mutex_;
-    std::string fusion_discard_goal_id_, fusion_path_goal_id_;
-    bool fusion_discard_seen_{false}, fusion_discard_pending_{false};
-    plan_interfaces::msg::NavigationGoal fusion_inbox_, fusion_goal_, fusion_paused_goal_;
-    bool fusion_paused_goal_pending_{false};
-    bool fusion_pending_{false}, fusion_control_enabled_{true}, fusion_completed_{false};
-    rclcpp::CallbackGroup::SharedPtr fusion_group_;
-    rclcpp::Subscription<plan_interfaces::msg::NavigationGoal>::SharedPtr fusion_goal_sub_;
-    rclcpp::Subscription<plan_interfaces::msg::NavigationEvent>::SharedPtr fusion_event_sub_;
-    rclcpp::Subscription<plan_interfaces::msg::NavigationControl>::SharedPtr fusion_control_sub_;
-    rclcpp::Publisher<plan_interfaces::msg::NavigationEvent>::SharedPtr fusion_event_pub_;
     bool mapInitialized = false;
     bool odomInitialized = false;
     bool goalInitialized = false;

@@ -2,9 +2,9 @@
 
 用最少的时间和最少的信息做出快速规划，可以移动就立刻下发移动目标。目标须有依据，中间点尽量少；雷达负责路径规划、避障和跟踪；图像、手机路线只补充道路与语义约束，不验收路径、不拆普通障碍为短点。
 
-`observe_lidar(include_image=false)`只读状态；true附overview或半径25米local图。根据任务选一种图，不固定重查健康。map x/y为绝对米制，yaw从+X逆时针；地图重置后旧坐标不能直接沿用。
+`observe_lidar(include_image=false)`只读状态；true附overview或local图。`map_local`默认机器人中心半径参数8米的矩形视口，短边16米、画布最大960像素；`map_overview`保留全局范围。像素使用对应原图几何和token，不按固定截图尺寸换算。根据任务选一种图，不固定重查健康。map x/y为绝对米制，yaw从+X逆时针；地图重置后旧坐标不能直接沿用。
 
-图例：`/esdf_map`按jiarun RViz的map配色显示黑白灰距离场底图，已确认XYZ历史和当前局部占据均黑色，蓝已走轨迹、黄规划路径、绿起点。浅色仅表示规划间隙，不表示实测已知空闲；观测未知与原有健康/新鲜度仍依据独立的`/g1/navigation/local_grid`等来源。黑色本身不区分新旧，显示发布时间不当实际观测时间，按显示/观测/历史各层年龄判断。未收到`/esdf_map`时用黑白观测底图，来源与可用性看`source_grid_topic`、`display_grid_available`和`source_grid_available`。规划窗100×100米滚动，局部50×50米、0.1米分辨率；图幅不等于规划覆盖。
+图例：底图采用jiarun的`/esdf_map`黑白灰距离场，`/dynamic_obstacles`当前障碍为橙色5像素方点，`/static_history_obstacles`已确认XYZ历史为紫色4像素方点；仅显示最新完整快照，有效空帧清空，不自行累积。颜色表示来源，不表示障碍移动或静止；蓝已走轨迹、黄规划路径、绿起点。浅色仅表示规划间隙，不表示实测已知空闲；未知与原有健康/新鲜度依据独立局部观测。显示发布时间不当观测时间，按距离场/当前障碍/观测/历史各层年龄判断。`local_grid`不叠到ESDF上；无ESDF且未收到当前障碍快照时才用黑白观测回退层，收到有效空快照后也不恢复旧占据。来源与可用性看`source_grid_topic`、`display_grid_available`、`dynamic_available`和`source_grid_available`。规划窗200×200米滚动、局部观测50×50米、0.1米分辨率不变；图幅不等于规划覆盖。
 
 `set_lidar_goal(x,y,yaw_deg?,reason)`是兼容单目标替换，清空旧队列；yaw省略不要求终点对向。单独调用，受理后进入下一轮，不代表已到达。坐标有来源，不能直接用机身位移、像素或经纬度。未知回执查原请求，不重发。
 

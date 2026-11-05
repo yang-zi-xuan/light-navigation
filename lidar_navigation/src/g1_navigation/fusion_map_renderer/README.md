@@ -1,53 +1,46 @@
 # fusion_map_renderer
 
-C++17 节点，负责融合导航的二维地图图像和行走路径。2026-11-04 起这些工作不再由 Python `navigation_manager` 执行。
+本地 C++17 图片节点，直接订阅地图与障碍快照，生成 Codex 的 `map_local` 和 `map_overview` PNG。地图样式取自 jiarun `g1_console` 的地图图层，无需启动网页、浏览器或 WebSocket 服务。节点只负责显示与已走路径抽稀；目标、规划和控制由原生导航栈执行。
 
-## 背景与实测
+## 输入与输出
 
-`navigation_manager` 在同一进程、同一把锁下处理目标队列服务、状态发布和地图渲染。真实数据下纯 Python 渲染 overview 约 0.42 s、local 约 0.29 s，ESDF 整图校验约 0.21 s，且每秒执行，GIL 被占满。`travelled_path` 为只增不减的 Path，每秒整条重新序列化，1 小时约 3.6 万个位姿，单次 `publish()` 约 0.64 s。
-
-改动前后在 G1 上以 `get_parameters` 往返衡量 manager 响应（融合栈不带 `--actuate`，无 SDK）：
-
-| 指标 | 改动前 | 改动后 |
-| --- | --- | --- |
-| 往返 p50 / p95 / max | 56 到 148 ms / 240 到 540 ms / 580 ms | 3.5 ms / 6 到 8 ms / 17 ms |
-| `manage_queue_v2` p50 | 50 ms | 4.7 ms |
-| `query` p95 | 280 ms | 10.5 ms |
-| snapshot 间隔 | 2.1 s | 1.00 s |
-
-20 m 外航点加 45 m 终点入队后，首个航点 153 ms 内进入 tracking。以上为静止、实验室场景的短时测量，不含实际行走。
-
-## 接口
-
-| 方向 | 话题 | 类型与 QoS | 含义 |
+| 方向 | 话题 | 类型 | 用途 |
 | --- | --- | --- | --- |
-| 输入 | `/g1/navigation/state` | String JSON，reliable transient_local | manager 状态：会话、位姿、起点、目标、规划窗口 |
-| 输入 | `/esdf_map`、`/g1/navigation/local_grid` | OccupancyGrid | 显示用距离场和观测栅格，map 系，0.1 m |
-| 输入 | `/static_history_obstacles` | PointCloud2 | 上游历史 XYZ 的 XY 投影 |
-| 输入 | `/sdf_map`、`/g1/navigation/active_path` | SdfMap、Path | 规划窗口几何、当前规划路线 |
-| 输出 | `/g1/navigation/map/{overview,local}/compressed` | CompressedImage，latched | PNG |
-| 输出 | `/g1/navigation/map/views` | String JSON，latched | 会话、序号、渲染耗时、两个视图的几何元数据和同一帧 base64 图像 |
-| 输出 | `/g1/navigation/travelled_path` | Path，latched | 抽稀后的行走路径 |
+| 输入 | `/esdf_map` | OccupancyGrid | 显示用距离场，可靠持久快照 |
+| 输入 | `/dynamic_obstacles` | PointCloud2 | map_bridge 当前障碍投影，最新快照 |
+| 输入 | `/static_history_obstacles` | PointCloud2 | map_bridge 世界 XYZ 历史的 XY 投影，可靠持久快照 |
+| 输入 | `/g1/navigation/local_grid` | OccupancyGrid | 独立局部观测与回退显示 |
+| 输入 | `/sdf_map` | SdfMap | 规划窗口几何 |
+| 输入 | `/g1/navigation/state` | String JSON | 观测汇总节点的会话、位姿、目标和队列标记 |
+| 输入 | `/g1/navigation/active_path` | Path | 规划路径；fusion launch 重映射至 `/g1/controller/reference_path` |
+| 输出 | `/g1/navigation/map/{overview,local}/compressed` | CompressedImage | PNG，可靠持久快照 |
+| 输出 | `/g1/navigation/map/views` | String JSON | 同一帧图片、几何、来源和各层年龄 |
+| 输出 | `/g1/navigation/travelled_path` | Path | 抽稀后的已走路径 |
 
-manager 只把 `views` 中与当前会话一致的图像和几何放进 `/g1/navigation/snapshot`，不一致时在 `render_errors` 中写明原因。图像与几何在同一条消息里，避免错配。
+所有空间输入均使用 `map` 坐标。只读 `navigation_manager` 将当前会话的图片和几何转发到 `/g1/navigation/snapshot`，原有 Codex 图片和像素目标接口保持一致。
 
-## 行为说明
+## 图像与视口
 
-- 视图几何与 `lidar_fusion/render.py` 的原实现一致，由 `test/test_render_golden.py` 对 120 组随机状态做逐像素和元数据对照，全部一致。参考实现冻结在 `test/reference/render_reference.py`。
-- 行走路径按 `travelled_path_min_spacing_m`（0.1 m）抽稀，静止不增加；超过 `travelled_path_capacity` 时隔点丢弃并加倍间距；按 `travelled_path_publish_hz` 降频且仅在变化时发布。原先每个里程计样本都保留。
-- 规划路线只在存在待处理或执行中的目标时绘制。原先到达后黄线可能残留。
-- 历史点云任一坐标非法时整帧拒绝，ESDF 值超出 -1 到 100 时整帧拒绝，局部栅格头部或数据长度不符时忽略。
+- `/esdf_map` 使用 RViz map 灰度：值0–100映射为 `255-floor(255×值/100)`，不透明、不做平滑插值；近障碍较黑，远处较白。浅色表示规划距离场间隙，不表示实测空闲。
+- 当前障碍是橙色 `#e65100`、5像素方点，历史障碍是紫色 `#6a1b9a`、4像素方点；像素大小不随缩放改变。颜色区分数据来源，不区分移动或静止物体。
+- 两个障碍图层只保留发布者的最新完整快照，有效空帧清空对应图层，不自行累积历史。保留各自原始时间，不用新 ESDF 或图片发布时间刷新障碍年龄。
+- 距离场上叠加米制参考网格；已走轨迹蓝色、规划路径黄色、起点绿色，保留机器人朝向和 Codex 队列点标记。
+- `local` 默认以机器人为中心，半径参数8米，矩形绘图区短边16米，画布最大960像素。`overview` 保留全局概览；两图都使用实际范围、`plot_rect`、`pixels_per_metre` 和尺寸解释像素，不依赖固定截图比例。
+- `/g1/navigation/local_grid` 不覆盖 ESDF。无 ESDF 且未收到当前障碍快照时，才用黑白局部观测占据回退；有效空的当前快照不会触发旧占据回填。
 
-## 参数
+显示视口不改变规划200×200米滚动窗口、局部观测50×50米或0.1米分辨率。`source_grid_topic`、`display_grid_available`、`dynamic_available`、`source_grid_available` 和 `observation_obstacle_fallback` 说明实际图层来源。距离场、当前障碍、局部观测和历史年龄独立报告；观测覆盖、未知与健康仍使用原有独立观测来源，显示发布时间不当作观测时间。
 
-均在启动时读取，参数描述见节点 descriptor：`snapshot_hz`、`local_view_radius_m`、`local_view_image_height_px`、`travelled_path_min_spacing_m`、`travelled_path_capacity`、`travelled_path_publish_hz`。
+## 参数与运行
 
-## 验证
+`fusion.launch.py` 启动此节点，无需另起网页或地图生成节点。参数均在启动时读取：
 
-- `colcon test --packages-select fusion_map_renderer`：21 项 gtest，覆盖 JSON、渲染语义、栅格与点云校验、路径抽稀。
-- `python3 test/test_render_golden.py <render_cli> [cases]`：与 Python 参考逐像素对照。
-- lidar_fusion 离线与隔离 ROS 测试 98 项通过（1 项按设计跳过），规划到跟踪管线测试通过。
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `snapshot_hz` | 1.0 | 图片发布频率 |
+| `local_view_radius_m` | 8.0 | local 矩形短边的一半，米 |
+| `local_view_image_height_px` | 960 | local 画布高度上限 |
+| `travelled_path_min_spacing_m` | 0.1 | 已走路径最小采样间隔 |
+| `travelled_path_capacity` | 20000 | 路径样本上限；达到后抽稀并增大间隔 |
+| `travelled_path_publish_hz` | 0.5 | 路径发布频率，仅在变化时发布 |
 
-## 遗留
-
-manager 的目标、队列、回执和控制使能逻辑仍是 Python，本次未移植。完整 C++ 移植需要对安全相关的使能和接管逻辑单独做等价性验证。没有进行实机运动验证。
+`colcon test --packages-select fusion_map_renderer` 检查渲染、输入校验与快照行为；其中 ROS 测试固定使用隔离 domain 198、回环 DDS 和合成输入，不启动传感器或 SDK 输出。`python3 test/test_render_golden.py <render_cli路径> 12` 对照冻结的旧实现验证36组图片尺寸及坐标元数据，新配色与点大小由 C++ 像素断言验证。构建或离线验证不代表运行中的节点已更新。

@@ -23,5 +23,7 @@ def generate_launch_description():
             name="point_lio_enhance",
             parameters=[LaunchConfiguration("config_file")],
             output="both",
+            sigterm_timeout="3",
+            sigkill_timeout="2",
         ),
     ])

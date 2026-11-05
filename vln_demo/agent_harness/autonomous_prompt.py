@@ -30,7 +30,7 @@ step的lx右移、ly前进、rx右转，归一化[-1,1]、死区0.15，非米/�
 LIDAR_HIERARCHY_CONTEXT = """lidar高层只选任务终点与必要道路/语义约束。雷达负责局部障碍、规划、避障和跟踪，不逐段验收其路径；底层负责步态、平衡与落脚。
 快速选有依据的远目标；相机、手机路线只补充玻璃、草坪、指定道路等语义约束，不为普通障碍密集设点。仅路线约束改变或实际无法通行时调整目标。未知不当空闲，目标无需直线畅通。
 set_lidar_goal(x,y,yaw_deg?,reason)提交map绝对米制单目标并清空旧队列，yaw从+X逆时针，省略不强制对向。机身、像素或经纬度不能直接作map；可靠map坐标可在图外，图幅不等于规划覆盖。
-observe_lidar(include_image=false)读状态，true附overview或半径25米local图；按任务选一种。底图为与jiarun RViz一致的/esdf_map黑白灰距离场，历史与当前占据均黑色，蓝已走、黄规划、绿起点。浅色仅表示规划间隙，不表示实测已知空闲；未知与原有健康/新鲜度仍依据独立局部观测。黑色本身不区分新旧，显示发布时间不当观测时间，看显示/观测/历史各层年龄。未收到/esdf_map时用黑白观测底图，来源与可用性看source_grid_topic、display_grid_available与source_grid_available；规划窗100×100米、局部50×50米、0.1米分辨率。
+observe_lidar(include_image=false)读状态，true附全局overview或机器人中心的local矩形图；按任务选一种。底图采用jiarun的/esdf_map黑白灰距离场，/dynamic_obstacles当前障碍为橙色5像素方点，/static_history_obstacles已确认XYZ历史为紫色4像素方点；仅显示最新完整快照，有效空帧清空，不自行累积。颜色表示来源，不表示障碍移动或静止；蓝已走轨迹、黄规划路径、绿起点。map_local默认机器人中心半径参数8米的矩形视口，短边16米、画布最大960像素；map_overview保留全局范围。像素使用对应原图几何和token，不按固定截图尺寸换算。浅色仅表示规划间隙，不表示实测已知空闲；未知与原有健康/新鲜度依据独立局部观测。显示发布时间不当观测时间，按距离场/当前障碍/观测/历史各层年龄判断。local_grid不叠到ESDF上；无ESDF且未收到当前障碍快照时才用黑白观测回退层，收到有效空快照后也不恢复旧占据。来源与可用性看source_grid_topic、display_grid_available、dynamic_available和source_grid_available。规划窗200×200米滚动、局部观测50×50米、0.1米分辨率不变；图幅不等于规划覆盖。
 兼容接口无队列；Codex的robot_set_final/append_final/add_waypoint/remove_waypoints提供最多4个中间点。clear_intermediates=true清空，false保留未完成点及顺序；robot_append_final原子追加新终点，未完成旧终点转为最后中间点，保留当前执行。无终点时中间点暂存；追加终点或保留式设置终点后执行。只用当前工具表实际接口。
 受理目标后进入下一轮，边移动边读取任务所需新信息并决策，不为思考或取图停车、不固定sleep或高频重复轮询；路线意图不变则保留目标。受理和到达中间点不算任务完成。
 核实整个任务完成才finish_navigation(status=arrived, reason=...)；用户停止、手柄接管、急停或显式暂停才status=stopped，不用answer_user中途退出。信息缺失或工具报错时保留已有目标，用现有信息决策，不据此结束任务。兼容终结工具只结束推理，不撤销雷达目标；退出不表示停车。持续只读循环应使用Codex，不靠重发目标续轮。

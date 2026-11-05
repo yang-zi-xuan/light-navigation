@@ -117,6 +117,9 @@ int main(int argc, char **argv)
         rclcpp::NodeOptions options;
         options.parameter_overrides({
             rclcpp::Parameter("cloud_bridge.rolling_enabled", true),
+            // This fixture uses a 100m/1000x1000 window; its 80m move leaves
+            // that window before revisiting, matching the handover snapshots.
+            rclcpp::Parameter("cloud_bridge.rolling_size_m", 100.0),
             rclcpp::Parameter("cloud_bridge.rolling_update_period_s", 0.1),
             rclcpp::Parameter("cloud_bridge.map_resolution_m_per_cell", 0.1),
             rclcpp::Parameter("cloud_bridge.obstacle_height_reference", "relative_to_odometry"),

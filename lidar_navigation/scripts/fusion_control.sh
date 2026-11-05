@@ -2,6 +2,33 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 action="${1:-start}"
+actuate=true
+if [[ "$action" == start || "$action" == restart ]]; then
+  if (( $# > 2 )) || [[ -n "${2:-}" && "${2:-}" != --actuate && "${2:-}" != --no-actuate ]]; then
+    echo "用法：$0 $action [--actuate|--no-actuate]" >&2; exit 2
+  fi
+  [[ "${2:-}" != --no-actuate ]] || actuate=false
+  # Validate before restart stops a healthy instance. Canonical decimal domain
+  # also gives the owner and every launch child the same /proc identity.
+  ros_domain=${G1_ROS_DOMAIN_ID:-${ROS_DOMAIN_ID:-0}}
+  if ! [[ "$ros_domain" =~ ^[0-9]{1,3}$ ]] || (( 10#$ros_domain > 232 )); then
+    echo "ROS domain must be an integer from 0 to 232: $ros_domain" >&2; exit 2
+  fi
+  export ROS_DOMAIN_ID=$((10#$ros_domain))
+fi
+case "$action" in
+  lifecycle-status)
+    exec /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --status-owned "$ROOT"
+    ;;
+  shutdown)
+    [[ $# == 1 ]] || { echo "用法：$0 shutdown" >&2; exit 2; }
+    exec /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --shutdown-owned "$ROOT"
+    ;;
+  restart)
+    /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --shutdown-owned "$ROOT"
+    action=start
+    ;;
+esac
 if [[ "$action" == build ]]; then
   cd "$ROOT"
   exec bash scripts/build_g1_workspace.sh
@@ -17,17 +44,31 @@ source "$ROOT/install/setup.bash"
 set -u
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export CYCLONEDDS_URI="${G1_DDS_CONFIG:-$HOME/cyclonedds_ws/cyclonedds.xml}"
-export ROS_DOMAIN_ID="${G1_ROS_DOMAIN_ID:-0}"
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-${G1_ROS_DOMAIN_ID:-0}}"
 case "$action" in
   start)
-    if (( $# > 2 )); then
-      echo "用法：$0 start [--actuate]" >&2; exit 2
+    # Fail incomplete installations once, before an owner can enter its restart loop.
+    /usr/bin/python3 "$ROOT/scripts/check_navigation_install.py" --actuate "$actuate"
+    # Shared with jiarun g1_control, including its backoff periods when no ROS
+    # child exists. Acquire before any conflict cleanup; a scan alone races starts.
+    shared_locks="$HOME/.cache/g1-debug-locks"
+    mkdir -p "$shared_locks"
+    exec 8>"$shared_locks/control.lock"
+    if ! flock -n 8; then
+      echo "已有 G1 托管入口运行，请先在所属工作区 shutdown；本次没有启动或关闭任何组件。" >&2
+      exit 1
     fi
-    actuate=false
-    if [[ "${2:-}" == --actuate ]]; then
-      actuate=true
-    elif [[ -n "${2:-}" ]]; then
-      echo "不支持的参数：$2" >&2; exit 2
+    # Legacy direct run_g1_debug entries hold these component locks even without
+    # g1_control. Keep them for this entire owned lifetime, including recovery.
+    exec 14>"$shared_locks/localization.lock"
+    exec 15>"$shared_locks/navigation.lock"
+    if ! flock -n 14 || ! flock -n 15; then
+      echo "已有定位或导航入口运行，请先退出原入口。" >&2
+      exit 1
+    fi
+    if [[ "$actuate" == true ]]; then
+      exec 17>"$shared_locks/bridge.lock"
+      flock -n 17 || { echo "已有 SDK 桥入口运行，请先退出原入口。" >&2; exit 1; }
     fi
     # Hold the existing startup lock before touching any other radar. A second
     # invocation must never tear down the first invocation's live map.
@@ -57,11 +98,13 @@ if conflicts:
     raise SystemExit('直控 Astra 仍在运行，请先停止直控任务。PID: '+','.join(conflicts))
 PY
     python3 "$ROOT/scripts/radar_process_guard.py"
-    # Foreground launch: Ctrl+C shuts down only this owned process tree.
-    exec ros2 launch g1_navigation_bringup fusion.launch.py "actuate:=$actuate"
+    # The owner alone retains FD 9; children close it, so an orphan cannot keep
+    # the startup lock forever. Explicit signals cancel automatic recovery.
+    exec /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --run-owned "$ROOT" \
+      -- ros2 launch g1_navigation_bringup fusion.launch.py "actuate:=$actuate"
     ;;
   pause|stop) exec ros2 service call /g1/navigation/pause std_srvs/srv/Trigger '{}' ;;
   resume) exec ros2 service call /g1/navigation/resume std_srvs/srv/Trigger '{}' ;;
   status) exec ros2 topic echo /g1/navigation/state ;;
-  *) echo "用法：$0 {build|start [--actuate]|pause|stop|resume|status}" >&2; exit 2 ;;
+  *) echo "用法：$0 {build|start [--actuate|--no-actuate]|restart [--actuate|--no-actuate]|shutdown|lifecycle-status|pause|stop|resume|status}" >&2; exit 2 ;;
 esac

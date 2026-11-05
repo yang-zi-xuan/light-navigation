@@ -1,4 +1,4 @@
-// Combine the moving-turn revision with Astra's existing tracker API contract.
+// Upstream moving-turn behavior with optional terminal heading.
 #include "mpc_tracking/forward_tracker.hpp"
 #include <cmath>
 #include <iostream>
@@ -35,25 +35,6 @@ void movingHandoffUsesAcceptedAngle() {
           "moving handoff broke yaw command continuity");
 }
 
-void freshGoalCanPreserveMovingCommand() {
-  Tracker tracker;
-  require(tracker.setPath(line(6), {6, 0, 0}, false, false), "set first moving path");
-  Output before;
-  for (int i = 0; i < 20; ++i) before = tracker.step({0, 0, 20 * pi / 180}, dt, 0);
-  require(before.mode == "tracking" && before.vx > 0 && before.yaw < -0.1,
-          "failed to establish a moving yaw command");
-  const double angle = 20 * pi / 180;
-  const Pose goal{6 * std::cos(angle), 6 * std::sin(angle), angle};
-  require(tracker.setPath({{0, 0}, {goal.x, goal.y}}, goal, false, false, true),
-          "new goal with command preservation rejected");
-  const auto after = tracker.step({0, 0, 0}, dt, 0);
-  require(after.mode == "tracking" && after.vx > 0,
-          "a fresh accepted moving goal unnecessarily stopped");
-  require(std::abs(after.yaw - before.yaw) <= 2.4 * dt + eps,
-          "fresh goal discarded the previous published yaw command");
-  require(after.yaw < 0, "new goal silently reset yaw to zero instead of slewing");
-}
-
 void noYawAndExplicitYawRemainDifferent() {
   Tracker free_heading;
   require(free_heading.setPath(line(3), {3, 0, pi}, false, false), "set free-heading goal");
@@ -63,7 +44,7 @@ void noYawAndExplicitYawRemainDifferent() {
   require(free_heading.setPath(line(3), {3, 0, pi}, true, false), "replace completed goal path");
   done = free_heading.step({0, 0, 0}, dt, 0);
   require(done.terminal && done.reason == "goal_reached", "same goal resurrected after completion");
-  require(free_heading.setPath({{3, 0}, {5, 0}}, {5, 0, 0}, false, false, true), "set new goal after completion");
+  require(free_heading.setPath({{3, 0}, {5, 0}}, {5, 0, 0}, false, false), "set new goal after completion");
   const auto fresh = free_heading.step({3, 0, 0}, dt, 0);
   require(!fresh.terminal && fresh.mode == "tracking" && fresh.vx > 0,
           "new goal retained the previous terminal latch");
@@ -84,17 +65,16 @@ void faultResetsThePreservedCommandBaseline() {
   const auto invalid = tracker.step({0, 0, 0}, 0, 0);
   require(invalid.vx == 0 && invalid.yaw == 0 && invalid.reason == "invalid_dt",
           "invalid input did not explicitly stop");
-  require(tracker.setPath({{0, 0}, {0, 4}}, {0, 4, pi / 2}, false, false, true), "replace after fault");
+  require(tracker.setPath({{0, 0}, {0, 4}}, {0, 4, pi / 2}, false, false), "new path after fault");
   const auto recovered = tracker.step({0, 0, 0}, dt, 0);
   require(recovered.mode == "aligning" && recovered.yaw > 0 && recovered.yaw <= 2.4 * dt + eps,
-          "command preservation resurrected the pre-fault yaw baseline");
+          "new path resurrected the pre-fault yaw baseline");
 }
 }  // namespace
 
 int main() {
   try {
     movingHandoffUsesAcceptedAngle();
-    freshGoalCanPreserveMovingCommand();
     noYawAndExplicitYawRemainDifferent();
     faultResetsThePreservedCommandBaseline();
     std::cout << "moving-turn and Astra tracker contracts passed\n";

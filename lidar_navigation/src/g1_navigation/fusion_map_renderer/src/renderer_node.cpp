@@ -1,6 +1,6 @@
 // Fusion map renderer node.
 //
-// Renders the two 2D map views (overview and circular local) that the Python
+// Renders the two 2D map views (overview and local top-down) that the Python
 // navigation_manager used to rasterise in-process. The manager's GIL and state
 // lock therefore no longer wait on pixel work, and the append-only travelled
 // path is thinned here instead of being re-serialised by rclpy every second.
@@ -9,6 +9,7 @@
 //   /g1/navigation/state (manager JSON)  -> session, pose, start, goal
 //   /esdf_map, /g1/navigation/local_grid -> display and observation grids
 //   /static_history_obstacles            -> upstream XYZ history projected to XY
+//   /dynamic_obstacles                  -> current upstream obstacle XY snapshot
 //   /sdf_map                             -> planning window geometry
 //   /g1/navigation/active_path           -> planned route
 // Outputs:
@@ -76,10 +77,10 @@ class FusionMapRenderer : public rclcpp::Node {
     rcl_interfaces::msg::ParameterDescriptor d;
     d.description = "Map snapshot rendering rate in Hz; finite and positive, startup only.";
     snapshot_hz_ = declare_parameter("snapshot_hz", 1.0, d);
-    d.description = "Radius in metres of the circular local view; finite and positive, startup only.";
-    local_radius_m_ = declare_parameter("local_view_radius_m", 25.0, d);
+    d.description = "Half-width in metres of the local top-down viewport; finite and positive, startup only.";
+    local_radius_m_ = declare_parameter("local_view_radius_m", 8.0, d);
     d.description = "Pixel height of the local view canvas, at least 240; startup only.";
-    local_height_px_ = static_cast<int>(declare_parameter("local_view_image_height_px", 640, d));
+    local_height_px_ = static_cast<int>(declare_parameter("local_view_image_height_px", 960, d));
     d.description = "Minimum distance in metres between kept travelled-path samples.";
     path_spacing_m_ = declare_parameter("travelled_path_min_spacing_m", 0.1, d);
     d.description = "Maximum kept travelled-path samples; when full every second sample is dropped and spacing doubles.";
@@ -103,6 +104,8 @@ class FusionMapRenderer : public rclcpp::Node {
     esdf_sub_ = create_subscription<nav_msgs::msg::OccupancyGrid>("/esdf_map", latched, std::bind(&FusionMapRenderer::on_esdf, this, _1));
     grid_sub_ = create_subscription<nav_msgs::msg::OccupancyGrid>("/g1/navigation/local_grid", rclcpp::SensorDataQoS(), std::bind(&FusionMapRenderer::on_grid, this, _1));
     history_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>("/static_history_obstacles", latched, std::bind(&FusionMapRenderer::on_history, this, _1));
+    // map_bridge publishes the current cloud with best-effort, volatile sensor QoS.
+    dynamic_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>("/dynamic_obstacles", rclcpp::SensorDataQoS().keep_last(1), std::bind(&FusionMapRenderer::on_dynamic, this, _1));
     sdf_sub_ = create_subscription<sdf_interfaces::msg::SdfMap>("/sdf_map", latched, std::bind(&FusionMapRenderer::on_sdf, this, _1));
     plan_sub_ = create_subscription<nav_msgs::msg::Path>("/g1/navigation/active_path", 1, std::bind(&FusionMapRenderer::on_plan, this, _1));
 
@@ -201,26 +204,34 @@ class FusionMapRenderer : public rclcpp::Node {
     return grid;
   }
 
-  // Decode the XY projection. Any malformed layout or coordinate rejects the whole cloud.
-  void on_history(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
-    if (msg->header.frame_id != "map" || !valid_stamp(msg->header.stamp)) return;
-    const std::int64_t source = stamp_ns(msg->header.stamp);
-    if (source > now().nanoseconds() + 50000000) return;
+  // Both obstacle topics are full upstream snapshots, not incrementally accumulated points.
+  // Any malformed layout or coordinate rejects the whole cloud.
+  std::optional<std::vector<fmr::Point2>> decode_obstacles(
+      const sensor_msgs::msg::PointCloud2& msg, const char* layer) {
+    if (msg.header.frame_id != "map" || !valid_stamp(msg.header.stamp)) return std::nullopt;
+    const std::int64_t source = stamp_ns(msg.header.stamp);
+    if (source > now().nanoseconds() + 50000000) return std::nullopt;
     fmr::CloudView cloud;
-    cloud.width = msg->width;
-    cloud.height = msg->height;
-    cloud.point_step = msg->point_step;
-    cloud.row_step = msg->row_step;
-    cloud.is_bigendian = msg->is_bigendian;
-    cloud.data = msg->data.data();
-    cloud.size = msg->data.size();
-    for (const auto& field : msg->fields) cloud.fields.push_back({field.name, field.offset, field.datatype, field.count});
+    cloud.width = msg.width;
+    cloud.height = msg.height;
+    cloud.point_step = msg.point_step;
+    cloud.row_step = msg.row_step;
+    cloud.is_bigendian = msg.is_bigendian;
+    cloud.data = msg.data.data();
+    cloud.size = msg.data.size();
+    for (const auto& field : msg.fields) cloud.fields.push_back({field.name, field.offset, field.datatype, field.count});
     std::string error;
     auto decoded = fmr::decode_xy_cloud(cloud, error);
     if (!decoded) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Rejecting upstream history cloud: %s", error.c_str());
-      return;
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Rejecting upstream %s cloud: %s", layer, error.c_str());
     }
+    return decoded;
+  }
+
+  void on_history(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
+    auto decoded = decode_obstacles(*msg, "history");
+    if (!decoded) return;
+    const std::int64_t source = stamp_ns(msg->header.stamp);
     std::vector<fmr::Point2> points = std::move(*decoded);
     std::lock_guard<std::mutex> lock(mutex_);
     // Equal stamps are valid: map_bridge can move its window without a new sensor frame.
@@ -228,6 +239,19 @@ class FusionMapRenderer : public rclcpp::Node {
     history_ = std::move(points);
     history_stamp_ns_ = source;
     history_received_ = std::chrono::steady_clock::now();
+  }
+
+  void on_dynamic(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
+    auto decoded = decode_obstacles(*msg, "current obstacle");
+    if (!decoded) return;
+    const std::int64_t source = stamp_ns(msg->header.stamp);
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Equal stamps may accompany a changed rolling window. A zero-stamped empty
+    // snapshot explicitly clears a reset map, as on the history topic.
+    if (source < dynamic_stamp_ns_ && (source != 0 || !decoded->empty())) return;
+    dynamic_ = std::move(*decoded);
+    dynamic_stamp_ns_ = source;
+    dynamic_received_ = std::chrono::steady_clock::now();
   }
 
   void on_sdf(const sdf_interfaces::msg::SdfMap::ConstSharedPtr msg) {
@@ -257,7 +281,7 @@ class FusionMapRenderer : public rclcpp::Node {
 
   void render() {
     fmr::RenderState state;
-    std::chrono::steady_clock::time_point history_received, display_received;
+    std::chrono::steady_clock::time_point history_received, display_received, dynamic_received;
     std::int64_t display_stamp = 0;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -277,9 +301,12 @@ class FusionMapRenderer : public rclcpp::Node {
       state.planning_map_stamp_ns = planning_stamp_ns_;
       state.history = history_;
       state.history_stamp_ns = history_stamp_ns_;
+      state.dynamic = dynamic_;
+      state.dynamic_stamp_ns = dynamic_stamp_ns_;
       if (observation_ && fmr::grid_is_valid(*observation_)) state.resolution = observation_->resolution;
       history_received = history_received_;
       display_received = display_received_;
+      dynamic_received = dynamic_received_;
       display_stamp = display_ ? display_->stamp_ns : 0;
     }
     const auto started = std::chrono::steady_clock::now();
@@ -308,6 +335,8 @@ class FusionMapRenderer : public rclcpp::Node {
       bounds.set("history_received_age_s", age_since(history_received));
       bounds.set("display_source_age_s", display_stamp ? fmr::Json((now_ns - display_stamp) / 1e9) : fmr::Json());
       bounds.set("display_received_age_s", age_since(display_received));
+      bounds.set("dynamic_source_age_s", state.dynamic_stamp_ns ? fmr::Json((now_ns - state.dynamic_stamp_ns) / 1e9) : fmr::Json());
+      bounds.set("dynamic_received_age_s", age_since(dynamic_received));
       sensor_msgs::msg::CompressedImage image;
       image.header.frame_id = "map";
       image.format = "png";
@@ -362,11 +391,12 @@ class FusionMapRenderer : public rclcpp::Node {
   std::int64_t last_pose_stamp_{0};
   fmr::PathThinner thinner_{0.1, 20000};
   std::vector<fmr::Point2> planned_, history_;
+  std::optional<std::vector<fmr::Point2>> dynamic_;
   std::optional<fmr::Grid> observation_, display_;
   std::optional<fmr::Bounds> planning_bounds_;
   double planning_resolution_{0};
-  std::int64_t planning_stamp_ns_{0}, history_stamp_ns_{0};
-  std::chrono::steady_clock::time_point history_received_{}, display_received_{};
+  std::int64_t planning_stamp_ns_{0}, history_stamp_ns_{0}, dynamic_stamp_ns_{0};
+  std::chrono::steady_clock::time_point history_received_{}, display_received_{}, dynamic_received_{};
   std::uint64_t sequence_{0};
 
   rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr overview_pub_, local_pub_;
@@ -374,7 +404,7 @@ class FusionMapRenderer : public rclcpp::Node {
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr state_sub_;
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr esdf_sub_, grid_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr history_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr history_sub_, dynamic_sub_;
   rclcpp::Subscription<sdf_interfaces::msg::SdfMap>::SharedPtr sdf_sub_;
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr plan_sub_;
   rclcpp::TimerBase::SharedPtr render_timer_, path_timer_;

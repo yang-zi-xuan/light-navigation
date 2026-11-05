@@ -192,27 +192,6 @@ GlobalPlanner::GlobalPlanner(const Config &conf, rclcpp::Node::SharedPtr &node_)
     : config(conf), node(node_), mapInitialized(false), visualizer(node),
       tbb_thread_limit(tbb::global_control::max_allowed_parallelism, 4)
 {
-    fusion_mode_ = node->declare_parameter("fusion_mode", false);
-    if (fusion_mode_)
-    {
-        fusion_group_ = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-        rclcpp::SubscriptionOptions options;
-        options.callback_group = fusion_group_;
-        fusion_goal_sub_ = node->create_subscription<plan_interfaces::msg::NavigationGoal>(
-            "/g1/navigation/goal", rclcpp::QoS(1).reliable(),
-            [this](plan_interfaces::msg::NavigationGoal::ConstSharedPtr msg) { navigationGoal(*msg); }, options);
-        fusion_control_sub_ = node->create_subscription<plan_interfaces::msg::NavigationControl>(
-            "/g1/navigation/control", rclcpp::QoS(1).reliable().transient_local(),
-            [this](plan_interfaces::msg::NavigationControl::ConstSharedPtr msg) { navigationControl(*msg); }, options);
-        fusion_event_pub_ = node->create_publisher<plan_interfaces::msg::NavigationEvent>("/g1/navigation/events", 20);
-        fusion_event_sub_ = node->create_subscription<plan_interfaces::msg::NavigationEvent>(
-            "/g1/navigation/events", 20,
-            [this](plan_interfaces::msg::NavigationEvent::ConstSharedPtr msg) {
-                if (msg->state != "reached") return;
-                std::lock_guard<std::mutex> lock(fusion_mutex_);
-                if (msg->goal_id == fusion_goal_.goal_id) fusion_completed_ = true;
-            }, options);
-    }
     // 日志参数 log.enable、log.dir、log.odom_period_ms 直接声明在节点命名空间下
     node->declare_parameter("log.enable", true);
     node->declare_parameter("log.dir", std::string("sentry_logs"));
@@ -231,13 +210,11 @@ GlobalPlanner::GlobalPlanner(const Config &conf, rclcpp::Node::SharedPtr &node_)
     rcl_interfaces::msg::ParameterDescriptor queue_descriptor;
     queue_descriptor.description = "Use the sole waypoint queue's generation-tagged internal goals; startup only.";
     queue_enabled_ = node->declare_parameter("queue.enabled", false, queue_descriptor);
-    if (fusion_mode_ && queue_enabled_)
-        throw std::invalid_argument("fusion_mode and queue.enabled are mutually exclusive");
     if (queue_enabled_)
         queue_sub_ = node->create_subscription<plan_interfaces::msg::NavigationGoal>(
             "/g1/navigation/active_goal", rclcpp::QoS(1).reliable().transient_local(),
             std::bind(&GlobalPlanner::queueGoal, this, std::placeholders::_1));
-    else if (!fusion_mode_)
+    else
         targetSub = node->create_subscription<geometry_msgs::msg::PoseStamped>(
             config.targetTopic, 1,
             std::bind(&GlobalPlanner::targetCallBack, this, std::placeholders::_1));
@@ -271,11 +248,11 @@ GlobalPlanner::GlobalPlanner(const Config &conf, rclcpp::Node::SharedPtr &node_)
     timer_ = node->create_wall_timer(std::chrono::milliseconds(50),
                                      std::bind(&GlobalPlanner::FSMCallBack_Timer, this));
 
-    // SDF 使用 reliable + transient-local，重启规划器也能获取最近快照。KeepLast(1)
+    // SDF 发布端使用 reliable + volatile。规划端只消费最新一张，KeepLast(1)
     // 限制待处理地图数量，避免完整地图在规划器侧积压。
     rclcpp::QoS qos_profile(rclcpp::KeepLast(1));
     qos_profile.reliable();
-    qos_profile.transient_local();
+    qos_profile.durability_volatile();
     subscription_ = node->create_subscription<sdf_interfaces::msg::SdfMap>(
         "sdf_map", qos_profile,
         [this](sdf_interfaces::msg::SdfMap::SharedPtr msg)
@@ -417,7 +394,7 @@ void GlobalPlanner::mapCallBack(const sdf_interfaces::msg::SdfMap::SharedPtr msg
 }
 
 // 目标点回调使用 map 中的 x、y 和终端 yaw，单位分别为 m、rad，地图未初始化时忽略。
-// 接受新目标后才更新 startGoal；重复目标不能清空正在使用的起终点。
+// startGoal 已有两个点时先清空。
 // is_plan_from_ego_pose 为真：起点取当前里程计位置，终点取目标。里程计未就绪时拒绝，
 //   与上一个目标距离小于 0.1 m 时视为重复并忽略，其余情况得到 {里程计位置, 目标}
 //   并置 goal_changed。
@@ -453,6 +430,10 @@ void GlobalPlanner::targetCallBack(const geometry_msgs::msg::PoseStamped::Shared
 
     if (mapInitialized)
     {
+        if (startGoal.size() >= 2)
+        {
+            startGoal.clear();
+        }
         const Eigen::Vector2d goal(msg->pose.position.x, msg->pose.position.y);
         const double target_yaw = tf2::getYaw(orientation);
         if (!std::isfinite(target_yaw))
@@ -506,7 +487,6 @@ void GlobalPlanner::targetCallBack(const geometry_msgs::msg::PoseStamped::Shared
         }
         else
         {
-            if (startGoal.size() >= 2) startGoal.clear();
             goal_yaw = target_yaw;
             // if (sdfMap.getDistWithGradBilinear(goal.head(2)) >= config.jps_safe_dis)
             // {
@@ -539,6 +519,7 @@ void GlobalPlanner::queueGoal(const plan_interfaces::msg::NavigationGoal::Shared
             msg->header.stamp.sec, msg->header.stamp.nanosec, node->now().nanoseconds())) return;
     navigation_session_ = msg->session_id;
     navigation_generation_ = msg->generation;
+    queue_has_yaw_ = msg->queue_has_yaw;
     have_plan = false; goal_changed = false; goalInitialized = false;
     startGoal.clear(); pending_queue_goal_ = false;
     if (!msg->active) return;
@@ -650,13 +631,7 @@ void GlobalPlanner::publishMincoTrajectory(const MincoTraj_Params &traj_params)
     msg.header.stamp = node->now();
     msg.header.frame_id = "map";
     msg.terminal_yaw = goal_yaw;
-    msg.has_terminal_yaw = !fusion_mode_ || fusion_goal_.has_yaw;
-    if (fusion_mode_) {
-        msg.map_session_id = fusion_goal_.map_session_id;
-        msg.goal_id = fusion_goal_.goal_id;
-        msg.generation = fusion_goal_.generation;
-        msg.control_epoch = fusion_goal_.control_epoch;
-    }
+    msg.has_terminal_yaw = !queue_enabled_ || queue_has_yaw_;
     msg.navigation_session = navigation_session_;
     msg.navigation_generation = navigation_generation_;
 
@@ -720,16 +695,7 @@ void GlobalPlanner::publishMincoTrajectory(const MincoTraj_Params &traj_params)
     }
 
     // 发布后写 trajectory_pub 日志，duration 为各分段时长之和
-    if (fusion_mode_) {
-        std::lock_guard<std::mutex> lock(fusion_mutex_);
-        if (!fusion_control_enabled_) return;
-        traj_pub->publish(msg);
-        fusion_path_goal_id_ = fusion_goal_.goal_id;
-        // Success belongs to the fenced publication, not a later freshness check.
-        fusion_plan_succeeded_ = true;
-    } else {
-        traj_pub->publish(msg);
-    }
+    traj_pub->publish(msg);
     double total_time = 0.0;
     for (const auto &time : msg.times)
     {
@@ -1086,7 +1052,6 @@ void GlobalPlanner::ConstructRealWorldTraj()
 // 任一步骤失败都向 plan.jsonl 记录原因并直接返回，保留上一次的规划结果。
 void GlobalPlanner::plan(Eigen::Vector2d start, Eigen::Vector2d goal)
 {
-    fusion_plan_succeeded_ = false;
     // std::cout << "[GLOBAL PLANNER DEBUG] plan函数开始执行" << std::endl;
     // std::cout << "[GLOBAL PLANNER DEBUG] 起点: (" << start.x() << ", " << start.y() << ")" << std::endl;
     // std::cout << "[GLOBAL PLANNER DEBUG] 终点: (" << goal.x() << ", " << goal.y() << ")" << std::endl;
@@ -1241,7 +1206,7 @@ void GlobalPlanner::plan(Eigen::Vector2d start, Eigen::Vector2d goal)
             next_velocity_above_threshold = current_above_threshold;
         }
     }
-    // 地图、里程计与规划处于同一默认互斥回调组，规划期间不会并发改写 sdfMap。
+    // 当前回调在单线程 executor 中执行，规划期间不会并发改写 sdfMap。
     // 规划前只建立一份不可变快照，JPS 和 GCOPTER 共享它，避免每次规划
     // 为前端和后端分别复制一份整张地图数组（默认 200 m 窗口为 4000000 格）。
     const auto planning_map = std::make_shared<sdf_map::SDFMap>(sdfMap);
@@ -1585,10 +1550,6 @@ void GlobalPlanner::plan(Eigen::Vector2d start, Eigen::Vector2d goal)
         }
     }
     publishMincoTrajectory(trajParams_output_real_world);
-    if (fusion_mode_ && !fusion_plan_succeeded_) return;
-    if (fusion_mode_) {
-        navigationEvent("planned", "trajectory_validated", true);
-    }
     {
         std::ostringstream log;
         log << json_time_prefix(node->now()) << ",\"event\":\"plan_result\"" << ",\"mode\":\""
@@ -1615,111 +1576,15 @@ void GlobalPlanner::plan(Eigen::Vector2d start, Eigen::Vector2d goal)
     }
 }
 
-
-void GlobalPlanner::navigationGoal(const plan_interfaces::msg::NavigationGoal &msg)
-{
-    if (msg.header.frame_id != "map" || !std::isfinite(msg.x) || !std::isfinite(msg.y) ||
-        (msg.has_yaw && !std::isfinite(msg.yaw))) return;
-    std::lock_guard<std::mutex> lock(fusion_mutex_);
-    if (!fusion_control_enabled_) {
-        fusion_paused_goal_ = msg;
-        fusion_paused_goal_pending_ = true;
-        return;
-    }
-    fusion_paused_goal_pending_ = false;
-    fusion_inbox_ = msg;
-    fusion_pending_ = true; fusion_completed_ = false;
-}
-
-void GlobalPlanner::navigationControl(const plan_interfaces::msg::NavigationControl &msg)
-{
-    std::lock_guard<std::mutex> lock(fusion_mutex_);
-    if (!msg.enabled || !msg.discard_previous_path) fusion_discard_seen_ = false;
-    if (msg.enabled && msg.discard_previous_path &&
-        (!fusion_discard_seen_ || msg.replacement_goal_id != fusion_discard_goal_id_)) {
-        // This is an explicit route-edit command, applied once. Trajectory
-        // storage is reset only by its owning default callback group.
-        fusion_discard_seen_ = true;
-        fusion_discard_goal_id_ = msg.replacement_goal_id;
-        fusion_discard_pending_ = true;
-    }
-    fusion_control_enabled_ = msg.enabled;
-    if (!msg.enabled) {
-        fusion_pending_ = fusion_paused_goal_pending_ = false;
-    } else if (fusion_paused_goal_pending_ && !msg.replacement_goal_id.empty() &&
-               fusion_paused_goal_.goal_id == msg.replacement_goal_id) {
-        // This names an explicit enable command, not a target identity permit.
-        // Active goals otherwise need no binding to any control metadata.
-        fusion_inbox_ = fusion_paused_goal_;
-        fusion_pending_ = true;
-        fusion_completed_ = false;
-        fusion_paused_goal_pending_ = false;
-    }
-}
-
-void GlobalPlanner::navigationEvent(const std::string &state, const std::string &reason, bool endpoint)
-{
-    if (!fusion_event_pub_ || fusion_goal_.goal_id.empty()) return;
-    plan_interfaces::msg::NavigationEvent event;
-    event.header.stamp = node->now(); event.header.frame_id = "map";
-    event.map_session_id = fusion_goal_.map_session_id; event.goal_id = fusion_goal_.goal_id;
-    event.generation = fusion_goal_.generation; event.control_epoch = fusion_goal_.control_epoch;
-    event.state = state; event.reason = reason; event.has_endpoint = endpoint;
-    if (endpoint) { event.endpoint_x = trajParams_output_real_world.tailPVA(0, 0);
-                    event.endpoint_y = trajParams_output_real_world.tailPVA(1, 0); }
-    fusion_event_pub_->publish(event);
-}
-
 void GlobalPlanner::FSMCallBack_Timer()
 {
-    if (fusion_mode_) {
-        {
-            std::lock_guard<std::mutex> lock(fusion_mutex_);
-            if (fusion_discard_pending_) {
-                const auto matches = [this](const std::string &goal_id) {
-                    return !fusion_discard_goal_id_.empty() && goal_id == fusion_discard_goal_id_;
-                };
-                // A goal and its control heartbeat use separate ROS topics.
-                // If the new goal already planned before this heartbeat, keep
-                // that target's new trajectory; discard the replaced route.
-                if (!matches(fusion_path_goal_id_)) {
-                    have_plan = false;
-                    traj.clear(); traj_pre.clear();
-                }
-                if (!matches(fusion_goal_.goal_id)) {
-                    goalInitialized = goal_changed = false;
-                    startGoal.clear();
-                } else if (!have_plan) {
-                    goal_changed = goalInitialized;
-                }
-                fusion_discard_pending_ = false;
-            }
-            if (fusion_completed_ || !fusion_control_enabled_) {
-                have_plan = goal_changed = goalInitialized = false;
-                startGoal.clear();
-                return;
-            }
-            if (fusion_pending_) {
-                fusion_goal_ = fusion_inbox_;
-                fusion_pending_ = false;
-                const Eigen::Vector2d start(odom.pose.pose.position.x, odom.pose.pose.position.y);
-                startGoal = {start, Eigen::Vector2d(fusion_goal_.x, fusion_goal_.y)};
-                goal_yaw = fusion_goal_.has_yaw ? fusion_goal_.yaw : 0.0;
-                goal_changed = goalInitialized = true;
-            }
-        }
-        if (!goalInitialized) return;
-        if (!mapInitialized || !odomInitialized) return;
-        // Start every replacement at the actual current pose, not a previous plan origin.
-        if (startGoal.size() == 2) startGoal[0] = Eigen::Vector2d(odom.pose.pose.position.x, odom.pose.pose.position.y);
-    }
     // A queue goal received before the first map/odom stays pending instead of
     // being silently lost. Cancellation clears this latch in the same executor.
     if (pending_queue_goal_ && mapInitialized && odomInitialized) {
         pending_queue_goal_ = false;
         targetCallBack(std::make_shared<geometry_msgs::msg::PoseStamped>(queued_pose_));
     }
-    if (!fusion_mode_ && !config.is_plan_from_ego_pose && have_plan)
+    if (!config.is_plan_from_ego_pose && have_plan)
     {
         const double elapsed_time = node->now().seconds() - trajStamp;
         Eigen::Vector2d ego_pose = traj.getPos(elapsed_time).head(2);
@@ -1731,25 +1596,8 @@ void GlobalPlanner::FSMCallBack_Timer()
 
     if ((have_plan || goal_changed) && startGoal.size() == 2)
     {
-        const bool requested_new_plan = goal_changed;
-        if (fusion_mode_ && requested_new_plan) {
-            navigationEvent("planning", "new_target");
-            have_plan = false;
-        }
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-        try { plan(startGoal[0], startGoal[1]); }
-        catch (const std::exception &error) {
-            if (!fusion_mode_) throw;
-            fusion_plan_succeeded_ = false;
-            RCLCPP_WARN(node->get_logger(), "Planning attempt failed: %s", error.what());
-        }
-        if (fusion_mode_ && !fusion_plan_succeeded_) {
-            // Follow the classic planner's retry behavior; a failed replacement
-            // does not terminate an accepted target or its available path.
-            have_plan = false;
-            goal_changed = true;
-            navigationEvent("planning", "planning_retry");
-        }
+        plan(startGoal[0], startGoal[1]);
         std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
         std::chrono::duration<double> time_span =
             std::chrono::duration_cast<std::chrono::duration<double>>(end - start);
@@ -1768,9 +1616,10 @@ int main(int argc, char **argv)
     GlobalPlanner global_planner(Config(node), node);
     std::cout << "Global Planner Initialized !!!\n";
 
-    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
-    executor.add_node(node);
-    executor.spin();
+    while (rclcpp::ok())
+    {
+        rclcpp::spin(node);
+    }
     rclcpp::shutdown();
     return 0;
 }

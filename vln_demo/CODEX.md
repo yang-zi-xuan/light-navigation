@@ -63,9 +63,13 @@ Pocket 3暂禁：不得调用 `robot_camera`、`observe_pocket3_*`、`set_pocket
 
 `sources`：`map_local`、`map_overview`、`phone`、`phone_hd`、`depth`、`color`、`gps`、`route`、`route_map`、`route_screen`。另有暂禁的Pocket来源。手机普通/高清为同一机位；`color`是RealSense彩色，`depth`是米制深度摘要与预览。
 
-每帧附来源、尺寸及年龄；无图或过期如实返回状态。雷达显示层、局部观测层和历史层的年龄独立报告；`/esdf_map`的时间戳是显示发布时间，不能用它或最新接收时间刷新实际观测新鲜度。原有健康与新鲜度仍使用独立的`/g1/navigation/local_grid`等观测来源。
+每帧附来源、尺寸及年龄；无图或过期如实返回状态。雷达距离场、当前障碍、局部观测和历史层的年龄独立报告；`/esdf_map`的时间戳是显示发布时间，不能用它或最新接收时间刷新实际观测新鲜度。原有健康与新鲜度仍使用独立的`/g1/navigation/local_grid`等观测来源。
 
-雷达图使用jiarun的`/esdf_map`黑白灰距离场底图：与RViz的map配色一致，栅格值0–100映射为`255-floor(255×值/100)`；该话题实际将SDF的0–1米编码为91–1，对应近黑到近白。`/static_history_obstacles`的已确认XYZ历史与`/g1/navigation/local_grid`的当前占据均以黑色叠加，蓝线为已走轨迹，黄线为规划路径，绿色为起点。黑色本身不区分障碍新旧，按各层年龄判断。浅色仅表示规划距离场间隙，不能当作实测已知空闲；观测覆盖与未知仍依据独立局部观测。未收到`/esdf_map`时暂用黑白观测底图，`source_grid_topic`、`display_grid_available`和`source_grid_available`明确当前来源与可用性。默认规划窗100×100米滚动，局部更新50×50米、分辨率0.1米；画布范围不等于规划覆盖。
+雷达图直接使用jiarun同源数据和地图样式，由本地PNG节点生成，不依赖网页。底图采用jiarun的`/esdf_map`黑白灰距离场，`/dynamic_obstacles`当前障碍为橙色5像素方点，`/static_history_obstacles`已确认XYZ历史为紫色4像素方点；仅显示最新完整快照，有效空帧清空，不自行累积。颜色表示来源，不表示障碍移动或静止；蓝已走轨迹、黄规划路径、绿起点。`/esdf_map`与RViz的map配色一致，栅格值0–100映射为`255-floor(255×值/100)`；该话题实际将SDF的0–1米编码为91–1，对应近黑到近白，叠加米制参考网格。
+
+`map_local`默认机器人中心半径参数8米的矩形视口，短边16米、画布最大960像素；`map_overview`保留全局范围。像素使用对应原图几何和token，不按固定截图尺寸换算。每张图携带实际范围、尺寸、`plot_rect`和`pixels_per_metre`。规划窗200×200米滚动、局部观测50×50米、0.1米分辨率不变；图幅不等于规划覆盖。
+
+浅色仅表示规划间隙，不表示实测已知空闲；未知与原有健康/新鲜度依据独立局部观测。显示发布时间不当观测时间，按距离场/当前障碍/观测/历史各层年龄判断。`local_grid`不叠到ESDF上；无ESDF且未收到当前障碍快照时才用黑白观测回退层，收到有效空快照后也不恢复旧占据。来源与可用性看`source_grid_topic`、`display_grid_available`、`dynamic_available`和`source_grid_available`。
 
 map +X向图右、+Y向图上，不等于地理东/北或机身前/左。可靠map坐标可在图片之外；像素必须位于对应原始图片绘图区。未知不当作空闲。手机WGS84/GCJ02坐标或截图不能直接作为雷达目标，转换须有依据。
 
@@ -138,7 +142,9 @@ bash run_codex.sh --cli --session walk01 robot_stop '{"reason":"任务结束"}'
 
 ## 启动
 
-完整启动顺序、首次环境准备、Wi-Fi 切换和新模型交接见[工作区启动与使用指南](../WORKSPACE_STARTUP.md)。
+本工作区独立运行定位、地图、jiarun 原生队列、规划及跟踪。原有 Codex 服务由本地 C++ 队列兼容层提供；`navigation_manager` 只汇总观测，保留状态、图片和归档契约。运行时不连接 jiarun 工作区的进程或 build/install。
+
+完整启动顺序、首次环境准备、Wi-Fi 切换和新模型交接见[工作区启动与使用指南](../WORKSPACE_STARTUP.md)。新 G1 #15 使用 [G1_15_STACK.md](../G1_15_STACK.md) 中的本机驱动与 DDS 配置；`robot_stack.sh start` 通过专属封装显式传入 `--no-actuate`，保持只采集和观测。
 
 以下是操作员在任务前执行的运维步骤，不是导航模型的排障或恢复流程。
 
@@ -146,10 +152,10 @@ bash run_codex.sh --cli --session walk01 robot_stop '{"reason":"任务结束"}'
 
 ```bash
 cd /home/unitree/astra-navigation/lidar_navigation
-bash scripts/fusion_control.sh start --actuate
+G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh start --actuate
 ```
 
-`--actuate` 启用实机运动输出；省略时只定位、建图和规划。已有本工作区雷达实例时先在其终端退出，再启动。手柄、急停和显式暂停始终优先。
+默认启用实机运动输出，`--actuate` 保留兼容；只需定位、建图和规划时使用 `--no-actuate`。已有本工作区雷达实例时先在其终端退出，再启动。手柄、急停和显式暂停始终优先。
 
 ```bash
 cd /home/unitree/astra-navigation/vln_demo

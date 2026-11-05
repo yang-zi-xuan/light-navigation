@@ -22,3 +22,7 @@ int32 ivox_map_size
 int32 lidar_valid_points
 int32 lidar_update_batches
 bool tracking_valid
+
+# 进程内恢复每接受一个历史种子加一。计数变化表示位姿已由历史状态重置，
+# 此前的目标与轨迹针对旧位姿生成，导航队列据此清空。LIO 重新初始化时从 0 重计，任何变化都视为重置。
+uint32 recovery_count

@@ -15,7 +15,7 @@ bash robot_stack.sh stop
 
 `start` 使用临时用户服务启动 Mid360s 驱动、LIO/规划/二维地图和导航用 sensor_hub，并确保已有的 Codex 桥服务运行。重复启动保留已运行的进程；从 phone-only 切换时先关闭其服务，避免两个进程抢手机。`start` 是启动请求，初始化结果以日志和 status 为准。这三个临时服务没有设成开机自动启动。
 
-此入口保持 `actuate=false`，不会启动实际运控、SDK运动输出，也不设置导航目标。手机双路图为 640×360 和 1280×720，均 1 Hz，直接发布、不进入图像 buffer。GPS、手机导航、D435深度/RGB/IMU及机体里程计由 sensor_hub 采集。原生 G1 状态/IMU 和 Livox 点云/IMU 仍由既有硬件与雷达驱动提供给运控/LIO；日常导航不再额外启动它们的规范化转发器和重复buffer，给实时运控保留CPU空间。GPS无卫星定位时返回无定位，不用网络定位伪装GPS；手机未设目的地时导航状态为 idle。Pocket 3和自动录制保持关闭。
+雷达已同步老机完整提交 `475835c` 的原生队列、规划、跟踪与地图渲染。`fusion_control.sh start` 和 `restart` 现在默认启用 SDK 输出；新机 `start_g1_15_observe.sh` 显式使用 `start --no-actuate`，所以此联合入口保持 `actuate=false`，不会启动实际运控、SDK运动输出，也不设置导航目标。手机双路图为 640×360 和 1280×720，均 1 Hz，直接发布、不进入图像 buffer。GPS、手机导航、D435深度/RGB/IMU及机体里程计由 sensor_hub 采集。原生 G1 状态/IMU 和 Livox 点云/IMU 仍由既有硬件与雷达驱动提供给运控/LIO；日常导航不再额外启动它们的规范化转发器和重复buffer，给实时运控保留CPU空间。GPS无卫星定位时返回无定位，不用网络定位伪装GPS；手机未设目的地时导航状态为 idle。Pocket 3和自动录制保持关闭。
 
 D435由共享相机管理器统一持有，后续运控复用同一采集。采集服务只向 ROS launch 主进程发送停止信号，由 launch 关闭自己的节点；相机管理器按owner回收，保留独立运控/录制的owner，避免停止采集时误杀其他用户的相机。
 
@@ -60,6 +60,20 @@ G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh 
 G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh resume
 ```
 
+## 雷达构建与机器配置
+
+新机独立 Mid360s 驱动、`config/g1_15_mid360s.json`、`config/g1_15_cyclonedds.xml` 和硬件身份检查保持本机配置。`g1_lio.yaml` 的 `sensor_input.use_ntp=false` 必须保留：驱动已生成本机 ROS 时间戳，不能再次应用板卡 NTP 偏移。雷达初始化、规划与地图算法参数使用本次完整源版本。
+
+雷达默认构建包含 SDK 桥；本机完整 SDK 位于 `.runtime/third_party/unitree_sdk2`。构建时使用雷达项目参数 `UNITREE_SDK2_ROOT`，与下一节运控项目的 `UNITREE_SDK_DIR` 不同：
+
+```bash
+cd /home/unitree/astra-navigation/lidar_navigation
+bash scripts/build_g1_workspace.sh \
+  -DUNITREE_SDK2_ROOT=/home/unitree/astra-navigation/.runtime/third_party/unitree_sdk2
+```
+
+构建只生成本机产物，不启动导航或运动。启动入口会检查安装完整性；同步改动后必须先构建，不能沿用旧消息定义或复制其他工作区的 `build/install`。
+
 ## 运控构建依赖
 
 新机系统安装的旧 SDK 缺少 `unitree/idl/hg`。已将现有本地完整 SDK 的 include、aarch64静态库和许可证复制到本工作区的 `.runtime/third_party/unitree_sdk2`；只读来源，没有改动 pihai。`SOURCE.json` 保存来源与211文件哈希。依赖目录不入Git，重新迁移时需一起复制或重新准备同版本SDK。
@@ -88,7 +102,9 @@ instinct_onboard/cpp/build-new-machine-verify/g1_four_policies \
 
 全仓 pre-commit 已在隔离副本执行；格式化、既有模型 YAML 的 Python 标签以及 `empy` 拼写检查未全部通过。未把全仓格式化混入本次功能修改，详细结果纳入验证记录。
 
-## 当前联合验证结果
+## 此前联合验证结果（雷达同步前）
+
+以下是本次雷达同步前的采集基线，不能替代新版本构建、离线和实机验证。
 
 2026-11-05：默认导航配置连续30秒验证，手机普通/高清约1Hz、雷达点云约10Hz、局部/总览图均1Hz。探针接收深度约45Hz、RGB约27Hz，实际共享相机上游为60/30Hz；接收统计不等同于硬件配置频率。所有必需采集流healthy，LIO tracking_valid=true，工具桥取手机图、深度/RGB、两种雷达图和手机地图成功。重复start保持全部PID不变；退出采集时保留独立相机owner已验证。
 

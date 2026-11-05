@@ -41,8 +41,19 @@ install(TARGETS fusion_map_renderer render_cli DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_cmake_test REQUIRED)
   ament_add_gtest(test_json_and_render test/test_json_and_render.cpp)
   target_link_libraries(test_json_and_render fusion_map_render)
+  # Only the renderer and synthetic publishers, isolated from the robot domain.
+  ament_add_test(test_dynamic_obstacles_ros
+    COMMAND "${PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_dynamic_obstacles_ros.py"
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    TIMEOUT 40
+    ENV "RUN_ROS_RENDERER_TESTS=1" "ROS_DOMAIN_ID=198" "ROS_LOCALHOST_ONLY=1"
+        "RMW_IMPLEMENTATION=rmw_cyclonedds_cpp"
+        "FUSION_MAP_RENDERER_BINARY=$<TARGET_FILE:fusion_map_renderer>"
+        "CYCLONEDDS_URI=<CycloneDDS><Domain><General><NetworkInterfaceAddress>lo</NetworkInterfaceAddress><AllowMulticast>false</AllowMulticast></General><Discovery><ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>50</MaxAutoParticipantIndex><Peers><Peer address=\"127.0.0.1\"/></Peers></Discovery></Domain></CycloneDDS>")
+  set_tests_properties(test_dynamic_obstacles_ros PROPERTIES RUN_SERIAL TRUE)
 endif()
 
 ament_package()

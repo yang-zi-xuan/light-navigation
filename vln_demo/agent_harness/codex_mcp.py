@@ -37,7 +37,7 @@ INSTRUCTIONS = """你控制 Unitree G1，使用当前工具完成用户任务；
 工具与坐标：
 - 导航模型观测取图必须直接调用原生MCP robot_observe，每次选择1–3个必要来源；普通图够用就不用高清。同次接收TextContent与ImageContent并看图决策，不走exec/CLI路径再view_image，不打印base64或猜路径代替图片输入。客户端未挂载时如实说明并按项目配置连接，不宣称已热挂载。调用示意：robot_observe({"sources":["map_overview","phone"]})。map_overview/map_local 均可选点，不例行取两张。
 - 雷达 x/y 是 map 绝对米制坐标，yaw_deg 从 +X 逆时针。可靠 map 坐标可在图外；像素 u/v 必须在对应原图内并使用其 observation_token。手机图和地理坐标不能直接当雷达坐标；转换须有依据。
-- 雷达底图为与jiarun RViz一致的/esdf_map黑白灰距离场，已确认XYZ历史与当前局部占据均黑色，蓝为已走轨迹、黄为规划路径、绿为起点。浅色仅表示规划间隙，不表示实测已知空闲；未知与原有健康/新鲜度仍依据独立局部观测。黑色本身不区分新旧，显示发布时间不当观测时间，按显示/观测/历史各层年龄判断。未收到/esdf_map时用黑白观测底图，来源与可用性看source_grid_topic、display_grid_available与source_grid_available。规划工作窗100×100米，局部50×50米、0.1米分辨率；显示范围不等于规划覆盖。
+- 雷达图：底图采用jiarun的/esdf_map黑白灰距离场，/dynamic_obstacles当前障碍为橙色5像素方点，/static_history_obstacles已确认XYZ历史为紫色4像素方点；仅显示最新完整快照，有效空帧清空，不自行累积。颜色表示来源，不表示障碍移动或静止；蓝已走轨迹、黄规划路径、绿起点。map_local默认机器人中心半径参数8米的矩形视口，短边16米、画布最大960像素；map_overview保留全局范围。像素使用对应原图几何和token，不按固定截图尺寸换算。浅色仅表示规划间隙，不表示实测已知空闲；未知与原有健康/新鲜度依据独立局部观测。显示发布时间不当观测时间，按距离场/当前障碍/观测/历史各层年龄判断。local_grid不叠到ESDF上；无ESDF且未收到当前障碍快照时才用黑白观测回退层，收到有效空快照后也不恢复旧占据。来源与可用性看source_grid_topic、display_grid_available、dynamic_available和source_grid_available。规划窗200×200米滚动、局部观测50×50米、0.1米分辨率不变；图幅不等于规划覆盖。
 - robot_goal/robot_goal_pixel 替换单目标并清空队列。robot_set_final 必填 clear_intermediates：true清空中间点，false保留未完成点及顺序，当前保留点不中断。按路线约束自主选择。
 - robot_append_final 一次原子延长路线：未完成旧终点变为最后中间点，新坐标成为终点，已有顺序与当前执行保留；无旧终点时直接设置，已完成旧终点不重复。转换后最多4个中间点，超限或ID重复整次拒绝；不拆成多次调用。
 - robot_add_waypoint 最多4个中间点，before_id可插到指定点前；无终点时暂存不执行。robot_remove_waypoints 仅删中间点，ID/顺序看 waypoint_queue。不要为凑数量加点。

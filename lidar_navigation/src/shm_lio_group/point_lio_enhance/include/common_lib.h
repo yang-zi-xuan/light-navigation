@@ -5,7 +5,6 @@
 #define COMMON_LIB_H
 
 #include "utils/so3_math.h"
-#include "point_lio_enhance/plane_geometry.h"
 #include <Eigen/Eigen>
 #include <pcl/point_types.h>
 #include <pcl/point_cloud.h>
@@ -48,7 +47,7 @@ MTK_BUILD_MANIFOLD(input_ikfom, ((vect3, acc))((vect3, gyro)));
 extern esekfom::esekf<state_output, 30, input_ikfom> kf_output;
 
 // 以下宏大多沿用 FAST-LIO 与 Point-LIO，当前源码只有 NUM_MATCH_POINTS 被引用，
-// 它是平面拟合最低近邻点数；OctVoxMap 的 KNNHeap<20, Point> 提供最多 20 点。
+// 它是平面拟合所需近邻点数，与 OctVoxMap 的 KNNHeap<5, Point> 保持一致。
 #define PBWIDTH 30
 #define PBSTR "||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||"
 
@@ -58,7 +57,7 @@ extern esekfom::esekf<state_output, 30, input_ikfom> kf_output;
 #define CUBE_LEN (6.0)
 #define LIDAR_SP_LEN (2)
 #define INIT_COV (0.0001)
-#define NUM_MATCH_POINTS (8)
+#define NUM_MATCH_POINTS (5)
 #define MAX_MEAS_DIM (10000)
 
 // 把 std::vector 或数组前 3、6、9 个元素展开为 Eigen 逗号初始化的参数列表。
@@ -208,14 +207,47 @@ bool esti_normvector(Matrix<T, 3, 1> &normvec, const PointVector &point, const T
     return true;
 }
 
-// 至少 8 个近邻点且满足二维跨度时提供平面支撑。double 相对坐标拟合拒绝近线状和厚体积点集，
-// 并检查最终输出系数的实际点面距离；threshold 单位 m，几何参数来自 mapping。
+// 对近邻点做 PCA 平面拟合。取点集协方差最小特征值对应的特征向量为单位法向量 n，
+// 平面截距 d = -n 点乘 点集均值，pca_result 依次保存 (n.x, n.y, n.z, d)。
+// 只要有一个点到平面的距离 |n 点乘 p + d| 超过 threshold(m)，就返回 false。
+// 由 Estimator.cpp 的 h_model_output 对 5 个近邻点调用。
 template <typename T>
-bool esti_plane(Matrix<T, 4, 1> &pca_result, const PointVector &point, const T &threshold,
-                 double max_eigen_ratio = 0.1, double min_tangent_std_m = 0.02)
+bool esti_plane(Matrix<T, 4, 1> &pca_result, const PointVector &point, const T &threshold)
 {
-    return g1_lio::fitPlaneGeometry(pca_result, point, static_cast<double>(threshold),
-                                   max_eigen_ratio, min_tangent_std_m);
+    Matrix<T, 3, 1> mean_pt = Matrix<T, 3, 1>::Zero();
+    Matrix<T, 3, 3> cov = Matrix<T, 3, 3>::Zero();
+
+    for (int j = 0; j < point.size(); j++)
+    {
+        Matrix<T, 3, 1> p;
+        p << point[j].x, point[j].y, point[j].z;
+        mean_pt += p;
+        cov += p * p.transpose();
+    }
+
+    mean_pt /= (T)point.size();
+    cov = cov / (T)point.size() - mean_pt * mean_pt.transpose();
+
+    Eigen::SelfAdjointEigenSolver<Matrix<T, 3, 3>> es(cov);
+
+    Matrix<T, 3, 1> n = es.eigenvectors().col(0);
+
+    T d = -n.dot(mean_pt);
+
+    // 填入结果
+    pca_result(0) = n(0);
+    pca_result(1) = n(1);
+    pca_result(2) = n(2);
+    pca_result(3) = d;
+
+    for (int j = 0; j < point.size(); j++)
+    {
+        if (fabs(n(0) * point[j].x + n(1) * point[j].y + n(2) * point[j].z + d) > threshold)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 // 把 builtin_interfaces 时间戳换算为秒，返回 double。

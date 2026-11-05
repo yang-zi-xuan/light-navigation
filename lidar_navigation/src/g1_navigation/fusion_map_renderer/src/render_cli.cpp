@@ -68,13 +68,15 @@ int main(int argc, char** argv) {
     state.planning_map_stamp_ns = s["planning_map_stamp_ns"].integer();
     state.history = pairs(s["history"]);
     state.history_stamp_ns = s["history_stamp_ns"].integer();
+    if (s["dynamic"].type() == fmr::Json::Type::Array) state.dynamic = pairs(s["dynamic"]);
+    state.dynamic_stamp_ns = s["dynamic_stamp_ns"].integer();
     state.resolution = s["resolution"].number(0.1);
     std::optional<int> width, height;
     std::optional<double> radius;
     if (spec["width"].is_number()) width = static_cast<int>(spec["width"].integer());
     if (spec["height"].is_number()) height = static_cast<int>(spec["height"].integer());
     if (spec["radius"].is_number()) radius = spec["radius"].number();
-    const auto result = fmr::render_map(state, spec["view"].string(), width, height, radius);
+    const auto result = fmr::render_map(state, spec["view"].string(), width, height, radius, spec["circular_local"].boolean());
     std::ofstream png(argv[2], std::ios::binary);
     png.write(reinterpret_cast<const char*>(result.png.data()), static_cast<std::streamsize>(result.png.size()));
     std::ofstream meta(std::string(argv[2]) + ".json", std::ios::binary);

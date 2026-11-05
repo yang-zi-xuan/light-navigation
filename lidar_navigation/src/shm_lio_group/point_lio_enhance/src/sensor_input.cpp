@@ -143,7 +143,10 @@ void SensorInput::ntpWorker()
             ntp_error_ = error.what();
         }
         std::unique_lock<std::mutex> guard(stop_mutex_);
-        stop_cv_.wait_for(guard, std::chrono::duration<double>(ntp_period_s_), [this]() { return stop_.load(); });
+        // A failed first request must not impose the five-second monitoring
+        // period on startup. Once mapped, retain the configured cadence.
+        const double retry_period = initial ? std::min(0.25, ntp_period_s_) : ntp_period_s_;
+        stop_cv_.wait_for(guard, std::chrono::duration<double>(retry_period), [this]() { return stop_.load(); });
     }
 }
 

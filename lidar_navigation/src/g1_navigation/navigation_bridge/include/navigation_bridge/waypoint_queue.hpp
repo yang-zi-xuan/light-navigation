@@ -8,14 +8,15 @@
 #include <vector>
 
 namespace navigation_bridge::waypoints {
-struct Item { std::string id; double x{}, y{}, z{}, yaw{}; };
+struct Item { std::string id; double x{}, y{}, z{}, yaw{}; bool has_yaw{true}; };
 inline bool valid(const Item &p) {
   return !p.id.empty() && p.id.size() <= 128 && std::isfinite(p.x) &&
     std::isfinite(p.y) && std::isfinite(p.z) && std::isfinite(p.yaw);
 }
 inline bool samePose(const Item &a,const Item &b) {
   return std::hypot(a.x-b.x,a.y-b.y)<1e-6 && std::abs(a.z-b.z)<1e-6 &&
-    std::abs(std::remainder(a.yaw-b.yaw,2*3.14159265358979323846))<1e-6;
+    a.has_yaw==b.has_yaw && (!a.has_yaw ||
+    std::abs(std::remainder(a.yaw-b.yaw,2*3.14159265358979323846))<1e-6);
 }
 // Single executor owns mutations. Generation changes only when active execution
 // changes; revision also covers pending edits and invalidates async previews.
@@ -32,11 +33,16 @@ public:
     return pending_.empty() ? &final_ : &pending_.front();
   }
   bool intermediate() const { return active() && !pending_.empty(); }
-  bool add(Item p,std::string &reason) {
+  bool add(Item p,std::string &reason,const std::string &before_id="") {
     if (!valid(p)) return fail(reason,"invalid_waypoint");
     if (contains(p.id)) return fail(reason,"duplicate_id");
     if (pending_.size()>=4) return fail(reason,"intermediate_capacity");
-    auto before=activeCopy(); pending_.push_back(std::move(p)); completed_=false;
+    auto position=pending_.end();
+    if(!before_id.empty()) {
+      position=std::find_if(pending_.begin(),pending_.end(),[&](const Item &i){return i.id==before_id;});
+      if(position==pending_.end())return fail(reason,"unknown_before_id");
+    }
+    auto before=activeCopy(); pending_.insert(position,std::move(p)); completed_=false;
     commit(before); reason="intermediate_added"; return true;
   }
   bool setFinal(Item p,std::string &reason,bool clear_intermediates=true) {

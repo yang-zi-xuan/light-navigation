@@ -1,5 +1,5 @@
-// Unit checks for the ROS-free parts. Pixel equivalence with the Python reference is
-// covered by test_render_golden.py; these tests pin documented behaviour: the JSON
+// Unit checks for the ROS-free parts. View geometry against the Python reference is
+// covered by test_render_golden.py; these tests pin the upstream console palette, JSON,
 // writer, render semantics ported from the old lidar_fusion Python tests, input
 // validation, history decoding and travelled-path thinning.
 #include <gtest/gtest.h>
@@ -137,7 +137,7 @@ TEST(Render, EsdfValuesKeepGrayscaleNotOccupancyThreshold) {
   EXPECT_EQ(r.bounds["display_stamp_semantics"].string(), "publisher_time_not_sensor_observation");
 }
 
-TEST(Render, LiveHitsAndHistoryStayBlackOverDisplay) {
+TEST(Render, UpstreamPointCloudLayersReplaceLocalOccupancyOverlay) {
   auto s = base_state();
   s.pose = fmr::Pose{0, 0, 0};
   s.display_grid = make_grid(20, 20, 0.1, -1, -1, 1);
@@ -147,12 +147,89 @@ TEST(Render, LiveHitsAndHistoryStayBlackOverDisplay) {
   s.planning_bounds = fmr::Bounds{-1, 1, -1, 1};
   s.planning_resolution = 0.1;
   s.history = {{0.55, 0.55}};
+  s.dynamic = std::vector<fmr::Point2>{{-0.65, 0.55}};
   const auto r = fmr::render_map(s, "local");
   const auto image = decode(r.png);
   const auto hit = pixel_of(r.bounds, -1 + 3.5 * 0.1, -1 + 3.5 * 0.1);
   const auto hist = pixel_of(r.bounds, 0.55, 0.55);
-  EXPECT_EQ(image.at(hit[0], hit[1]), (std::array<int, 3>{0, 0, 0}));
-  EXPECT_EQ(image.at(hist[0], hist[1]), (std::array<int, 3>{0, 0, 0}));
+  const auto current = pixel_of(r.bounds, -0.65, 0.55);
+  EXPECT_EQ(image.at(hit[0], hit[1]), (std::array<int, 3>{253, 253, 253}));
+  EXPECT_EQ(image.at(hist[0], hist[1]), (std::array<int, 3>{106, 27, 154}));
+  EXPECT_EQ(image.at(current[0], current[1]), (std::array<int, 3>{230, 81, 0}));
+  EXPECT_FALSE(r.bounds["observation_obstacle_fallback"].boolean());
+}
+
+TEST(Render, CurrentPointsHaveFixedPixelSizeAcrossZoomLevels) {
+  auto s = base_state();
+  s.pose = fmr::Pose{0, 0, 0};
+  s.dynamic = std::vector<fmr::Point2>{{2.4, 2.4}};
+  s.history = {{-2.4, 2.4}};
+  for (double radius : {8.0, 25.0}) {
+    const auto r = fmr::render_map(s, "local", std::nullopt, 960, radius);
+    const auto image = decode(r.png);
+    for (const auto& sample : std::vector<std::pair<fmr::Point2, int>>{{{2.4, 2.4}, 5}, {{-2.4, 2.4}, 4}}) {
+      const auto p = pixel_of(r.bounds, sample.first.x, sample.first.y);
+      const auto color = sample.second == 5 ? std::array<int, 3>{230, 81, 0} : std::array<int, 3>{106, 27, 154};
+      int count = 0;
+      for (int y = p[1] - 4; y <= p[1] + 4; ++y)
+        for (int x = p[0] - 4; x <= p[0] + 4; ++x) if (image.at(x, y) == color) ++count;
+      EXPECT_EQ(count, sample.second * sample.second);
+    }
+  }
+}
+
+TEST(Render, CurrentCloudBeforeMapStillAppearsInOverview) {
+  auto s = base_state();
+  s.dynamic = std::vector<fmr::Point2>{{20, -15}};
+  const auto r = fmr::render_map(s, "overview");
+  const auto p = pixel_of(r.bounds, 20, -15);
+  EXPECT_GT(r.bounds["xmax"].number(), 20);
+  EXPECT_LT(r.bounds["ymin"].number(), -15);
+  EXPECT_EQ(decode(r.png).at(p[0], p[1]), (std::array<int, 3>{230, 81, 0}));
+}
+
+TEST(Render, ValidEmptyCurrentSnapshotDoesNotResurrectObservationHits) {
+  auto s = base_state();
+  s.observation_grid = make_grid(20, 20, 0.1, -1, -1, 100);
+  s.dynamic = std::vector<fmr::Point2>{};
+  const auto r = fmr::render_map(s, "local");
+  const auto image = decode(r.png);
+  EXPECT_TRUE(r.bounds["dynamic_available"].boolean());
+  EXPECT_EQ(r.bounds["dynamic_point_count"].integer(), 0);
+  EXPECT_FALSE(image.contains({230, 81, 0}));
+  EXPECT_FALSE(image.contains({0, 0, 0}));
+}
+
+TEST(Render, LocalViewportMatchesConsoleScaleWithoutChangingPlanningExtent) {
+  auto s = base_state();
+  s.pose = fmr::Pose{23, -7, 0};
+  s.planning_bounds = fmr::Bounds{-100, 100, -100, 100};
+  const auto r = fmr::render_map(s, "local", std::nullopt, 960, 8.0);
+  EXPECT_EQ(r.bounds["view_shape"].string(), "rectangle");
+  EXPECT_TRUE(r.bounds["circle"].is_null());
+  EXPECT_TRUE(r.bounds["crop_applied"].boolean());
+  EXPECT_EQ(r.bounds["viewport_radius_m"].number(), 8.0);
+  EXPECT_DOUBLE_EQ(r.bounds["xmin"].number(), 15);
+  EXPECT_DOUBLE_EQ(r.bounds["xmax"].number(), 31);
+  EXPECT_DOUBLE_EQ(r.bounds["ymin"].number(), -15);
+  EXPECT_DOUBLE_EQ(r.bounds["ymax"].number(), 1);
+  EXPECT_DOUBLE_EQ(r.bounds["planning_bounds_m"]["xmin"].number(), -100);
+  EXPECT_DOUBLE_EQ(r.bounds["planning_bounds_m"]["xmax"].number(), 100);
+  // A corner remains visible in the square and maps back to its true position.
+  const auto p = pixel_of(r.bounds, 30, 0);
+  EXPECT_NEAR(r.bounds["xmin"].number() + (p[0] - 60) / r.bounds["pixels_per_metre"].number(), 30, .03);
+}
+
+TEST(Render, EsdfUnknownAndGridUseConsolePalette) {
+  auto s = base_state();
+  s.pose = fmr::Pose{-2, -2, 0};
+  s.display_grid = make_grid(80, 80, 0.1, -4, -4, -1);
+  const auto r = fmr::render_map(s, "local", std::nullopt, 960, 8.0);
+  const auto image = decode(r.png);
+  const auto unknown = pixel_of(r.bounds, .25, .25);
+  EXPECT_EQ(image.at(unknown[0], unknown[1]), (std::array<int, 3>{112, 137, 134}));
+  const auto on_grid = pixel_of(r.bounds, 2, 2.5);
+  EXPECT_EQ(image.at(on_grid[0], on_grid[1]), (std::array<int, 3>{134, 154, 156}));
 }
 
 TEST(Render, HistoryOutsidePlanningWindowIsNotDisplayed) {
@@ -167,7 +244,7 @@ TEST(Render, HistoryOutsidePlanningWindowIsNotDisplayed) {
   const auto image = decode(r.png);
   const auto outside = pixel_of(r.bounds, 5.0, 5.0);
   if (outside[0] >= 0 && outside[0] < image.width && outside[1] >= 0 && outside[1] < image.height) {
-    EXPECT_NE(image.at(outside[0], outside[1]), (std::array<int, 3>{0, 0, 0}));
+    EXPECT_NE(image.at(outside[0], outside[1]), (std::array<int, 3>{106, 27, 154}));
   }
 }
 
@@ -191,14 +268,14 @@ TEST(Render, CircularLocalMasksOutsideDiskAsBackgroundNotFree) {
   auto s = base_state();
   s.pose = fmr::Pose{0, 0, 0};
   s.observation_grid = make_grid(100, 100, 0.5, -25, -25, 0);
-  const auto r = fmr::render_map(s, "local", std::nullopt, 640, 25.0);
+  const auto r = fmr::render_map(s, "local", std::nullopt, 640, 25.0, true);
   const auto image = decode(r.png);
   EXPECT_EQ(r.bounds["view_shape"].string(), "circle");
   EXPECT_TRUE(r.bounds["crop_applied"].boolean());
   EXPECT_EQ(r.bounds["circle"]["radius_m"].number(), 25.0);
   const auto corner = pixel_of(r.bounds, 24.0, 24.0);  // inside the square, outside the disk
-  EXPECT_EQ(image.at(corner[0], corner[1]), (std::array<int, 3>{245, 245, 245}));
-  const auto centre = pixel_of(r.bounds, -1.0, -1.0);  // clear of the robot label and heading line
+  EXPECT_EQ(image.at(corner[0], corner[1]), (std::array<int, 3>{235, 235, 235}));
+  const auto centre = pixel_of(r.bounds, -1.4, -1.4);  // clear of markers and coordinate grid
   EXPECT_EQ(image.at(centre[0], centre[1]), (std::array<int, 3>{255, 255, 255}));
 }
 
@@ -448,7 +525,7 @@ TEST(RenderWaypoints, CircularLocalViewKeepsItsRadiusAndReportsOffCirclePoints) 
       {"waypoint_id":"outside","goal_id":"outside-goal","x":20,"y":20,"status":"tracking"}],
     "final_goal":{"waypoint_id":"destination","goal_id":"final-goal","x":-30,"y":0}
   })");
-  const auto r = fmr::render_map(s, "local", std::nullopt, 640, 25.0);
+  const auto r = fmr::render_map(s, "local", std::nullopt, 640, 25.0, true);
   EXPECT_DOUBLE_EQ(r.bounds["xmin"].number(), -25);
   EXPECT_DOUBLE_EQ(r.bounds["xmax"].number(), 25);
   EXPECT_DOUBLE_EQ(r.bounds["ymin"].number(), -25);

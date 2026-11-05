@@ -1,6 +1,6 @@
 #pragma once
-// ROS-free map renderer. A line-for-line C++ port of lidar_fusion/render.py so
-// the 2D map PNGs and view geometry keep the same contract as the Python manager.
+// ROS-free map renderer using the upstream console's map/point-cloud appearance,
+// retaining the PNG and view-geometry contract consumed by the Codex bridge.
 // Inputs are plain structures; no message copies are required (grids are views).
 #include <cstdint>
 #include <memory>
@@ -42,6 +42,9 @@ struct RenderState {
   std::int64_t planning_map_stamp_ns{0};
   std::vector<Point2> history;         // /static_history_obstacles XY projection
   std::int64_t history_stamp_ns{0};
+  // nullopt: no current-obstacle snapshot received; empty: upstream cleared it.
+  std::optional<std::vector<Point2>> dynamic;  // /dynamic_obstacles XY projection
+  std::int64_t dynamic_stamp_ns{0};
   double resolution{0.1};              // observation-grid resolution once known
 };
 
@@ -50,12 +53,14 @@ struct RenderResult {
   Json bounds;  // same keys as the Python render_map metadata
 };
 
-// view: "overview" or "local". circular local view when radius is given.
+// view: "overview" or "local". A radius selects a robot-centred local viewport;
+// rectangular like the upstream console by default, optionally circular.
 // width/height absent selects the adaptive layout. Throws std::invalid_argument
 // for the same invalid arguments the Python version rejects.
 RenderResult render_map(const RenderState& state, const std::string& view,
                         std::optional<int> width = std::nullopt, std::optional<int> height = std::nullopt,
-                        std::optional<double> local_radius_m = std::nullopt);
+                        std::optional<double> local_radius_m = std::nullopt,
+                        bool circular_local = false);
 
 // True when the grid has a consistent shape, finite geometry and matching data size.
 bool grid_is_valid(const Grid& grid);

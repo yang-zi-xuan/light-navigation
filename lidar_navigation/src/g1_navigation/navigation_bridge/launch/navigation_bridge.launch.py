@@ -2,6 +2,7 @@
 
 import os
 import fcntl
+import stat
 from pathlib import Path
 
 import yaml
@@ -20,14 +21,32 @@ def _sdk_exited(event, context):
     return [EmitEvent(event=Shutdown(reason="navigation_bridge_sdk exited with code " + str(event.returncode)))]
 
 
+def _socket_has_live_owner(path):
+    # A bound AF_UNIX socket is listed in /proc/net/unix with its path. The file left
+    # behind by a killed SDK has no kernel socket and is not listed.
+    with open('/proc/net/unix', encoding='utf-8', errors='replace') as table:
+        next(table, None)
+        for line in table:
+            fields = line.rstrip('\n').split(maxsplit=7)
+            if len(fields) >= 8 and fields[7] == str(path):
+                return True
+    return False
+
+
 def _claim_bridge_socket(path):
-    # Claim the ROS+SDK pair before creating either process. Never replace an
-    # existing input socket, including one left by an interrupted older bridge.
+    # Claim the ROS+SDK pair before creating either process. Preserve live sockets;
+    # a dead process's socket file can be removed while holding the launch lock.
     lease = open(str(path) + '.launch.lock', 'a')
     try:
         fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         if os.path.lexists(path):
-            raise RuntimeError('SDK bridge socket already exists; existing owner is unchanged: ' + str(path))
+            if not stat.S_ISSOCK(os.lstat(path).st_mode):
+                raise RuntimeError('SDK bridge path exists and is not a socket: ' + str(path))
+            if _socket_has_live_owner(path):
+                raise RuntimeError('SDK bridge socket already exists; existing owner is unchanged: ' + str(path))
+            # The launch lock is held and no live socket is bound here, so this is a leftover
+            # from an SDK that was killed before it could unlink. Remove it so the pair can start.
+            os.unlink(path)
     except Exception:
         lease.close()
         raise

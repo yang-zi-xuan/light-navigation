@@ -149,18 +149,36 @@ TEST(G1ImuInitialization, AcceptsStationaryStandingLyingAndInverted)
     }
 }
 
-TEST(G1ImuInitialization, RejectsMovingSamples)
+// 参考实现不检查运动：第一个数据组的 N 从 1 起算，样本数需超过 MAX_INI_COUNT。
+TEST(G1ImuInitialization, WaitsForMoreThanMaxIniCountSamplesWithoutStationarityCheck)
 {
     ImuProcess imu;
-    MeasureGroup measure;
-    auto sample = std::make_shared<sensor_msgs::msg::Imu>();
-    sample->linear_acceleration.z = 9.7947;
-    sample->angular_velocity.y = 0.4;
-    measure.imu.push_back(sample);
-    EXPECT_FALSE(imu.stationary(measure));
+    imu.gravity_ = V3D(0, 0, -9.7947);
+    PointCloudXYZI::Ptr cloud(new PointCloudXYZI());
+    const auto group = [](int count, int first_index) {
+        MeasureGroup measure;
+        measure.lidar.reset(new PointCloudXYZI());
+        for (int index = 0; index < count; ++index)
+        {
+            auto sample = std::make_shared<sensor_msgs::msg::Imu>();
+            sample->header.stamp = get_ros_time(10.0 + (first_index + index) * 0.005);
+            sample->linear_acceleration.z = 9.7947;
+            sample->angular_velocity.y = 0.4;  // 持续转动，静止判据不会参与。
+            measure.imu.push_back(sample);
+        }
+        return measure;
+    };
+    imu.Process(group(MAX_INI_COUNT - 1, 0), cloud);  // N = 1 + 99 = 100，尚未超过上限。
+    EXPECT_TRUE(imu.imu_need_init_);
+    EXPECT_FALSE(imu.after_imu_init_);
+    imu.Process(group(1, MAX_INI_COUNT - 1), cloud);  // N = 101。
+    EXPECT_FALSE(imu.imu_need_init_);
+    EXPECT_TRUE(imu.after_imu_init_);
+    EXPECT_NEAR(imu.mean_gyr.y(), 0.4, 1e-12);
 }
 
-TEST(G1ImuInitialization, RejectsDirectionChangeInFirstLongGroup)
+// 参考实现把第一个样本作为初值再并入一次，均值为 (首样本 + 全部样本之和) / (n + 1)。
+TEST(G1ImuInitialization, AveragesDirectionChangeInFirstLongGroup)
 {
     ImuProcess imu;
     MeasureGroup measure;
@@ -173,13 +191,20 @@ TEST(G1ImuInitialization, RejectsDirectionChangeInFirstLongGroup)
         sample->linear_acceleration.z = 9.7947 * std::cos(angle_rad);
         measure.imu.push_back(sample);
     }
+    V3D expected = V3D::Zero();
+    for (const auto &sample : measure.imu)
+        expected += V3D(sample->linear_acceleration.x, sample->linear_acceleration.y,
+                        sample->linear_acceleration.z);
+    const auto &first = measure.imu.front()->linear_acceleration;
+    expected = (expected + V3D(first.x, first.y, first.z)) / (measure.imu.size() + 1);
     PointCloudXYZI::Ptr cloud(new PointCloudXYZI());
     imu.Process(measure, cloud);
-    EXPECT_TRUE(imu.imu_need_init_);
-    EXPECT_FALSE(imu.after_imu_init_);
+    EXPECT_FALSE(imu.imu_need_init_);
+    EXPECT_TRUE(imu.after_imu_init_);
+    EXPECT_TRUE(imu.mean_acc.isApprox(expected, 1e-12));
 }
 
-TEST(G1ImuInitialization, PreservesWallAndCeilingPointsAfterStationaryInitialization)
+TEST(G1ImuInitialization, PreservesWallAndCeilingPointsAfterImuInitialization)
 {
     ImuProcess imu;
     imu.gravity_ = V3D(0, 0, -9.7947);

@@ -22,7 +22,7 @@ struct MotionSample
 // All times are mapped sensor sample times, never callback arrival or console times.
 struct MotionRecoveryConfig
 {
-    double max_speed = 6.0;
+    double max_speed = 6.0; // One-second mean speed limit, m/s; all spatial axes.
     double recovery_speed = 8.0;
     double recovery_persistence = 0.3;
     int confirmation_frames = 3;
@@ -32,18 +32,23 @@ struct MotionRecoveryConfig
     double window_seconds = 1.0;
     double retry_seconds = 1.0;
     double seed_extrapolation_seconds = 0.5;
-    double history_seconds = 5.0;
-    double max_gyro_gap = 0.1;
+    double history_seconds = 5.0; // In-process sensor-time retention, seconds.
+    double max_gyro_gap = 0.1; // Maximum raw gyro coverage gap, seconds.
     // Sensor-time grace windows: brief match gaps keep the candidate; a stalled
     // Suspect state must eventually retry from history even below the extreme limit.
     double match_loss_persistence = 0.5;
     double suspect_persistence = 1.0;
+    // Lifecycle deadlines use steady_clock. Missing input cannot advance sensor time.
+    double input_timeout_seconds = 5.0; // Complete-scan silence before recovery, seconds.
+    double recovery_timeout_seconds = 30.0; // Unaccepted recovery before cold restart, seconds.
+    double startup_timeout_seconds = 60.0; // No completed IMU/map initialization, seconds.
 
     void validate() const
     {
         for (double value : {max_speed, recovery_speed, recovery_persistence,
                              trusted_seed_max_speed, window_seconds, retry_seconds, seed_extrapolation_seconds,
-                             history_seconds, max_gyro_gap, match_loss_persistence, suspect_persistence})
+                             history_seconds, max_gyro_gap, match_loss_persistence, suspect_persistence,
+                             input_timeout_seconds, recovery_timeout_seconds, startup_timeout_seconds})
             if (!std::isfinite(value) || value <= 0.0)
                 throw std::invalid_argument("tracking limits must be finite positive numbers");
         if (recovery_speed <= max_speed || trusted_seed_max_speed > max_speed ||
@@ -55,46 +60,20 @@ struct MotionRecoveryConfig
 
 enum class TrackingState { Healthy, Suspect, Recovering };
 
-// A recent continuity prior can retain a locally tracked 2D tunnel position. It
-// carries the old weak-axis uncertainty and is never a trusted 3D checkpoint.
-// The caller freezes the returned snapshot once per recovery episode.
-template <typename Checkpoint>
-std::optional<size_t> recentContinuityCheckpointIndex(const std::deque<Checkpoint> &history,
-                                                     double accepted_stamp, double now,
-                                                     double history_seconds)
-{
-    if (!std::isfinite(accepted_stamp) || !std::isfinite(now) ||
-        !std::isfinite(history_seconds) || history_seconds <= 0) return std::nullopt;
-    constexpr double fault_margin_seconds = 0.5;
-    for (size_t i = history.size(); i > 0; --i)
-    {
-        const auto &checkpoint = history[i - 1];
-        const double stamp = checkpoint.motion.stamp;
-        const double age = now - stamp;
-        if (checkpoint.continuity_qualified && std::isfinite(stamp) && age > 0 &&
-            age <= history_seconds + 1e-8 && stamp <= accepted_stamp - fault_margin_seconds + 1e-8)
-            return i - 1;
-    }
-    return std::nullopt;
-}
-
-enum class RecoverySeedSource { RecentContinuity, Trusted, History, Initial };
+enum class RecoverySeedSource { Latest, History, Initial };
 struct RecoverySeedChoice
 {
     RecoverySeedSource source;
     size_t history_index = 0;
 };
 
-// Try the frozen continuity prior once, then cycle the existing trusted/history/
-// initial fallbacks. Retrying never refreshes the frozen prior or accepted world anchor.
-inline RecoverySeedChoice recoverySeedChoice(size_t attempt, bool has_recent,
-                                             size_t history_size, bool has_initial)
+// Cycle a frozen continuity history, newest first, then older candidates and the
+// initial pose. No candidate is promoted to an independently trusted position.
+inline RecoverySeedChoice recoverySeedChoice(size_t attempt, size_t history_size, bool has_initial)
 {
-    if (has_recent && attempt == 0) return {RecoverySeedSource::RecentContinuity, 0};
     const size_t history_choices = history_size > 1 ? std::min<size_t>(3, history_size - 1) : 0;
-    const size_t choice = (attempt - (has_recent ? 1 : 0)) %
-        (1 + history_choices + (has_initial ? 1 : 0));
-    if (choice == 0) return {RecoverySeedSource::Trusted, 0};
+    const size_t choice = attempt % (1 + history_choices + (has_initial ? 1 : 0));
+    if (choice == 0) return {RecoverySeedSource::Latest, 0};
     if (choice > history_choices) return {RecoverySeedSource::Initial, 0};
     const size_t offset = (history_size - 1) * choice / history_choices;
     return {RecoverySeedSource::History, history_size - 1 - offset};
@@ -285,6 +264,9 @@ class GyroHistory
         if (!std::isfinite(stamp) || (!samples_.empty() && stamp <= samples_.back().stamp)) return;
         samples_.push_back({stamp, rate});
         while (samples_.size() > 1 && samples_[1].stamp < stamp - retention) samples_.pop_front();
+        // An abnormal input rate must not make the time-bounded history unbounded.
+        // Truncation is detected by integrate() as missing historical coverage.
+        while (samples_.size() > 4096) samples_.pop_front();
     }
     bool integrate(double start, double end, const Eigen::Vector3d &bias,
                    double max_gap, double saturation, Eigen::Matrix3d &rotation) const

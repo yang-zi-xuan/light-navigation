@@ -15,9 +15,13 @@
 namespace fusion_map_renderer {
 namespace {
 
-constexpr Color kBackground{245, 245, 245};
+constexpr Color kBackground{235, 235, 235};
 constexpr Color kUnknown{128, 128, 128};
+constexpr Color kEsdfUnknown{112, 137, 134};
 constexpr Color kObstacle{0, 0, 0};
+// g1_console/config/observe.yaml: fixed screen-pixel obstacle layers.
+constexpr Color kDynamic{230, 81, 0};
+constexpr Color kHistory{106, 27, 154};
 constexpr Color kText{35, 35, 35};
 constexpr Color kWaypoint{125, 70, 190};
 constexpr Color kActiveWaypoint{230, 120, 0};
@@ -61,6 +65,21 @@ class Canvas {
     for (int y = iy0; y < iy1; ++y) {
       std::uint8_t* p = &pixels_[(static_cast<std::size_t>(y) * width_ + ix0) * 3];
       for (int x = ix0; x < ix1; ++x, p += 3) { p[0] = color.r; p[1] = color.g; p[2] = color.b; }
+    }
+  }
+
+  void blend_rect(double x0, double y0, double x1, double y1, Color color, double alpha) {
+    if (clip_) {
+      x0 = std::max((*clip_)[0], x0); y0 = std::max((*clip_)[1], y0);
+      x1 = std::min((*clip_)[2], x1); y1 = std::min((*clip_)[3], y1);
+    }
+    for (int y = std::max(0, to_int(y0)); y < std::min(height_, to_int(y1)); ++y) {
+      for (int x = std::max(0, to_int(x0)); x < std::min(width_, to_int(x1)); ++x) {
+        auto* p = &pixels_[(static_cast<std::size_t>(y) * width_ + x) * 3];
+        p[0] = static_cast<std::uint8_t>(std::round(p[0] * (1 - alpha) + color.r * alpha));
+        p[1] = static_cast<std::uint8_t>(std::round(p[1] * (1 - alpha) + color.g * alpha));
+        p[2] = static_cast<std::uint8_t>(std::round(p[2] * (1 - alpha) + color.b * alpha));
+      }
     }
   }
 
@@ -239,6 +258,7 @@ Bounds source_bounds_for(const RenderState& s, const Grid* grid, const std::stri
       points.push_back({p.x - resolution / 2, p.y - resolution / 2});
       points.push_back({p.x + resolution / 2, p.y + resolution / 2});
     }
+    if (s.dynamic) for (const auto& p : *s.dynamic) points.push_back(p);
   }
   for (const auto* path : {&s.path, &s.planned_path}) for (const auto& p : *path) points.push_back(p);
   if (s.start) points.push_back(*s.start);
@@ -261,11 +281,12 @@ bool grid_is_valid(const Grid& g) {
 }
 
 RenderResult render_map(const RenderState& s, const std::string& view, std::optional<int> width_in,
-                        std::optional<int> height_in, std::optional<double> radius_in) {
+                        std::optional<int> height_in, std::optional<double> radius_in, bool circular_local) {
   if (view != "overview" && view != "local") throw std::invalid_argument("invalid map view");
-  const bool circular = view == "local" && radius_in.has_value();
+  const bool bounded = view == "local" && radius_in.has_value();
+  const bool circular = bounded && circular_local;
   const double radius = radius_in.value_or(0.0);
-  if (circular && !(std::isfinite(radius) && radius > 0)) throw std::invalid_argument("local circle radius must be positive");
+  if (bounded && !(std::isfinite(radius) && radius > 0)) throw std::invalid_argument("local viewport radius must be positive");
   const bool adaptive = !width_in || !height_in;
   const int max_width = width_in.value_or(960), max_height = height_in.value_or(960);
   if (max_width < 200 || max_height < 240) throw std::invalid_argument("map canvas is too small");
@@ -281,13 +302,13 @@ RenderResult render_map(const RenderState& s, const std::string& view, std::opti
       (queue.final ? std::optional<Point2>(queue.final->point) : std::nullopt) : s.target;
 
   Bounds source;
-  if (circular) {
+  if (bounded) {
     source = {pose.x - radius, pose.x + radius, pose.y - radius, pose.y + radius};
   } else {
     source = source_bounds_for(s, grid, view, pose, target, resolution, queue);
   }
   // Pad outside the complete footprint, then fit with one uniform scale.
-  const double margin = circular ? 0.0 : (view == "local" && grid ? resolution : 1.0);
+  const double margin = bounded ? 0.0 : (view == "local" && grid ? resolution : 1.0);
   double xmin = source.xmin - margin, xmax = source.xmax + margin;
   double ymin = source.ymin - margin, ymax = source.ymax + margin;
   int width = max_width, height = max_height;
@@ -312,14 +333,14 @@ RenderResult render_map(const RenderState& s, const std::string& view, std::opti
   const std::array<double, 4> plot_rect = {left, top, left + available_width, top + available_height};
   if (circular) {
     center_pixel = pixel(pose.x, pose.y);
-    canvas.set_clip(plot_rect);
   }
+  canvas.set_clip(plot_rect);
   canvas.rect(left, top, left + available_width, top + available_height, kUnknown);
 
   // Axis step. The Python code mixes int and float steps, which changes the label text.
   bool integral_step = true;
   double step = 1;
-  if (!circular) {
+  if (!bounded) {
     const double p = std::pow(10.0, std::floor(std::log10(std::max(xmax - xmin, ymax - ymin) / 8)));
     step = std::max(1.0, p);
   } else {
@@ -329,18 +350,17 @@ RenderResult render_map(const RenderState& s, const std::string& view, std::opti
     integral_step = exponent >= 0;
     step = base * (rough / base >= 5 ? 5 : rough / base >= 2 ? 2 : 1);
   }
-  // Draw the coordinate grid first: it must never overwrite obstacle cells.
+  // Upstream's local view uses a 1 m grid, independent of the 0.1 m ESDF cells.
+  if (bounded) { step = radius <= 25.0 ? 1.0 : std::max(1.0, step); integral_step = true; }
+  auto paint_axes = [&]() {
   for (int axis = 0; axis < 2; ++axis) {
     const double lower = axis == 0 ? xmin : ymin, upper = axis == 0 ? xmax : ymax;
     for (long value = static_cast<long>(std::ceil(lower / step)); value < static_cast<long>(std::floor(upper / step)) + 1; ++value) {
       const double coordinate = value * step;
       const Point2 a = axis == 0 ? pixel(coordinate, ymin) : pixel(xmin, coordinate);
       const Point2 b = axis == 0 ? pixel(coordinate, ymax) : pixel(xmax, coordinate);
-      if (circular) {
-        canvas.rect(std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x) + 1, std::max(a.y, b.y) + 1, {185, 185, 185});
-      } else {
-        canvas.line(a.x, a.y, b.x, b.y, {185, 185, 185}, 0);
-      }
+      canvas.blend_rect(std::min(a.x, b.x), std::min(a.y, b.y),
+                        std::max(a.x, b.x) + 1, std::max(a.y, b.y) + 1, {174, 186, 197}, .35);
       const auto saved = canvas.clip();
       canvas.set_clip(std::nullopt);
       canvas.text(axis == 0 ? a.x - 10 : left - 48, axis == 0 ? top + available_height + 7 : a.y,
@@ -348,6 +368,7 @@ RenderResult render_map(const RenderState& s, const std::string& view, std::opti
       canvas.set_clip(saved);
     }
   }
+  };
 
   // Merge adjacent same-row rectangles without changing their raster union. With an
   // ESDF display only occupied (>=50) observation cells overlay it, as in render.py.
@@ -396,11 +417,12 @@ RenderResult render_map(const RenderState& s, const std::string& view, std::opti
         const int value = data[static_cast<std::size_t>(row) * g.width + start];
         int end = start + 1;
         while (end < x1 && data[static_cast<std::size_t>(row) * g.width + end] == value) ++end;
-        if (value >= 0) {
+        {
           const Point2 p0 = pixel(g.origin_x + (start + .5) * g.resolution, g.origin_y + (row + .5) * g.resolution);
           const Point2 p1 = pixel(g.origin_x + (end - .5) * g.resolution, g.origin_y + (row + .5) * g.resolution);
           const double r = std::max(.5, g.resolution * scale / 2);
-          canvas.rect(p0.x - r, p0.y - r, p1.x + r + 1, p1.y + r + 1, esdf_color(value));
+          canvas.rect(p0.x - r, p0.y - r, p1.x + r + 1, p1.y + r + 1,
+                      value < 0 ? kEsdfUnknown : esdf_color(value));
         }
         start = end;
       }
@@ -409,35 +431,52 @@ RenderResult render_map(const RenderState& s, const std::string& view, std::opti
     paint_current(false);
   }
 
-  const double history_resolution = s.planning_resolution > 0 ? s.planning_resolution : resolution;
-  for (const auto& p : s.history) {
-    if (s.planning_bounds) {
-      const Bounds& b = *s.planning_bounds;
-      if (!(b.xmin <= p.x && p.x < b.xmax && b.ymin <= p.y && p.y < b.ymax)) continue;
+  // Same visual layering as the console: ESDF, metric grid, current/history
+  // PointCloud2 snapshots. The independent observation grid is not an extra
+  // obstacle layer over ESDF (its height/known-free rules differ).
+  paint_axes();
+  if (!display && !s.dynamic) paint_current(true);
+  auto paint_points = [&](const std::vector<Point2>& points, Color color, int size) {
+    for (const auto& p : points) {
+      if (s.planning_bounds) {
+        const Bounds& b = *s.planning_bounds;
+        if (!(b.xmin <= p.x && p.x < b.xmax && b.ymin <= p.y && p.y < b.ymax)) continue;
+      }
+      if (circular && std::hypot(p.x - pose.x, p.y - pose.y) > radius) continue;
+      const Point2 px = pixel(p.x, p.y);
+      const int x = to_int(px.x) - size / 2, y = to_int(px.y) - size / 2;
+      canvas.rect(x, y, x + size, y + size, color);
     }
-    if (circular && std::hypot(p.x - pose.x, p.y - pose.y) > radius + history_resolution) continue;
-    const Point2 px = pixel(p.x, p.y);
-    const double r = std::max(.5, history_resolution * scale / 2);
-    canvas.rect(px.x - r, px.y - r, px.x + r + 1, px.y + r + 1, kObstacle);
-  }
-  paint_current(true);
+  };
+  if (s.dynamic) paint_points(*s.dynamic, kDynamic, 5);
+  paint_points(s.history, kHistory, 4);
 
   const Bounds window{xmin, xmax, ymin, ymax};
+  // Fixed map axes from the upstream console, in metres (not robot heading).
+  const std::array<std::pair<Point2, Color>, 2> axes = {{{{1.5, 0}, {255, 0, 0}}, {{0, 1.5}, {0, 255, 0}}}};
+  for (const auto& axis : axes) {
+    if (auto segment = clip_line({0, 0}, axis.first, window)) {
+      const auto a = pixel(segment->first.x, segment->first.y), b = pixel(segment->second.x, segment->second.y);
+      canvas.line(a.x, a.y, b.x, b.y, axis.second, 1);
+    }
+  }
   const std::array<std::pair<const std::vector<Point2>*, Color>, 2> paths = {{{&s.planned_path, Color{235, 199, 67}}, {&s.path, Color{67, 173, 244}}}};
   for (const auto& [path, color] : paths) {
     std::set<std::pair<int, int>> painted;
-    std::optional<Point2> previous;
+    Point2 previous{};
+    bool have_previous = false;
     for (std::size_t i = 0; i + 1 < path->size(); ++i) {
       const Point2 a = (*path)[i], b = (*path)[i + 1];
       Point2 p0{}, p1{};
       // Most travelled segments are entirely inside the displayed map: reuse the
       // shared endpoint and clip only boundary crossings.
       if (xmin <= a.x && a.x <= xmax && ymin <= a.y && a.y <= ymax && xmin <= b.x && b.x <= xmax && ymin <= b.y && b.y <= ymax) {
-        p0 = previous ? *previous : pixel(a.x, a.y);
+        p0 = have_previous ? previous : pixel(a.x, a.y);
         p1 = pixel(b.x, b.y);
         previous = p1;
+        have_previous = true;
       } else {
-        previous.reset();
+        have_previous = false;
         const auto clipped = clip_line(a, b, window);
         if (!clipped) continue;
         p0 = pixel(clipped->first.x, clipped->first.y);
@@ -512,7 +551,7 @@ RenderResult render_map(const RenderState& s, const std::string& view, std::opti
     return std::string(buffer);
   };
   std::string title = std::string(display ? "LIDAR ESDF " : "LIDAR OBSERVATION ") + view;
-  if (circular) title += format(" R %.0f M", radius);
+  if (bounded) title += format(" R %.0f M", radius);
   title += "   MAP " + s.session_id.substr(0, 10);
   canvas.text(25, 18, title, kText, 2);
   if (queue.present()) {
@@ -528,7 +567,8 @@ RenderResult render_map(const RenderState& s, const std::string& view, std::opti
   }
   canvas.text(25, height - 94, "X +RIGHT  Y +UP  METRES  YAW +CCW", kText, 2);
   canvas.text(25, height - 70, display ? "ESDF LIGHT=HIGH CLEARANCE / NOT OBSERVED FREE" : "WAITING ESDF / OBSERVATION ONLY / GREY UNKNOWN", kText, 1);
-  canvas.text(25, height - 50, "BLUE TRAVELLED / YELLOW PLANNED / GREEN START", kText, 1);
+  canvas.text(25, height - 59, "ORANGE CURRENT / PURPLE HISTORY", kText, 1);
+  canvas.text(25, height - 45, "BLUE TRAVELLED / YELLOW PLANNED / GREEN START", kText, 1);
   canvas.text(25, height - 28, format("POSE %.2f %.2f YAW %.1f DEG", pose.x, pose.y, pose.yaw * (180.0 / pi)), kText, 2);
 
   Json out = Json::object();
@@ -546,9 +586,24 @@ RenderResult render_map(const RenderState& s, const std::string& view, std::opti
   out.set("display_stamp_semantics", display ? "publisher_time_not_sensor_observation" : "sensor_observation_time");
   out.set("display_semantics", display ? "planning_clearance_not_observed_free" : "observed_occupancy_waiting_esdf");
   out.set("display_palette", "jiarun_rviz_map_grayscale");
+  out.set("obstacle_palette", "jiarun_console_pointcloud_layers");
   Json obstacle = Json::array();
   obstacle.push(0); obstacle.push(0); obstacle.push(0);
   out.set("obstacle_color", obstacle);
+  out.set("obstacle_color_semantics", "observation_fallback_only");
+  auto color_json = [](Color color) {
+    Json value = Json::array(); value.push(color.r); value.push(color.g); value.push(color.b); return value;
+  };
+  out.set("dynamic_color", color_json(kDynamic));
+  out.set("history_color", color_json(kHistory));
+  out.set("dynamic_point_size_px", 5);
+  out.set("history_point_size_px", 4);
+  out.set("dynamic_source", "/dynamic_obstacles");
+  out.set("dynamic_available", s.dynamic.has_value());
+  out.set("dynamic_point_count", static_cast<std::int64_t>(s.dynamic ? s.dynamic->size() : 0));
+  out.set("dynamic_stamp_ns", s.dynamic_stamp_ns);
+  out.set("dynamic_semantics", "upstream_current_projection_snapshot_not_motion_classification");
+  out.set("observation_obstacle_fallback", !display && !s.dynamic);
   out.set("planning_bounds_m", s.planning_bounds ? bounds_json(*s.planning_bounds) : Json());
   out.set("planning_map_stamp_ns", static_cast<std::int64_t>(s.planning_map_stamp_ns));
   out.set("planning_geometry_source", "/sdf_map");
@@ -575,7 +630,8 @@ RenderResult render_map(const RenderState& s, const std::string& view, std::opti
   } else {
     out.set("circle", Json());
   }
-  out.set("crop_applied", circular);
+  out.set("viewport_radius_m", bounded ? Json(radius) : Json());
+  out.set("crop_applied", bounded);
   out.set("scaling", "uniform_fit");
   out.set("canvas_layout", adaptive ? "adaptive_aspect" : "fixed");
   if (queue.present()) {

@@ -19,6 +19,7 @@ from nav_msgs.msg import Odometry
 from plan_interfaces.msg import (NavigationGoal, NavigationProgress, NavigationQueueState,
                                  MincoTrajectory, CmdVelOri, RelativeGoal, RelativeGoalResult)
 from plan_interfaces.srv import ManageWaypointQueue, PreviewNavigationSegment
+from point_lio_enhance.msg import LioInfo
 from sdf_interfaces.msg import SdfMap
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
 
@@ -42,6 +43,7 @@ def main():
     rel = node.create_publisher(RelativeGoal, "/g1/relative_goal", 10)
     injected = node.create_publisher(NavigationGoal, "/g1/navigation/active_goal", latched)
     maps = node.create_publisher(SdfMap, "/sdf_map", latched)
+    lio = node.create_publisher(LioInfo, "/point_lio_enhance/lio_info", qos_profile_sensor_data)
     service = node.create_client(ManageWaypointQueue, "/g1/navigation/queue")
     preview = node.create_client(PreviewNavigationSegment, "/g1/navigation/preview_segment")
     children, logs = [], []
@@ -248,6 +250,22 @@ def main():
         spin(0.2); commands.clear(); injected.publish(old_goal); minco(old_goal, 1); spin(0.5)
         assert commands and all(m.v_x == 0 and m.v_yaw == 0 for m in commands)
         checks.append("new-session cancel fences delayed old-session active command and trajectory")
+        # A seeded LIO recovery (recovery_count change) drops the goal made for the old pose.
+        def lio_info(count):
+            info = LioInfo(); info.tracking_valid = True; info.recovery_count = count; lio.publish(info)
+        assert spin(3, lambda: lio.get_subscription_count() > 0)
+        lio_info(0); spin(0.3)  # first sample is only the baseline
+        assert manage(2, "recovery_final", 2).accepted
+        assert spin(2, lambda: goals[-1].active and goals[-1].waypoint_id == "recovery_final")
+        recovery_goal = goals[-1]
+        lio_info(0); spin(0.3)
+        assert goals[-1].active, "unchanged recovery_count cleared the queue"
+        lio_info(1)
+        assert spin(2, lambda: not goals[-1].active and goals[-1].generation > recovery_goal.generation), "LIO recovery kept the old goal"
+        assert spin(2, lambda: not states[-1].active_id and not states[-1].has_final and states[-1].reason == "lio_recovery")
+        spin(0.2); commands.clear(); minco(recovery_goal, 2); spin(0.5)
+        assert commands and all(m.v_x == 0 and m.v_yaw == 0 for m in commands), "old trajectory resumed after LIO recovery"
+        checks.append("LIO recovery_count change clears queue and active goal; unchanged count and first sample do not")
         # Preview uses the real planner with no active command. It may return a
         # JPS route but must never issue MINCO or alter the queue.
         planner_config = str(Path(get_package_share_directory("g1_navigation_bringup")) / "config/gcopter_param.yaml")

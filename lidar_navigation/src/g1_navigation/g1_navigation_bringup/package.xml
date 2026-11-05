@@ -20,6 +20,7 @@
   <exec_depend>mpc_tracking</exec_depend>
   <exec_depend>navigation_bridge</exec_depend>
   <exec_depend>lidar_fusion</exec_depend>
+  <exec_depend>fusion_map_renderer</exec_depend>
   <exec_depend>rclcpp_components</exec_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>

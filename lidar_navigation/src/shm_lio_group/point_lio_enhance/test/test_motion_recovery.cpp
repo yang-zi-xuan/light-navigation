@@ -140,72 +140,23 @@ TEST(MotionRecovery, DuplicateStampAndRemoteCandidateRemainSuppressed)
     EXPECT_NE(recovery.state(), TrackingState::Healthy);
 }
 
-TEST(MotionRecovery, SixtySecondTwoDimensionalTrackKeepsRecentContinuityBeforeInitialFallback)
+TEST(MotionRecovery, CandidateSelectionRotatesFrozenHistoryThenInitial)
 {
-    struct Checkpoint
-    {
-        MotionSample motion;
-        bool continuity_qualified;
-    };
-    MotionRecovery recovery;
-    const auto initial = sample(10);
-    recovery.initialize(initial);
-    std::deque<Checkpoint> history{{initial, false}};
-    size_t trusted_count = 1;
-    for (int i = 1; i <= 600; ++i)
-    {
-        const auto walking = sample(10 + i * 0.1, i * 0.1, 1.0);
-        ASSERT_TRUE(recovery.observe(walking, 100, 500, true));
-        // Sufficient matches, independent tilt and low speed qualify continuity.
-        // A persistent 2D translation spectrum never promotes a trusted checkpoint.
-        const bool translation_observable = false;
-        if (translation_observable) ++trusted_count;
-        history.push_back({walking, true});
-        while (history.size() > 1 && history.front().motion.stamp < walking.stamp - 5.0)
-            history.pop_front();
-    }
-    ASSERT_EQ(trusted_count, 1u);
-    recovery.forceRecovery("fault_after_sixty_seconds", 70.1);
-    const auto index = recentContinuityCheckpointIndex(history, 70.0, 70.1, 5.0);
-    ASSERT_TRUE(index.has_value());
-    const auto frozen = history[*index];
-    EXPECT_NEAR(frozen.motion.stamp, 69.5, 1e-10);
-    EXPECT_NEAR(frozen.motion.position.z(), 59.5, 1e-10);
-    EXPECT_EQ(recoverySeedChoice(0, true, trusted_count, true).source,
-              RecoverySeedSource::RecentContinuity);
-    EXPECT_EQ(recoverySeedChoice(1, true, trusted_count, true).source, RecoverySeedSource::Trusted);
-    EXPECT_EQ(recoverySeedChoice(2, true, trusted_count, true).source, RecoverySeedSource::Initial);
-    EXPECT_EQ(recoverySeedChoice(3, true, trusted_count, true).source, RecoverySeedSource::Trusted);
-
-    recovery.seedPrepared(frozen.motion);
-    EXPECT_FALSE(recovery.observe(sample(70.2, 160), 100, 500, true));
-    EXPECT_EQ(recovery.reason(), "world_anchor_mean_speed_limit");
-    // Replacing a failed candidate with initial cannot replace the accepted
-    // position at z=60 with the old initial anchor at z=0.
-    recovery.seedPrepared(initial);
-    EXPECT_FALSE(recovery.observe(sample(71.3, 0), 100, 500, true));
-    EXPECT_EQ(recovery.reason(), "world_anchor_mean_speed_limit");
-}
-
-TEST(MotionRecovery, ContinuitySelectionRejectsUnqualifiedTooRecentAndExpiredHistory)
-{
-    struct Checkpoint { MotionSample motion; bool continuity_qualified; };
-    const std::deque<Checkpoint> history{{sample(65.0), true}, {sample(67.0), false},
-        {sample(69.4), true}, {sample(69.8), true}};
-    const auto index = recentContinuityCheckpointIndex(history, 70.0, 70.1, 5.0);
-    ASSERT_TRUE(index.has_value());
-    EXPECT_EQ(*index, 2u);
-    EXPECT_FALSE(recentContinuityCheckpointIndex(history, 70.0, 75.0, 5.0));
-    EXPECT_FALSE(recentContinuityCheckpointIndex(history, 70.0,
-        std::numeric_limits<double>::quiet_NaN(), 5.0));
-    EXPECT_EQ(recoverySeedChoice(0, false, 32, true).source, RecoverySeedSource::Trusted);
+    EXPECT_EQ(recoverySeedChoice(0, 32, true).source, RecoverySeedSource::Latest);
+    size_t previous = 32;
     for (size_t attempt = 1; attempt <= 3; ++attempt)
     {
-        const auto choice = recoverySeedChoice(attempt, false, 32, true);
+        const auto choice = recoverySeedChoice(attempt, 32, true);
         EXPECT_EQ(choice.source, RecoverySeedSource::History);
-        EXPECT_LT(choice.history_index, 32u);
+        EXPECT_LT(choice.history_index, previous);
+        previous = choice.history_index;
     }
-    EXPECT_EQ(recoverySeedChoice(4, false, 32, true).source, RecoverySeedSource::Initial);
-    EXPECT_EQ(recoverySeedChoice(5, false, 32, true).source, RecoverySeedSource::Trusted);
+    EXPECT_EQ(recoverySeedChoice(4, 32, true).source, RecoverySeedSource::Initial);
+    EXPECT_EQ(recoverySeedChoice(5, 32, true).source, RecoverySeedSource::Latest);
+    EXPECT_EQ(recoverySeedChoice(0, 1, true).source, RecoverySeedSource::Latest);
+    EXPECT_EQ(recoverySeedChoice(1, 1, true).source, RecoverySeedSource::Initial);
+    EXPECT_EQ(recoverySeedChoice(2, 1, true).source, RecoverySeedSource::Latest);
+    EXPECT_EQ(recoverySeedChoice(0, 1, false).source, RecoverySeedSource::Latest);
+    EXPECT_EQ(recoverySeedChoice(1, 1, false).source, RecoverySeedSource::Latest);
 }
 } // namespace

@@ -40,7 +40,7 @@ config/g1_15_cyclonedds.xml binds eth0, allows discovery multicast, and requests
 
 scripts/start_g1_15_mid360s.sh guards the board serial and a process lock. It starts the isolated official driver, configures sensor normal mode and IMU, and remaps actual sensor data to /utlidar/cloud_livox_mid360 and /utlidar/imu_livox_mid360. No robot motor API is used.
 
-scripts/start_g1_15_observe.sh selects the isolated DDS configuration and calls fusion_control.sh start. This launches actuate=false. Do not pass --actuate without new explicit operator authorization. Keep the robot still during LIO initialization.
+scripts/start_g1_15_observe.sh selects the isolated DDS configuration and explicitly calls fusion_control.sh start --no-actuate. This preserves actuate=false after the generic start command changed to enable the SDK output bridge by default. Do not pass --actuate without new explicit operator authorization. Keep the robot still during LIO initialization.
 
 Temporary persistent-session units were started with:
 

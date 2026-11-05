@@ -14,3 +14,5 @@ bool active
 string waypoint_id
 bool intermediate
 geometry_msgs/Pose pose
+# Terminal-yaw choice for the standalone queue path.
+bool queue_has_yaw true

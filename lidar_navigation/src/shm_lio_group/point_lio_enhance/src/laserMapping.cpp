@@ -3,12 +3,9 @@
 #include "point_lio_enhance/ros_output.h"
 #include "point_lio_enhance/pointcloud_input.h"
 #include "point_lio_enhance/sensor_input.h"
+#include "point_lio_enhance/motion_recovery.h"
 #include <csignal>
 #include <atomic>
-#include <optional>
-#include <diagnostic_msgs/msg/diagnostic_array.hpp>
-#include "point_lio_enhance/motion_recovery.h"
-#include "point_lio_enhance/lidar_observability.h"
 
 using namespace std;
 
@@ -61,7 +58,7 @@ rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr sub_vel;
 RosOutput ros_output;
 auto LioState = point_lio_enhance::msg::LioState();
 
-// Checkpoints keep the existing world and octvox; recovery never invokes flg_reset.
+// Recovery owns copies only. Healthy scans keep the baseline filter and map updates.
 struct HealthyCheckpoint
 {
     state_output state;
@@ -69,210 +66,59 @@ struct HealthyCheckpoint
     g1_lio::MotionSample motion;
     bool continuity_qualified = false;
 };
-std::unique_ptr<g1_lio::MotionRecovery> motion_recovery;
+g1_lio::MotionRecovery motion_recovery;
+g1_lio::GyroHistory recovery_gyro;
 std::deque<HealthyCheckpoint> healthy_history;
-std::optional<HealthyCheckpoint> trusted_checkpoint;
-std::deque<HealthyCheckpoint> recovery_checkpoints;
+std::deque<HealthyCheckpoint> recovery_candidates;
 std::optional<HealthyCheckpoint> initial_checkpoint;
-std::optional<HealthyCheckpoint> recent_continuity_checkpoint;
 bool recovery_episode_active = false;
-size_t recovery_candidate_index = 0;
-std::string recovery_seed_source_type = "none";
-V3D recovery_seed_position = V3D::Zero();
-g1_lio::GyroHistory gyro_history;
-M3D gyro_reference_rotation = M3D::Identity();
-V3D gyro_reference_bias = V3D::Zero();
-double gyro_reference_stamp = 0, recovery_seed_stamp = 0, recovery_source_stamp = 0;
-bool gyro_reference_valid = false;
-int trusted_quality_frames = 0;
-rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr tracking_status_pub;
-g1_lio::LidarObservabilityConfig observability_config;
-g1_lio::LidarObservability lidar_observability;
-g1_lio::LidarObservability lidar_rotation_observability;
-g1_lio::StationaryImuSummary stationary_summary;
-bool stationary_update_enabled = true;
-bool degeneracy_guard_enabled = true;
-double stationary_last_update = -1.0;
-int stationary_update_count = 0;
-double trusted_tilt_limit_rad = 2.5 * M_PI / 180.0;
-double stationary_max_mean_speed = 1.5;
-double gyro_tilt_disagreement = 0.0;
-int gyro_reanchor_frames = 0;
-double weak_geometry_since = -1.0;
-
-// Compare gravity axes so accumulated yaw error cannot masquerade as tilt failure.
-double tiltDifference(const M3D &a, const M3D &b)
-{
-    const V3D vertical = kf_output.x_.gravity.normalized();
-    return std::acos(std::clamp((a.transpose() * vertical).dot(b.transpose() * vertical), -1.0, 1.0));
-}
+bool recovery_deadline_active = false;
+size_t recovery_attempt = 0;
+std::chrono::steady_clock::time_point recovery_started;
 
 g1_lio::MotionSample currentMotion(double stamp)
 {
     const auto &x = kf_output.x_;
     const M3D rotation = x.rot;
-    const V3D offset_world = rotation * Vehicle_T_wrt_IMU;
+    const V3D offset = rotation * Vehicle_T_wrt_IMU;
     g1_lio::MotionSample sample;
     sample.stamp = stamp;
-    sample.position = x.pos + offset_world;
-    sample.velocity = x.vel + (rotation * x.omg).cross(offset_world);
-    sample.finite = rotation.allFinite() && x.acc.allFinite() && x.gravity.allFinite() &&
+    sample.position = x.pos + offset;
+    sample.velocity = x.vel + (rotation * x.omg).cross(offset);
+    sample.finite = sample.position.allFinite() && sample.velocity.allFinite() &&
+        rotation.allFinite() && x.acc.allFinite() && x.gravity.allFinite() &&
         x.bg.allFinite() && x.ba.allFinite() && x.omg.allFinite() && kf_output.P_.allFinite();
-    if (sample.finite)
-    {
-        Eigen::LLT<Eigen::Matrix<double, 30, 30>> covariance_check(kf_output.P_);
-        sample.finite = covariance_check.info() == Eigen::Success;
-    }
     return sample;
 }
 
 void rememberHealthy(const g1_lio::MotionSample &sample, bool initial, bool quality)
 {
-    HealthyCheckpoint checkpoint{kf_output.x_, kf_output.P_, sample};
-    const bool reference_disagrees = gyro_reference_valid &&
-        tiltDifference(M3D(checkpoint.state.rot), gyro_reference_rotation) > trusted_tilt_limit_rad;
-    if ((!gyro_reference_valid || reference_disagrees) && quality && lidar_observability.observable &&
-        stationary_summary.quiet)
-    {
-        const V3D force = stationary_summary.mean_acc * G_m_s2 / acc_norm - checkpoint.state.ba;
-        const double tilt = std::acos(std::clamp((M3D(checkpoint.state.rot) * force.normalized()).dot(
-            -checkpoint.state.gravity.normalized()), -1.0, 1.0));
-        gyro_reanchor_frames = tilt <= trusted_tilt_limit_rad ? gyro_reanchor_frames + 1 : 0;
-        if (gyro_reanchor_frames >= motion_recovery->config().confirmation_frames)
-        {
-            // A new static, geometrically constrained reference closes a gyro-gap episode.
-            gyro_reference_rotation = checkpoint.state.rot;
-            gyro_reference_bias = checkpoint.state.bg;
-            gyro_reference_stamp = sample.stamp;
-            gyro_reference_valid = true;
-        }
-    }
-    else gyro_reanchor_frames = 0;
-    const bool independent_attitude = gyro_reference_valid &&
-        std::abs(gyro_reference_stamp - sample.stamp) <= motion_recovery->config().max_gyro_gap;
-    gyro_tilt_disagreement = independent_attitude ?
-        tiltDifference(M3D(kf_output.x_.rot), gyro_reference_rotation) : INFINITY;
-    // Continuity permits a weak translation axis; trusted promotion still needs
-    // three-dimensional geometry. Both retain independent tilt and speed checks.
-    checkpoint.continuity_qualified = sample.finite && quality && independent_attitude &&
-        gyro_tilt_disagreement <= trusted_tilt_limit_rad &&
-        sample.velocity.norm() <= motion_recovery->config().trusted_seed_max_speed &&
-        std::max(motion_recovery->speed(), motion_recovery->displacementSpeed()) <=
-        motion_recovery->config().trusted_seed_max_speed;
-    if (checkpoint.continuity_qualified && lidar_observability.observable)
-        ++trusted_quality_frames;
-    else trusted_quality_frames = 0;
-    if (initial || trusted_quality_frames >= motion_recovery->config().confirmation_frames)
-    {
-        trusted_checkpoint = checkpoint;
-        if (initial) initial_checkpoint = checkpoint;
-        if (recovery_checkpoints.empty() || sample.stamp - recovery_checkpoints.back().motion.stamp >= 0.5)
-        {
-            recovery_checkpoints.push_back(checkpoint);
-            while (recovery_checkpoints.size() > 32) recovery_checkpoints.pop_front();
-        }
-        if (initial)
-        {
-            // Keep gyro propagation independent between static reanchors. Replacing
-            // it at every LiDAR checkpoint would silently track a slow tilt error.
-            gyro_reference_rotation = checkpoint.state.rot;
-            gyro_reference_bias = checkpoint.state.bg;
-            gyro_reference_stamp = sample.stamp;
-            gyro_reference_valid = true;
-        }
-    }
-    // Save the qualification result with the coherent state/covariance snapshot.
+    if (!sample.finite || !sample.position.allFinite() || !sample.velocity.allFinite()) return;
+    // This is a local continuity prior, not evidence of absolute position accuracy.
+    const bool qualified = quality && sample.velocity.norm() <= motion_recovery.config().trusted_seed_max_speed &&
+        std::max(motion_recovery.speed(), motion_recovery.displacementSpeed()) <=
+        motion_recovery.config().trusted_seed_max_speed;
+    HealthyCheckpoint checkpoint{kf_output.x_, kf_output.P_, sample, qualified};
+    if (initial) initial_checkpoint = checkpoint;
     healthy_history.push_back(checkpoint);
-    while (healthy_history.size() > 1 &&
-           healthy_history.front().motion.stamp < sample.stamp - motion_recovery->config().history_seconds)
+    while (healthy_history.size() > 128 || (healthy_history.size() > 1 &&
+           healthy_history.front().motion.stamp < sample.stamp - motion_recovery.config().history_seconds))
         healthy_history.pop_front();
 }
 
-void advanceRecoveryGyro(double target)
+void logRecovery(double stamp, bool accepted)
 {
-    if (gyro_reference_valid && target > gyro_reference_stamp)
-    {
-        gyro_reference_valid = gyro_history.integrate(gyro_reference_stamp, target,
-            gyro_reference_bias, motion_recovery->config().max_gyro_gap,
-            0.99 * satu_gyro, gyro_reference_rotation);
-        if (gyro_reference_valid) gyro_reference_stamp = target;
-    }
+    static std::string previous;
+    static auto last_log = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    const std::string state_reason = std::string(motion_recovery.stateName()) + ":" + motion_recovery.reason();
+    if (accepted && !recovery_episode_active && state_reason == previous) return;
+    if (state_reason == previous && now - last_log < std::chrono::seconds(5)) return;
+    previous = state_reason; last_log = now;
+    RCLCPP_INFO(logger, "LIO recovery %s stamp=%.6f attempts=%zu mean_speed=%.3f path_speed=%.3f accepted=%d",
+                state_reason.c_str(), stamp, recovery_attempt, motion_recovery.speed(),
+                motion_recovery.displacementSpeed(), accepted);
 }
-
-void publishTrackingStatus(double stamp, int points = 0, int batches = 0, bool accepted = false)
-{
-    static double last_stamp = -1;
-    static std::string last_state_reason;
-    const std::string state_reason = std::string(motion_recovery->stateName()) + ":" + motion_recovery->reason();
-    if (state_reason == last_state_reason && stamp >= last_stamp && stamp - last_stamp < 1.0) return;
-    last_stamp = stamp; last_state_reason = state_reason;
-    diagnostic_msgs::msg::DiagnosticArray message;
-    message.header.stamp = get_ros_time(stamp);
-    diagnostic_msgs::msg::DiagnosticStatus status;
-    status.name = "g1_lio_tracking";
-    status.hardware_id = "g1_lio";
-    status.level = accepted ? ((lidar_observability.observable && lidar_rotation_observability.observable) ?
-        diagnostic_msgs::msg::DiagnosticStatus::OK : diagnostic_msgs::msg::DiagnosticStatus::WARN) :
-        (motion_recovery->state() == g1_lio::TrackingState::Healthy ?
-         diagnostic_msgs::msg::DiagnosticStatus::WARN : diagnostic_msgs::msg::DiagnosticStatus::ERROR);
-    status.message = state_reason;
-    auto add = [&](const std::string &key, const std::string &value) {
-        diagnostic_msgs::msg::KeyValue item; item.key = key; item.value = value; status.values.push_back(item);
-    };
-    add("state", motion_recovery->stateName()); add("reason", motion_recovery->reason());
-    add("max_speed_m_s", std::to_string(motion_recovery->config().max_speed));
-    add("body_speed_mean_m_s", std::to_string(motion_recovery->speed()));
-    add("path_speed_mean_m_s", std::to_string(motion_recovery->displacementSpeed()));
-    add("window_duration_s", std::to_string(motion_recovery->windowDuration()));
-    add("recovery_count", std::to_string(motion_recovery->recoveryCount()));
-    add("accepted_frames", std::to_string(motion_recovery->acceptedFrames()));
-    add("seed_stamp_s", std::to_string(recovery_seed_stamp));
-    add("seed_source_stamp_s", std::to_string(recovery_source_stamp));
-    add("seed_source_type", recovery_seed_source_type);
-    add("seed_source_trusted", recovery_seed_source_type != "none" &&
-        recovery_seed_source_type != "recent_continuity" ? "true" : "false");
-    add("recent_continuity_stamp_s", recent_continuity_checkpoint ?
-        std::to_string(recent_continuity_checkpoint->motion.stamp) : "0");
-    add("trusted_checkpoint_stamp_s", trusted_checkpoint ? std::to_string(trusted_checkpoint->motion.stamp) : "0");
-    add("cached_recovery_checkpoints", std::to_string(recovery_checkpoints.size()));
-    add("recovery_candidate_index", std::to_string(recovery_candidate_index));
-    add("last_healthy_stamp_s", healthy_history.empty() ? "0" : std::to_string(healthy_history.back().motion.stamp));
-    add("seed_position_world_xyz", recovery_seed_source_type != "none" ?
-        std::to_string(recovery_seed_position.x()) + "," +
-        std::to_string(recovery_seed_position.y()) + "," +
-        std::to_string(recovery_seed_position.z()) : "unavailable");
-    add("gyro_seed", gyro_reference_valid ? "continuous_bias_corrected_gyro" : "healthy_attitude_prior");
-    add("accepted", accepted ? "true" : "false");
-    add("lidar_valid_points", std::to_string(points)); add("lidar_update_batches", std::to_string(batches));
-    add("plane_fit_attempts", std::to_string(plane_fit_attempts));
-    add("plane_fit_accepted", std::to_string(plane_fit_accepted));
-    add("recovery_trigger_persistence_s", std::to_string(motion_recovery->config().recovery_persistence));
-    add("lidar_translation_observable", lidar_observability.observable ? "true" : "false");
-    add("lidar_translation_eigen_ratio", std::to_string(lidar_observability.eigen_ratio));
-    add("lidar_observable_dimensions", std::to_string(lidar_observability.observable_dimensions));
-    add("lidar_rotation_dimensions", std::to_string(lidar_rotation_observability.observable_dimensions));
-    add("lidar_rotation_eigen_ratio", std::to_string(lidar_rotation_observability.eigen_ratio));
-    add("lidar_degeneracy_guard_enabled", degeneracy_guard_enabled ? "true" : "false");
-    add("lidar_huber_delta_m", std::to_string(lidar_huber_delta_m));
-    add("lidar_observability_reason", lidar_observability.reason);
-    add("weak_geometry_duration_s", std::to_string(weak_geometry_since < 0 ? 0 : stamp - weak_geometry_since));
-    add("lidar_weak_direction_world_xyz", std::to_string(lidar_observability.weak_direction.x()) + "," +
-        std::to_string(lidar_observability.weak_direction.y()) + "," +
-        std::to_string(lidar_observability.weak_direction.z()));
-    add("gyro_tilt_disagreement_deg", std::to_string(gyro_tilt_disagreement * 180.0 / M_PI));
-    add("stationary_prior_enabled", stationary_update_enabled ? "true" : "false");
-    add("stationary_quiet", stationary_summary.quiet ? "true" : "false");
-    add("stationary_reason", stationary_summary.reason);
-    add("stationary_gyro_rms_rad_s", std::to_string(stationary_summary.gyro_rms));
-    add("stationary_accel_rms", std::to_string(stationary_summary.accel_rms));
-    add("stationary_update_count", std::to_string(stationary_update_count));
-    message.status.push_back(status); tracking_status_pub->publish(message);
-    if (motion_recovery->state() != g1_lio::TrackingState::Healthy)
-        RCLCPP_WARN(logger, "LIO %s mean_speed=%.3f path_speed=%.3f recovery=%d seed=%.6f", state_reason.c_str(),
-                    motion_recovery->speed(), motion_recovery->displacementSpeed(),
-                    motion_recovery->recoveryCount(), recovery_source_stamp);
-}
-
 
 std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster;
 std::unique_ptr<tf2_ros::Buffer> tf_buffer;
@@ -306,7 +152,6 @@ void SigHandle(int sig)
 // 释放定时器、订阅和 ROS 输出接口，结束回调侧的数据输入与发布。
 void shutdownRosResources()
 {
-    timer_global_localization_callback.reset();
     timer_main_loop_callback.reset();
     timer_accumulated_map_pub_callback.reset();
     sub_vel.reset();
@@ -314,7 +159,6 @@ void shutdownRosResources()
     tf_buffer.reset();
     ros_output.shutdownRosInterfaces();
     tf_broadcaster.reset();
-    tracking_status_pub.reset();
 }
 
 // 将当前批次已变换到世界系的点加入 OctVoxMap，供后续点面匹配检索。
@@ -379,7 +223,7 @@ template <typename T> inline void set_velstamp(T &out)
 // 同步传感器队列；取得 lio_mtx 后交接完整数据组，工作线程忙时保留 Measures 待下次交接。
 void sync_timer_callback()
 {
-    if (!rclcpp::ok() || shutdown_signal_received)
+    if (!rclcpp::ok() || shutdown_signal_received || flg_exit.load())
     {
         requestExit();
         if (shutdown_executor != nullptr)
@@ -445,7 +289,6 @@ bool initializeG1Pose()
     kf_output.x_.vel.setZero();
     kf_output.x_.acc.setZero();
     kf_output.x_.omg.setZero();
-    p_imu->AddInitialBiasUncertainty(kf_output.P_, rotation);
     RCLCPP_INFO(logger, "Gravity-aligned G1 reference initialized at [%.3f, %.3f, %.3f], frame=%s; no ground observation required",
                 requested_position.x(), requested_position.y(), requested_position.z(), reference_frame.c_str());
     return true;
@@ -455,14 +298,47 @@ bool initializeG1Pose()
 void main_loop()
 {
     auto time_last = std::chrono::high_resolution_clock::now();
+    auto startup_started = std::chrono::steady_clock::now();
+    auto last_complete_scan = startup_started;
     while (true)
     {
         std::unique_lock<std::mutex> lock(lio_mtx);
-        lio_sig.wait(lock,
+        lio_sig.wait_for(lock, std::chrono::seconds(1),
                      []
                      {
                          return flg_exit || (Measures_Thread.lidar_update);
                      });
+
+        if (flg_exit) break;
+        const auto wall_now = std::chrono::steady_clock::now();
+        const auto elapsed = [](auto start, auto end) {
+            return std::chrono::duration<double>(end - start).count();
+        };
+        if (init_map && !Measures_Thread.lidar_update &&
+            elapsed(last_complete_scan, wall_now) >= motion_recovery.config().input_timeout_seconds &&
+            !recovery_deadline_active)
+        {
+            motion_recovery.forceRecovery("complete_scan_input_timeout", time_predict_last_const);
+            ros_output.setLocalizationValid(false);
+            recovery_deadline_active = true;
+            recovery_started = wall_now;
+            logRecovery(time_predict_last_const, false);
+        }
+        const bool startup_timeout = !init_map &&
+            elapsed(startup_started, wall_now) >= motion_recovery.config().startup_timeout_seconds;
+        const bool recovery_timeout = recovery_deadline_active &&
+            elapsed(recovery_started, wall_now) >= motion_recovery.config().recovery_timeout_seconds;
+        if (startup_timeout || recovery_timeout)
+        {
+            RCLCPP_ERROR(logger, "LIO lifecycle deadline: %s, reason=%s; process restart required",
+                         startup_timeout ? "initialization_timeout" : "recovery_timeout",
+                         motion_recovery.reason().c_str());
+            ros_output.setLocalizationValid(false);
+            requestExit();
+            break;
+        }
+        if (!Measures_Thread.lidar_update) continue;
+        last_complete_scan = wall_now;
 
         auto LioInfo = point_lio_enhance::msg::LioInfo();
 
@@ -475,10 +351,9 @@ void main_loop()
             break;
         }
         for (const auto &imu : Measures_Thread.imu)
-            gyro_history.append(get_time_sec(imu->header.stamp),
+            recovery_gyro.append(get_time_sec(imu->header.stamp),
                 V3D(imu->angular_velocity.x, imu->angular_velocity.y, imu->angular_velocity.z),
-                motion_recovery->config().history_seconds);
-        advanceRecoveryGyro(Measures_Thread.lidar_beg_time);
+                motion_recovery.config().history_seconds);
         // RCLCPP_INFO(logger, "Start LIDAR point cloud processing");
         if (flg_reset)
         {
@@ -496,6 +371,11 @@ void main_loop()
             flg_reset = false;
             init_map = false;
             initial_pose_ready = false;
+            motion_recovery = g1_lio::MotionRecovery();
+            recovery_gyro = g1_lio::GyroHistory();
+            healthy_history.clear(); recovery_candidates.clear(); initial_checkpoint.reset();
+            recovery_episode_active = false; recovery_deadline_active = false; recovery_attempt = 0;
+            startup_started = last_complete_scan = std::chrono::steady_clock::now();
 
 
             octvox_.reset(new OctVoxMapType(octVoxMap_options_));
@@ -531,7 +411,7 @@ void main_loop()
         }
 
         // 相邻扫描可覆盖同一时间段。采样前统一裁剪，保证特征点和补充点都属于当前时标之后。
-        if (!is_first_frame)
+        if (!is_first_frame && !motion_recovery.needsSeed())
         {
             const auto removed = trimPointsBeforeTime(
                 *feats_undistort, Measures_Thread.lidar_beg_time, time_predict_last_const);
@@ -614,159 +494,90 @@ void main_loop()
                 RCLCPP_INFO(logger, "G1 map initialized with %zu valid grids", octvox_->NumValidGrids());
                 const double stamp = Measures_Thread.lidar_beg_time + feats_down_body->points.back().curvature / 1000.0;
                 const auto sample = currentMotion(stamp);
-                motion_recovery->initialize(sample);
+                motion_recovery.initialize(sample);
                 rememberHealthy(sample, true, true);
             }
             Measures_Thread.clear();
             continue;
         }
-        // Recovery seeds are candidates at the current sample time, never published frozen poses.
-        if (motion_recovery->needsSeed())
+        // A fault keeps the existing octvox and its world frame. The first retry
+        // uses recent history immediately; failures rotate a frozen candidate set.
+        if (motion_recovery.state() != g1_lio::TrackingState::Healthy && !recovery_episode_active)
         {
-            const double start = Measures_Thread.lidar_beg_time + feats_down_body->points.front().curvature / 1000.0;
-            if (!recovery_episode_active)
+            recovery_episode_active = true;
+            if (!recovery_deadline_active)
             {
-                recovery_episode_active = true;
-                if (!healthy_history.empty())
-                {
-                    const auto index = g1_lio::recentContinuityCheckpointIndex(healthy_history,
-                        healthy_history.back().motion.stamp, start, motion_recovery->config().history_seconds);
-                    if (index) recent_continuity_checkpoint = healthy_history[*index];
-                }
+                recovery_started = std::chrono::steady_clock::now();
+                recovery_deadline_active = true;
             }
+            recovery_attempt = 0;
+            recovery_candidates.clear();
+            const double accepted_stamp = healthy_history.empty() ? 0.0 : healthy_history.back().motion.stamp;
+            for (const auto &checkpoint : healthy_history)
+                if (checkpoint.continuity_qualified && checkpoint.motion.stamp <= accepted_stamp - 0.5)
+                    recovery_candidates.push_back(checkpoint);
+        }
+        if (motion_recovery.needsSeed())
+        {
             ros_output.setLocalizationValid(false);
-            advanceRecoveryGyro(start);
+            const double start = Measures_Thread.lidar_beg_time + feats_down_body->points.front().curvature / 1000.0;
             bool seeded = false;
-            if (motion_recovery->retryReady(start) && trusted_checkpoint)
+            if (motion_recovery.retryReady(start))
             {
-                const auto choice = g1_lio::recoverySeedChoice(recovery_candidate_index++,
-                    recent_continuity_checkpoint.has_value(), recovery_checkpoints.size(),
-                    initial_checkpoint.has_value());
-                const HealthyCheckpoint *selected = &*trusted_checkpoint;
-                recovery_seed_source_type = "trusted";
-                if (choice.source == g1_lio::RecoverySeedSource::RecentContinuity)
+                const HealthyCheckpoint *checkpoint = initial_checkpoint ? &*initial_checkpoint : nullptr;
+                if (!recovery_candidates.empty())
                 {
-                    selected = &*recent_continuity_checkpoint;
-                    recovery_seed_source_type = "recent_continuity";
+                    const auto choice = g1_lio::recoverySeedChoice(recovery_attempt,
+                        recovery_candidates.size(), initial_checkpoint.has_value());
+                    if (choice.source == g1_lio::RecoverySeedSource::Latest)
+                        checkpoint = &recovery_candidates.back();
+                    else if (choice.source == g1_lio::RecoverySeedSource::History)
+                        checkpoint = &recovery_candidates[choice.history_index];
                 }
-                else if (choice.source == g1_lio::RecoverySeedSource::History)
+                ++recovery_attempt;
+                if (checkpoint && std::isfinite(start) && start > checkpoint->motion.stamp)
                 {
-                    selected = &recovery_checkpoints[choice.history_index];
-                    recovery_seed_source_type = "trusted_history";
-                }
-                else if (choice.source == g1_lio::RecoverySeedSource::Initial)
-                {
-                    selected = &*initial_checkpoint;
-                    recovery_seed_source_type = "initial";
-                }
-                const auto &checkpoint = *selected;
-                recovery_source_stamp = checkpoint.motion.stamp;
-                recovery_seed_position = checkpoint.motion.position;
-                const double age = start - checkpoint.motion.stamp;
-                if (age > 0 && std::isfinite(age))
-                {
-                    kf_output.x_ = checkpoint.state;
-                    kf_output.P_ = checkpoint.covariance;
-                    // Missing gyro coverage falls back to an explicit old attitude prior. Matching still
-                    // needs a fresh full motion window before this candidate can become localization.
-                    M3D rotation = gyro_reference_valid ? gyro_reference_rotation : M3D(checkpoint.state.rot);
-                    stationary_summary = p_imu->stationarySummary(start);
-                    const bool quiet_seed = stationary_update_enabled && stationary_summary.quiet;
-                    if (quiet_seed)
-                    {
-                        const V3D measured_up = (stationary_summary.mean_acc * G_m_s2 / acc_norm -
-                                                checkpoint.state.ba).normalized();
-                        const V3D up_world = -checkpoint.state.gravity.normalized();
-                        // Minimal world-frame tilt correction preserves the historical heading reference.
-                        rotation = Eigen::Quaterniond::FromTwoVectors(rotation * measured_up, up_world) * rotation;
-                    }
+                    const double age = start - checkpoint->motion.stamp;
+                    kf_output.x_ = checkpoint->state;
+                    kf_output.P_ = checkpoint->covariance;
+                    M3D rotation = checkpoint->state.rot;
+                    const bool gyro_covered = recovery_gyro.integrate(checkpoint->motion.stamp, start,
+                        checkpoint->state.bg, motion_recovery.config().max_gyro_gap, 0.99 * satu_gyro, rotation);
+                    // A failed integration may have advanced only part of the interval.
+                    if (!gyro_covered) rotation = checkpoint->state.rot;
                     kf_output.x_.rot = rotation;
-                    // Older world positions carry uncertainty. Keep the mean in
-                    // the historical map while allowing local matching to move it.
-                    kf_output.P_.block<3, 3>(0, 0).diagonal().array() += std::min(4.0, 0.04 * age);
-                    const double extrapolate = quiet_seed ? 0.0 :
-                        std::min(age, motion_recovery->config().seed_extrapolation_seconds);
-                    kf_output.x_.pos = checkpoint.motion.position + checkpoint.motion.velocity * extrapolate -
+                    const double extrapolate = std::min(age, motion_recovery.config().seed_extrapolation_seconds);
+                    kf_output.x_.pos = checkpoint->motion.position + checkpoint->motion.velocity * extrapolate -
                         rotation * Vehicle_T_wrt_IMU;
-                    recovery_seed_position = kf_output.x_.pos + rotation * Vehicle_T_wrt_IMU;
-                    kf_output.x_.vel = checkpoint.motion.velocity -
+                    kf_output.x_.vel = checkpoint->motion.velocity -
                         (rotation * kf_output.x_.omg).cross(rotation * Vehicle_T_wrt_IMU);
-                    if (quiet_seed)
-                    {
-                        kf_output.x_.vel.setZero();
-                        kf_output.x_.omg.setZero();
-                        // A recovered attitude is a new prior, not the old overconfident posterior.
-                        kf_output.P_.block<3, 3>(3, 3).diagonal().array() += std::pow(M_PI / 180.0, 2);
-                        kf_output.P_.block<3, 3>(12, 12).diagonal().array() += 0.01;
-                        kf_output.P_.block<3, 3>(18, 18).diagonal().array() += 0.04;
-                        gyro_reference_rotation = rotation;
-                        gyro_reference_bias = checkpoint.state.bg;
-                        gyro_reference_stamp = start;
-                        gyro_reference_valid = true;
-                    }
-                    kf_output.x_.acc.setZero(); // A candidate prior, not an accepted stationary measurement.
+                    kf_output.x_.acc.setZero();
+                    // Historical pose is an uncertain prior. Inflate only inside
+                    // recovery, leaving every Healthy covariance update unchanged.
+                    kf_output.P_.block<3, 3>(0, 0).diagonal().array() += std::min(4.0, 0.04 * age);
+                    kf_output.P_.block<3, 3>(3, 3).diagonal().array() += std::pow(M_PI / 180.0, 2);
                     double covariance_dt = extrapolate;
                     kf_output.predict(covariance_dt, input_in, false, true);
                     time_predict_last_const = time_update_last = start;
                     is_first_frame = false;
-                    recovery_seed_stamp = start; recovery_source_stamp = checkpoint.motion.stamp;
-                    motion_recovery->seedPrepared(checkpoint.motion);
+                    motion_recovery.seedPrepared(checkpoint->motion);
+                    RCLCPP_INFO(logger, "LIO recovery seed source=%.6f target=%.6f gyro_covered=%d map_grids=%zu",
+                                checkpoint->motion.stamp, start, gyro_covered, octvox_->NumValidGrids());
                     seeded = true;
                 }
-                else motion_recovery->seedUnavailable("invalid_seed_time", start);
+                else motion_recovery.seedUnavailable("no_valid_historical_checkpoint", start);
             }
-            else if (motion_recovery->retryReady(start))
-                motion_recovery->seedUnavailable("no_healthy_checkpoint", start);
             if (!seeded)
             {
                 const double end = Measures_Thread.lidar_beg_time + feats_down_body->points.back().curvature / 1000.0;
                 LioInfo.header.stamp = get_ros_time(end); LioInfo.header.frame_id = world_frame;
                 LioInfo.tracking_valid = false; LioInfo.ivox_map_size = octvox_->NumValidGrids();
-                ros_output.publishLioInfo(LioInfo); publishTrackingStatus(end);
-                finishMeasurementGroup(Measures_Thread); continue;
-            }
-        }
-        // Use only IMU samples at or before the scan's first point. The quiet
-        // window is a G1 walking prior; smooth transport cannot be excluded by IMU.
-        const double scan_start = Measures_Thread.lidar_beg_time + feats_down_body->points.front().curvature / 1000.0;
-        stationary_summary = p_imu->stationarySummary(scan_start);
-        if (stationary_update_enabled && stationary_summary.quiet)
-        {
-            const V3D force = stationary_summary.mean_acc * G_m_s2 / acc_norm - kf_output.x_.ba;
-            const V3D up = M3D(kf_output.x_.rot) * force.normalized();
-            const double tilt = std::acos(std::clamp(up.dot(-kf_output.x_.gravity.normalized()), -1.0, 1.0));
-            if (motion_recovery->state() == g1_lio::TrackingState::Healthy &&
-                ((motion_recovery->windowDuration() + 1e-8 >= motion_recovery->config().window_seconds &&
-                  std::max(motion_recovery->speed(), motion_recovery->displacementSpeed()) > stationary_max_mean_speed) ||
-                 tilt > trusted_tilt_limit_rad))
-            {
-                motion_recovery->forceRecovery("stationary_inertial_inconsistency", scan_start);
-                ros_output.setLocalizationValid(false);
-                publishTrackingStatus(scan_start);
+                LioInfo.recovery_count = static_cast<uint32_t>(motion_recovery.recoveryCount());
+                ros_output.publishLioInfo(LioInfo); logRecovery(end, false);
                 finishMeasurementGroup(Measures_Thread);
                 continue;
             }
-            if (scan_start - stationary_last_update >= 0.2)
-            {
-                if (g1_lio::applyStationaryUpdate(kf_output.x_, kf_output.P_))
-                {
-                    stationary_last_update = scan_start;
-                    ++stationary_update_count;
-                }
-                else
-                {
-                    motion_recovery->forceRecovery("stationary_update_invalid", scan_start);
-                    ros_output.setLocalizationValid(false);
-                    publishTrackingStatus(scan_start);
-                    finishMeasurementGroup(Measures_Thread);
-                    continue;
-                }
-            }
         }
-        lidar_translation_information.setZero();
-        lidar_pose_information.setZero();
-        plane_fit_attempts = 0;
-        plane_fit_accepted = 0;
         // 按点时间组成批次，time_seq 保存每批点数，idx 跟踪上一批末点下标。
         time_seq = time_compressing<int>(feats_down_body);
         feats_down_size = feats_down_body->points.size();
@@ -880,6 +691,14 @@ void main_loop()
                                     time_predict_last_const;
                         kf_output.predict(dt, input_in, true, true);
                         kf_output.update_iterated_dyn_share_IMU();
+                        if (!currentMotion(get_time_sec(Measures_Thread.imu.front()->header.stamp)).finite)
+                        {
+                            motion_recovery.forceRecovery("nonfinite_imu_update",
+                                get_time_sec(Measures_Thread.imu.front()->header.stamp));
+                            ros_output.setLocalizationValid(false);
+                            frame_time_valid = false;
+                            break;
+                        }
                         // if (vel_en)
                         //   kf_output.update_iterated_dyn_share_VEL(); // 这里加一个0z轴轮速约束
 
@@ -926,6 +745,7 @@ void main_loop()
                     }
                 }
 
+                if (!frame_time_valid) break;
                 if (feats_down_size < 1)
                 {
                     RCLCPP_WARN(logger, "No point, skip this scan!\n");
@@ -938,9 +758,8 @@ void main_loop()
                 if (dt < 0)
                 {
                     RCLCPP_ERROR(logger, "Negative lidar predict dt %.9f s; dropping frame output", dt);
-                    motion_recovery->forceRecovery("negative_filter_dt", time_current);
+                    motion_recovery.forceRecovery("negative_filter_dt", time_current);
                     ros_output.setLocalizationValid(false);
-                    publishTrackingStatus(time_current);
                     frame_time_valid = false;
                     break;
                 }
@@ -951,18 +770,15 @@ void main_loop()
                 time_predict_last_const = time_current;
                 time_update_last = time_current;
 
-                batch_TimeBase_ms = point_body.curvature;
-                const M3D batch_rotation = kf_output.x_.rot;
-                if (!kf_output.x_.pos.allFinite() || !kf_output.x_.vel.allFinite() ||
-                    !kf_output.x_.omg.allFinite() || !kf_output.x_.acc.allFinite() ||
-                    !batch_rotation.allFinite())
+                if (!currentMotion(time_current).finite)
                 {
-                    motion_recovery->forceRecovery("nonfinite_prediction", time_current);
+                    motion_recovery.forceRecovery("nonfinite_filter_prediction", time_current);
                     ros_output.setLocalizationValid(false);
-                    publishTrackingStatus(time_current);
                     frame_time_valid = false;
                     break;
                 }
+
+                batch_TimeBase_ms = point_body.curvature;
 
                 // 无有效点面约束时保留本轮预测状态，后续仍转换整批点；轮速更新依赖匹配成功。
                 const bool lidar_update_valid = kf_output.update_iterated_dyn_share_modified();
@@ -970,6 +786,13 @@ void main_loop()
                     ++valid_lidar_batches;
                 if (lidar_update_valid && vel_en)
                     kf_output.update_iterated_dyn_share_VEL(); // 这里加一个0z轴轮速约束
+                if (!currentMotion(time_current).finite)
+                {
+                    motion_recovery.forceRecovery("nonfinite_filter_update", time_current);
+                    ros_output.setLocalizationValid(false);
+                    frame_time_valid = false;
+                    break;
+                }
 
                 lidar_end_time = time_current;
 
@@ -1025,36 +848,19 @@ void main_loop()
 
         finishMeasurementGroup(Measures_Thread);
 
-        const auto motion_sample = currentMotion(lidar_end_time);
-        advanceRecoveryGyro(lidar_end_time);
-        lidar_observability = g1_lio::evaluateLidarObservability(
-            lidar_translation_information, effct_feat_num, observability_config);
-        lidar_rotation_observability = g1_lio::evaluateStrongRotationProjection(
-            lidar_pose_information, effct_feat_num, observability_config);
-        // Aggregate a whole scan. A single millisecond point batch usually sees
-        // only one surface and cannot classify the surrounding scene by itself.
-        lidar_degenerate = degeneracy_guard_enabled &&
-            (!lidar_observability.observable || !lidar_rotation_observability.observable);
-        lidar_strong_translation_projection = lidar_observability.strong_projection;
-        lidar_strong_rotation_projection_world = lidar_rotation_observability.strong_projection;
-        if (lidar_observability.observable) weak_geometry_since = -1.0;
-        else if (weak_geometry_since < 0) weak_geometry_since = lidar_end_time;
-        const bool tracking_valid = motion_recovery->observe(motion_sample, effct_feat_num,
-            feats_down_size, valid_lidar_batches > 0);
+        const auto sample = currentMotion(lidar_end_time);
+        const bool tracking_valid = motion_recovery.observe(sample, effct_feat_num, feats_down_size,
+                                                           valid_lidar_batches > 0);
         ros_output.setLocalizationValid(tracking_valid);
+        logRecovery(lidar_end_time, tracking_valid);
         if (tracking_valid)
         {
-            recovery_candidate_index = 0;
+            rememberHealthy(sample, false, motion_recovery.quality(effct_feat_num, feats_down_size));
             recovery_episode_active = false;
-            recent_continuity_checkpoint.reset();
-            rememberHealthy(motion_sample, false, motion_recovery->quality(effct_feat_num, feats_down_size));
+            recovery_deadline_active = false;
+            recovery_candidates.clear();
         }
-        else trusted_quality_frames = 0;
-        publishTrackingStatus(lidar_end_time, effct_feat_num, valid_lidar_batches, tracking_valid);
-        // publishTrackingStatus already records failure reasons at low frequency.
-
         /******* Publish odometry downsample *******/
-        if (tracking_valid) { set_posestamp(odomIMU.pose.pose); set_velstamp(odomIMU.twist.twist); }
         if (tracking_valid && !publish_odometry_without_downsample)
         {
             set_posestamp(odomIMU.pose.pose);
@@ -1100,6 +906,7 @@ void main_loop()
         LioInfo.lidar_valid_points = effct_feat_num;
         LioInfo.lidar_update_batches = valid_lidar_batches;
         LioInfo.tracking_valid = tracking_valid;
+        LioInfo.recovery_count = static_cast<uint32_t>(motion_recovery.recoveryCount());
 
         ros_output.publishLioInfo(LioInfo);
 
@@ -1144,28 +951,6 @@ int main(int argc, char **argv)
     // rclcpp::AsyncSpinner spinner(0);
     // spinner.start();
     readParameters(nh);
-    g1_lio::MotionRecoveryConfig tracking_config;
-    tracking_config.max_speed = nh->declare_parameter<double>("tracking.max_speed_m_s", 6.0);
-    tracking_config.recovery_speed = nh->declare_parameter<double>("tracking.recovery_speed_m_s", 8.0);
-    tracking_config.recovery_persistence = nh->declare_parameter<double>("tracking.recovery_persistence_s", 0.3);
-    tracking_config.retry_seconds = nh->declare_parameter<double>("tracking.retry_seconds", 1.0);
-    tracking_config.trusted_seed_max_speed = nh->declare_parameter<double>("tracking.trusted_seed_max_speed_m_s", 1.5);
-    stationary_update_enabled = nh->declare_parameter<bool>("tracking.stationary_update_enabled", true);
-    degeneracy_guard_enabled = nh->declare_parameter<bool>("mapping.degeneracy_guard_enabled", true);
-    lidar_huber_delta_m = nh->declare_parameter<double>("mapping.lidar_huber_delta_m", 0.1);
-    observability_config.min_eigen_ratio = nh->declare_parameter<double>("tracking.min_translation_eigen_ratio", 0.01);
-    const double tilt_limit_deg = nh->declare_parameter<double>("tracking.trusted_tilt_limit_deg", 2.5);
-    stationary_max_mean_speed = nh->declare_parameter<double>("tracking.stationary_max_mean_speed_m_s", 1.5);
-    if (!std::isfinite(tilt_limit_deg) || tilt_limit_deg <= 0 || tilt_limit_deg >= 90 ||
-        !std::isfinite(lidar_huber_delta_m) || lidar_huber_delta_m <= 0 ||
-        !std::isfinite(stationary_max_mean_speed) || stationary_max_mean_speed <= 0 ||
-        !std::isfinite(observability_config.min_eigen_ratio) ||
-        observability_config.min_eigen_ratio <= 0 || observability_config.min_eigen_ratio > 1)
-        throw std::invalid_argument("invalid tracking tilt or observability limit");
-    trusted_tilt_limit_rad = tilt_limit_deg * M_PI / 180.0;
-    motion_recovery = std::make_unique<g1_lio::MotionRecovery>(tracking_config);
-    tracking_status_pub = nh->create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
-        "/point_lio_enhance/tracking_status", rclcpp::QoS(5));
 
     cout << "lidar_type: " << lidar_type << endl;
     octvox_.reset(new OctVoxMapType(octVoxMap_options_));
@@ -1295,6 +1080,7 @@ int main(int argc, char **argv)
 
     executor->remove_node(nh);
     executor.reset();
+    accumulated_pub_group.reset();
 
     nh.reset();
 

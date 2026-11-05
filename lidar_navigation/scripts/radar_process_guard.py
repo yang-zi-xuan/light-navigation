@@ -53,10 +53,12 @@ def classify(process):
         return 'radar_container' if '__node:=g1_map_components' in argv else None
     if entry == 'g1_stack_supervisor.py':
         return 'radar_supervisor'
+    if entry == 'g1_process_lifecycle.py' and '--run-owned' in argv:
+        return 'radar_supervisor'
     if entry == 'run_g1_debug.sh':
         mode = argv[2] if entry != program and len(argv) > 2 else (
             argv[1] if entry == program and len(argv) > 1 else 'all')
-        return 'radar_wrapper' if mode in {'all', 'service', 'localization', 'navigation', 'bridge'} else None
+        return 'radar_wrapper' if mode in {'all', 'passive', 'service', 'localization', 'navigation', 'bridge'} else None
     if entry == 'fusion_control.sh':
         mode = argv[2] if entry != program and len(argv) > 2 else (
             argv[1] if entry == program and len(argv) > 1 else 'start')
@@ -211,6 +213,8 @@ def stop_conflicts(scan, send, clock, sleep, uid, protected, grace=(6, 3, 1),
                     continue
                 if identity not in sent:
                     send(process, number)
+                    if number == signal.SIGINT and process.state in {'T', 't'}:
+                        send(process, signal.SIGCONT)
                     sent.add(identity)
             if clock() >= deadline:
                 break

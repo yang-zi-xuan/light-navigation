@@ -4,7 +4,7 @@
 
 手机接入、采集启动与日志见 [PHONE_SETUP.md](PHONE_SETUP.md)。
 
-新机器人独立工作区，开发分支 `dev`。部署与版本说明见 [ASTRA_NAVIGATION.md](ASTRA_NAVIGATION.md)。15号硬件启动优先参考 [G1_15_DEPLOYMENT.md](G1_15_DEPLOYMENT.md)；实际目录为 `/home/unitree/astra-navigation`；旧目录名仅保留兼容链接，供现有构建产物和运行进程使用。
+新机器人独立工作区，开发分支 `dev`。部署与版本说明见 [ASTRA_NAVIGATION.md](ASTRA_NAVIGATION.md)。15号当前启动参考 [G1_15_STACK.md](G1_15_STACK.md)，初次迁移记录见 [G1_15_DEPLOYMENT.md](G1_15_DEPLOYMENT.md)；实际目录为 `/home/unitree/astra-navigation`；旧目录名仅保留兼容链接，供现有构建产物和运行进程使用。
 
 Codex 通过 MCP 或 JSON CLI 调用手机、雷达和运控工具。高层负责理解任务与选择路线，雷达负责局部规划、避障和跟踪；工具本身不调用模型API。
 
@@ -31,7 +31,7 @@ bash run_codex.sh --attach ipc:///tmp/longan_codex_bridge.sock
 
 MCP配置见 [codex.toml.example](vln_demo/config/codex.toml.example)。多轮CLI保持同一 `--session`，任务结束调用 `robot_stop`。
 
-工具桥只连接已运行的采集和雷达，不启动底层控制器。雷达默认启动只观察、规划；启用实际运动输出使用：
+工具桥只连接已运行的采集和雷达，不启动底层控制器。新机 `robot_stack.sh start` 和 `start_g1_15_observe.sh` 显式使用 `--no-actuate`，保持只采集、定位和规划。通用 `fusion_control.sh start` 默认启用 SDK 运动桥；手动只观测时必须加 `--no-actuate`。明确启用实际运动输出使用：
 
 ```bash
 cd /home/unitree/astra-navigation/lidar_navigation

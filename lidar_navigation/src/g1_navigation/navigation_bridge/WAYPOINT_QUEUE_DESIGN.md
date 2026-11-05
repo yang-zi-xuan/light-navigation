@@ -1,6 +1,6 @@
 # 导航队列
 
-Longan 融合由 navigation_manager 管理队列，关闭独立 waypoint_queue；非融合 classic 可使用独立队列。两者不能并行发布目标。
+Longan/Codex 与 classic 共用本地原生 waypoint_queue；CodexQueueAdapter 在同一队列上提供原有工具接口和回执。navigation_manager 仅聚合观测与地图，不发布目标或控制指令。
 
 融合队列最多 4 个未完成中间点，加 1 个独立终点。工具接口见 [CODEX.md](../../../../vln_demo/CODEX.md)。
 
@@ -19,4 +19,10 @@ Longan 融合由 navigation_manager 管理队列，关闭独立 waypoint_queue�
 
 waypoint_id 标识点，request_id 标识操作，不能混用。状态和回执中的 waypoint_queue 返回 ID 与顺序。未知回执只查原请求，不换 ID 重发。明确停止、手柄接管或坐标系重置按现有规则撤销相应队列。
 
-融合工具通过 `/g1/navigation/manage_queue_v2` 调用；v1 仅保留本地旧调用兼容。所有字段以 plan_interfaces 服务定义为准，工具/桥/manager/overlay 必须一致。身份字段只关联回执及取消，不成为运动许可。
+工具通过 `/g1/navigation/manage_queue_v2` 调用；`manage_queue` 保留旧调用兼容。原有 submit/query/cancel、state/snapshot、pause/resume 同时保留。所有字段以 plan_interfaces 服务定义为准，工具、桥、队列和 overlay 必须一致。身份字段只关联回执及取消，不成为运动许可。
+
+## 定位恢复后的清空
+
+`LioInfo.recovery_count`在LIO进程内恢复每接受一个历史种子时加一。waypoint_queue订阅`/point_lio_enhance/lio_info`，首个样本只记录基线，其后计数出现任何变化即按CLEAR_ALL语义清空队列并取消活动目标，状态原因记为`lio_recovery`，外部PoseStamped的stamp水位同样提升至当前时刻加50 ms。清空沿用既有取消链：规划器清除have_plan，前向节点清路径并发布零候选，旧MINCO因generation不匹配被拒绝。
+
+历史种子可能把位姿恢复到错误位置，旧目标与旧轨迹针对恢复前的位姿生成，因此恢复后不保留，需要重新设置目标。LIO重新初始化使计数归零同样触发清空。订阅使用SensorDataQoS，计数在后续样本中持续存在，单个样本丢失不影响判定。恢复期间新设置的目标不由本机制拒绝，仍受既有里程计超时约束。隔离ROS测试覆盖首个样本基线、计数不变保留目标、计数变化清空并拒绝旧MINCO，未在实机验证。

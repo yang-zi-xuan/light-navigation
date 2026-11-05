@@ -50,9 +50,9 @@ target_link_libraries(se2_planner Threads::Threads)
 
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
-  add_test(NAME planner_observation_recovery COMMAND ${Python3_EXECUTABLE}
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/test_observation_recovery.py $<TARGET_FILE:global_planning>)
-  set_tests_properties(planner_observation_recovery PROPERTIES TIMEOUT 75
+  add_test(NAME planner_queue_planning COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/test_queue_planning.py $<TARGET_FILE:global_planning>)
+  set_tests_properties(planner_queue_planning PROPERTIES TIMEOUT 75
     ENVIRONMENT "ROS_DOMAIN_ID=192;ROS_LOCALHOST_ONLY=1")
   add_executable(test_dynamic_obstacle_tracker test/test_dynamic_obstacle_tracker.cpp)
   target_include_directories(test_dynamic_obstacle_tracker PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

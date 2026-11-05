@@ -18,7 +18,9 @@
 | `/g1/navigation/map/{overview,local}/compressed` | ESDF 黑白灰底图与导航标注的 PNG，几何随同快照发布 |
 | `/g1/navigation/local_grid` | 0 空闲、100 占据、-1 未知 |
 | `/g1/navigation/travelled_path` | 已走轨迹 |
-| `/g1/navigation/goal`、`events`、`control` | 内部目标、执行事件与明确控制 |
+| `/g1/navigation/queue`、`queue_state` | 原生 C++ 队列管理与状态；与 Codex 服务使用同一队列 |
+| `/g1/navigation/active_goal`、`progress` | jiarun 原生队列目标与带执行身份的完成回执 |
+| `/g1/navigation/adapter_state` | Codex 回执及队列状态，供只读观察节点汇总 |
 | `/g1/navigation/bridge_state` | SDK/手柄诊断 |
 | `/g1/navigation/pause`、`resume` | 操作员暂停/恢复 |
 | `/minco_trajectory` | 规划轨迹 |

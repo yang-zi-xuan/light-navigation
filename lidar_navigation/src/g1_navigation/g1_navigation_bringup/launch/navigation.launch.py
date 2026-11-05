@@ -27,17 +27,16 @@ def _critical_process_exited(event, context):
 def _navigation_nodes(context):
     """Select one controller for the original MINCO planning chain."""
     backend = LaunchConfiguration("navigation_backend").perform(context)
-    fusion = LaunchConfiguration("fusion_mode").perform(context).lower() == "true"
-    if fusion and backend != "classic":
-        raise ValueError("fusion_mode requires classic backend")
-    # The fusion manager owns accepted goals and control epochs. The standalone
-    # queue is an alternative owner, never another writer in a fusion session.
-    queue_enabled = backend == "classic" and not fusion
+    codex = LaunchConfiguration("codex_adapter").perform(context).lower() == "true"
+    if codex and backend != "classic":
+        raise ValueError("codex_adapter requires classic backend")
+    # Both native and Codex requests execute through the same upstream queue.
+    queue_enabled = backend == "classic"
     share = get_package_share_directory("g1_navigation_bringup")
     mpc_share = get_package_share_directory("mpc_tracking")
     planner = Node(package="gcopter", executable="global_planning", name="g1_gcopter",
                    parameters=[os.path.join(share, "config", "gcopter_param.yaml"),
-                               {"fusion_mode": fusion, "queue.enabled": queue_enabled}], output="both")
+                               {"queue.enabled": queue_enabled}], output="both")
     relative = Node(package="navigation_bridge", executable="relative_goal_bridge", name="relative_goal_bridge",
                     parameters=[{"relative_goal.output_observation_stamp": queue_enabled}], output="both")
     if backend == "legacy":
@@ -54,10 +53,11 @@ def _navigation_nodes(context):
         os.path.join(mpc_share, "config", "mpc_param.yaml"),
         os.path.join(get_package_share_directory("navigation_bridge"), "config", "navigation_bridge.yaml"),
         os.path.join(mpc_share, "config", "forward_tracking.yaml"),
-        {"fusion_mode": fusion, "queue.enabled": queue_enabled},
+        {"queue.enabled": queue_enabled},
     ]
     return [relative] + ([
-        Node(package="navigation_bridge", executable="waypoint_queue", name="waypoint_queue", output="both"),
+        Node(package="navigation_bridge", executable="waypoint_queue", name="waypoint_queue",
+             parameters=[{"codex_adapter": codex}], output="both"),
     ] if queue_enabled else []) + [
         planner,
         Node(package="mpc_tracking", executable="forward_path_tracking", name="g1_forward_path_tracking",
@@ -80,14 +80,14 @@ def generate_launch_description():
         composable_node_descriptions=[
             ComposableNode(package="rog_map", plugin="rog_map::Component_ROGMap", name="g1_rog_map",
                            parameters=[rog_parameters, {"fusion_grid_enabled": ParameterValue(
-                               LaunchConfiguration("fusion_mode"), value_type=bool)}]),
+                               LaunchConfiguration("codex_adapter"), value_type=bool)}]),
             ComposableNode(package="map_bridge", plugin="Component_Map_Bridge", name="g1_map_bridge",
                            parameters=[bridge]),
         ])
     return LaunchDescription([
         RegisterEventHandler(OnProcessExit(on_exit=_critical_process_exited)),
         DeclareLaunchArgument("mpc", default_value="true", description="Start selected trajectory controller"),
-        DeclareLaunchArgument("fusion_mode", default_value="false", description="Use owned absolute goals and control epochs"),
+        DeclareLaunchArgument("codex_adapter", default_value="false", description="Expose Codex receipts on the native waypoint queue"),
         DeclareLaunchArgument("navigation_backend", default_value="classic",
                               description="MINCO chain controller: classic or legacy"),
         container,

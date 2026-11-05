@@ -1,5 +1,7 @@
 """Exercise the real shell entry with fake guard/ROS commands, never hardware."""
 import os
+import json
+import signal
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,6 +26,9 @@ class FusionStartupTests(unittest.TestCase):
         original = original.replace('/tmp/longan-lidar-fusion-${UID}.lock', str(self.root/'test.lock'))
         self.entry = scripts/'fusion_control.sh'
         self.entry.write_text(original)
+        shutil.copy2(Path(__file__).with_name('g1_process_lifecycle.py'), scripts/'g1_process_lifecycle.py')
+        # Installation validation has separate fixtures; this suite exercises lifecycle only.
+        (scripts/'check_navigation_install.py').write_text('import os, sys\nsys.exit(int(os.environ.get("TEST_INSTALL_RESULT", "0")))\n')
         (self.root/'dds.bash').write_text('true\n')
         (self.root/'install/setup.bash').write_text('export PATH="$TEST_BIN:$PATH"\n')
         (scripts/'build_g1_workspace.sh').write_text('echo build >> "$TEST_EVENTS"\n')
@@ -32,27 +37,40 @@ if [[ "$1" == - ]]; then cat >/dev/null; exit 0; fi
 echo guard >> "$TEST_EVENTS"
 exit "${TEST_GUARD_RESULT:-0}"
 ''')
-        (binaries/'ros2').write_text('''#!/usr/bin/env bash
-echo "ros2 $*" >> "$TEST_EVENTS"
-if [[ "$1" == launch ]]; then
-  touch "$TEST_LAUNCHED"
-  while [[ ! -f "$TEST_RELEASE" ]]; do sleep .05; done
-fi
+        (binaries/'ros2').write_text('''#!/usr/bin/python3
+import os, signal, sys, time
+from pathlib import Path
+with open(os.environ['TEST_EVENTS'], 'a') as log: log.write('ros2 '+' '.join(sys.argv[1:])+'\\n')
+if sys.argv[1] == 'launch':
+  try: os.fstat(9)
+  except OSError: pass
+  else: raise RuntimeError('launch inherited startup lock')
+  Path(os.environ['TEST_LAUNCHED']).write_text(str(os.getpid()))
+  if os.environ.get('TEST_EXIT_CODE'): sys.exit(int(os.environ['TEST_EXIT_CODE']))
+  if os.environ.get('TEST_IGNORE_SIGNALS'):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+  else:
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+  while not Path(os.environ['TEST_RELEASE']).exists(): time.sleep(.05)
+  Path(os.environ['TEST_RELEASE']).unlink()
+  sys.exit(7)
 ''')
         for path in binaries.iterdir():
             path.chmod(0o755)
         self.events = self.root/'events'
         self.release = self.root/'release'
         self.launched = self.root/'launched'
-        self.env = dict(os.environ, TEST_BIN=str(binaries), TEST_EVENTS=str(self.events),
+        self.env = dict(os.environ, HOME=str(self.root), TEST_BIN=str(binaries), TEST_EVENTS=str(self.events),
                         TEST_LAUNCHED=str(self.launched), TEST_RELEASE=str(self.release),
                         G1_DDS_SETUP=str(self.root/'dds.bash'), G1_ROS_DOMAIN_ID='185')
         self.child = None
 
     def tearDown(self):
-        self.release.touch()
         if self.child:
             try:
+                self.run_entry('shutdown')
                 self.child.communicate(timeout=5)
             except subprocess.TimeoutExpired:
                 self.child.kill()
@@ -61,30 +79,124 @@ fi
 
     def run_entry(self, *args, **environment):
         return subprocess.run(['bash', str(self.entry), *args], env=dict(self.env, **environment),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=12)
 
-    def test_duplicate_start_does_not_run_cleanup_again(self):
-        self.child = subprocess.Popen(['bash', str(self.entry), 'start', '--actuate'], env=self.env,
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    def launch(self, *args, **environment):
+        self.child = subprocess.Popen(['bash', str(self.entry), 'start', *args],
+                                     env=dict(self.env, **environment), stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True)
         deadline = time.monotonic()+5
         while not self.launched.exists() and time.monotonic()<deadline:
             if self.child.poll() is not None:
-                self.fail('first startup exited: '+str(self.child.communicate()))
+                self.fail('startup exited: '+str(self.child.communicate()))
             time.sleep(.02)
         self.assertTrue(self.launched.exists())
+        return int(self.launched.read_text())
+
+    def test_duplicate_start_does_not_run_cleanup_again(self):
+        self.launch('--actuate')
         result = self.run_entry('start')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.events.read_text().splitlines(), [
             'guard', 'ros2 launch g1_navigation_bringup fusion.launch.py actuate:=true'])
         self.assertIsNone(self.child.poll())
-        self.release.touch()
+        self.assertEqual(self.run_entry('shutdown').returncode, 0)
         self.assertEqual(self.child.wait(timeout=5), 0)
+
+    def test_crash_restarts_whole_launch_and_explicit_stop_cancels_retry(self):
+        first = self.launch()
+        os.kill(first, signal.SIGKILL)
+        deadline = time.monotonic()+6
+        while int(self.launched.read_text()) == first and time.monotonic()<deadline:
+            time.sleep(.02)
+        second = int(self.launched.read_text())
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.run_entry('shutdown').returncode, 0)
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertFalse((self.root/'runtime/process_owner.json').exists())
+        self.assertEqual(sum(line.startswith('ros2 launch') for line in self.events.read_text().splitlines()), 2)
+
+    def test_stopped_uncooperative_child_is_killed_and_lock_reusable(self):
+        first = self.launch(TEST_IGNORE_SIGNALS='1')
+        os.kill(first, signal.SIGSTOP)
+        before = time.monotonic()
+        result = self.run_entry('shutdown')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(time.monotonic()-before, 7)
+        self.child.communicate(timeout=2)
+        self.launched.unlink()
+        second = self.launch()
+        self.assertNotEqual(first, second)
+
+    def test_restart_defaults_to_sdk_bridge_and_keeps_terminal_output(self):
+        self.launch('--no-actuate')
+        old = self.child
+        self.child = subprocess.Popen(['bash', str(self.entry), 'restart'], env=self.env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic()+6
+        while 'actuate:=true' not in self.events.read_text() and time.monotonic()<deadline:
+            time.sleep(.02)
+        self.assertIn('actuate:=true', self.events.read_text())
+        stdout, stderr = old.communicate(timeout=2)
+        self.assertIn('G1 stack launch PID', stdout)
+        self.assertEqual(old.returncode, 0, stderr)
+
+    def test_dead_owner_orphan_is_cleaned_before_next_launch(self):
+        first = self.launch()
+        self.child.kill()
+        self.child.wait(timeout=2)
+        # The child inherits stdout, but must not inherit the startup lock.
+        self.child.stdout.close()
+        self.child.stderr.close()
+        self.launched.unlink()
+        second = self.launch()
+        self.assertNotEqual(first, second)
+        stat = Path('/proc')/str(first)/'stat'
+        self.assertTrue(not stat.exists() or stat.read_text().rpartition(')')[2].split()[0] == 'Z')
 
     def test_failed_cleanup_prevents_ros_launch(self):
         result = self.run_entry('start', TEST_GUARD_RESULT='1')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.events.read_text().splitlines(), ['guard'])
         self.assertFalse(self.launched.exists())
+
+    def test_incomplete_install_exits_before_locks_cleanup_or_retry(self):
+        result = self.run_entry('start', TEST_INSTALL_RESULT='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.events.exists())
+        self.assertFalse(self.launched.exists())
+        self.assertFalse((self.root/'.cache/g1-debug-locks').exists())
+        self.assertFalse((self.root/'runtime/process_owner.json').exists())
+
+    def test_ownership_exit_is_returned_without_retry(self):
+        result = self.run_entry('start', TEST_EXIT_CODE='73')
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertIn('automatic retry cancelled', result.stdout)
+        self.assertEqual(sum(line.startswith('ros2 launch') for line in self.events.read_text().splitlines()), 1)
+        self.assertFalse((self.root/'runtime/process_owner.json').exists())
+
+    def test_invalid_restart_keeps_existing_owner_running(self):
+        first = self.launch()
+        for arguments, environment in ((('restart', '--bad'), {}),
+                                       (('restart',), {'G1_ROS_DOMAIN_ID':'233'}),
+                                       (('restart',), {'G1_ROS_DOMAIN_ID':'bad'})):
+            with self.subTest(arguments=arguments, environment=environment):
+                result = self.run_entry(*arguments, **environment)
+                self.assertEqual(result.returncode, 2)
+                self.assertIsNone(self.child.poll())
+                self.assertEqual(int(self.launched.read_text()), first)
+
+    def test_shared_owner_or_legacy_component_lock_rejects_before_guard(self):
+        import fcntl
+        locks = self.root/'.cache/g1-debug-locks'
+        locks.mkdir(parents=True)
+        for name in ('control', 'localization', 'navigation', 'bridge'):
+            with self.subTest(name=name), (locks/(name+'.lock')).open('w') as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                result = self.run_entry('start', '--actuate')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.events.exists(), 'guard must not run while another owner holds a lock')
+                self.assertFalse(self.launched.exists())
 
     def test_non_start_actions_do_not_cleanup(self):
         for action in ('build', 'pause', 'resume', 'status'):

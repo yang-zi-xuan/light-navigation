@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Own one launch tree with bounded shutdown and restart; no external stack control."""
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+import uuid
+
+
+@dataclass(frozen=True)
+class Process:
+    pid: int
+    ppid: int
+    start_time: int
+    uid: int
+    argv: tuple
+    state: str = 'S'
+    owner_token: str = ''
+
+
+def read_process(pid):
+    directory = Path('/proc') / str(pid)
+    try:
+        fields = (directory/'stat').read_text().rpartition(')')[2].split()
+        uid = directory.stat().st_uid
+        argv = tuple(s.decode(errors='replace') for s in (directory/'cmdline').read_bytes().split(b'\0') if s)
+        token = ''
+        try:
+            environment = dict(s.split(b'=', 1) for s in (directory/'environ').read_bytes().split(b'\0') if b'=' in s)
+            token = environment.get(b'G1_PROCESS_OWNER', b'').decode()
+        except PermissionError:
+            pass  # Other users' processes cannot be owned by this instance.
+        return Process(int(pid), int(fields[1]), int(fields[19]), uid, argv, fields[0], token)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def scan_processes():
+    result = {}
+    for path in Path('/proc').iterdir():
+        if path.name.isdigit():
+            process = read_process(int(path.name))
+            if process:
+                result[process.pid] = process
+    return result
+
+
+def send_signal(process, number):
+    current = read_process(process.pid)
+    if current and current.start_time == process.start_time and current.uid == process.uid:
+        try:
+            os.kill(process.pid, number)
+        except ProcessLookupError:
+            pass
+
+
+def owned_state_path(root):
+    return Path(root).resolve() / 'runtime' / 'process_owner.json'
+
+
+def write_owned_state(root, state):
+    path = owned_state_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
+    temporary.replace(path)
+
+
+def owned_processes(state):
+    # A per-instance environment token survives reparenting and detached helper
+    # processes. Every signal still verifies PID/start_time/UID at send time.
+    return {pid: process for pid, process in scan_processes().items()
+            if process.uid == state['uid'] and process.owner_token == state['token']
+            and process.state not in {'Z', 'X'}}
+
+
+def stop_owned_children(state, grace=(2.0, 1.0, 1.0)):
+    for number, timeout in zip((signal.SIGINT, signal.SIGTERM, signal.SIGKILL), grace):
+        deadline = time.monotonic()+timeout
+        sent = set()
+        while True:
+            pending = owned_processes(state)
+            if not pending:
+                return
+            for process in pending.values():
+                # First let launch propagate SIGINT; later stages reach every
+                # remaining descendant, including newly orphaned processes.
+                if number == signal.SIGINT and process.ppid in pending:
+                    continue
+                identity = (process.pid, process.start_time)
+                if identity not in sent:
+                    send_signal(process, number)
+                    if process.state in {'T', 't'}:
+                        send_signal(process, signal.SIGCONT)
+                    sent.add(identity)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(.05)
+    remaining = owned_processes(state)
+    if remaining:
+        raise RuntimeError('本次雷达子进程仍未退出，禁止重启。PID: '+','.join(map(str, remaining)))
+
+
+def read_owned_state(root):
+    path = owned_state_path(root)
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return None
+    if (state.get('root') != str(Path(root).resolve()) or state.get('uid') != os.getuid()
+            or not isinstance(state.get('token'), str) or len(state['token']) != 32
+            or not isinstance(state.get('pid'), int) or state['pid'] <= 1
+            or not isinstance(state.get('start_time'), int)):
+        raise RuntimeError('雷达生命周期身份文件无效，未发送信号：'+str(path))
+    return state
+
+
+def shutdown_owned(root):
+    state = read_owned_state(root)
+    if state is None:
+        print('本工作区没有托管雷达实例。', flush=True)
+        return
+    owner = read_process(state['pid'])
+    if owner and (owner.start_time != state['start_time'] or owner.uid != state['uid']):
+        # The saved PID was reused. Only token-identified descendants belong to
+        # this old instance; never signal the unrelated new PID owner.
+        owner = None
+    if owner:
+        expected_script = str(Path(root).resolve()/'scripts'/'g1_process_lifecycle.py')
+        if '--run-owned' not in owner.argv or expected_script not in owner.argv:
+            raise RuntimeError('雷达 owner 命令与身份文件不符，未发送信号。')
+        send_signal(owner, signal.SIGTERM)
+        if owner.state in {'T', 't'}:
+            send_signal(owner, signal.SIGCONT)
+        deadline = time.monotonic()+6.0
+        while time.monotonic() < deadline:
+            current = read_process(owner.pid)
+            if not current or current.start_time != owner.start_time or current.state in {'Z', 'X'}:
+                break
+            time.sleep(.05)
+        else:
+            # Explicit shutdown remains bounded even if the owner itself is stuck.
+            stop_owned_children(state)
+            send_signal(owner, signal.SIGKILL)
+            deadline = time.monotonic()+1.0
+            while time.monotonic() < deadline:
+                current = read_process(owner.pid)
+                if not current or current.start_time != owner.start_time or current.state in {'Z', 'X'}:
+                    break
+                time.sleep(.05)
+            else:
+                raise RuntimeError('雷达 owner 尚未退出，启动锁继续保留。')
+    stop_owned_children(state)
+    current = read_owned_state(root)
+    if current and current['token'] == state['token']:
+        owned_state_path(root).unlink(missing_ok=True)
+    print('本工作区雷达实例已停止。', flush=True)
+
+
+def run_owned(root, command):
+    if command and command[0] == '--':
+        command = command[1:]
+    if not command:
+        raise ValueError('missing launch command')
+    root = str(Path(root).resolve())
+    # The caller already owns the startup lock, so a previous dead owner's
+    # remaining token-labelled children can be removed without racing a start.
+    old = read_owned_state(root)
+    if old:
+        old_owner = read_process(old['pid'])
+        if old_owner and old_owner.start_time == old['start_time'] and old_owner.state not in {'Z', 'X'}:
+            raise RuntimeError('存在仍活动的雷达 owner，拒绝覆盖其身份。')
+        stop_owned_children(old)
+    owner = read_process(os.getpid())
+    state = dict(root=root, uid=os.getuid(), pid=os.getpid(), start_time=owner.start_time,
+                 token=uuid.uuid4().hex, phase='starting', attempt=0)
+    stopping = False
+
+    def stop_requested(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, stop_requested)
+    signal.signal(signal.SIGTERM, stop_requested)
+    child = None
+    result = 0
+    try:
+        write_owned_state(root, state)
+        while not stopping:
+            started = time.monotonic()
+            state.update(phase='running', attempt=state['attempt']+1)
+            env = dict(os.environ, G1_PROCESS_OWNER=state['token'])
+            child = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                     close_fds=True, start_new_session=True)
+            state['launch_pid'] = child.pid
+            write_owned_state(root, state)
+            print('G1 stack launch PID {}, attempt {}'.format(child.pid, state['attempt']), flush=True)
+            while not stopping and child.poll() is None:
+                time.sleep(.05)
+            stop_owned_children(state)
+            child.wait(timeout=1)
+            if stopping:
+                break
+            if child.returncode == 73:
+                # Entrypoints reserve 73 for an existing owner/component. Retrying
+                # this refusal would fight another live workspace indefinitely.
+                print('G1 stack startup ownership conflict; automatic retry cancelled', flush=True)
+                result = 73
+                break
+            # Whole launch generation restarts: map origin, manager and targets
+            # are recreated together. No remembered goal is sent after restart.
+            if time.monotonic()-started >= 30.0:
+                state['attempt'] = 0
+            delay = min(5.0, 1.0+state['attempt'])
+            state.update(phase='backoff', last_exit=child.returncode, retry_seconds=delay)
+            write_owned_state(root, state)
+            print('G1 stack launch exited {}; retry in {:.1f}s'.format(child.returncode, delay), flush=True)
+            deadline = time.monotonic()+delay
+            while not stopping and time.monotonic() < deadline:
+                time.sleep(.05)
+    finally:
+        state['phase'] = 'stopping'
+        write_owned_state(root, state)
+        stop_owned_children(state)
+        if child is not None:
+            child.wait(timeout=1)
+        current = read_owned_state(root)
+        if current and current['token'] == state['token']:
+            owned_state_path(root).unlink(missing_ok=True)
+    return result
+
+
+def status_owned(root):
+    state = read_owned_state(root)
+    if state is None:
+        print(json.dumps({'phase': 'stopped', 'root': str(Path(root).resolve()), 'owner_alive': False}))
+        return
+    owner = read_process(state['pid'])
+    alive = bool(owner and owner.start_time == state['start_time'] and owner.uid == state['uid']
+                 and owner.state not in {'Z', 'X'})
+    result = dict(state, owner_alive=alive,
+                  owned_pids=sorted(owned_processes(state)))
+    if not alive:
+        result['phase'] = 'orphaned' if result['owned_pids'] else 'stopped'
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--run-owned', metavar='WORKSPACE')
+    mode.add_argument('--shutdown-owned', metavar='WORKSPACE')
+    mode.add_argument('--status-owned', metavar='WORKSPACE')
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    try:
+        if args.run_owned:
+            return run_owned(args.run_owned, args.command)
+        if args.shutdown_owned:
+            shutdown_owned(args.shutdown_owned)
+        else:
+            status_owned(args.status_owned)
+        return 0
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.exit(1, str(error)+'\n')
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

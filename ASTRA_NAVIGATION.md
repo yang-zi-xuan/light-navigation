@@ -2,11 +2,11 @@
 
 新机器人（15号）使用独立Git仓库，开发分支为 `dev`，不继承老机历史。实际工程目录已改为 `/home/unitree/astra-navigation`。旧路径 `/home/unitree/longan-codex-dev` 仅为指向新目录的兼容符号链接，供已编译overlay、虚拟环境和现有进程继续使用，不是第二份代码；暂勿删除该链接。VS Code可打开 `Astra Navigation.code-workspace`。
 
-## 本次同步
+## 当前雷达同步版本
 
-来源为3号机 `/home/unitree/longan-codex-dev` 的 `dev` 提交 `cc616aa21f4d2f019162e05f4c66f732749dfde0`（2026-11-05）。本次同步 Codex导航、雷达核心、手机采集源码及对应文档；相对首次迁移的 `b2dc594`，补齐LIO修复、退化处理、近期历史恢复和有界诊断记录。
+雷达源码采用3号机 `/home/unitree/longan-codex-dev` 的完整提交 `475835cfeacc173c446dafdc0f9a1a1585301d6f`（2026-11-05），包含定位、原生目标队列、规划跟踪、地图图层和启动检查；旧机尚未提交的定位修改不在此次同步范围。模型的雷达工具说明同步更新，新机手机采集及图片异步归档保留。
 
-jiarun约定雷达包的最新LIO与诊断实现已集成到上述版本；保留Longan目标、队列和回执接口，不额外引入jiarun网页控制台及其整机自启动脚本。逐文件来源与哈希见 `MIGRATION_SOURCE.json`。
+逐文件来源、哈希与新机适配见 [雷达同步清单](lidar_navigation/ROBOT_SYNC_MANIFEST.json)。初次完整工作区迁移来源仍保留在 `MIGRATION_SOURCE.json`；不复制旧机Git历史、构建产物或私密配置，也不回写旧机与原始jiarun工程。
 
 ## 新机适配
 
@@ -25,9 +25,9 @@ APK共90546字节，与老机Longan集成版最终签名包一致。它包含统
 
 ## 验证与运行边界
 
-本次进行编译与离线测试，不启动雷达采集、不重启Codex桥、传感器或运控，不发送实机运动。构建及测试结果见 `MIGRATION_VALIDATION.json`。正在运行的进程不会因源码更新自动重启。
+雷达同步进行独立构建与离线测试，不启动雷达采集、Codex桥、传感器或运控，不发送实机运动。当前验证结果见 `lidar_navigation/ROBOT_SYNC_VALIDATION.json`，初次迁移结果保留在 `MIGRATION_VALIDATION.json`。源码更新不会自动重启已有进程。
 
-15号硬件启动以 `G1_15_DEPLOYMENT.md` 和 `lidar_navigation/docs/G1_15_MID360S_DEPLOYMENT.md` 为准；`WORKSPACE_STARTUP.md` 为同步来的通用/源机指南，涉及网卡、雷达时间和手机启用时优先遵循本机专用配置。
+15号当前启动优先参考 `G1_15_STACK.md` 和 `lidar_navigation/docs/G1_15_MID360S_DEPLOYMENT.md`；`G1_15_DEPLOYMENT.md`保留初次部署验证；`WORKSPACE_STARTUP.md` 为同步来的通用/源机指南，涉及网卡、雷达时间和手机启用时优先遵循本机专用配置。
 
 本机可独立查看版本：
 
@@ -37,4 +37,4 @@ git status
 git log --oneline -5
 ```
 
-运行日志、构建产物、APK、模型及私密配置不进入Git；源代码、新机配置模板、部署说明和APK校验清单纳入版本管理。此次改动前的文件副本留在 `.migration_backups/astra_navigation_20261105_102144/`。
+运行日志、构建产物、APK、模型及私密配置不进入Git；源代码、新机配置模板、部署说明和APK校验清单纳入版本管理。初次迁移的文件副本保留在 `.migration_backups/astra_navigation_20261105_102144/`。雷达同步的构建与验证记录位于 `.runtime/lidar-sync-20261105/`。

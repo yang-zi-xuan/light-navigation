@@ -47,7 +47,7 @@ public:
   bool hasPath() const{return !path_.empty();}
   const std::vector<Point>& path() const{return path_;}
   // A replacement for the same goal retains yaw continuity and terminal completion.
-  bool setPath(std::vector<Point> path,Pose goal,bool same_goal,bool terminal_yaw=true,bool preserve_command=false){
+  bool setPath(std::vector<Point> path,Pose goal,bool same_goal,bool terminal_yaw=true){
     if(path.empty()||!g1_se2::finite(goal)) return false;
     for(const auto &p:path)if(!std::isfinite(p.x)||!std::isfinite(p.y))return false;
     path[0].s=0;
@@ -63,8 +63,7 @@ public:
     for(size_t i=0;i+1<path.size();++i)
       path[i].heading=std::atan2(path[i+1].y-path[i].y,path[i+1].x-path[i].x);
     path.back().heading=path.size()>1?path[path.size()-2].heading:goal.yaw;
-    if(!same_goal){progress_=0;terminal_=aligning_=false;
-      if(!preserve_command){last_yaw_=last_vx_=0;have_command_=false;}}
+    if(!same_goal){progress_=0;terminal_=aligning_=false;last_yaw_=last_vx_=0;have_command_=false;}
     path_=std::move(path);goal_=goal;terminal_yaw_=terminal_yaw;
     // Arc length belongs to this path. Relocate once using the last observed pose.
     projected_=have_pose_;

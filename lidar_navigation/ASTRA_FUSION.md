@@ -6,13 +6,13 @@
 
 ```bash
 bash scripts/fusion_control.sh build
-bash scripts/fusion_control.sh start            # 仅观测与规划
-bash scripts/fusion_control.sh start --actuate  # 启用实机运动输出
+bash scripts/g1_control.sh start --no-actuate  # 定位、地图、规划；不启动 SDK 输出
+bash scripts/g1_control.sh start               # 启用实机运动输出
 ```
 
-`start` 默认 `actuate=false`，可以受理目标并显示 tracking，但不驱动机器人。实机导航使用 `--actuate`，底层运控与采集由各自入口启动。
+`start` 默认启用 SDK 运动桥，`--no-actuate` 显式关闭。底层运控与原始雷达、手机采集由各自入口准备；雷达、队列、规划、跟踪、Codex 适配与地图渲染均使用本工作区的源码和独立 overlay，不需要 jiarun 工作区的进程或构建产物。
 
-启动器加载本地 overlay，取得独占锁并清理同账户、同 ROS 域的冲突雷达链；已有本工作区实例时拒绝重复启动，先在原终端按 Ctrl+C 退出。保留底层运控、相机和原始雷达驱动；不使用 `zijigan` 启动或恢复导航。定位初始化时保持静止。
+启动器加载本地 overlay，并取得与其他雷达入口共享的独占锁；已有实例时拒绝重复启动，由操作员在原入口退出后再切换。保留底层运控、相机和原始雷达驱动；不使用 `zijigan` 启动或恢复导航。定位初始化时保持静止。
 
 ```bash
 bash scripts/fusion_control.sh pause   # 撤销目标并暂停自动输出，保留建图
@@ -32,6 +32,7 @@ Codex 根据任务、雷达图、位姿、相机和手机路线选择尽可能�
 
 ## 控制契约
 
+- 本地移植的 jiarun C++ `waypoint_queue` 是唯一执行队列，沿 `/g1/navigation/active_goal` → GCOPTER → MINCO → 前向跟踪器运行。原 `submit/query/cancel/manage_queue_v2` 服务在同一个队列实例上完成原子操作和回执关联；Python `navigation_manager` 只汇总观测并发布状态和图片，不再调度运动。
 - 默认 classic 使用 ESDF/JPS/GCOPTER 与前向跟踪器；障碍检查属于规划器，跟踪器不额外订阅地图或增加净空门控。
 - 无效替换轨迹保留旧有效轨迹；单次规划失败保留目标重试；定位短暂失效时零速等待。保留上游里程计、速度消息时效、有限数值和轨迹检查。
 - owner、地图会话、控制/目标代次只关联回执及取消，不能成为普通运动许可。不得增加 LIO 有效性/2 秒年龄、manager 0.5 秒心跳、SDK 0.25 秒状态、融合规划 SDF 2 秒或 odom 0.5 秒的新鲜度许可，也不能通过改名或放宽阈值保留这些条件。
@@ -43,7 +44,7 @@ Codex 根据任务、雷达图、位姿、相机和手机路线选择尽可能�
 
 `map` 是本次定位会话的固定局部坐标系，单位米，+Z 向上，yaw 绕 +Z 逆时针为正；地图上方不是地理北。真实机体位姿来自 `/Odometry_to_base_link`，固定世界轴里程计不能用于机头朝向。
 
-默认规划窗口 100×100 米，分辨率 0.1 米；局部更新与导出 50×50 米，ROG 实际分配 505×505×13 格。overview 显示窗口及轨迹/目标，local 是机器人周围半径 25 米圆图。显示范围不等于可规划范围。
+默认规划窗口 200×200 米，分辨率 0.1 米；局部更新与导出 50×50 米，ROG 实际分配 505×505×13 格。overview 显示窗口及轨迹/目标，local 是机器人周围半径 25 米圆图。显示范围不等于可规划范围。
 
 | 图层 | 含义 |
 | --- | --- |
@@ -68,3 +69,5 @@ Codex 根据任务、雷达图、位姿、相机和手机路线选择尽可能�
 沿原路线继续延长用 `robot_append_final`（`APPEND_FINAL=5`）：一次原子操作保留所有未完成中间点，把未完成旧终点移到中间点末尾，再设置新终点。当前执行点的身份和轨迹保持；旧终点已完成则不重复经过。需要保留旧终点而已有4个中间点，或新ID与保留点冲突时，整次拒绝且原路线不变。无终点时直接设置新终点并启动暂存点。该操作不使用 `clear_intermediates`。
 
 配置位于 `src/g1_navigation/g1_navigation_bringup/config`、`mpc_tracking/config`、`navigation_bridge/config`。工具桥、manager、ROS 消息和 SDK 桥应来自同一正式提交；IPC v3 不与旧协议混用。离线检查见 [VALIDATION.md](VALIDATION.md)。
+
+控制实现的来源校验和与九份参数的语义校验和记录在 [NATIVE_QUEUE_PORT.json](NATIVE_QUEUE_PORT.json)。该文件用于溯源，启动不读取外部工作区。

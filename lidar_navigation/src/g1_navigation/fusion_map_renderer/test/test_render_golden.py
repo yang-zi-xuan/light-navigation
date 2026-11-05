@@ -1,8 +1,11 @@
-"""Pixel-level equivalence between the C++ renderer and the frozen Python reference.
+"""Coordinate-contract regression against the frozen pre-console Python renderer.
 
 usage: python3 test_render_golden.py <path-to-render_cli> [cases]
 The reference is test/reference/render_reference.py, an unmodified copy of
-lidar_fusion/render.py taken before rendering moved to C++.
+lidar_fusion/render.py taken before rendering moved to C++. Appearance intentionally
+differs now: test_json_and_render.cpp checks the upstream console's layer colours,
+point sizes, blank snapshots and viewport. This checks legacy bounds and projection
+without updating the reference to mirror the new raster implementation.
 """
 import json
 import math
@@ -120,7 +123,8 @@ def spec_for(s, view, width, height, radius):
     def grid_json(g):
         return None if g is None else dict(g, data=list(g['data']))
     target = s.records.get(s.pending_id or s.active_id or s.latest_goal_id)
-    return {'view': view, 'width': width, 'height': height, 'radius': radius, 'state': {
+    return {'view': view, 'width': width, 'height': height, 'radius': radius,
+            'circular_local': radius is not None, 'state': {
         'session_id': s.session_id, 'pose': s.pose, 'start': s.start,
         'target': None if not target else dict(x=target['x'], y=target['y']),
         'path': [[p[0], p[1]] for p in s.path], 'planned_path': [[p[0], p[1]] for p in s.planned_path],
@@ -164,16 +168,15 @@ def main():
                     continue
                 checked += 1
                 (size_a, raw_a), (size_b, raw_b) = decode_png(png), decode_png(out.read_bytes())
-                if size_a != size_b or raw_a != raw_b:
-                    differing = sum(1 for p, q in zip(raw_a, raw_b) if p != q) if size_a == size_b else -1
-                    print('FAIL pixels', label, size_a, size_b, 'differing bytes', differing)
+                if size_a != size_b:
+                    print('FAIL canvas dimensions', label, size_a, size_b)
                     failures += 1
                 cpp_bounds = json.loads(Path(str(out) + '.json').read_text())
-                if not close(json.loads(json.dumps(bounds)), cpp_bounds):
-                    keys = [k for k in bounds if not close(json.loads(json.dumps(bounds))[k], cpp_bounds.get(k))]
+                keys = [k for k in bounds if not close(json.loads(json.dumps(bounds))[k], cpp_bounds.get(k))]
+                if keys:
                     print('FAIL bounds', label, keys)
                     failures += 1
-    print('%d renders compared, %d failures; Python %.2f s total, C++ incl. process start %.2f s total' % (checked, failures, py_time, cpp_time))
+    print('%d view geometries compared, %d failures; Python %.2f s total, C++ incl. process start %.2f s total' % (checked, failures, py_time, cpp_time))
     return 1 if failures else 0
 
 
