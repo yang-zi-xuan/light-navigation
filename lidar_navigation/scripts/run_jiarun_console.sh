@@ -3,7 +3,7 @@
 set -eo pipefail
 [[ $# == 0 || ( $# == 1 && "$1" == --check-only ) ]] || { echo "Usage: $0 [--check-only]" >&2; exit 2; }
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-workspace=${G1_CONSOLE_WORKSPACE:-$ROOT}
+workspace=${G1_CONSOLE_WORKSPACE:-$HOME/jiarun/G1_of_Astra_ws}
 workspace=$(cd -- "$workspace" && pwd -P)
 install_root=${G1_CONSOLE_INSTALL_ROOT:-$workspace/install}
 prefix="$install_root/g1_console"

@@ -16,6 +16,8 @@ Longan 的 start 和 restart 都自动启动 console，`--no-actuate` 也保留�
 
 `G1_CONSOLE_WORKSPACE` 指定 console 来源工作区，默认 `$HOME/jiarun/G1_of_Astra_ws`。`G1_CONSOLE_PYTHON` 指定其 Python，默认使用来源工作区的 `.venv/bin/python`。`G1_CONSOLE_PORT` 指定 loopback HTTP 端口，默认 8875，范围 1024 至 65535。入口只加载该工作区的 `g1_console` 包，定位和导航继续使用 Longan 安装。console 沿用远端现有 profile 和前端文件，脚本不修改这些参数。
 
+15号默认从 `/home/unitree/jiarun/G1_of_Astra_ws` 加载console，定位导航仍使用Longan安装。默认DDS为 `config/g1_15_cyclonedds.xml`，`G1_DDS_CONFIG` 可覆盖。Mid360s原始采集仍由 `scripts/start_g1_15_mid360s.sh` 启动，主入口不重复创建驱动。15号保留 `sensor_input.use_ntp=false`，因为本机Mid360s驱动已输出本机ROS时间。`start --no-actuate` 关闭SDK桥和console目标发布，保留网页。
+
 仅需要定位导航而关闭 SDK 运动桥时，使用：
 
 ```bash

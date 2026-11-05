@@ -43,7 +43,7 @@ source "${G1_DDS_SETUP:-$HOME/cyclonedds_ws/install/setup.bash}"
 source "$ROOT/install/setup.bash"
 set -u
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-export CYCLONEDDS_URI="${G1_DDS_CONFIG:-$HOME/cyclonedds_ws/cyclonedds.xml}"
+export CYCLONEDDS_URI="${G1_DDS_CONFIG:-$ROOT/config/g1_15_cyclonedds.xml}"
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-${G1_ROS_DOMAIN_ID:-0}}"
 case "$action" in
   start)
@@ -70,7 +70,7 @@ case "$action" in
     exec 16>"$shared_locks/web.lock"
     flock -n 16 || { echo "已有 console 入口运行，请先在所属工作区关闭。" >&2; exit 1; }
     export G1_CONSOLE_LAUNCHER="$ROOT/scripts/run_jiarun_console.sh"
-    export G1_CONSOLE_WORKSPACE="$ROOT"
+    export G1_CONSOLE_WORKSPACE="${G1_CONSOLE_WORKSPACE:-$HOME/jiarun/G1_of_Astra_ws}"
     export G1_CONSOLE_ENABLE_GOALS="$actuate"
     bash "$G1_CONSOLE_LAUNCHER" --check-only
     if [[ "$actuate" == true ]]; then
