@@ -45,7 +45,7 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(tool=name):
                 backend = Backend()
                 runtime = RobotRuntime(request=backend.request, task_id='pixels')
-                observed, _ = await runtime.call('robot_observe', {'sources': ['map_local']})
+                observed, _ = await runtime.call('robot_observe', {'sources': ['map_grid']})
                 reply, _ = await runtime.call(name, {
                     'request_id': 'pixel_01', 'reason': 'door passage', 'u': 80, 'v': 70,
                     'observation_token': observed['observations'][0]['observation_token'], **options})
@@ -56,6 +56,53 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((sent['x'], sent['y']), (1., 1.))
                 self.assertEqual(sent['archive_context']['tool'], name)
                 self.assertEqual(sent['archive_context']['request_id'], 'pixel_01')
+                self.assertEqual(sent['archive_context']['source_snapshot_id'], 'snap-1')
+                self.assertEqual(sent['archive_context']['map_session_id'], 'map-1')
+
+    async def test_metric_decision_uses_last_read_frame_after_restore_without_another_read(self):
+        backend = Backend()
+        runtime = RobotRuntime(request=backend.request, task_id='same_picture')
+        await runtime.call('robot_observe', {'sources': ['map_grid']})
+        await runtime.status()  # A later status token must not hide the image token.
+        restored = RobotRuntime(request=backend.request, saved=copy.deepcopy(runtime.export()))
+        backend.calls.clear()
+        reply, _ = await restored.call('robot_goal', {
+            'request_id': 'metric', 'reason': 'road seen in grid', 'x': 2, 'y': 1})
+        self.assertTrue(reply['accepted'], reply)
+        self.assertEqual([call['op'] for call in backend.calls], ['set_lidar_goal'])
+        context = backend.calls[0]['archive_context']
+        self.assertEqual(context['source_snapshot_id'], 'snap-1')
+        self.assertEqual(context['map_session_id'], 'map-1')
+        self.assertEqual(reply['snapshot_id'], 'snap-1')
+
+    async def test_explicit_image_token_keeps_its_frame_after_a_newer_read(self):
+        backend = Backend()
+        runtime = RobotRuntime(request=backend.request)
+        first, _ = await runtime.call('robot_observe', {'sources': ['map_grid']})
+        token = first['observations'][0]['observation_token']
+        request = backend.request
+
+        def new_frame(payload, timeout_ms):
+            reply = request(payload, timeout_ms)
+            if isinstance(payload, dict) and payload.get('op') == 'observe_lidar':
+                reply['snapshot_id'] = 'snap-2'
+            return reply
+
+        runtime.request = new_frame
+        await runtime.call('robot_observe', {'sources': ['map_grid']})
+        result, _ = await runtime.call('robot_goal', {'request_id': 'selected_frame',
+            'reason': 'use original evidence', 'x': 2, 'y': 1, 'observation_token': token})
+        self.assertTrue(result['accepted'], result)
+        self.assertEqual(backend.motions()[-1]['archive_context']['source_snapshot_id'], 'snap-1')
+
+    async def test_owner_rotation_does_not_implicitly_archive_another_owners_picture(self):
+        backend = Backend()
+        runtime = RobotRuntime(request=backend.request)
+        await runtime.call('robot_observe', {'sources': ['map_grid']})
+        await runtime.call('robot_goal', {'request_id': 'before', 'reason': 'first', 'x': 1, 'y': 1})
+        await runtime.call('robot_stop', {'reason': 'stop'})
+        await runtime.call('robot_goal', {'request_id': 'after', 'reason': 'continue', 'x': 2, 'y': 1})
+        self.assertNotIn('source_snapshot_id', backend.motions()[-1]['archive_context'])
 
     async def test_task_survives_stop_owner_rotation_and_saved_state_restoration(self):
         backend = Backend()

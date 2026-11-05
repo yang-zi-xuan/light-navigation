@@ -55,12 +55,12 @@ def _lidar(value, arguments, visible=()):
         if key in result:
             result[key] = _goal(result[key])
     views = result.get("views")
-    selected = value.get("view", arguments.get("view", "overview"))
+    selected = value.get("view", arguments.get("view", "grid"))
     if isinstance(views, dict) and isinstance(selected, str) and selected in views:
         # Keep new/unknown view metadata, but omit the other known picture's
         # coordinate table: it did not accompany this observation.
         result["views"] = {key: child for key, child in views.items()
-                           if key == selected or key not in {"overview", "local"}}
+                           if key == selected or key not in {"overview", "local", "grid"}}
         metadata = result["views"][selected]
         if isinstance(metadata, dict):
             result["views"][selected] = _without(metadata, _GRID_DEBUG)

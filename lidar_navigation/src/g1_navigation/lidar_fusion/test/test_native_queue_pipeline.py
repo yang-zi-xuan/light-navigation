@@ -1,4 +1,4 @@
-"""Original Codex RPCs against local native queue + observer + renderer.
+"""Original Codex RPCs against local native queue + observer + native grid.
 
 Only synthetic sensors in ROS domain 191 on loopback; no SDK or hardware node.
 """
@@ -51,15 +51,12 @@ class NativeQueuePipeline(unittest.TestCase):
         self.controller = self.node.create_publisher(String, '/g1/controller/status', 10)
         self.odom = self.node.create_publisher(Odometry, '/Odometry_to_base_link', qos_profile_sensor_data)
         self.grid = self.node.create_publisher(OccupancyGrid, '/g1/navigation/local_grid', qos_profile_sensor_data)
-        self.display = self.node.create_publisher(OccupancyGrid, '/esdf_map', latched)
         self.lio = self.node.create_publisher(LioInfo, '/point_lio_enhance/lio_info', qos_profile_sensor_data)
         self.node.create_service(Trigger, '/g1/navigation/bridge_resume', self.sdk_resume)
         self.node.create_timer(.1, self.sensors)
         self.start('navigation_bridge', 'waypoint_queue', '-p', 'codex_adapter:=true',
                    '-p', 'queue.preview_enabled:=false')
-        self.start('lidar_fusion', 'navigation_manager', '-p', 'snapshot_hz:=5.0')
-        self.start('fusion_map_renderer', 'fusion_map_renderer',
-                   '-r', '/g1/navigation/active_path:=/g1/controller/reference_path')
+        self.start('lidar_fusion', 'navigation_manager')
         self.until(lambda: bool(self.states and self.states[-1].get('pose')), 20)
 
     def start(self, package, executable, *args):
@@ -82,7 +79,7 @@ class NativeQueuePipeline(unittest.TestCase):
         grid.info.width = grid.info.height = 20; grid.info.resolution = 1.0
         grid.info.origin.position.x = grid.info.origin.position.y = -10.0
         grid.info.origin.orientation.w = 1.0; grid.data = [0] * 400
-        self.grid.publish(grid); self.display.publish(grid)
+        self.grid.publish(grid)
         lio = LioInfo(); lio.header.frame_id = 'map'; lio.header.stamp = stamp
         lio.tracking_valid = True; self.lio.publish(lio)
 
@@ -170,11 +167,11 @@ class NativeQueuePipeline(unittest.TestCase):
         current = self.rpc(op='query_lidar_goal', goal_id='append-b')
         self.assertEqual(current.get('status'), 'reached', current)
         # Native image + original geometry/token contract is still available.
-        self.until(lambda: bool(self.bridge.snapshot_cache and self.bridge.snapshot_cache.get('images')), 12)
-        observed = self.rpc(op='observe_lidar', include_image=True, view='overview')
+        self.until(lambda: self.bridge.observe(include_image=True, view='grid').get('ok'), 12)
+        observed = self.rpc(op='observe_lidar', include_image=True, view='grid')
         self.assertTrue(observed.get('ok'), observed)
         self.assertIn('image_base64', observed)
-        self.assertIn('plot_rect', observed['views']['overview'])
+        self.assertIn('plot_rect', observed['views']['grid'])
 
     def test_scope_cancel_and_manual_flags_not_historical_reason(self):
         first = self.edit('owner-one-point', 1, 'one', owner='owner-one')

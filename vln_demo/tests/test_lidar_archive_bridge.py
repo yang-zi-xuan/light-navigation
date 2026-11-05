@@ -14,7 +14,7 @@ from agent_harness.lidar_ros import LidarRosBridge
 from agent_harness.lidar_goal_archive import LidarGoalArchive
 from agent_harness.codex_runtime import RobotRuntime
 from test_codex_bridge_resilience import bridge as rpc_bridge
-from test_lidar_goal_archive import snapshot
+from test_lidar_grid import bridge_fixture, grid_message
 
 
 class Request:
@@ -115,42 +115,49 @@ class ArchiveBridgeTests(unittest.TestCase):
         value.archive.enqueue.assert_not_called()
         client.call_async.assert_called_once()
 
-    def test_bad_archive_callback_cannot_interrupt_live_snapshot_cache(self):
-        value, _ = bridge()
+    def test_bad_archive_callback_cannot_interrupt_live_grid_read(self):
+        value = bridge_fixture()
+        value.archive = Mock()
         value.archive.update_snapshot.side_effect = RuntimeError("recording problem")
-        snapshot = {"snapshot_id": "actual-map:3", "images": {"overview": "png"}}
-        value.update("snapshot", SimpleNamespace(data=json.dumps(snapshot)))
-        self.assertEqual(value.snapshot_cache, snapshot)
-        value.archive.update_snapshot.assert_called_once_with(snapshot)
+        value.update_grid(grid_message())
+        observed = value.observe(True, "grid")
+        self.assertTrue(observed["ok"])
+        self.assertEqual(observed["image_base64"], value.snapshot_cache["images"]["grid"])
+        value.archive.update_snapshot.assert_called_once_with(value.snapshot_cache)
 
 
 class ArchiveAcrossCallsTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_rpc_archive_survives_short_lived_runtime_without_resending(self):
         value, client = bridge()
         with tempfile.TemporaryDirectory() as directory:
-            archive = LidarGoalArchive(directory, wait_timeout_s=2)
+            archive = LidarGoalArchive(directory)
             value.archive = archive
             try:
                 with rpc_bridge(lidar=value) as request:
                     runtime = RobotRuntime(request=request, task_id="library")
+                    value.received["state"] = time.monotonic()
+                    value.update_grid(grid_message())
+                    observed, frames = await runtime.call("robot_observe", {"sources": ["map_grid"]})
+                    self.assertTrue(observed["ok"])
+                    source_snapshot_id = observed["observations"][0]["snapshot_id"]
                     result, _ = await runtime.call("robot_add_waypoint", {
                         "request_id": "door", "waypoint_id": "door", "x": 2, "y": 3,
                         "reason": "offline test"})
                     self.assertTrue(result["accepted"])
                     self.assertEqual(result["radar_archive"]["status"], "queued")
-                    self.assertFalse(Path(result["radar_archive"]["image_path"]).exists())
                     saved = runtime.export()
                     await runtime.close(cancel=False)
-                    frame = snapshot(stamp=time.time_ns(), session="actual-map")
-                    value.update("snapshot", SimpleNamespace(data=json.dumps(frame)))
+                    value.update_grid(grid_message(cells=[100, 100, 100, 100, 100, 100]))
+                    value.observe(True, "grid")
                     archive.close()
                     completed = archive.lookup(result["command_id"])
                     self.assertEqual(completed["status"], "saved", completed)
                     self.assertTrue(Path(completed["image_path"]).is_file())
                     self.assertEqual(Path(completed["source_image_path"]).read_bytes(),
-                                     base64.b64decode(frame["images"]["local"]))
+                                     base64.b64decode(frames[0]["data"]))
                     record = json.loads(Path(completed["record_path"]).read_text())
-                    self.assertEqual(record["overlay"]["view"], "local")
+                    self.assertEqual(record["overlay"]["view"], "grid")
+                    self.assertEqual(record["source_snapshot_id"], source_snapshot_id)
                     restored = RobotRuntime(request=request, saved=saved)
                     replay, _ = await restored.call("robot_add_waypoint", {
                         "request_id": "door", "waypoint_id": "door", "x": 2, "y": 3,

@@ -156,14 +156,14 @@ async def list_tools(ctx, params) -> ListToolsResult:
         tools.append(Tool(
             name="observe_lidar",
             description=("Read map-frame pose, goal and progress while moving. include_image=true adds one "
-                         "overview or local map for selecting a goal and necessary route constraints. "
+                         "complete /g1/navigation/local_grid occupancy grid (about 50 metres square) for selecting a goal. "
                          "Lidar owns planning and avoidance; do not audit its path. Coordinates are map metres, "
                          "not GPS. Unknown areas are not free space. This read-only tool never stops the robot."),
             inputSchema={"type": "object", "properties": {
                 "include_image": {"type": "boolean", "default": False,
-                                  "description": "true 返回 view 指定的一张二维地图；false 仅读取状态。"},
-                "view": {"type": "string", "enum": ["overview", "local"], "default": "overview",
-                         "description": "overview：本次已观测区域总览，看位置、轨迹、目标和路径；local：默认以机器人为圆心、半径25米的圆形局部图，看附近障碍、空闲及未知区域。"}},
+                                  "description": "true 返回完整发布栅格原图；false 仅读取状态。"},
+                "view": {"type": "string", "enum": ["grid"], "default": "grid",
+                         "description": "grid：直接将发布的完整占据栅格逐格转换为图片；黑为占据、白为空闲、灰为未知。像素坐标以原图几何为准。"}},
                 "additionalProperties": False}))
     for tool in tools:
         if tool.name.startswith("observe_pocket3_") or tool.name == "set_pocket3_control":

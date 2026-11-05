@@ -46,7 +46,8 @@ def compact_state(state):
             "remote_active", "operator_paused", "owner_id", "fresh", "bridge_age_s", "source_age_s",
             "observation_stamp_ns", "distances", "active", "remaining_s", "deadline_monotonic_s",
             "direct_protocol", "motion_backend", "snapshot_id", "health", "waypoint_queue",
-            "planning_bounds_m", "history", "observation_ages")
+            "planning_bounds_m", "history", "observation_ages", "navigation_state_ok",
+            "state_bridge_age_s", "state_source_age_s")
     result = {key: state[key] for key in keys if key in state}
     for key in ("active_goal", "pending_goal", "last_goal"):
         if isinstance(state.get(key), dict):
@@ -135,7 +136,7 @@ class RobotRuntime:
         return result
 
     async def observation(self, source):
-        if source.startswith("map_"):
+        if source == "map_grid":
             if self.backend != "lidar":
                 return failure("requires_lidar_backend", source=source), []
             view = source[4:]
@@ -144,6 +145,9 @@ class RobotRuntime:
             result = compact_state(data)
             result.update(source=source, snapshot_id=data.get("snapshot_id"),
                           view=view, geometry=data.get("views", {}).get(view),
+                          source_grid_topic=data.get("source_grid_topic"),
+                          robot_pixel=data.get("views", {}).get(view, {}).get("robot_pixel"),
+                          pose_stamp_ns=data.get("pose_stamp_ns"),
                           observation_token=self.bind(data, view) if encoded else None)
             return result, ([{"data": encoded, "mime_type": "image/png", "source": source}]
                             if encoded and data.get("ok") else [])
@@ -177,7 +181,7 @@ class RobotRuntime:
                 if encoded and data.get("ok") and data.get("fresh", True) else [])
 
     async def observe(self, sources, include_state=False):
-        has_map = any(source.startswith("map_") for source in sources)
+        has_map = "map_grid" in sources
         need_state = not has_map and (include_state or not any(
             token.get("owner") == self.owner for token in self.tokens.values()))
         tasks = [self.observation(source) for source in sources]
@@ -242,11 +246,12 @@ class RobotRuntime:
     @staticmethod
     def pixel(binding, u, v):
         g = binding.get("geometry")
-        if not g or not binding.get("snapshot_id"):
+        if not g or binding.get("view") != "grid" or not binding.get("snapshot_id"):
             raise ValueError("map_image_token_required")
         left, top, right, bottom = g["plot_rect"]
         scale = g["pixels_per_metre"]
-        if not math.isfinite(scale) or scale <= 0 or not (left <= u < right and top <= v < bottom):
+        inside = left <= u <= right and top <= v <= bottom
+        if not math.isfinite(scale) or scale <= 0 or not inside:
             raise ValueError("pixel_outside_map")
         x, y = g["xmin"] + (u - left) / scale, g["ymax"] - (v - top) / scale
         if not (g["xmin"] <= x <= g["xmax"] and g["ymin"] <= y <= g["ymax"]):
@@ -306,8 +311,19 @@ class RobotRuntime:
                             else (args["x"], args["y"]))
                     payload.update(x=float(x), y=float(y), has_yaw="yaw_deg" in args,
                                    yaw=math.radians(args.get("yaw_deg", 0)))
+                    # Bind decision evidence to a picture already returned to this
+                    # owner. Metric goals still need no token or extra sensor read.
+                    archive_binding = binding if binding.get("view") == "grid" else None
+                    if not args.get("observation_token"):
+                        archive_binding = next((entry for entry in reversed(list(self.tokens.values()))
+                            if entry.get("owner") == self.owner and entry.get("view") == "grid"
+                            and entry.get("snapshot_id")), None)
                     payload["archive_context"] = {"task_id": self.task_id,
                                                   "request_id": rid, "tool": name}
+                    if archive_binding is not None:
+                        payload["archive_context"].update(
+                            source_snapshot_id=archive_binding.get("snapshot_id"),
+                            map_session_id=archive_binding.get("map_session_id"))
             receipt = failure("receipt_pending", command_outcome_unknown=True, request_id=rid, command_id=wire_id)
             record = {"signature": signature, "wire_id": wire_id, "owner": self.owner,
                       "backend": self.backend, "receipt": receipt}
@@ -336,7 +352,8 @@ class RobotRuntime:
                                  "timing": {"observation_to_submit_ms": round(max(0, submitted_at - binding["created"]) * 1000, 2),
                                             "submit_to_receipt_ms": round((self.clock() - submitted_at) * 1000, 2)}}
             if self.backend == "lidar":
-                record["receipt"]["snapshot_id"] = binding.get("snapshot_id")
+                record["receipt"]["snapshot_id"] = payload.get("archive_context", {}).get(
+                    "source_snapshot_id", binding.get("snapshot_id"))
                 if "x" in payload:
                     record["receipt"]["target"] = {"x": payload["x"], "y": payload["y"]}
             self.save()
@@ -425,14 +442,14 @@ class RobotRuntime:
                                        for stream, frame in frames.items()]
 
     async def archive_information(self, name, args, data, images, requested_ns, returned_ns):
-        """Hand returned phone and local radar pictures to the persistent bridge worker.
+        """Hand returned phone and complete grid pictures to the persistent bridge worker.
 
         Only an enqueue acknowledgement is awaited. No second sensor read,
         image conversion or local disk write happens in the model client.
         """
         selected = [{**frame, "image_index": index} for index, frame in enumerate(images)
                     if isinstance(frame, dict) and frame.get("source") in {
-                        "phone", "phone_hd", "route_map", "route_screen", "map_local"}
+                        "phone", "phone_hd", "route_map", "route_screen", "map_grid"}
                     and frame.get("data")]
         if not selected:
             return None

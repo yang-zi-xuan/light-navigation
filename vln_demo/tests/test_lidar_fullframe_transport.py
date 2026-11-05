@@ -4,7 +4,6 @@ import copy
 import io
 import json
 import tempfile
-import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +12,6 @@ from unittest.mock import patch
 
 from PIL import Image
 from agent_harness import mcp_server
-from agent_harness.lidar_ros import LidarRosBridge
 from agent_harness.memory_store import MemoryStore
 from agent_harness.image_context import filter_model_input
 import test_autonomous_runtime as support
@@ -43,18 +41,15 @@ class LidarFullframeTransportTests(unittest.IsolatedAsyncioTestCase):
                     "source_bounds": {"xmin": -29, "xmax": 59, "ymin": -14, "ymax": 14},
                     "width": 1800, "height": 600, "crop_applied": False,
                     "scaling": "uniform_fit", "source_grid_width": 881, "source_grid_height": 281}
-        bridge = object.__new__(LidarRosBridge)
-        bridge.lock = threading.Lock()
-        bridge.snapshot_cache = {"ok": True, "ready": True, "frame_id": "map", "map_session_id": "test-map",
-            "snapshot_id": "test-snapshot", "observation_stamp_ns": time.time_ns(),
-            "views": {view: geometry}, "images": {view: base64.b64encode(original).decode()}}
-        bridge.state_cache = None
-        bridge.received = {"snapshot": time.monotonic()}
-        frozen = copy.deepcopy(bridge.snapshot_cache)
+        response = {"ok": True, "fresh": True, "ready": True, "frame_id": "map", "map_session_id": "test-map",
+            "snapshot_id": "test-snapshot", "observation_stamp_ns": time.time_ns(), "view": view,
+            "views": {view: geometry}, "image_base64": base64.b64encode(original).decode(),
+            "mime_type": "image/png", "sensor": "lidar_map"}
+        frozen = copy.deepcopy(response)
 
         def bridge_read(command, timeout_ms=400):
             self.assertEqual(json.loads(command), {"op": "observe_lidar", "include_image": True, "view": view})
-            return bridge.observe(True, view)
+            return copy.deepcopy(response)
 
         with tempfile.TemporaryDirectory() as directory:
             store = MemoryStore(Path(directory), "task_fullframe")
@@ -92,15 +87,12 @@ class LidarFullframeTransportTests(unittest.IsolatedAsyncioTestCase):
                         max_turns=4, run_config=support.RunConfig(tracing_disabled=True, call_model_input_filter=filter_model_input))
                 self.assertEqual(len(model.requests), 2)
                 self.assertEqual(state.batches_used, 1)
-                self.assertEqual(bridge.snapshot_cache, frozen)
+                self.assertEqual(response, frozen)
             finally:
                 store.close()
 
-    async def test_overview_preserves_original_png_until_actual_model_request(self):
-        await self.check_view("overview")
-
-    async def test_local_preserves_original_png_until_actual_model_request(self):
-        await self.check_view("local")
+    async def test_grid_preserves_original_png_until_actual_model_request(self):
+        await self.check_view("grid")
 
 
 if __name__ == "__main__":

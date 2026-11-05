@@ -1,4 +1,4 @@
-"""Native XYZ history is counted for state; points are decoded by fusion_map_renderer."""
+"""Native XYZ history is counted for state without decoding or drawing points."""
 from types import SimpleNamespace
 import unittest
 

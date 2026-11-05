@@ -1,4 +1,4 @@
-"""Asynchronous, task-grouped local radar pictures for dispatched navigation points.
+"""Archive dispatched targets on the exact full grid image used for a decision.
 
 This observer never publishes motion. Its callback and enqueue methods perform
 no filesystem work, and failures remain archive metadata rather than command
@@ -6,7 +6,7 @@ failures. Python 3.8 is supported by the persistent ROS bridge.
 """
 import base64
 import copy
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -49,16 +49,13 @@ def _atomic_write(path, content):
 
 
 class LidarGoalArchive:
-    def __init__(self, root=None, wait_timeout_s=5.0):
+    def __init__(self, root=None):
         self.root = Path(root if root is not None else default_archive_dir()).expanduser().absolute()
-        self.wait_timeout_s = float(wait_timeout_s)
-        if not math.isfinite(self.wait_timeout_s) or self.wait_timeout_s < 0:
-            raise ValueError("invalid archive wait timeout")
         self._directories = task_directories(self.root)
         self._condition = threading.Condition()
         self._jobs = {}
         self._pending = deque()
-        self._snapshots = deque(maxlen=32)
+        self._snapshots = OrderedDict()
         self._closed = False
         self._worker = threading.Thread(target=self._run, name="lidar-goal-archive", daemon=True)
         self._worker.start()
@@ -96,24 +93,33 @@ class LidarGoalArchive:
                            "directory": str(directory), "record_path": str(directory / (basename + ".json")),
                            "source_image_path": str(directory / (basename + "_radar.png")),
                            "image_path": str(directory / (basename + "_target.png"))}
-            record = {"version": 1, "command_id": command_id, "task_id": str(task_id),
+            source_snapshot_id = context.get("source_snapshot_id")
+            record = {"version": 2, "command_id": command_id, "task_id": str(task_id),
                       "request_id": str(request_id), "tool": context.get("tool"), "kind": kind,
+                      "source_snapshot_id": source_snapshot_id,
                       "submitted_ns": submitted_ns, "enqueued_ns": time.time_ns(),
                       "map_session_id": map_session_id, "payload": copy.deepcopy(payload),
                       "receipt": copy.deepcopy(receipt),
                       "target": {key: copy.deepcopy(payload[key]) for key in
                                  ("x", "y", "has_yaw", "yaw", "waypoint_id", "before_id", "clear_intermediates")
                                  if key in payload}}
-            job = {"record": record, "description": description,
-                   "deadline": time.monotonic() + self.wait_timeout_s,
-                   "invalid": ("invalid_submitted_timestamp" if not valid_stamp else
-                               "missing_map_session" if not isinstance(map_session_id, str) or not map_session_id else None)}
+            error = ("invalid_submitted_timestamp" if not valid_stamp else
+                     "missing_map_session" if not isinstance(map_session_id, str) or not map_session_id else
+                     "missing_source_snapshot" if not isinstance(source_snapshot_id, str) or not source_snapshot_id else None)
             with self._condition:
                 old = self._jobs.get(command_id)
                 if old is not None:
                     return dict(old["description"])
                 if self._closed:
                     return {"status": "error", "error": "archive_closed", "command_id": command_id}
+                # Capture the already observed frame now. A later grid must
+                # never replace the one on which the model based this command.
+                snapshot = self._snapshots.get(source_snapshot_id) if not error else None
+                if not error:
+                    error = ("source_snapshot_unavailable" if snapshot is None else
+                             "map_session_changed" if snapshot.get("map_session_id") != map_session_id else None)
+                job = {"record": record, "description": description,
+                       "snapshot": snapshot if not error else None, "error": error}
                 self._jobs[command_id] = job
                 self._pending.append(job)
                 self._condition.notify_all()
@@ -127,12 +133,18 @@ class LidarGoalArchive:
         The caller must not mutate its parsed snapshot after this call. Images
         are immutable base64 strings; only the worker copies small metadata.
         """
-        if not isinstance(snapshot, dict):
+        if (not isinstance(snapshot, dict) or not isinstance(snapshot.get("snapshot_id"), str)
+                or not snapshot["snapshot_id"]):
             return
         with self._condition:
             if not self._closed:
-                self._snapshots.append(snapshot)
-                self._condition.notify_all()
+                identifier = snapshot["snapshot_id"]
+                # Immutable identity: an accidental duplicate cannot change a
+                # frame which already has a model-visible observation token.
+                if identifier not in self._snapshots:
+                    self._snapshots[identifier] = snapshot
+                    while len(self._snapshots) > 128:
+                        self._snapshots.popitem(last=False)
 
     def lookup(self, command_id):
         with self._condition:
@@ -147,44 +159,15 @@ class LidarGoalArchive:
         if threading.current_thread() is not self._worker:
             self._worker.join(timeout=1.0)
 
-    def _select(self, job):
-        if job["invalid"]:
-            return None, job["invalid"]
-        record = job["record"]
-        changed = False
-        for snapshot in self._snapshots:
-            stamp = snapshot.get("rendered_stamp_ns")
-            if not isinstance(stamp, int) or isinstance(stamp, bool) or stamp < record["submitted_ns"]:
-                continue
-            if snapshot.get("map_session_id") == record["map_session_id"]:
-                return snapshot, None
-            if snapshot.get("map_session_id"):
-                changed = True
-        if changed:
-            return None, "map_session_changed"
-        if self._closed:
-            return None, "archive_closed"
-        if time.monotonic() >= job["deadline"]:
-            return None, "post_submit_snapshot_timeout"
-        return None, None
-
     def _run(self):
         while True:
             with self._condition:
-                selected = None
-                for job in self._pending:
-                    snapshot, error = self._select(job)
-                    if snapshot is not None or error:
-                        selected = (job, snapshot, error)
-                        self._pending.remove(job)
-                        break
-                if selected is None:
-                    if self._closed and not self._pending:
-                        return
-                    timeout = min((job["deadline"] - time.monotonic() for job in self._pending), default=1.0)
-                    self._condition.wait(timeout=max(0.001, timeout))
-                    continue
-            self._save(*selected)
+                while not self._pending and not self._closed:
+                    self._condition.wait()
+                if not self._pending:
+                    return
+                job = self._pending.popleft()
+            self._save(job, job.pop("snapshot"), job.pop("error"))
 
     def _save(self, job, snapshot, error):
         record = job["record"]
@@ -202,9 +185,9 @@ class LidarGoalArchive:
         try:
             if snapshot is not None:
                 images = snapshot.get("images", {})
-                view = "local"
+                view = "grid"
                 if not isinstance(images, dict) or not images.get(view):
-                    raise GoalOverlayUnavailable("local_map_image_unavailable", "No local radar PNG in post-submit snapshot")
+                    raise GoalOverlayUnavailable("grid_image_unavailable", "No original grid PNG in the observed snapshot")
                 metadata = copy.deepcopy({key: value for key, value in snapshot.items() if key != "images"})
                 metadata["view"] = view
                 record["snapshot"] = metadata

@@ -10,7 +10,7 @@
 
 Pocket 3暂时禁用：用户明确恢复前，不调用robot_camera、observe_pocket3_*、set_pocket3_control，不请求pocket3、pocket3_hd、camera_state。
 
-Codex导航模型观测取图必须直接调用原生MCP robot_observe，同次接收TextContent与ImageContent并看图决策，例如robot_observe({"sources":["map_overview","phone"]})（原生工具示意，非shell命令）。不走exec/CLI返回路径后再view_image，不打印base64或猜路径代替图片输入；CLI保留人工/调试用途。客户端未挂载MCP时如实说明并按项目配置连接，不能宣称文件修改已热挂载。任务保持同一MCP连接及owner，它与CLI --session不是同一标识。
+Codex导航模型观测取图必须直接调用原生MCP robot_observe，同次接收TextContent与ImageContent并看图决策，例如robot_observe({"sources":["map_grid","phone"]})（原生工具示意，非shell命令）。不走exec/CLI返回路径后再view_image，不打印base64或猜路径代替图片输入；CLI保留人工/调试用途。客户端未挂载MCP时如实说明并按项目配置连接，不能宣称文件修改已热挂载。任务保持同一MCP连接及owner，它与CLI --session不是同一标识。
 
 地理地图、路线和地点信息可结合手机工具、联网搜索、网页抓取及外部地图接口获取。实时定位以实际观测为准；坐标须核验来源，机身、相机、map、WGS84/GCJ02不得混用。
 

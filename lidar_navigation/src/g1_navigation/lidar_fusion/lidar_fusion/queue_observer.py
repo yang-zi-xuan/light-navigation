@@ -1,7 +1,8 @@
 """Read-only observation adapter for the native C++ navigation queue.
 
 The queue owns goals, cancellation and execution. This process only combines
-its reported state with sensor metadata and the existing C++ map renderer.
+its reported state with sensor metadata. The tool bridge reads the original
+OccupancyGrid directly; this node does not produce or relay map images.
 There are deliberately no command publishers, service clients or services.
 """
 import copy
@@ -50,11 +51,7 @@ class QueueObservationState:
         self.adapter_received = None
         self.controller = None
         self.controller_received = None
-        self.renderer = None
-        self.renderer_received = None
         self.lio_stamp_ns = 0
-        self.sequence = 0
-        self.last_snapshot_id = None
 
     def update_adapter(self, value):
         value = _object(value)
@@ -66,12 +63,9 @@ class QueueObservationState:
             # No navigation state is changed or sent back to the queue.
             self.core = FusionState(self.clock)
             self.core.session_id = session
-            self.renderer = None
-            self.renderer_received = None
             self.controller = None
             self.controller_received = None
             self.lio_stamp_ns = 0
-            self.last_snapshot_id = None
         self.adapter = value
         self.adapter_received = self.clock()
         return True
@@ -92,14 +86,6 @@ class QueueObservationState:
             return False
         self.controller = value
         self.controller_received = self.clock()
-        return True
-
-    def update_renderer(self, value):
-        value = _object(value)
-        if value is None:
-            return False
-        self.renderer = value
-        self.renderer_received = self.clock()
         return True
 
     def update_pose(self, x, y, yaw, source_stamp):
@@ -153,7 +139,6 @@ class QueueObservationState:
         ages = state['observation_ages']
         ages.update(adapter_received_s=self._age(self.adapter_received),
                     controller_received_s=self._age(self.controller_received),
-                    renderer_received_s=self._age(self.renderer_received),
                     lio_source_s=(now_ns-self.lio_stamp_ns)/1e9 if self.lio_stamp_ns else None)
         if self.controller is not None:
             state['controller'] = copy.deepcopy(self.controller)
@@ -171,35 +156,6 @@ class QueueObservationState:
             if isinstance(progress, (int, float)) and not isinstance(progress, bool) and math.isfinite(progress):
                 state['distances']['active_path_remaining_m'] = max(
                     0.0, state['distances']['active_path_total_m']-progress)
-        if self.last_snapshot_id:
-            state['snapshot_id'] = self.last_snapshot_id
-        return state
-
-    def snapshot(self, now_ns):
-        state = self.state(now_ns)
-        self.sequence += 1
-        self.last_snapshot_id = state['map_session_id']+':'+str(self.sequence)
-        state.update(snapshot_id=self.last_snapshot_id, snapshot_published_stamp_ns=now_ns,
-                     rendered_stamp_ns=0, images={}, views={})
-        rendered = self.renderer
-        current = (isinstance(rendered, dict) and rendered.get('session_id') == state['map_session_id']
-                   and isinstance(rendered.get('images'), dict))
-        for view in ('overview', 'local'):
-            if (current and isinstance(rendered['images'].get(view), str) and rendered['images'][view]
-                    and isinstance(rendered.get(view), dict)):
-                state['images'][view] = rendered['images'][view]
-                state['views'][view] = copy.deepcopy(rendered[view])
-            else:
-                reason = (rendered or {}).get(view+'_error') if isinstance(rendered, dict) else None
-                state.setdefault('render_errors', {})[view] = reason or (
-                    'renderer_session_mismatch' if isinstance(rendered, dict) else 'renderer_unavailable')
-        if current:
-            state['renderer'] = {name: rendered.get(name) for name in ('sequence', 'rendered_stamp_ns', 'render_ms')}
-            # An old image is not a post-submit capture just because this
-            # observer publishes again; archive pairing uses the true draw time.
-            draw_stamp = rendered.get('rendered_stamp_ns')
-            if isinstance(draw_stamp, int) and not isinstance(draw_stamp, bool) and draw_stamp > 0:
-                state['rendered_stamp_ns'] = draw_stamp
         return state
 
 
@@ -218,23 +174,16 @@ def create_observer_node():
             super().__init__('g1_navigation_manager')
             self.lock = threading.RLock()
             self.observations = QueueObservationState()
-            self.declare_parameter('snapshot_hz', 1.0)
             self.declare_parameter('map_frame', 'map')
             self.declare_parameter('base_frame', 'g1_base_link')
-            hz = float(self.get_parameter('snapshot_hz').value)
-            if not math.isfinite(hz) or hz <= 0:
-                raise ValueError('snapshot_hz must be finite and positive')
             latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.state_pub = self.create_publisher(String, '/g1/navigation/state', latched)
-            self.snapshot_pub = self.create_publisher(String, '/g1/navigation/snapshot', latched)
             self.create_subscription(String, '/g1/navigation/adapter_state',
                                      lambda msg: self._json(msg, 'update_adapter'), latched)
             self.create_subscription(String, '/g1/controller/status',
                                      lambda msg: self._json(msg, 'update_controller'), 10)
             self.create_subscription(String, '/g1/navigation/bridge_state',
                                      lambda msg: self._json(msg, 'update_bridge'), 10)
-            self.create_subscription(String, '/g1/navigation/map/views',
-                                     lambda msg: self._json(msg, 'update_renderer'), latched)
             self.create_subscription(Odometry, '/Odometry_to_base_link', self._odom, qos_profile_sensor_data)
             self.create_subscription(OccupancyGrid, '/g1/navigation/local_grid', self._grid, qos_profile_sensor_data)
             self.create_subscription(PointCloud2, '/static_history_obstacles', self._history, latched)
@@ -242,7 +191,6 @@ def create_observer_node():
             self.create_subscription(LioInfo, '/point_lio_enhance/lio_info', self._lio, qos_profile_sensor_data)
             self.create_subscription(Path, '/g1/controller/reference_path', self._path, latched)
             self.create_timer(.05, self._state)
-            self.create_timer(1.0/hz, self._snapshot)
 
         def _json(self, msg, method):
             try:
@@ -313,11 +261,6 @@ def create_observer_node():
             with self.lock:
                 state = self.observations.state(self.get_clock().now().nanoseconds)
             self.state_pub.publish(String(data=encoded(state)))
-
-        def _snapshot(self):
-            with self.lock:
-                state = self.observations.snapshot(self.get_clock().now().nanoseconds)
-            self.snapshot_pub.publish(String(data=encoded(state)))
 
     return QueueObserver()
 

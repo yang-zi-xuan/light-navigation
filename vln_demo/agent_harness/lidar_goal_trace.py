@@ -68,7 +68,7 @@ def _font(size):
 
 
 def _geometry(metadata, width, height):
-    view = metadata.get("view", "overview")
+    view = metadata.get("view", "grid")
     views = metadata.get("views")
     bounds = views.get(view) if isinstance(views, dict) else None
     if not isinstance(bounds, dict):
@@ -86,7 +86,7 @@ def _geometry(metadata, width, height):
     rect = bounds.get("plot_rect", metadata.get("plot_rect"))
     if isinstance(rect, dict):
         rect = [rect.get(key) for key in ("left", "top", "right", "bottom")]
-    if rect is None:
+    if rect is None and view != "grid":
         # Layout of the existing lidar_fusion.render.render_map PNG. Older
         # snapshots contain bounds and scale but predate explicit plot_rect.
         if width <= 100 or height <= 180:
@@ -326,7 +326,7 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
     lines = ["模型本轮下发目标：({:.2f}, {:.2f}) m　编号：{}".format(*requested, goal_id),
              "接收状态："+status_text,
              "紫红色 {} 为本次提交点；虚线仅表示意图方向，不是避障规划路径。".format(point_label),
-             "原底图中的 GOAL / PATH 属于取图时的状态；本轮新目标以紫红标记和目标编号为准。"]
+             "底图为本次决策实际读取的栅格；本轮下发目标以紫红标记和目标编号为准。"]
     if kind in ("intermediate", "final", "goal"):
         lines.insert(1, "本次点类型：{}；路点编号：{}".format(
             {"intermediate": "中间点", "final": "终点", "goal": "单目标"}[kind],

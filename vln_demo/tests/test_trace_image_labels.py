@@ -61,7 +61,7 @@ class TraceImageTitles(unittest.TestCase):
                          "RealSense RGB 彩色图 640×480")
 
     def test_radar_view_is_not_a_camera_or_hd_channel(self):
-        for view, label in [("overview", "总览"), ("local", "局部")]:
+        for view, label in [("grid", "发布栅格"), ("overview", "总览"), ("local", "局部")]:
             title = image_request_title({"origin": "new", "image": png(960, 720),
                 "metadata": {"source_tool": "observe_lidar", "view": view}})
             self.assertEqual(title, f"新增输入 · 雷达二维图 · {label} 960×720")

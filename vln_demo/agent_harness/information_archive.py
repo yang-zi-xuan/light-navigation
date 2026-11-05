@@ -1,4 +1,4 @@
-"""Bounded asynchronous archives of exact phone and local radar images.
+"""Bounded asynchronous archives of exact phone and original grid images.
 
 Only the worker decodes images or touches disk. An archive error is metadata,
 never a failed observation or an instruction to retry a sensor or motion tool.
@@ -21,7 +21,7 @@ from .archive_directories import task_directories
 from .lidar_goal_archive import _atomic_write, _safe_name, default_archive_dir
 
 
-SOURCES = frozenset({"phone", "phone_hd", "route_map", "route_screen", "map_local"})
+SOURCES = frozenset({"phone", "phone_hd", "route_map", "route_screen", "map_grid"})
 FORMATS = {"image/png": ("PNG", ".png"), "image/jpeg": ("JPEG", ".jpg")}
 
 
@@ -75,12 +75,12 @@ class InformationArchive:
             frames = payload.get("images")
             if not isinstance(frames, list) or not 1 <= len(frames) <= 8:
                 return self._error("invalid_information_images", observation_id)
-            # Older clients may still send overview frames with useful local/phone
-            # images. Exclude them before accounting, copying or writing the job.
+            # Never retain retired renderer images from an older client.
+            # Keep useful phone/grid frames in the same request unchanged.
             frames = [frame for frame in frames
-                      if not (isinstance(frame, dict) and frame.get("source") == "map_overview")]
+                      if not (isinstance(frame, dict) and frame.get("source") in {"map_overview", "map_local"})]
             if not frames:
-                return {"status": "skipped", "reason": "overview_not_archived",
+                return {"status": "skipped", "reason": "retired_map_not_archived",
                         "observation_id": observation_id}
             payload = {**payload, "images": frames}
             metadata = {key: value for key, value in payload.items() if key != "images"}

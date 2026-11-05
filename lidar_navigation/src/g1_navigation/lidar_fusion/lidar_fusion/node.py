@@ -1,7 +1,7 @@
 """ROS Foxy adapter. Does not publish hand-controller or actuator commands.
 
-Map images are drawn by the C++ fusion_map_renderer node; this process keeps the
-control, queue and receipt logic and only embeds the renderer's latest snapshot.
+Legacy control, queue and receipt adapter. It does not produce map images;
+the tool bridge reads the native OccupancyGrid directly.
 """
 import json
 import math
@@ -9,7 +9,7 @@ import threading
 import time
 
 import rclpy
-from rclpy.callback_groups import ReentrantCallbackGroup, MutuallyExclusiveCallbackGroup
+from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
@@ -46,12 +46,8 @@ class NavigationManager(Node):
         self.observation_degraded = False
         self.last_graph_check = -math.inf
         self.stop_until = 0.0
-        self.snapshot_number = 0
-        self.last_snapshot = None
-        self.render_views = None  # latest /g1/navigation/map/views, parsed
         self.operator_paused = False
         self.stop_requested = False
-        self.declare_parameter('snapshot_hz', 1.0)
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('base_frame', 'g1_base_link')
         self.declare_parameter('goal_ack_timeout_s', 3.0)
@@ -60,13 +56,11 @@ class NavigationManager(Node):
         self.control_pub = self.create_publisher(NavigationControl, '/g1/navigation/control', self.latched)
         self.goal_pub = self.create_publisher(NavigationGoal, '/g1/navigation/goal', 10)
         self.state_pub = self.create_publisher(String, '/g1/navigation/state', self.latched)
-        self.snapshot_pub = self.create_publisher(String, '/g1/navigation/snapshot', self.latched)
         self.create_subscription(Odometry, '/Odometry_to_base_link', self._odom, qos_profile_sensor_data)
         self.create_subscription(OccupancyGrid, '/g1/navigation/local_grid', self._grid, qos_profile_sensor_data)
         self.create_subscription(PointCloud2, '/static_history_obstacles', self._history, self.latched)
         self.create_subscription(SdfMap, '/sdf_map', self._planning_map, self.latched)
         self.create_subscription(LioInfo, '/point_lio_enhance/lio_info', self._lio, qos_profile_sensor_data)
-        self.create_subscription(String, '/g1/navigation/map/views', self._render_views, self.latched)
         self.create_subscription(String, '/g1/navigation/bridge_state', self._bridge, 10)
         self.create_subscription(NavigationEvent, '/g1/navigation/events', self._event, 50)
         self.create_subscription(Path, '/g1/navigation/active_path', self._planned, 1)
@@ -84,11 +78,6 @@ class NavigationManager(Node):
         self.create_service(Trigger, '/g1/navigation/resume', self._resume,
                             callback_group=self.resume_group)
         self.create_timer(.05, self._tick)
-        hz = float(self.get_parameter('snapshot_hz').value)
-        if not math.isfinite(hz) or hz <= 0:
-            raise ValueError('snapshot_hz must be finite and positive')
-        self.snapshot_group = MutuallyExclusiveCallbackGroup()
-        self.create_timer(1.0/hz, self._snapshot, callback_group=self.snapshot_group)
 
     def _identity(self, name, info):
         if info is None:
@@ -147,16 +136,6 @@ class NavigationManager(Node):
         with self.lock:
             self.core.update_planning_bounds(msg.map_size.x, msg.map_size.y,
                 msg.scale, msg.origin.x, msg.origin.y, stamp_ns(msg.header.stamp))
-
-    def _render_views(self, msg):
-        try:
-            value = json.loads(msg.data)
-        except ValueError:
-            self.get_logger().warning('Invalid map renderer output')
-            return
-        if isinstance(value, dict):
-            with self.lock:
-                self.render_views = value
 
     def _lio(self, msg, info=None):
         with self.lock:
@@ -358,8 +337,6 @@ class NavigationManager(Node):
             elif not degraded and self.observation_degraded:
                 self.get_logger().info('Observer health recovered; accepted goal unchanged')
             self.observation_degraded = degraded
-            if self.last_snapshot:
-                state['snapshot_id'] = self.last_snapshot['snapshot_id']
             self.state_pub.publish(String(data=encoded(state)))
 
     def _execution_enabled(self):
@@ -377,35 +354,6 @@ class NavigationManager(Node):
         if self.operator_paused:
             state.update(status='paused', reason='operator_pause')
         return state
-
-    def _snapshot(self):
-        with self.lock:
-            now_ns = self.get_clock().now().nanoseconds
-            self.snapshot_number += 1
-            state = self._state(now_ns)
-            state.update(snapshot_id=self.core.session_id+':'+str(self.snapshot_number),
-                         rendered_stamp_ns=now_ns, images={}, views={})
-            session_id = self.core.session_id
-            rendered = self.render_views
-        # Images come from fusion_map_renderer as base64 PNGs paired with their
-        # geometry in one message. A frame of another map session is never shown.
-        current = (isinstance(rendered, dict) and rendered.get('session_id') == session_id and
-                   isinstance(rendered.get('images'), dict))
-        for view in ('overview', 'local'):
-            if current and view in rendered['images'] and isinstance(rendered.get(view), dict):
-                state['images'][view] = rendered['images'][view]
-                state['views'][view] = rendered[view]
-            else:
-                reason = (rendered or {}).get(view+'_error') if isinstance(rendered, dict) else None
-                state.setdefault('render_errors', {})[view] = reason or (
-                    'renderer_session_mismatch' if isinstance(rendered, dict) else 'renderer_unavailable')
-        if current:
-            state['renderer'] = {name: rendered.get(name) for name in ('sequence', 'rendered_stamp_ns', 'render_ms')}
-        with self.lock:
-            if self.core.session_id != session_id:
-                return
-            self.last_snapshot = state
-        self.snapshot_pub.publish(String(data=encoded(state)))
 
 
 def main(args=None):

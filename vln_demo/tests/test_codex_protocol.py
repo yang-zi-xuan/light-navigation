@@ -134,7 +134,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             async with stdio_client(parameters) as (read, write):
                 async with ClientSession(read, write) as client:
                     await client.initialize()
-                    result = await client.call_tool('robot_observe', {'sources': ['map_local']})
+                    result = await client.call_tool('robot_observe', {'sources': ['map_grid']})
                     wire = result.model_dump(by_alias=True)
                     self.assertFalse(wire.get('isError'))
                     data = payload(result)
@@ -149,9 +149,9 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([call['op'] for call in robot.backend.calls],
                                      ['observe_lidar', 'archive_information'])
                     self.assertEqual(robot.backend.calls[0],
-                                     {'op': 'observe_lidar', 'include_image': True, 'view': 'local'})
+                                     {'op': 'observe_lidar', 'include_image': True, 'view': 'grid'})
                     archived = robot.backend.calls[1]['images'][0]
-                    self.assertEqual(archived['source'], 'map_local')
+                    self.assertEqual(archived['source'], 'map_grid')
                     self.assertEqual(archived['data'], content[1]['data'])
                     self.assertEqual(data['information_archive']['status'], 'queued')
             self.assertEqual(robot.backend.motions(), [])
@@ -262,7 +262,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(final_schema['properties']['clear_intermediates']['type'], 'boolean')
                     status = payload(await client.call_tool('robot_status', {}))
                     self.assertTrue(status['ok'])
-                    observed = await client.call_tool('robot_observe', {'sources': ['map_local']})
+                    observed = await client.call_tool('robot_observe', {'sources': ['map_grid']})
                     map_info = payload(observed)['observations'][0]
                     images = [x for x in observed.model_dump(by_alias=True)['content'] if x['type'] == 'image']
                     self.assertEqual(base64.b64decode(images[0]['data']), robot.png)
@@ -289,7 +289,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     completed = subprocess.run(command, env=env or robot.env(), cwd=ROOT,
                                                capture_output=True, text=True, timeout=10)
                     return json.loads(completed.stdout), completed.returncode
-                observed, code = await asyncio.to_thread(call, 'robot_observe', {'sources': ['map_local']})
+                observed, code = await asyncio.to_thread(call, 'robot_observe', {'sources': ['map_grid']})
                 self.assertEqual(code, 0)
                 self.assertEqual(Path(observed['images'][0]['path']).read_bytes(), robot.png)
                 args = {'request_id': 'walk', 'observation_token': observed['observations'][0]['observation_token'],

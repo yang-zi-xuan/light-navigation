@@ -87,7 +87,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         cases = [{}, command(zoom=True), command(zoom=0), command(zoom=.124), command(zoom=8.001),
                  command(zoom=float('nan')), command(zoom=float('inf')), command(zoom='1'),
                  command(offset_east_m=50001), command(offset_north_m=-50001),
-                 command(offset_north_m=True), command(source='map_local'),
+                 command(offset_north_m=True), command(source='map_grid'),
                  command(request_id='unsafe;id'), {**command(), 'observation_token': 'unused'},
                  {**command(), 'destination': {'longitude': 116.4, 'latitude': 39.9}}]
         runtime = RobotRuntime()
@@ -132,8 +132,10 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         validate('set_phone_navigation_view', {'request_id': 'view_default'})
         for args in (command(zoom=.125, offset_north_m=-50000), command(zoom=8, offset_east_m=50000)):
             validate('set_phone_navigation_view', args)
-        for text in ('set_phone_navigation_view', 'zoom', 'offset_east_m', 'offset_north_m',
-                     'map_viewport', 'GCJ02', 'robot_goal_pixel'):
+        schema = TOOLS['set_phone_navigation_view']['inputSchema']
+        for field in ('zoom', 'offset_east_m', 'offset_north_m'):
+            self.assertIn(field, schema['properties'])
+        for text in ('map_viewport', 'GCJ02', 'robot_goal_pixel'):
             self.assertIn(text, INSTRUCTIONS)
 
 
@@ -207,7 +209,7 @@ print(json.dumps(r))
             async with stdio_client(parameters) as (read, write):
                 async with ClientSession(read, write) as client:
                     initialized = await client.initialize()
-                    self.assertIn('set_phone_navigation_view', initialized.instructions)
+                    self.assertIn('map_viewport.request_id', initialized.instructions)
                     listed = await client.list_tools()
                     self.assertEqual({tool.name for tool in listed.tools}, set(TOOLS))
                     tool = next(t for t in listed.tools if t.name == 'set_phone_navigation_view')

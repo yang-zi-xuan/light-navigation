@@ -11,7 +11,7 @@ class WaypointToolTests(unittest.IsolatedAsyncioTestCase):
     async def setup_runtime(self, backend='lidar', **kwargs):
         fake = Backend()
         runtime = RobotRuntime(backend, request=fake.request, **kwargs)
-        observed, _ = await runtime.call('robot_observe', {'sources': ['map_local']}) if backend == 'lidar' else (None, None)
+        observed, _ = await runtime.call('robot_observe', {'sources': ['map_grid']}) if backend == 'lidar' else (None, None)
         token = (observed['observations'][0]['observation_token'] if observed else
                  (await runtime.status())['observation_token'])
         binding = {'request_id': 'edit', 'observation_token': token, 'reason': 'ordered task route'}
@@ -107,8 +107,8 @@ class WaypointToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wire['before_id'], 'B')
         self.assertEqual(result['snapshot_id'], 'snap-1')
         rejected, _ = await runtime.call('robot_add_waypoint', {
-            **args, 'request_id': 'outside', 'waypoint_id': 'outside', 'u': 20, 'v': 30})
-        self.assertIn('pixel_outside_local_circle', rejected['error'])
+            **args, 'request_id': 'outside', 'waypoint_id': 'outside', 'u': 19, 'v': 30})
+        self.assertIn('pixel_outside_map', rejected['error'])
         self.assertEqual(len(fake.motions()), 1)
 
     async def test_append_final_preserves_pixel_geometry_and_has_no_replacement_flags(self):

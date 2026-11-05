@@ -5,8 +5,7 @@ def history_count(message):
     """Return the point count of the upstream world-space projection.
 
     Empty snapshots are valid. Only the layout and the presence of float XY fields
-    are checked here; decoding and coordinate validation of up to one million
-    points is done by the C++ fusion_map_renderer, not under the manager's lock.
+    are checked here. The state collector never decodes or displays the points.
     """
     width, height = message.width, message.height
     point_step, row_step = message.point_step, message.row_step

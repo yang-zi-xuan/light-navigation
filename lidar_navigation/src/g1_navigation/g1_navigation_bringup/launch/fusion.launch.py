@@ -16,8 +16,6 @@ def generate_launch_description():
     bridge = get_package_share_directory('navigation_bridge')
     manager = Node(package='lidar_fusion', executable='navigation_manager', output='screen')
     # The Python process only observes. The native C++ queue owns all goals.
-    renderer = Node(package='fusion_map_renderer', executable='fusion_map_renderer', output='screen',
-                    remappings=[('/g1/navigation/active_path', '/g1/controller/reference_path')])
     return LaunchDescription([
         DeclareLaunchArgument('actuate', default_value='false', description='Explicitly enable SDK motor-command bridge'),
         DeclareLaunchArgument('localization', default_value='true', description='Start this workspace LIO'),
@@ -30,7 +28,6 @@ def generate_launch_description():
                                  condition=IfCondition(LaunchConfiguration('localization'))),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(os.path.join(share, 'launch', 'navigation.launch.py')),
                                  launch_arguments={'codex_adapter': 'true', 'navigation_backend': 'classic'}.items()),
-        renderer,
         manager,
         RegisterEventHandler(OnProcessExit(target_action=manager, on_exit=[EmitEvent(event=Shutdown(
             reason='Codex observation adapter exited'))])),

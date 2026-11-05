@@ -1,5 +1,5 @@
 """Offline state acceptance tests; no ROS, network or motor output. Map drawing is covered by the
-C++ fusion_map_renderer tests."""
+the tool bridge tests."""
 import math
 from pathlib import Path
 import sys

@@ -39,13 +39,13 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mixed_sources_preserve_original_indices_and_metadata(self):
         runtime, calls = self.runtime()
-        frames = [picture("map_local"), picture("depth", "ZGVwdGg="), picture("phone_hd", "aGQ=")]
+        frames = [picture("map_grid"), picture("depth", "ZGVwdGg="), picture("phone_hd", "aGQ=")]
         original = {"ok": True, "observations": [
-            {"source": "map_local", "image_indices": [0]},
+            {"source": "map_grid", "image_indices": [0]},
             {"source": "depth", "image_indices": [1]},
             {"source": "phone_hd", "image_indices": [2], "stamp_ns": 123, "width": 1280}]}
         runtime.observe = AsyncMock(return_value=(original, frames))
-        args = {"sources": ["map_local", "depth", "phone_hd"]}
+        args = {"sources": ["map_grid", "depth", "phone_hd"]}
         before_args, before_data, before_frames = map(copy.deepcopy, (args, original, frames))
         result, images = await runtime.call("robot_observe", args)
         self.assertTrue(result["ok"])
@@ -53,7 +53,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
         payload, timeout = calls[0]
         self.assertEqual(timeout, 800)
-        self.assertEqual([f["source"] for f in payload["images"]], ["map_local", "phone_hd"])
+        self.assertEqual([f["source"] for f in payload["images"]], ["map_grid", "phone_hd"])
         self.assertEqual([f["image_index"] for f in payload["images"]], [0, 2])
         self.assertEqual(payload["result"], before_data)
         self.assertEqual(payload["arguments"], before_args)
@@ -84,16 +84,15 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(returned, frames)
             self.assertEqual(calls, [])
 
-    async def test_overview_is_returned_without_archival_rpc(self):
-        runtime, calls = self.runtime()
-        frames = [picture("map_overview")]
-        original = {"ok": True, "observations": [{"source": "map_overview", "image_indices": [0]}]}
-        runtime.observe = AsyncMock(return_value=(original, frames))
-        result, returned = await runtime.call("robot_observe", {"sources": ["map_overview"]})
-        self.assertEqual(returned, frames)
-        self.assertEqual(result["observations"], original["observations"])
-        self.assertNotIn("information_archive", result)
-        self.assertEqual(calls, [])
+    async def test_retired_map_sources_are_rejected_before_reading_or_archiving(self):
+        for source in ("map_local", "map_overview"):
+            runtime, calls = self.runtime()
+            runtime.observe = AsyncMock()
+            result, frames = await runtime.call("robot_observe", {"sources": [source]})
+            self.assertFalse(result["ok"])
+            self.assertEqual(frames, [])
+            runtime.observe.assert_not_awaited()
+            self.assertEqual(calls, [])
 
     async def test_errors_do_not_replace_the_original_read_or_its_image(self):
         cases = [
@@ -105,7 +104,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         for response, status, error in cases:
             with self.subTest(error=error):
                 runtime, calls = self.runtime(response=response)
-                sources = ["phone", "map_local", "map_overview"]
+                sources = ["phone", "map_grid"]
                 frames = [picture(source) for source in sources]
                 runtime.observe = AsyncMock(return_value=({"ok": True, "marker": 7}, frames))
                 data, images = await runtime.call("robot_observe", {"sources": sources})
@@ -180,9 +179,9 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[0]["data"], "cGhvbmU=")
         self.assertEqual(data["observations"][0]["stamp_ns"], 999)
 
-    async def test_radar_reads_save_only_local_images_beside_phone_images(self):
+    async def test_radar_reads_save_exact_grid_images_beside_phone_images(self):
         encoded = {}
-        for source, color in (("phone", "red"), ("local", "green"), ("overview", "blue")):
+        for source, color in (("phone", "red"), ("grid", "green")):
             raw = io.BytesIO()
             Image.new("RGB", (17, 11), color).save(raw, format="PNG")
             encoded[source] = base64.b64encode(raw.getvalue()).decode("ascii")
@@ -205,7 +204,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
                 runtime = RobotRuntime(request=request, task_id="same-task")
                 results = []
-                for sources in (["phone", "map_overview", "map_local"], ["map_local"]):
+                for sources in (["phone", "map_grid"], ["map_grid"]):
                     data, frames = await runtime.call("robot_observe", {"sources": sources})
                     self.assertTrue(data["ok"])
                     self.assertEqual([frame["source"] for frame in frames], sources)
@@ -241,11 +240,11 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(paths[0].parent.name, "提取信息")
             self.assertEqual(calls.count("phone_image"), 1)
             self.assertCountEqual([p["view"] for p in calls if isinstance(p, dict) and p["op"] == "observe_lidar"],
-                                  ["local", "overview", "local"])
-            self.assertEqual(len(calls), 6)  # Four sensor reads and one enqueue per tool call.
+                                  ["grid", "grid"])
+            self.assertEqual(len(calls), 5)  # Three sensor reads and one enqueue per tool call.
 
     async def test_radar_without_returned_image_never_enqueues_archive(self):
-        for source in ("map_local", "map_overview"):
+        for source in ("map_grid",):
             for reply in ({"ok": True}, {"ok": False, "image_base64": "aW1hZ2U="}):
                 with self.subTest(source=source, reply=reply):
                     calls = []

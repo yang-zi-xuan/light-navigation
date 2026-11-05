@@ -40,16 +40,6 @@ class QueueObserverTest(unittest.TestCase):
         self.assertTrue(self.observer.update_lio(True, self.clock.ns, self.clock.ns))
         self.assertTrue(self.observer.update_bridge(dict(ready=True, manual_latched=False, remote_active=False)))
 
-    def renderer(self, session='queue-session'):
-        return dict(session_id=session, sequence=9, rendered_stamp_ns=self.clock.ns-100000000,
-                    render_ms=4.2, images=dict(overview='b3ZlcnZpZXc=', local='bG9jYWw='),
-                    overview=dict(xmin=-1, xmax=9, ymin=-1, ymax=9, pixels_per_metre=10,
-                                  plot_rect=[0, 0, 100, 100], width=100, height=100,
-                                  source_grid_topic='/esdf_map',
-                                  display_semantics='planning_clearance_not_observed_free'),
-                    local=dict(xmin=-2, xmax=2, ymin=-2, ymax=2, pixels_per_metre=25,
-                               plot_rect=[0, 0, 100, 100], width=100, height=100))
-
     def test_native_queue_owns_execution_and_sensor_fields_stay_measured(self):
         self.refresh_sensors()
         self.observer.update_path([(0., 0.), (3., 4.)])
@@ -86,53 +76,38 @@ class QueueObserverTest(unittest.TestCase):
         self.assertEqual(state['active_goal'], value['active_goal'])
         self.assertEqual(self.observer.adapter, value)
 
-    def test_sensor_ages_do_not_refresh_when_adapter_or_snapshots_repeat(self):
+    def test_sensor_ages_do_not_refresh_when_adapter_or_state_reads_repeat(self):
         self.refresh_sensors()
         self.clock.now += 5
         self.observer.update_adapter(self.adapter)
-        snapshot = self.observer.snapshot(self.clock.ns)
-        self.assertEqual(snapshot['observation_stamp_ns'], self.clock.ns-5000000000)
-        self.assertEqual(snapshot['observation_ages']['grid_received_s'], 5.)
-        self.assertEqual(snapshot['observation_ages']['lio_source_s'], 5.)
-        self.assertFalse(snapshot['health']['map'])
-        self.assertEqual(snapshot['status'], 'tracking')
-        self.assertEqual(snapshot['reason'], 'native_tracking')
+        state = self.observer.state(self.clock.ns)
+        self.assertEqual(state['observation_stamp_ns'], self.clock.ns-5000000000)
+        self.assertEqual(state['observation_ages']['grid_received_s'], 5.)
+        self.assertEqual(state['observation_ages']['lio_source_s'], 5.)
+        self.assertFalse(state['health']['map'])
+        self.assertEqual(state['status'], 'tracking')
+        self.assertEqual(state['reason'], 'native_tracking')
 
-    def test_snapshot_preserves_paired_image_geometry_and_actual_draw_time(self):
-        renderer = self.renderer()
-        self.observer.update_renderer(renderer)
-        self.clock.now += 1
-        snapshot = self.observer.snapshot(self.clock.ns)
-        self.assertEqual(snapshot['images'], renderer['images'])
-        self.assertEqual(snapshot['views']['overview'], renderer['overview'])
-        self.assertEqual(snapshot['rendered_stamp_ns'], renderer['rendered_stamp_ns'])
-        self.assertEqual(snapshot['snapshot_published_stamp_ns'], self.clock.ns)
-        self.assertEqual(snapshot['renderer']['sequence'], 9)
-        self.assertEqual(snapshot['observation_ages']['renderer_received_s'], 1.)
-        self.assertNotIn('render_errors', snapshot)
-        snapshot['views']['overview']['xmin'] = 99
-        self.assertEqual(self.observer.snapshot(self.clock.ns)['views']['overview']['xmin'], -1)
-
-    def test_foreign_renderer_frame_is_not_returned(self):
-        self.observer.update_renderer(self.renderer('old-map'))
-        snapshot = self.observer.snapshot(self.clock.ns)
-        self.assertEqual(snapshot['images'], {})
-        self.assertEqual(snapshot['views'], {})
-        self.assertEqual(snapshot['render_errors']['overview'], 'renderer_session_mismatch')
-        self.assertEqual(snapshot['rendered_stamp_ns'], 0)
-
-    def test_new_native_session_clears_observation_and_renderer_pairing(self):
+    def test_state_does_not_relay_map_images_or_renderer_metadata(self):
         self.refresh_sensors()
-        self.observer.update_renderer(self.renderer())
+        self.observer.update_adapter(dict(self.adapter, images={'grid': 'untrusted'},
+            views={'grid': {'xmin': 999}}, renderer={'sequence': 9}, snapshot_id='old-map:9'))
+        state = self.observer.state(self.clock.ns)
+        for key in ('images', 'views', 'renderer', 'snapshot_id', 'rendered_stamp_ns', 'render_errors'):
+            self.assertNotIn(key, state)
+        self.assertNotIn('renderer_received_s', state['observation_ages'])
+        self.assertEqual(state['observation_stamp_ns'], self.clock.ns)
+
+    def test_new_native_session_clears_measured_observations(self):
+        self.refresh_sensors()
         self.observer.update_controller(dict(mode='tracking', progress_m=2.))
         self.observer.update_adapter(dict(self.adapter, map_session_id='new-map'))
-        snapshot = self.observer.snapshot(self.clock.ns)
-        self.assertEqual(snapshot['map_session_id'], 'new-map')
-        self.assertIsNone(snapshot['pose'])
-        self.assertEqual(snapshot['observation_stamp_ns'], 0)
-        self.assertEqual(snapshot['images'], {})
-        self.assertNotIn('controller', snapshot)
-        self.assertEqual(snapshot['history']['active_columns'], 0)
+        state = self.observer.state(self.clock.ns)
+        self.assertEqual(state['map_session_id'], 'new-map')
+        self.assertIsNone(state['pose'])
+        self.assertEqual(state['observation_stamp_ns'], 0)
+        self.assertNotIn('controller', state)
+        self.assertEqual(state['history']['active_columns'], 0)
 
     def test_grid_resolution_cannot_create_an_unrelated_session(self):
         self.refresh_sensors()
@@ -169,7 +144,7 @@ class QueueObserverTest(unittest.TestCase):
         self.assertFalse(self.observer.update_adapter(dict(self.adapter, map_session_id=None)))
         self.assertFalse(self.observer.update_controller(dict(progress_m=float('inf'))))
         self.assertEqual(self.observer.adapter, original)
-        encoded(self.observer.snapshot(self.clock.ns))
+        encoded(self.observer.state(self.clock.ns))
 
     def test_controller_reason_does_not_override_queue_result(self):
         self.observer.update_controller(dict(mode='stopped', reason='goal_reached', progress_m=8.))

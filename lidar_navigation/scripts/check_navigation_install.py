@@ -21,7 +21,6 @@ def requirements(actuate):
         'mpc_tracking': (('forward_path_tracking',), ()),
         'navigation_bridge': (('waypoint_queue', 'relative_goal_bridge'), ()),
         'lidar_fusion': (('navigation_manager',), ()),
-        'fusion_map_renderer': (('fusion_map_renderer',), ()),
     }
     if actuate:
         executables, _ = packages['navigation_bridge']

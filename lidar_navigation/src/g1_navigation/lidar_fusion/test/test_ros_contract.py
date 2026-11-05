@@ -4,7 +4,6 @@ Run after building the overlay with RUN_ROS_FUSION_TESTS=1,
 ROS_DOMAIN_ID=189 and ROS_LOCALHOST_ONLY=1. Ordinary offline discovery skips it.
 """
 import json
-import base64
 import os
 from pathlib import Path
 import sys
@@ -332,36 +331,8 @@ class AutomaticHandheldContract(RosContract):
         self.until(lambda: self.states[-1]['ready'])
 
 
-class RendererSnapshotContract(RosContract):
+class ObservationMetadataContract(RosContract):
     test_goal_identity_idempotence_manual_mapping_and_explicit_resume = None
-
-    def renderer_message(self, session, sequence=1):
-        view = lambda name: dict(width=960, height=700, source_kind='esdf_grid', view=name)
-        return dict(sequence=sequence, session_id=session, rendered_stamp_ns=5, render_ms=12.5,
-                    overview=view('overview'), local=view('local'),
-                    images=dict(overview=base64.b64encode(b'overview-png').decode(),
-                                local=base64.b64encode(b'local-png').decode()))
-
-    def test_renderer_output_is_embedded_and_foreign_sessions_are_never_shown(self):
-        qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        snapshots = []
-        self.fixture.create_subscription(String, '/g1/navigation/snapshot',
-            lambda msg: snapshots.append(json.loads(msg.data)), qos)
-        self.until(lambda: snapshots)
-        self.assertEqual(snapshots[-1]['render_errors']['overview'], 'renderer_unavailable')
-        publisher = self.fixture.create_publisher(String, '/g1/navigation/map/views', qos)
-        publisher.publish(String(data=json.dumps(self.renderer_message('another-session'))))
-        self.until(lambda: snapshots[-1].get('render_errors', {}).get('overview') == 'renderer_session_mismatch')
-        session = self.states[-1]['map_session_id']
-        publisher.publish(String(data=json.dumps(self.renderer_message(session, 2))))
-        self.until(lambda: snapshots[-1].get('images', {}).get('overview'))
-        snapshot = snapshots[-1]
-        self.assertEqual(base64.b64decode(snapshot['images']['overview']), b'overview-png')
-        self.assertEqual(base64.b64decode(snapshot['images']['local']), b'local-png')
-        self.assertEqual(snapshot['views']['local']['view'], 'local')
-        self.assertEqual(snapshot['renderer'], dict(sequence=2, rendered_stamp_ns=5, render_ms=12.5))
-        self.assertNotIn('render_errors', snapshot)
-        self.assertEqual(self.goals, [])
 
     def test_history_count_and_planning_window_reach_state_without_decoding_points(self):
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)

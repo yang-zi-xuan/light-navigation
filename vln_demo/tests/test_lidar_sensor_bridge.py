@@ -102,18 +102,16 @@ class LidarSensorBridgeTests(unittest.TestCase):
             self.assertLessEqual(clients, service_names(manager.read_text(encoding="utf8"), "create_service"))
 
     def test_snapshot_returns_one_requested_image_without_mutating_cache_or_time(self):
-        bridge = object.__new__(LidarRosBridge)
-        bridge.lock = threading.Lock()
-        source = {"map_session_id": "map1", "control_epoch": 7, "snapshot_id": "s1", "observation_stamp_ns": 1234,
-                  "pose_stamp_ns": 2345, "images": {"overview": "original_png_bytes", "local": "different_png_bytes"}}
-        bridge.snapshot_cache = copy.deepcopy(source)
-        bridge.state_cache = {key: val for key, val in source.items() if key != "images"}
-        bridge.received = {"snapshot": time.monotonic(), "state": time.monotonic()}
-        result = bridge.observe(True, "local")
-        self.assertEqual(result["image_base64"], "different_png_bytes")
+        from test_lidar_grid import bridge_fixture, grid_message
+        bridge = bridge_fixture()
+        source = copy.deepcopy(bridge.state_cache)
+        stamp = time.time_ns()
+        bridge.update_grid(grid_message(stamp=stamp))
+        result = bridge.observe(True, "grid")
+        self.assertEqual(result["image_base64"], bridge.snapshot_cache["images"]["grid"])
         self.assertNotIn("images", result)
-        self.assertEqual(result["stamp_ns"], 1234)
-        self.assertEqual(bridge.snapshot_cache, source)
+        self.assertEqual(result["stamp_ns"], stamp)
+        self.assertEqual(bridge.state_cache, source)
         state = bridge.observe(False)
         self.assertNotIn("image_base64", state)
         bridge.received["state"] -= 10

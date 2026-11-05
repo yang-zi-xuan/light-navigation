@@ -3,7 +3,7 @@
 Opt in with RUN_ROS_CODEX_QUEUE_TESTS=1, source the built Foxy overlay, set
 ROS_LOCALHOST_ONLY=1 and a free ROS_DOMAIN_ID in 181..190. Run with Codex's venv.
 The ROS-side interpreter defaults to the workspace's Foxy bridge Python 3.8 venv.
-The built C++ fusion_map_renderer runs in the same isolated domain for images.
+The existing bridge reads the synthetic OccupancyGrid directly for images.
 """
 import asyncio
 import base64
@@ -48,7 +48,6 @@ class ActualRosQueueTests(unittest.IsolatedAsyncioTestCase):
                     str(ROOT.parent / 'hiking_deploy_g1/.venv/bin/python')),
                     str(ROOT / 'tests/fixtures/codex_ros_queue_fixture.py'), '--endpoint', endpoint],
                     cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT)
-                renderer = None
 
                 def fixture_request(message):
                     socket = zmq.Context.instance().socket(zmq.REQ)
@@ -66,16 +65,9 @@ class ActualRosQueueTests(unittest.IsolatedAsyncioTestCase):
                     return await asyncio.to_thread(fixture_request, {'op': op, **arguments})
 
                 try:
-                    from ament_index_python.packages import get_package_prefix
-                    renderer_path = Path(os.getenv('CODEX_ROS_TEST_RENDERER',
-                        str(Path(get_package_prefix('fusion_map_renderer')) / 'lib/fusion_map_renderer/fusion_map_renderer')))
-                    self.assertTrue(renderer_path.is_file(), 'build fusion_map_renderer before this isolated test')
-                    renderer = subprocess.Popen([str(renderer_path)], cwd=str(ROOT), env=env,
-                        stdout=log, stderr=subprocess.STDOUT)
                     deadline = asyncio.get_running_loop().time() + 10
                     while True:
                         self.assertIsNone(fixture.poll(), log_path.read_text())
-                        self.assertIsNone(renderer.poll(), log_path.read_text())
                         try:
                             if (await fixture_call('fixture_status')).get('ok'):
                                 break
@@ -107,7 +99,7 @@ class ActualRosQueueTests(unittest.IsolatedAsyncioTestCase):
                             await until_state(lambda state: state.get('ready'))
                             deadline = asyncio.get_running_loop().time() + 8
                             while True:
-                                image_result = await client.call_tool('robot_observe', {'sources': ['map_local']})
+                                image_result = await client.call_tool('robot_observe', {'sources': ['map_grid']})
                                 observed = payload(image_result)
                                 info = observed['observations'][0]
                                 if info.get('observation_token'):
@@ -257,13 +249,6 @@ class ActualRosQueueTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(evidence['sensor_started'])
                     self.assertGreaterEqual(evidence['goal_count'], 6)
                 finally:
-                    if renderer is not None:
-                        renderer.terminate()
-                        try:
-                            renderer.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            renderer.kill()
-                            renderer.wait(timeout=3)
                     fixture.terminate()
                     try:
                         fixture.wait(timeout=5)

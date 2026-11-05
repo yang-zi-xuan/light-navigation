@@ -45,8 +45,8 @@ class FusionState:
         self.pose_stamp_ns = self.observation_stamp_ns = 0
         self.pose_received = self.grid_received = self.lio_received = -math.inf
         self.tracking_valid = False
-        # Grid cells, the ESDF display map and the history XY points are drawn by the
-        # C++ fusion_map_renderer. Only freshness and counts are tracked here.
+        # The tool bridge reads grid cells directly. Only source freshness and
+        # history counts are tracked in this navigation state.
         self.resolution = None
         self.history_count = 0
         self.history_stamp_ns = 0
@@ -54,8 +54,7 @@ class FusionState:
         self.planning_bounds = None
         self.planning_map_stamp_ns = 0
         self.planning_resolution = None
-        # The travelled path itself lives in fusion_map_renderer; only its length
-        # and sample count are state of the navigation session.
+        # Only travelled length and sample count are kept in navigation state.
         self.path_samples = 0
         self.last_xy = None
         self.path_length = 0.0
@@ -95,8 +94,8 @@ class FusionState:
     def update_grid(self, width, height, resolution, ox, oy, data, stamp_ns):
         """Validate the native observation grid and record its freshness.
 
-        Only the header and the data length are used: the cells are rendered by
-        fusion_map_renderer, so the manager never walks them. A changed
+        Only the header and the data length are used. The tool bridge reads
+        the cells directly, so the manager never walks them. A changed
         resolution starts a new map session.
         """
         if (stamp_ns <= self.observation_stamp_ns or stamp_ns <= 0 or
@@ -115,7 +114,7 @@ class FusionState:
 
         Empty snapshots are valid, as are equal source stamps: map_bridge can move
         its window without another sensor frame. Receipt time never changes source
-        age. Point decoding and coordinate checks belong to fusion_map_renderer.
+        age. No history points are decoded or drawn by this state collector.
         """
         if (not isinstance(stamp_ns, int) or isinstance(stamp_ns, bool) or
                 not isinstance(count, int) or isinstance(count, bool) or

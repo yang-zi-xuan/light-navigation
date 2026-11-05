@@ -53,7 +53,7 @@
       "document": "phone_navigation"
     },
     "observe_lidar": {
-      "brief": "只读map位姿/目标/进度；include_image=true附overview或半径25米local图。",
+      "brief": "只读map位姿/目标/进度；include_image=true附发布的完整占据栅格原图（约50米方形）。",
       "document": "lidar_navigation"
     },
     "set_lidar_goal": {
