@@ -57,7 +57,7 @@ class InformationArchiveTests(unittest.TestCase):
         return json.loads(Path(description["record_path"]).read_text())
 
     def test_preserves_original_bytes_dimensions_source_indices_and_times(self):
-        value = payload(sources=("phone", "phone_hd", "route_map", "route_screen"))
+        value = payload(sources=("phone", "phone_hd", "route_map", "route_screen", "map_local", "map_overview"))
         # The tools may return either PNG screenshots or JPEG camera frames.
         value["images"][0].update(mime_type="image/jpeg", data=base64.b64encode(image_bytes("JPEG")).decode("ascii"))
         before = copy.deepcopy(value)
@@ -221,7 +221,7 @@ class InformationArchiveTests(unittest.TestCase):
     def test_invalid_frames_or_metadata_never_enter_queue(self):
         for alter in [lambda p:p.update(images=[]), lambda p:p.update(requested_ns=0),
                       lambda p:p.update(returned_ns=True), lambda p:p.update(result=[]),
-                      lambda p:p["images"][0].update(source="map_overview"),
+                      lambda p:p["images"][0].update(source="unknown_map"),
                       lambda p:p["images"][0].update(image_index=True)]:
             value = payload(); alter(value)
             self.assertEqual(self.archive.enqueue(value)["status"], "error")

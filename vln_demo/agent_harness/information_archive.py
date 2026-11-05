@@ -1,4 +1,4 @@
-"""Bounded asynchronous archives of the exact phone images returned by tools.
+"""Bounded asynchronous archives of the exact phone and radar images returned by tools.
 
 Only the worker decodes images or touches disk. An archive error is metadata,
 never a failed observation or an instruction to retry a sensor or motion tool.
@@ -21,7 +21,7 @@ from .archive_directories import task_directories
 from .lidar_goal_archive import _atomic_write, _safe_name, default_archive_dir
 
 
-SOURCES = frozenset({"phone", "phone_hd", "route_map", "route_screen"})
+SOURCES = frozenset({"phone", "phone_hd", "route_map", "route_screen", "map_local", "map_overview"})
 FORMATS = {"image/png": ("PNG", ".png"), "image/jpeg": ("JPEG", ".jpg")}
 
 

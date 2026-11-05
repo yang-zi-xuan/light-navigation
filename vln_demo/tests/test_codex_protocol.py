@@ -146,8 +146,14 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(content[1]['mimeType'], 'image/png')
                     self.assertEqual(base64.b64decode(content[1]['data']), robot.png)
                     self.assertNotIn('images', data)  # Native content, no second file-read tool.
-                    self.assertEqual(robot.backend.calls, [
-                        {'op': 'observe_lidar', 'include_image': True, 'view': 'local'}])
+                    self.assertEqual([call['op'] for call in robot.backend.calls],
+                                     ['observe_lidar', 'archive_information'])
+                    self.assertEqual(robot.backend.calls[0],
+                                     {'op': 'observe_lidar', 'include_image': True, 'view': 'local'})
+                    archived = robot.backend.calls[1]['images'][0]
+                    self.assertEqual(archived['source'], 'map_local')
+                    self.assertEqual(archived['data'], content[1]['data'])
+                    self.assertEqual(data['information_archive']['status'], 'queued')
             self.assertEqual(robot.backend.motions(), [])
         finally:
             robot.close()

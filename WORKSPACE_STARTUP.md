@@ -149,7 +149,7 @@ journalctl --user -u longan-codex-bridge.service -n 80 -f
 
 | 路径 | 内容 |
 | --- | --- |
-| `.runtime/navigation_maps/<任务时间>/提取信息/` | 实际调用返回的手机图片、导航截图与调用记录 |
+| `.runtime/navigation_maps/<任务时间>/提取信息/` | 实际调用返回的手机图片、导航截图、局部/全局雷达原图与调用记录 |
 | `.runtime/navigation_maps/<任务时间>/决策/` | 发点时的雷达原图、目标标注与回执 |
 | `shared_knowledge/images/` | 用户参考图片 |
 | `shared_knowledge/documents/索引.md` | 参考资料索引 |

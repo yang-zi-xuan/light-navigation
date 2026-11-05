@@ -50,7 +50,8 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
                     'request_id': 'pixel_01', 'reason': 'door passage', 'u': 80, 'v': 70,
                     'observation_token': observed['observations'][0]['observation_token'], **options})
                 self.assertTrue(reply['accepted'], reply)
-                self.assertEqual(len(backend.calls), 2)
+                self.assertEqual([p['op'] for p in backend.calls[:2]], ['observe_lidar', 'archive_information'])
+                self.assertEqual(len(backend.calls), 3)
                 sent = backend.calls[-1]
                 self.assertEqual((sent['x'], sent['y']), (1., 1.))
                 self.assertEqual(sent['archive_context']['tool'], name)

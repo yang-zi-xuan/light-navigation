@@ -28,7 +28,8 @@ class WaypointToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result['accepted'], result)
             self.assertFalse(result['waited_for_arrival'])
             self.assertEqual(images, [])
-            self.assertEqual(len(fake.calls), 2)
+            self.assertEqual([p['op'] for p in fake.calls],
+                             ['observe_lidar', 'archive_information', 'manage_lidar_queue_v2'])
             wire = fake.calls[-1]
             self.assertEqual(wire['op'], 'manage_lidar_queue_v2')
             self.assertEqual(wire['operation'], operation)
@@ -231,7 +232,8 @@ class WaypointToolTests(unittest.IsolatedAsyncioTestCase):
         fake.state['manual_latched'] = True
         denied, _ = await runtime.call('robot_remove_waypoints', {**args, 'request_id': 'manual', 'ids': ['A']})
         self.assertFalse(denied['accepted'])
-        self.assertEqual([item['op'] for item in fake.calls], ['observe_lidar', 'manage_lidar_queue_v2', 'manage_lidar_queue_v2'])
+        self.assertEqual([item['op'] for item in fake.calls],
+                         ['observe_lidar', 'archive_information', 'manage_lidar_queue_v2', 'manage_lidar_queue_v2'])
         runtime, fake, args = await self.setup_runtime('direct')
         rejected, _ = await runtime.call('robot_add_waypoint', {**args, 'waypoint_id': 'A', 'x': 1, 'y': 2})
         self.assertEqual(rejected['error'], 'backend_mismatch')

@@ -39,6 +39,9 @@ class Backend:
         if op == 'observe_lidar':
             return {**copy.deepcopy(self.state), 'snapshot_id': 'snap-1', 'image_base64': self.image,
                     'views': {payload['view']: copy.deepcopy(GEOMETRY)}}
+        if op == 'archive_information':
+            return {'ok': True, 'information_archive': {'status': 'queued',
+                    'observation_id': payload['observation_id']}}
         if op in {'set_lidar_goal', 'manage_lidar_queue', 'manage_lidar_queue_v2', 'direct_step'}:
             key = 'bridge_session_id' if op == 'direct_step' else 'map_session_id'
             if op == 'direct_step' and (payload.get(key) != self.state[key] or payload['control_epoch'] != self.state['control_epoch']):
@@ -223,7 +226,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         observed, images = await runtime.call('robot_observe', {'sources': ['map_local']})
         token = observed['observations'][0]['observation_token']
         self.assertEqual(images[0]['data'], fake.image)
-        self.assertEqual(len(fake.calls), 1)  # map snapshot contains state: no extra query
+        self.assertEqual([p['op'] for p in fake.calls], ['observe_lidar', 'archive_information'])
         fake.state['pose'] = {'x': 100, 'y': 100}
         result, _ = await runtime.call('robot_goal_pixel', {'request_id': 'pixel', 'observation_token': token,
                                                            'reason': 'test', 'u': 80, 'v': 70})

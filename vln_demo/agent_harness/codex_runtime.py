@@ -425,14 +425,15 @@ class RobotRuntime:
                                        for stream, frame in frames.items()]
 
     async def archive_information(self, name, args, data, images, requested_ns, returned_ns):
-        """Hand actual returned phone pictures to the persistent bridge worker.
+        """Hand actual returned phone and radar pictures to the persistent bridge worker.
 
-        Only an enqueue acknowledgement is awaited. No second camera read,
+        Only an enqueue acknowledgement is awaited. No second sensor read,
         image conversion or local disk write happens in the model client.
         """
         selected = [{**frame, "image_index": index} for index, frame in enumerate(images)
                     if isinstance(frame, dict) and frame.get("source") in {
-                        "phone", "phone_hd", "route_map", "route_screen"} and frame.get("data")]
+                        "phone", "phone_hd", "route_map", "route_screen", "map_local", "map_overview"}
+                    and frame.get("data")]
         if not selected:
             return None
         observation_id = uuid.uuid4().hex
