@@ -186,6 +186,10 @@ def run_owned(root, command):
 
     signal.signal(signal.SIGINT, stop_requested)
     signal.signal(signal.SIGTERM, stop_requested)
+    # A foreground SSH/terminal hangup is an explicit stop. The launch child
+    # lives in its own session, so the default SIGHUP action would leave it
+    # orphaned while releasing the owner's locks and automatic supervision.
+    signal.signal(signal.SIGHUP, stop_requested)
     child = None
     result = 0
     try:

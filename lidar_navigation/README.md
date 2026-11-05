@@ -1,6 +1,6 @@
 # 雷达定位与导航
 
-Astra Navigation 的独立 ROS 2 子工作区，使用根仓库 `dev` 分支。定位、地图、规划和跟踪以 `/home/unitree/jiarun/G1_of_Astra_ws` 为来源，保留 Codex 目标、队列与回执适配；不回写原 jiarun、pihai 或独立传感器工程。当前新机同步来源见 `ROBOT_SYNC_MANIFEST.json`，更早来源保留在 `IMPORT_MANIFEST.json`、`UPSTREAM_SYNC_MANIFEST.json`。
+Astra Navigation 的独立 ROS 2 子工作区，使用根仓库 `master` 主分支。定位、地图、规划和跟踪以 `/home/unitree/jiarun/G1_of_Astra_ws` 为来源，保留 Codex 目标、队列与回执适配；不回写原 jiarun、pihai 或独立传感器工程。当前新机同步来源见 `ROBOT_SYNC_MANIFEST.json`，更早来源保留在 `IMPORT_MANIFEST.json`、`UPSTREAM_SYNC_MANIFEST.json`。
 
 从本目录执行：
 

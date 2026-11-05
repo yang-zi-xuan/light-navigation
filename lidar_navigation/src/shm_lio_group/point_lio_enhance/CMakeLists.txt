@@ -136,7 +136,8 @@ install(
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
-  ament_add_gtest(test_motion_recovery test/test_motion_recovery.cpp)
+  ament_add_gtest(test_lifecycle_watchdog test/test_lifecycle_watchdog.cpp)
+  target_link_libraries(test_lifecycle_watchdog Threads::Threads)
   ament_add_gtest(test_sensor_time_alignment
     test/test_sensor_time_alignment.cpp src/time_alignment.cpp)
   ament_add_gtest(test_sensor_imu_conversion test/test_sensor_imu_conversion.cpp)

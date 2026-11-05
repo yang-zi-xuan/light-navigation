@@ -1,12 +1,12 @@
-# Longan 工作区启动、联网与模型导航指南
+# Astra Navigation 工作区启动与维护指南
 
 > 新 G1 #15 的当前启动方式、硬件配置与验证见 [G1_15_STACK.md](G1_15_STACK.md)。下列通用入口须使用该机器的 DDS 配置。
 
-适用目录：`/home/unitree/astra-navigation`。本文按本工作区现有脚本和工具契约整理，供操作员启动系统、切换网络，以及给新模型交接导航任务使用。
+适用目录：`/home/unitree/astra-navigation`。本文供操作员准备系统、切换网络、连接客户端与关闭系统；导航模型只需接收 [CODEX.md](vln_demo/CODEX.md)、当前工具定义和用户任务。
 
 日常顺序是：**准备机器人与原始雷达数据 → 启动底层运控 → 启动手机采集 → 启动雷达导航 → 启动持久工具桥 → 连接模型客户端 → 下发导航任务**。已有对应进程时复用，不能重复启动同一设备的采集或控制。
 
-文中的 Bash 命令由操作员在机器人电脑上执行；标为原生 MCP 的调用由模型通过已挂载工具执行。启动、联网和维护安排在任务开始前，导航模型执行任务时不转入工程排查或重启流程。本文中的 `<...>` 必须替换为实际值；示例坐标不代表当前机器人位置或可通行目标。
+文中的 Bash 命令由操作员在机器人电脑上执行。启动、联网和维护安排在任务开始前，本文不作为导航模型提示。`<...>` 必须替换为实际值；人工调试示例中的坐标不代表当前机器人位置或可通行目标。
 
 ## 1. 各部分负责什么
 
@@ -292,170 +292,28 @@ sudo nmcli connection delete id "<要删除的连接名>"
 
 依据：[导航桥配置](lidar_navigation/src/g1_navigation/navigation_bridge/config/navigation_bridge.yaml)、[ROS 环境脚本](hiking_deploy_g1/setup_g1_foxy.sh)、[手机相机说明](zixuan.yang-dev/phone_camera/README.md)。
 
-## 5. 新模型先看什么
+## 5. 交接给导航模型
 
-| 顺序 | 资料 | 应掌握的内容 |
-| --- | --- | --- |
-| 1 | [AGENTS.md](AGENTS.md) | 导航准则、工作边界、禁止事项、会话和停止规则 |
-| 2 | [vln_demo/CODEX.md](vln_demo/CODEX.md) | 原生观测、工具参数、队列、坐标、回执与完成判断 |
-| 3 | 本文第 3、6、7 节 | 操作员已启动什么、怎样发指令、有哪些工具 |
-| 按任务需要 | [图片知识库说明](shared_knowledge/README.md)及 `shared_knowledge/documents/索引.md` | 找到相关参考原图并实际查看，理解地点外观或入口 |
-| 仅工程维护需要 | [VERSIONING.md](VERSIONING.md)、[工具 schema](vln_demo/agent_harness/codex_tools.py)、[雷达说明](lidar_navigation/ASTRA_FUSION.md) | 版本、实现和部署边界；导航任务中无需通读实现或做排障 |
+新模型只需以下三项：
 
-可将以下内容连同实际目的地交给新模型：
+| 内容 | 交付方式 |
+| --- | --- |
+| [导航说明 CODEX.md](vln_demo/CODEX.md) | 通过 MCP 初始化说明提供一次；客户端未自动传入时，再读取此文件 |
+| 当前工具 schema | 由已连接的 MCP 提供，不要求模型阅读工具源码 |
+| 实际用户任务 | 给出目的地、必经入口或道路约束；涉及已有参考资料时附相关索引或路径 |
 
-```text
-工作区：/home/unitree/astra-navigation。
-先读 AGENTS.md 和 vln_demo/CODEX.md，遵守当前原生 longan_robot MCP 工具契约。
-操作员负责在任务前启动底层运控、采集、雷达和工具桥。
-实时取图直接调用原生 robot_observe，同次接收文字与图片并看图；不用 CLI 路径替代。
-若任务涉及已有参考图，读 shared_knowledge 的说明、索引及相关原图；静态图不是实时观测。
-用最少必要信息选择有依据的目标；雷达负责规划、避障和跟踪。
-运动中继续判断任务进展；路线不变保持目标，向后延长用 robot_append_final。
-保持同一 MCP 连接和 owner；新指令使用唯一 request_id。
-未知运动结果查询原 request_id，不换 ID 重发，不转入工程排查。
-Pocket 3 当前禁用；服从手柄、急停与显式暂停，不重发目标恢复运动。
-受理不是到达；整个任务完成或用户停止时显式 robot_stop，并报告真实回执。
-本次目的地与必须遵守的道路/入口约束：由用户在此补充。
-```
+不要同时粘贴 CODEX 全文和同内容的 MCP 初始化说明。本文与各组件部署文档供操作员使用，无需交给导航模型。
 
-## 6. 模型如何发布导航指令
-
-### 6.1 观测、设置终点、运动中延长、结束
-
-下面是**原生 MCP 工具调用示意，不是 Bash 命令或可直接运行的脚本**。坐标、像素、token 均须来自实际观测或可靠 map 依据；每次新任务、新操作需使用新的唯一 ID。
-
-先获取任务需要的信息：
+可将用户任务写成：
 
 ```text
-robot_observe({"sources":["map_overview","phone"],"include_state":true})
+请按当前导航说明和已挂载工具，完成以下任务：
+目的地：<实际目的地>。
+必须遵守的入口、道路或其他任务约束：<实际约束，没有则省略>。
+相关参考资料：<任务需要的索引或原图路径，没有则省略>。
 ```
 
-有可用图片时，同一次结果包含 `TextContent` 和 `ImageContent`；无图或纯文字来源按实际状态返回。`observations[].image_indices` 从 0 对应返回的图片。模型直接看图，不通过 `exec`/CLI 获取路径后再用 `view_image` 代替实时观测。
-
-假设已确认某个目标的 map 坐标，设置第一处终点。以下选择重置原路线：
-
-```text
-robot_set_final({"request_id":"walk01_goal01","waypoint_id":"corner_a","x":12,"y":3,"clear_intermediates":true,"reason":"沿已确认道路前往第一处路口"})
-```
-
-`clear_intermediates` 必填：`true` 清掉旧中间点；`false` 保留未完成中间点及顺序，正在执行的保留点不中断。有暂存中间点且希望按序启动时，使用 `false`。
-
-移动中获取必要的新信息。路线不变就保留目标；确认下一段目标后，直接追加新终点：
-
-```text
-robot_append_final({"request_id":"walk01_extend01","waypoint_id":"corner_b","x":18,"y":6,"reason":"沿同一道路继续前往下一路口"})
-```
-
-原路线 `corner_a（终点）` 变成 `corner_a（中间点）→ corner_b（终点）`，已有中间点和当前执行继续保留。该工具不传 `clear_intermediates` 或 `before_id`，不能拆成“替换终点再补点”的多个请求。
-
-需要核实未知结果或取得新的进度时，查询原请求，不固定重复轮询：
-
-```text
-robot_query({"request_id":"walk01_extend01"})
-```
-
-`accepted` 只表示受理；`command_outcome_unknown` 表示结果未知。结合回执进度与任务所需的新观测确认完成。整个任务完成或用户要求停止时：
-
-```text
-robot_stop({"reason":"本次导航任务结束"})
-```
-
-`robot_stop` 只传 `reason`。停止回执未知时不能宣称已停。手柄接管、急停或显式暂停时服从停止，不通过新目标、换 owner 或切换后端恢复运动。
-
-### 6.2 单目标、像素目标与中间点
-
-只需替换成单个米制目标并清空原队列时：
-
-```text
-robot_goal({"request_id":"single01_goal01","x":12,"y":3,"reason":"前往已确认的单个目标"})
-```
-
-如果选择的是本次雷达原图中的像素：
-
-```text
-robot_goal_pixel({"request_id":"pixel01_goal01","observation_token":"REPLACE_WITH_RADAR_TOKEN","u":320,"v":240,"reason":"前往雷达原图中已确认的通道目标"})
-```
-
-该例的 token、`u,v` 必须替换。只能使用对应 `map_local` / `map_overview` 原图及其原始尺寸绘图区，不能用手机图、缩放后预览图或知识库图片。此工具同样清空队列，不用于延长原路线。
-
-必经入口或道路约束可用少量中间点表达：
-
-```text
-robot_add_waypoint({"request_id":"queue01_add01","waypoint_id":"gate","x":8,"y":2,"reason":"需要经过已确认入口"})
-robot_remove_waypoints({"request_id":"queue01_remove01","ids":["gate"],"reason":"路线更新后不再需要该入口点"})
-```
-
-以上是添加与删除的独立语法例，不是要求连续执行。最多 4 个未完成中间点；无终点时添加的点只暂存。`before_id` 可将新点插在指定中间点之前。删除只能作用于已知未完成中间点，不能删终点；删除当前点会切到下一点。队列 ID 和顺序见 `waypoint_queue`。
-
-`robot_append_final` 会把未完成旧终点也计入中间点容量；容量已满或 ID 冲突时整次拒绝，原路线不变。旧终点已完成则不会再次经过它；无旧终点时直接设新终点并启动暂存点。
-
-### 6.3 坐标与地图的最小规则
-
-- `x,y` 是本次定位会话的 map 绝对坐标，单位米。map `+X` 向图右、`+Y` 向图上，不等于地理东/北或机身前/左。可选 `yaw_deg` 从 map `+X` 逆时针计角。
-- map 米制目标与按 ID 编辑不需要 token，也不要求提交前做额外状态查询。图外目标必须有可靠 map 坐标依据；坐标系实际重置后重新建立依据。
-- GPS 是 WGS84；手机路线和目标是 GCJ02。两者都不能直接充当 map 坐标，手机像素也不能充当雷达像素。
-- 雷达图黑白灰底图来自 `/esdf_map`，橙色叠加 `/dynamic_obstacles` 当前障碍，紫色叠加 `/static_history_obstacles` 已确认 XYZ 历史；颜色表示来源，不表示运动状态。蓝色是已走轨迹，黄色是规划路径，绿色是起点。浅色仅表示规划距离场间隙，不证明实测已知空闲。局部图是机器人中心半径参数 8 米的矩形视口，短边 16 米；总览图保留全局范围，像素目标必须使用对应原图几何与 token。
-- 未知不是空闲，画布范围不是规划覆盖。默认规划滚动窗 200×200 米，局部更新 50×50 米，分辨率 0.1 米。显示层发布时间不能代替实际观测时间；来源和年龄按返回字段判断。
-
-## 7. 工具和观测来源速查
-
-当前公开工具共 14 个，包含暂禁的 `robot_camera`。最终参数以[工具定义](vln_demo/agent_harness/codex_tools.py)和当前挂载 schema 为准。
-
-### 7.1 工具表
-
-目标、队列和直控操作均需 `request_id` 与 `reason`；手机写入仅需 `request_id`，不传 `reason`。ID 为 1–80 位字母、数字、下划线或连字符，`reason` 为 1–500 字符。新操作使用新 ID；未知结果保留原 ID。
-
-下表“一组坐标”指 `x,y`，或 `u,v,observation_token`，两组不能混用；各点工具可选 `yaw_deg`。
-
-| 工具 | 主要参数 | 用途与限制 |
-| --- | --- | --- |
-| `robot_status` | 可选 `detail` | 只读缓存位姿、进度和队列；`true` 附传感器状态，不取图 |
-| `robot_observe` | 必填 `sources`；可选 `include_state` | 读取 1–3 个不重复来源，返回文字和原生图片；`include_state=true` 附控制状态 |
-| `robot_goal` | `request_id, reason, x, y` | lidar 米制单目标，替换目标并清空队列 |
-| `robot_goal_pixel` | `request_id, reason, observation_token, u, v` | lidar 原图像素单目标，替换目标并清空队列 |
-| `robot_set_final` | `request_id, reason, waypoint_id, clear_intermediates` 加一组坐标 | 设置终点，显式选择清除或保留中间点 |
-| `robot_append_final` | `request_id, reason, waypoint_id` 加一组坐标 | 原子延长路线，保留当前执行，未完成旧终点变中间点 |
-| `robot_add_waypoint` | `request_id, reason, waypoint_id` 加一组坐标；可选 `before_id` | 添加必要中间点，最多 4 个；无终点时暂存 |
-| `robot_remove_waypoints` | `request_id, reason, ids` | 删除 1–4 个已知未完成中间点，不删除终点 |
-| `robot_query` | `request_id` | 查询原运动/队列请求回执和进度，不发送运动，不查手机请求 |
-| `robot_stop` | 仅 `reason` | 取消本会话已知运动和队列，不解除急停/暂停，不清手机目标 |
-| `robot_move` | `request_id, reason, observation_token, lx, ly, rx, duration_s` | 仅 direct；各轴 [-1,1]，死区 0.15；`lx` 右移、`ly` 前进、`rx` 右转；0.1–5 秒到期归零，轴值不是米/秒 |
-| `set_phone_navigation_target` | `request_id, coordinate_system, destination`；可选 `waypoints, start_navigation` | 固定 `coordinate_system="gcj02"`，使用已核验 GCJ02；终点为 `{longitude,latitude,name?}`；最多 8 个有序途经点；默认仅设目标，`start_navigation=true` 请求步行导航，不移动机器人 |
-| `set_phone_navigation_view` | `request_id`；可选 `zoom, offset_east_m, offset_north_m, source` | 调整手机地图并返回截图；zoom 为 0.125–8，默认 1；东/北偏移各 ±50000 米，默认 0；source 为 `route_map` 或 `route_screen` |
-| `robot_camera` | 当前不得调用 | Pocket 3 暂禁，须用户明确恢复 |
-
-### 7.2 `robot_observe` 的来源
-
-| 来源 | 含义 | 本文手机默认配置下的说明 |
-| --- | --- | --- |
-| `map_overview` | 雷达全景图 | 来自运行中的雷达，可用于对应 token 的像素选点 |
-| `map_local` | 机器人附近局部雷达图 | 同上，不能把图外区域视为已覆盖 |
-| `phone` | 手机普通相机画面 | 默认提供；不是导航地图截图 |
-| `phone_hd` | 同机位手机高清画面 | 需额外配置启用 |
-| `gps` | 手机真实 GPS 和状态 | 无定位按 NO_FIX 使用或报告，不虚构位置 |
-| `route` | 手机路线文字/JSON | 返回路线及状态；有效步行指引需页面、网络和定位条件满足，无 GPS 时仍可返回缺失定位的状态 |
-| `route_map` | 手机可见地图截图，长边最多 960 像素 | 地理参考，不能用于雷达像素目标 |
-| `route_screen` | 完整可见导航内容区，长边最多 1920 像素 | 地理参考，不能用于雷达像素目标 |
-| `depth` | 米制深度摘要和预览 | 需相应共享源及采集流可用 |
-| `color` | RealSense 彩色画面 | 需相应源与采集流可用，不能假定与深度一起提供 |
-| `pocket3`、`pocket3_hd`、`camera_state` | Pocket 3 图像或状态 | 当前禁止请求 |
-
-来源存在于 schema 不代表已启用或有新鲜数据。无图、过期或缺失时按返回状态使用现有信息，不凭空设点、不为此重启设备。导航期间不重复无变化查询；获取任务所需的新信息和查询未知结果的原 ID 仍可进行。
-
-### 7.3 手机导航的回读
-
-手机目标与机器人目标是两个接口。设置手机目标后，通过 `robot_observe` 的 `route` 核对 `target_request_id`、终点、有序 `target_waypoints` 及 `ok/fresh/navigable`。`confirmed` 不代表已有 GPS 或有效路线；`waiting_location` 表示等待定位。
-
-调整手机视野示例：
-
-```text
-set_phone_navigation_view({"request_id":"phone_view01","zoom":0.5,"offset_east_m":0,"offset_north_m":0,"source":"route_map"})
-```
-
-偏移相对本次有效 GCJ02 位置，不累加；优先 GPS，其次有效粗定位，无位置则失败。未知结果读取同来源并核对 `map_viewport.request_id`；手机目标未知结果读取 `route`，不用 `robot_query` 查询手机请求。图片 `ok/fresh` 与导航 `navigation_ok/navigable` 分开判断，地图能显示不代表指引有效。
-
-### 7.4 人工 CLI 与模型 MCP 的区别
+## 6. 人工 CLI 调试
 
 人工查看全部参数、单次调试可使用 JSON CLI：
 
@@ -477,11 +335,11 @@ bash run_codex.sh --cli --session manual01 robot_stop '{"reason":"人工任务�
 
 CLI 的图像结果只返回文件路径；导航模型必须使用原生 MCP 观测，不能将 CLI 当作替代取图通道。
 
-## 8. 正常结束、暂停和关闭
+## 7. 正常结束、暂停和关闭
 
 1. 在发布任务的原 MCP 会话中显式调用 `robot_stop({"reason":"任务结束"})`，并按真实回执报告结果。人工 CLI 任务则使用原 `--session` 调用 stop。
 2. 操作员如需保留建图但暂停自动输出，使用下面的 `pause`。
-3. 如需关闭雷达和采集，在它们各自原启动终端按 `Ctrl+C`；底层运控按既有手柄与停机流程处理。
+3. 如需关闭本工作区雷达组，在 `lidar_navigation` 下执行 `bash scripts/fusion_control.sh shutdown`；采集在原启动终端按 `Ctrl+C`，底层运控按既有手柄与停机流程处理。
 4. 无需继续提供工具时，再停止持久工具桥。
 
 ```bash
@@ -506,18 +364,21 @@ bash run_codex.sh --bridge-service stop
 
 退出客户端、断开 SSH、关闭终端或停止工具桥，都不能代替原任务会话的显式 `robot_stop`。异常断连时不能仅凭客户端退出宣称机器人已停。
 
-## 9. 文件位置与维护边界
+## 8. 文件位置与维护边界
 
 | 位置 | 内容 |
 | --- | --- |
 | `.runtime/codex/<session>/` | 人工 CLI 会话和回执状态；可由 `--state-dir` 或 `LONGAN_CODEX_STATE_DIR` 指定其他目录 |
-| `.runtime/navigation_maps/<任务分类>/提取信息/` | 工具实际返回的手机普通/高清图、导航地图/全屏截图及调用JSON |
-| `.runtime/navigation_maps/<任务分类>/决策/` | 目标派发后异步保存的雷达原图、目标标注图和 JSON 回执 |
+| `.runtime/navigation_maps/<北京时间任务目录>/提取信息/` | 工具实际返回的手机普通/高清图、导航地图/全屏截图及调用JSON |
+| `.runtime/navigation_maps/<北京时间任务目录>/决策/` | 目标派发后异步保存的雷达原图、目标标注图和 JSON 回执 |
+| `.runtime/navigation_maps/.tasks/*.task` | 任务 ID 与目录的持久映射，供手机和雷达归档在重启后复用同一目录 |
 | `shared_knowledge/images/` | 本地静态参考图片 |
 | `shared_knowledge/documents/索引.md` | 用户参考资料的名称、路径与用途 |
 
-自定义图片归档目录时，将 `LONGAN_NAVIGATION_ARCHIVE_DIR` 配置到实际工具桥进程环境；受管理的桥须单独设置 systemd 服务环境，仅在终端 export 后执行 `--bridge-service start` 不会自动传入。MCP 任务分类的 `LONGAN_NAVIGATION_TASK_ID` 则配置到客户端启动的 MCP 服务进程环境。默认使用上表路径即可；归档不是导航实时观测，模型无需为补归档而重复取图。
+新任务目录由工具在首次归档分配时按北京时间（Asia/Shanghai，UTC+8）自动命名为 `YYYY-MM-DD_HH-MM-SS`，同秒的不同任务依次加 `_02`、`_03` 等后缀。同一任务的手机与雷达归档共用目录；桥重启后通过 `.tasks` 继续复用。已有旧命名任务目录保持原位，不重命名或搬迁；图片和 JSON 文件名仍保留 UTC 时间戳。模型无需命名、补取图片或检查归档。
 
-本工作区使用统一 Git 仓库，在 `dev` 开发，`master` 保留稳定版；检查通过后按 [VERSIONING.md](VERSIONING.md) 做中文正式提交。不要在运行目录切分支或回退代码，不覆盖或重启外部 `/home/unitree/pihai`、`/home/unitree/jiarun/G1_of_Astra_ws`、原始 `zixuan.yang` / `zixuan.yang-dev` 工程。
+自定义图片归档目录时，将 `LONGAN_NAVIGATION_ARCHIVE_DIR` 配置到实际工具桥进程环境；受管理的桥须单独设置 systemd 服务环境，仅在终端 export 后执行 `--bridge-service start` 不会自动传入。MCP 任务标识 `LONGAN_NAVIGATION_TASK_ID` 则配置到客户端启动的 MCP 服务进程环境。默认使用上表路径即可；归档不是导航实时观测，模型无需为补归档而重复取图。
+
+本工作区是 Astra Navigation 独立 Git 仓库，不继承老机历史，更新直接提交到 `master` 主分支；检查通过后按 [VERSIONING.md](VERSIONING.md) 做中文正式提交。不要在运行目录切分支或回退代码，不覆盖或重启外部 `/home/unitree/pihai`、`/home/unitree/jiarun/G1_of_Astra_ws`、原始 `zixuan.yang` / `zixuan.yang-dev` 工程。
 
 实际网络密码、API/高德配置、模型资产、图片、录制、日志、build/install 和备份不提交。文档整理不需要重建或重启设备；提交、构建、部署与实机移动是不同操作。具体接口和后续变化以 [AGENTS.md](AGENTS.md)、[CODEX.md](vln_demo/CODEX.md)及对应组件说明为准。

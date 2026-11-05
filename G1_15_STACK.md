@@ -1,6 +1,6 @@
 # 新 G1 #15 联合运行
 
-工作区 `/home/unitree/astra-navigation`，分支 `dev`，板卡序列号 `1421426022480`。本文是 2026-11-05 新机器的联合配置；`G1_15_DEPLOYMENT.md` 保留的是初次迁移记录。
+工作区 `/home/unitree/astra-navigation`，主分支 `master`，板卡序列号 `1421426022480`。本文是 2026-11-05 新机器的联合配置；`G1_15_DEPLOYMENT.md` 保留的是初次迁移记录。
 
 ## 采集、定位和模型工具
 

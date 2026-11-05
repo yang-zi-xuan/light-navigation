@@ -6,7 +6,7 @@
     init_map_size: 2000 # 初始化地图至少包含的有效体素数量。
     point_filter_num: 1 # 保留兼容参数；G1 解码器不按索引抽点。
     space_down_sample: true # 开启点云空间降采样。
-    filter_size_surf: 0.2 # 点云均匀采样半径，单位 m。
+    filter_size_surf: 0.1 # 点云均匀采样半径，单位 m。
     filter_size_map: 0.1 # 定位地图输出体素尺度，单位 m。
     ivox_resolution: 0.1 # LIO 内部空间索引的栅格边长，单位 m。
     ivox_nearby_type: 18 # LIO 近邻搜索类型。
@@ -48,7 +48,7 @@
       log_max_total_mb: 512.0 # log_file_path 内已有 CSV 与当前会话合计上限，单位 MiB，有限正数；达到后停止 CSV，保留历史，不自动删除，仅启动扫描已有文件，不协调其它进程同时写入。
       log_file_path: ./lio_log # 相对节点工作目录解析，按启动时间建子目录；启动时打印绝对路径。
     system:
-      tbb_max_thread_global: 2 # TBB 最大并行线程数；按用户要求由 4 改为 2，重启定位节点生效。
+      tbb_max_thread_global: 1 # G1 小点批采用单 TBB 工作线程，减少并发任务争用；ROS 接收与 NTP 仍独立运行。
       imu_wait_timeout_s: 2.0 # 单调时钟等待 IMU 覆盖扫描末端的期限，单位 s，有限正数；覆盖现场约 1 s 到达延迟。
     preprocess:
       lidar_type: 1 # 保留内部兼容枚举；输入固定为 G1 PointCloud2。

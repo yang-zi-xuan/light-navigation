@@ -1,0 +1,346 @@
+# 真实数据工作台。只读订阅，不启动传感器、定位、导航或机身控制。
+mode: observe # ROS 只读观察模式。
+profile_id: g1-bandwidth-v2 # RViz 默认值使用独立偏好身份，避免旧网页配色覆盖。
+title: 雷达与导航调试 # 当前网关名称。
+description: 接收现有 Livox、LIO 和导航链路的数据 # 数据来源说明。
+fixed_frame: map # 无分视图配置时使用的固定坐标系。
+namespace: /g1 # 网关节点 namespace；本部署没有机身控制接口。
+advanced_url: "" # 未部署只读数据桥时不展示高级工作台入口。
+allowed_hosts: # HTTP 仅接受经本机端口或 SSH 转发的访问。
+  - 127.0.0.1:8875 # 本机 IPv4 Host。
+  - localhost:8875 # 本机名称 Host。
+  - 127.0.0.1:5175 # 本机 Vite 开发代理保留的 Host。
+  - localhost:5175 # 本机 Vite 开发代理保留的名称 Host。
+goals: # 固定导航目标入口，默认禁止发布。
+  enabled: false # 默认仅观察；托管入口在显式 actuate 模式启用网页目标。
+  topic: /g1/goal_pose # 既有导航输入，geometry_msgs/msg/PoseStamped。
+  frame: map # 目标位置坐标系。
+  consumes_yaw: true # 规划器保留移动切线，并在终点使用目标 yaw 原地对齐。
+  max_abs_position_m: 300.0 # 600m备用地图坐标边界，单位m；默认规划目标须位于活动200m窗口内。
+  queue: # 有界中间点队列入口，最多4个中间点与1个独立终点，由 waypoint_queue 节点独占内部目标。
+    enabled: true # 允许网页添加中间点、设置终点、按 ID 删除和清空。
+    service: /g1/navigation/queue # plan_interfaces/srv/ManageWaypointQueue。
+    state_topic: /g1/navigation/queue_state # plan_interfaces/msg/NavigationQueueState，reliable、transient_local。
+    max_intermediates: 4 # 中间点数量上限，与队列节点一致，仅用于界面禁用提示。
+views: # 三个独立显示选项，切换时仅展示所属图层。
+  - id: raw # 原始传感器视图标识。
+    title: 原始雷达 # 主选项名称。
+    description: Livox 原始扫描，按驱动 RViz 强度配色保留最新有效点云，使用传感器坐标 # 来源说明。
+    fixed_frame: livox_frame # driver launch 中已配置的 frame_id。
+    scene: # livox_driver_2/config/display_point_cloud.rviz 的全局显示。
+      background: "#303030" # RViz 背景 RGB 48、48、48。
+      grid: # RViz Grid 的 XY 平面网格。
+        visible: true # 原始雷达 RViz 默认启用网格。
+        color: "#a0a0a4" # 网格 RGB 160、160、164。
+        alpha: 0.5 # 网格不透明度，范围 0 至 1。
+        cell_size_m: 1.0 # 单个网格边长，单位 m。
+        cell_count: 10 # 平面每方向单元数量。
+      axes: [] # 原始雷达 RViz 未声明独立 Axes。
+  - id: processed # 处理后点云视图标识。
+    title: 处理后点云 # 主选项名称。
+    description: 显示青色配准点云、重力固定坐标轴和 TF，可选查看雷达实际姿态 # 来源说明。
+    fixed_frame: map # 当前 LIO world_frame。
+    scene: # shm_lio_bringup/rviz_cfg/loam_livox.rviz 的全局显示。
+      background: "#000000" # 联合 LIO RViz 使用黑色背景。
+      grid: # 联合 LIO RViz 启用的 XY 网格。
+        visible: true # 网格默认显示。
+        color: "#a0a0a4" # 网格 RGB 160、160、164。
+        alpha: 0.5 # 网格不透明度，范围 0 至 1。
+        cell_size_m: 1.0 # 单个网格边长，单位 m。
+        cell_count: 10 # 平面每方向单元数量。
+      axes: [] # 独立 Axes 关闭；启用帧的坐标轴由 TF 图层提供。
+  - id: map # 二维地图视图标识。
+    title: 实时二维地图 # 主选项名称。
+    description: ESDF 距离场、当前及历史障碍投影、机体朝向与前进路径 # 来源说明。
+    fixed_frame: map # 现有导航地图坐标系。
+    scene: # navigation_bringup/rviz/nav.rviz 的全局显示。
+      background: "#ebebeb" # 导航 RViz 背景 RGB 235、235、235。
+      grid: # 米制参考网格覆盖距离场底图，辅助判断距离。
+        visible: true # 二维导航默认显示网格。
+        color: "#aebac5" # 浅蓝灰色米制网格。
+        alpha: 0.35 # 网格不透明度，范围 0 至 1。
+        cell_size_m: 1.0 # 单个网格边长，单位 m。
+        cell_count: 200 # 覆盖默认200 m滚动地图范围，600 m地图为关闭滚动后的备用模式，平面每方向单元数量。
+      axes: # 固定坐标原点的 Axes，base_link Axes 由 navigation_tf 提供。
+        - frame: map # 对应 RViz 的 Fixed Frame。
+          length_m: 1.5 # 各坐标轴长度，单位 m。
+          radius_m: 0.1 # RViz Radius 属性，实际圆柱半径为该值一半，单位 m。
+layers: # 每层仅属于一个视图，所有显示变化只作用于 Web 副本。
+  - id: raw_cloud # 原始点云层标识。
+    view: raw # 所属主视图。
+    topic: /g1/lidar/points # 单雷达原始输入。
+    type: sensor_msgs/msg/PointCloud2 # G1 现有驱动的标准点云输出。
+    label: Livox 原始点云 # 图层名称。
+    stale_seconds: 10.0 # 超过 10 s 未更新时标记数据旧，保留最后有效显示。
+    style: # 原始点云显示默认值，用户可在浏览器内覆盖。
+      colorBy: intensity # RViz Intensity 读取反射强度。
+      color_transformer: rviz # 采用官方 RViz 范围、色带和缺字段规则。
+      channel_name: intensity # 读取 G1 PointCloud2 实际强度字段。
+      auto_bounds: true # 每帧从有效强度计算范围。
+      rainbow: true # 使用 RViz rainbow。
+      invert_rainbow: false # 保持 RViz 色带方向。
+      min_color: "#000000" # 关闭 rainbow 时使用的低值颜色。
+      max_color: "#ffffff" # 关闭 rainbow 时使用的高值颜色。
+      intensity_min: 0.0 # 手动范围下限；auto_bounds=true 时不参与范围选择。
+      intensity_max: 150.0 # 手动范围上限；保留 RViz 保存值。
+      size_mode: pixels # 无线网页使用固定像素点，远视距也能辨认点云。
+      size: 0.01 # 切换米制方格时的边长，单位 m。
+      size_pixels: 3 # 当前点的像素边长，保留驱动强度配色和真实坐标。
+      alpha: 1.0 # 点云不透明度，范围 0 至 1。
+      decay_seconds: 0 # 无线调试保留最新有效点云，直到新消息更新。
+      max_history_points: 100000 # 原始视图历史有效点上限。
+      max_history_frames: 128 # 原始视图历史帧上限，避免 100 Hz 输入被旧 64 帧限制截断。
+  - id: cloud # 配准点云层标识。
+    view: processed # 所属主视图。
+    topic: /cloud_registered # LIO 去畸变并变换到 world_frame 的点云。
+    type: sensor_msgs/msg/PointCloud2 # 实际发布类型。
+    label: LIO 配准点云 # 图层名称。
+    stale_seconds: 10.0 # 超过 10 s 未更新时标记数据旧，保留最后有效显示。
+    style: # 处理后点云显示默认值。
+      colorBy: flat # 联合 LIO RViz 的 FlatColor。
+      color: "#00ffff" # 主配准点云的青色 RGB 0、255、255。
+      color_transformer: rviz # 保留 RViz 颜色解释。
+      size_mode: pixels # 使用固定实际像素点大小，不随浏览器像素比扩大。
+      size_pixels: 2 # 联合 LIO RViz Points 的像素边长。
+      alpha: 1.0 # 点云不透明度，范围 0 至 1。
+      decay_seconds: 0 # 无线调试保留最新有效点云，直到新消息更新。
+      max_history_points: 100000 # 每层历史有效点上限。
+      max_history_frames: 128 # 每层历史帧上限。
+  - id: path # 定位轨迹层标识。
+    view: processed # 所属主视图。
+    topic: /path # LIO 定位轨迹。
+    type: nav_msgs/msg/Path # 实际发布类型。
+    label: 定位轨迹 # 图层名称。
+    default_visible: false # 联合 LIO RViz 中 Path 关闭。
+    style: # 联合 LIO RViz 保存的 Path 设置。
+      color: "#19ff00" # 路径 RGB 25、255、0。
+      alpha: 1.0 # 路径完全不透明。
+      width: 0.03 # RViz 保存的 Line Width，Lines 模式采用单像素线。
+      trail: 0 # 不额外累积消息之外的历史路径。
+  - id: gravity_odom # 移动参考点的固定朝向里程计层标识。
+    view: processed # 所属主视图。
+    topic: /g1/odometry/gravity_aligned # 与雷达参考位置相同，坐标轴始终平行于 map。
+    type: nav_msgs/msg/Odometry # parent=map，child=g1_world_base。
+    label: 重力固定里程计 # 显示移动参考点的固定坐标轴，不表示雷达实际朝向。
+    default_visible: true # 默认显示用户要求的固定坐标轴。
+    stale_seconds: 10.0 # 超过 10 s 未更新时提示数据旧。
+    style: # 只绘制当前位置的一组固定 XYZ 坐标轴。
+      pose_shape: axes # 使用 XYZ 坐标轴。
+      axes_length: 1.0 # 坐标轴长度，单位 m。
+      axes_radius: 0.1 # 轴直径，实际圆柱半径为该值一半，单位 m。
+      covariance_visible: false # 此层用于固定参考轴显示，实际姿态不确定性查看雷达位姿层。
+      position_tolerance: 0.0 # 接收每条位置更新，单位 m。
+      angle_tolerance: 0.0 # 固定方向仍按新消息更新，单位 rad。
+      trail: 0 # 只显示最新位姿。
+  - id: robot # 雷达参考位姿层标识，保留显示协议中的 ID。
+    view: processed # 所属主视图。
+    topic: /Odometry_to_base_link # LIO 雷达参考里程计。
+    type: nav_msgs/msg/Odometry # 实际发布类型。
+    label: 雷达实际位姿 # 保留完整 roll、pitch、yaw 的原始定位结果。
+    default_visible: false # 需要核对实际雷达姿态时开启。
+    stale_seconds: 10.0 # 超过 10 s 未更新时标记数据旧，保留最后有效显示。
+    style: # 雷达参考 Odometry 的坐标轴，Keep 为 1。
+      pose_shape: axes # 使用 XYZ 坐标轴。
+      axes_length: 1.0 # 坐标轴长度，单位 m。
+      axes_radius: 0.1 # RViz Axes Radius 属性，实际圆柱半径为该值一半，单位 m。
+      covariance_visible: true # 按实际消息协方差绘制。
+      covariance_position_color: "#cc33cc" # 位置协方差 RGB 204、51、204。
+      covariance_position_alpha: 0.3 # 位置协方差不透明度，范围0至1。
+      covariance_position_scale: 1.0 # 位置协方差标准差倍数。
+      covariance_orientation_color: "#ffff7f" # 姿态协方差 RGB 255、255、127，Unique颜色。
+      covariance_orientation_alpha: 0.5 # 姿态协方差不透明度，范围0至1。
+      covariance_orientation_scale: 1.0 # 姿态协方差标准差倍数。
+      covariance_orientation_offset: 1.0 # 姿态误差图形相对位姿偏移，单位m。
+      covariance_orientation_frame: local # 误差图形使用位姿本地坐标方向。
+      position_tolerance: 0.1 # 新增姿态的位移阈值，单位 m。
+      angle_tolerance: 0.1 # 新增姿态的转角阈值，单位 rad。
+      trail: 0 # Keep 1，不额外生成网页历史轨迹。
+  - id: lio_odom # IMU 位姿层标识。
+    view: processed # 所属主视图。
+    topic: /Odometry # 当前 LIO 发布的 IMU 里程计。
+    type: nav_msgs/msg/Odometry # 实际发布类型。
+    label: IMU 里程计 # 图层名称。
+    stale_seconds: 10.0 # 超过 10 s 未更新时标记数据旧，保留最后有效显示。
+    default_visible: false # 默认只显示雷达参考位姿。
+    style: # 联合 LIO RViz 保存的 IMU Odometry 设置。
+      pose_shape: arrow # 此关闭图层使用 Arrow。
+      color: "#ff1900" # 箭头 RGB 255、25、0。
+      alpha: 1.0 # 箭头完全不透明。
+      shaft_length: 1.0 # 箭杆长度，单位 m。
+      shaft_radius: 0.05 # RViz Shaft Radius 属性，实际几何使用此直径值，单位 m。
+      head_length: 0.3 # 箭头长度，单位 m。
+      head_radius: 0.1 # RViz Head Radius 属性，实际几何使用此直径值，单位 m。
+      covariance_visible: true # 启用图层后按实际消息协方差绘制。
+      covariance_position_color: "#cc33cc" # 位置协方差 RGB 204、51、204。
+      covariance_position_alpha: 0.3 # 位置协方差不透明度，范围0至1。
+      covariance_position_scale: 1.0 # 位置协方差标准差倍数。
+      covariance_orientation_color: "#ffff7f" # 姿态协方差 RGB 255、255、127，Unique颜色。
+      covariance_orientation_alpha: 0.5 # 姿态协方差不透明度，范围0至1。
+      covariance_orientation_scale: 1.0 # 姿态协方差标准差倍数。
+      covariance_orientation_offset: 1.0 # 姿态误差图形相对位姿偏移，单位m。
+      covariance_orientation_frame: local # 误差图形使用位姿本地坐标方向。
+      position_tolerance: 0.0 # 位置阈值为 0，接收每条姿态。
+      angle_tolerance: 0.0 # 角度阈值为 0。
+      trail: 0 # Keep 1，不累积额外轨迹。
+  - id: tf # 定位坐标系层标识。
+    view: processed # 所属主视图。
+    topic: /tf # 实际动态 TF。
+    type: tf2_msgs/msg/TFMessage # 实际发布类型。
+    label: 定位坐标系 # 图层名称。
+    stale_seconds: 10.0 # 超过 10 s 未更新时标记数据旧，保留最后有效显示。
+    style: # 联合 LIO RViz 的 TF 帧选择。
+      tf_display_mode: tf # RViz TF Display，按整条动态链的年龄渐隐及过期。
+      tf_frames: [map, g1_world_base, g1_base_link, g1_lio_imu, livox_frame] # 固定参考轴、机体和雷达链均可核对。
+      labels: false # Show Names 关闭。
+      tf_arrows: true # Show Arrows 开启，显示实际父子关系。
+      tf_axes: true # Show Axes 开启。
+      tf_marker_scale: 1.0 # RViz TF Marker Scale，统一缩放坐标轴和父子箭头。
+      tf_timeout_seconds: 15.0 # Frame Timeout，单位 s；全静态链没有动态期限。
+      axes_length: 0.2 # RViz TF Marker Scale=1 时各轴长度，单位 m。
+      axes_radius: 0.02 # RViz TF Marker Scale=1 时轴横向尺寸，实际半径为0.01 m。
+  - id: esdf # 二维距离场图层标识。
+    view: map # 所属主视图。
+    topic: /esdf_map # GCOPTER 按规划 SDF 发布的二维距离场。
+    durability: transient_local # 按需订阅或重新显示时接收最近完整距离场，保留源时间。
+    type: nav_msgs/msg/OccupancyGrid # 规划器发布的显示消息类型。
+    label: ESDF 距离场 # 图层名称。
+    encoding: map # 原 RViz Color Scheme 为 map，按 0 至 100 灰度显示原始编码。
+    style: # 导航 RViz Map 默认不透明度。
+      alpha: 1.0 # 保留原值，不额外降低透明度。
+  - id: dynamic_obstacles # map_bridge 当前高度窗口内的二维障碍投影。
+    view: map # 作为二维导航内容共享最高显示优先级。
+    topic: /dynamic_obstacles # map_bridge 的障碍格中心，map 系 z 固定为 0.2 m。
+    type: sensor_msgs/msg/PointCloud2 # 投影调试点云，不表示障碍实测高度或运动分类。
+    label: 实时障碍投影 # 与距离场底图区分的图层名称。
+    default_visible: true # 默认叠加ESDF，关闭后释放该显示需求。
+    stale_seconds: 1.0 # 超过1 s标记数据过期，单位s；原始时间保持不变。
+    style: # 仅保留最新障碍快照，空观测会清除旧点。
+      colorBy: flat # 固定色显示占据格，避免误解固定显示高度。
+      color: "#e65100" # 橙红色，区别于灰度ESDF和蓝色机体。
+      size_mode: pixels # 点大小与地图缩放无关。
+      size_pixels: 5 # 实际像素边长，单位px。
+      alpha: 1.0 # 完全不透明。
+      decay_seconds: 0 # 仅显示最新有效帧，不叠加历史障碍。
+      max_history_points: 50000 # 与每层传输采样上限一致，单位点。
+      max_history_frames: 1 # 仅保留一帧，单位帧。
+  - id: static_history_obstacles # map_bridge 活动窗口内的二维历史占据。
+    view: map # 与当前障碍、ESDF共同享有最高显示优先级。
+    topic: /static_history_obstacles # map系历史障碍格中心，显示z固定0.2 m。
+    type: sensor_msgs/msg/PointCloud2 # 只显示活动200m窗口内的历史占据点。
+    durability: transient_local # reliable、depth1，按需恢复时接收最近完整快照。
+    label: 历史占据障碍 # 独立于当前ROG投影的图层名称。
+    default_visible: true # 默认显示，关闭后释放对应订阅。
+    style: # 与当前橙红障碍区分，不累积网页历史。
+      colorBy: flat # 单色显示历史占据。
+      color: "#6a1b9a" # 紫色，区别于当前障碍和灰度ESDF。
+      size_mode: pixels # 固定实际像素点大小。
+      size_pixels: 4 # 实际像素边长，单位px；当前障碍5px保持可辨。
+      alpha: 1.0 # 完全不透明。
+      decay_seconds: 0 # 保留发布者的最新完整快照。
+      max_history_points: 50000 # 每层显示采样上限，单位点。
+      max_history_frames: 1 # 只保留一帧，单位帧。
+  - id: waypoints # 航路点层标识。
+    default_visible: true # 默认显示 JPS 航路点。
+    view: map # 所属主视图。
+    topic: /visualizer/waypoints # GCOPTER 可视化输出。
+    type: visualization_msgs/msg/Marker # 实际发布类型。
+    durability: transient_local # 匹配现有可视化发布器，接收晚加入历史数据。
+    label: 导航航路点 # 图层名称。
+  - id: route # 路线层标识。
+    default_visible: true # 默认显示 JPS 搜索路线。
+    view: map # 所属主视图。
+    topic: /visualizer/route # GCOPTER 路线输出。
+    type: visualization_msgs/msg/Marker # 实际发布类型。
+    durability: transient_local # 匹配现有可视化发布器。
+    label: 搜索路线 # 图层名称。
+  - id: trajectory # 优化轨迹层标识。
+    default_visible: true # 默认显示 MINCO 优化轨迹。
+    view: map # 所属主视图。
+    topic: /visualizer/trajectory # GCOPTER 优化轨迹输出。
+    type: visualization_msgs/msg/Marker # 实际发布类型。
+    durability: transient_local # 匹配现有可视化发布器。
+    label: 优化轨迹 # 图层名称。
+  - id: spheres # 起终点层标识。
+    default_visible: true # 默认显示规划起终点。
+    view: map # 所属主视图。
+    topic: /visualizer/spheres # GCOPTER 起终点输出。
+    type: visualization_msgs/msg/Marker # 实际发布类型。
+    durability: transient_local # 匹配现有可视化发布器。
+    label: 规划起终点 # 图层名称。
+  - id: planned_trajectory # 跟踪轨迹层标识。
+    default_visible: true # 默认显示前向控制器的规划轨迹 Marker。
+    view: map # 所属主视图。
+    topic: /g1/controller/planned_trajectory # 前向控制器的规划轨迹 Marker。
+    type: visualization_msgs/msg/Marker # 实际发布类型。
+    label: 前向控制规划轨迹 # 图层名称。
+  - id: received_trajectory # 已接收轨迹层标识。
+    view: map # 所属主视图。
+    topic: /g1/controller/received_trajectory # 前向控制器实际接收到的 MINCO 轨迹。
+    type: visualization_msgs/msg/Marker # 实际发布类型。
+    label: 前向控制已接收轨迹 # 图层名称。
+    default_visible: false # 可按需核对输入轨迹。
+  - id: navigation_tf # 导航视图的固定朝向坐标轴。
+    default_visible: false # 真实机体朝向由navigation_body默认显示。
+    view: map # 所属导航视图。
+    topic: /tf # 从实际 TF 获取 g1_world_base 位置。
+    type: tf2_msgs/msg/TFMessage # 只读 TF 消息。
+    label: 重力固定坐标轴 # 移动参考点的坐标轴始终平行于 map。
+    stale_seconds: 10.0 # 超过 10 s 未更新时标记数据旧，保留最后有效显示。
+    style: # 原导航 Axes 的尺寸与单帧选择。
+      tf_display_mode: axes # 独立 Axes，按变换查询结果显隐，保留原色且没有年龄淡出。
+      tf_frames: [g1_world_base] # 同雷达参考点的固定朝向坐标系。
+      labels: false # 原 Axes 没有帧名称文字。
+      tf_arrows: false # 独立 Axes 不显示 TF 父子连线。
+      tf_axes: true # 显示原 Axes 几何。
+      axes_length: 1.0 # 坐标轴长度，单位 m。
+      axes_radius: 0.1 # RViz Axes Radius 属性，实际圆柱半径为该值一半，单位 m。
+  - id: forward_reference_path # 前向控制器采样的轨迹参考路径。
+    view: map # 所属主视图。
+    topic: /g1/controller/reference_path # 从当前 MINCO 轨迹采样的参考点。
+    type: nav_msgs/msg/Path # 世界坐标系有序 PoseStamped 数组。
+    label: 前向控制参考路径 # 图层名称。
+    style:
+      color: "#167d4b" # 路径绿色。
+      alpha: 1.0 # 不透明度。
+  - id: forward_controller_status # 仅文本，无场景几何。
+    view: map # 所属主视图。
+    topic: /g1/controller/status # 控制器当前阶段与停止原因。
+    type: std_msgs/msg/String # 由导航状态面板展示。
+    label: 前向控制状态 # 图层名称。
+    stale_seconds: 2.0 # 状态过期阈值，s。
+  - id: relative_goal_result # 外部相对目标转换回执。
+    view: map # 所属主视图。
+    topic: /g1/relative_goal/result # 匹配样本、请求时间及世界目标。
+    type: plan_interfaces/msg/RelativeGoalResult # 接受回执绘制世界目标。
+    label: 相对目标转换回执 # 图层名称。
+  - id: navigation_body # 导航视图显示机器人实际航向。
+    view: map # 所属主视图。
+    topic: /Odometry_to_base_link # 使用真实机体朝向。
+    type: nav_msgs/msg/Odometry # map到g1_base_link。
+    label: 机体位置与朝向 # 图层名称。
+    stale_seconds: 0.5 # 与控制器里程计有效期一致，s。
+    style:
+      color: "#2459b3" # 实际机体蓝色。
+      trail: 0 # 不累积额外尾迹。
+      shaft_length: 0.45 # 当前机体朝向箭杆长度，m。
+      head_length: 0.18 # 箭头长度，m。
+      covariance_visible: false # 导航主视图不叠加定位协方差椭球。
+budgets: # 有界显示预算，其他项使用 configuration.py 默认值。
+  tf_retry_seconds: 3.0 # 真实 TF 到达宽限和查询重试间隔，单位 s。
+  client_timeout_seconds: 10.0 # 无线单次发送的最大等待时间，单位 s。
+  max_map_cells: 36000000 # 600m地图按0.1m分辨率的完整栅格数；网页副本无损压缩。
+  max_layers: 40 # 各视图图层容量上限，包含导航轨迹与状态。
+  max_points: 50000 # 每层显示采样点上限。
+  display_hz: 60 # 非点云状态与 Marker 的调度频率，单位 Hz；点云按独立线程处理。
+  max_pending_cloud_frames: 2 # 待转换队列只保留短窗口，避免旧点云形成延迟。
+  max_pending_cloud_bytes: 4194304 # 待转换数据及元数据总预算，单位 B。
+  max_stream_cloud_frames: 2 # 发送历史只保留短窗口，单位帧。
+  max_stream_cloud_bytes: 8388608 # 发送历史数据及元数据总预算，单位 B。
+  max_cloud_queue_seconds: 0.2 # 点云转换和发送排队期限，单位 s；覆盖当前10Hz输入的两个周期。
+  max_unacked_displays: 2 # 每个客户端最多未确认批次数，限制在途积压。
+  max_cloud_batch_frames: 8 # 单批次最多显示信封数，各帧保留时间和 TF。
+  max_cloud_batch_bytes: 65536 # 单批次点数据字节上限，单位 B。
+  cloud_stream_bytes_per_second: 8388608 # 全网关显示数据编码包共享预算，单位 B/s；可见map、processed、raw按8:3:1分配，隐藏即归还。
+  client_ack_seconds: 0.75 # 最旧未消费消息的等待阈值，单位 s，超限暂停发送并等待确认。
+
+

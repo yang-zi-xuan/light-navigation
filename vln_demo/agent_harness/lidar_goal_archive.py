@@ -14,13 +14,13 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import tempfile
 import threading
 import time
 
 from PIL import Image
 
+from .archive_directories import _safe_name, task_directories
 from .lidar_goal_trace import GoalOverlayUnavailable, render_goal_overlay
 
 
@@ -32,12 +32,6 @@ def default_archive_dir():
     if (checkout / "VERSIONING.md").is_file():
         return checkout / ".runtime" / "navigation_maps"
     return Path(os.getenv("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))) / "longan" / "navigation_maps"
-
-
-def _safe_name(value):
-    original = str(value)
-    readable = re.sub(r"[^\w.-]+", "_", original, flags=re.UNICODE).strip("._")[:64] or "task"
-    return readable + "-" + hashlib.sha256(original.encode("utf-8")).hexdigest()[:10]
 
 
 def _atomic_write(path, content):
@@ -60,6 +54,7 @@ class LidarGoalArchive:
         self.wait_timeout_s = float(wait_timeout_s)
         if not math.isfinite(self.wait_timeout_s) or self.wait_timeout_s < 0:
             raise ValueError("invalid archive wait timeout")
+        self._directories = task_directories(self.root)
         self._condition = threading.Condition()
         self._jobs = {}
         self._pending = deque()
@@ -96,7 +91,7 @@ class LidarGoalArchive:
                 date = datetime.fromtimestamp(stamp // 1000000000, timezone.utc).strftime("%Y%m%dT%H%M%S")
             basename = "{}.{:09d}Z_{}_{}_{}".format(date, stamp % 1000000000, kind, _safe_name(request_id),
                                                 hashlib.sha256(command_id.encode("utf-8")).hexdigest()[:12])
-            directory = self.root / _safe_name(task_id) / "决策"
+            directory = self._directories.directory_for(task_id) / "决策"
             description = {"status": "queued", "command_id": command_id, "task_id": str(task_id),
                            "directory": str(directory), "record_path": str(directory / (basename + ".json")),
                            "source_image_path": str(directory / (basename + "_radar.png")),
@@ -194,6 +189,15 @@ class LidarGoalArchive:
     def _save(self, job, snapshot, error):
         record = job["record"]
         description = dict(job["description"])
+        try:
+            self._directories.persist(record["task_id"], _atomic_write)
+        except Exception as exc:
+            description.update(status="error", error="archive_record_write_failed", exception=type(exc).__name__)
+            with self._condition:
+                job["description"] = description
+                job.pop("record", None)
+                self._condition.notify_all()
+            return
         status = "missing" if error else "saved"
         try:
             if snapshot is not None:

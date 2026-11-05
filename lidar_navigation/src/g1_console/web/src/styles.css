@@ -1,0 +1,7 @@
+/* 按基础、工作台、面板、页面和响应式层次加载，保持覆盖顺序。 */
+@import './styles/base.css';
+@import './styles/workbench.css';
+@import './styles/panels.css';
+@import './styles/pages.css';
+@import './styles/plot.css';
+@import './styles/responsive.css';

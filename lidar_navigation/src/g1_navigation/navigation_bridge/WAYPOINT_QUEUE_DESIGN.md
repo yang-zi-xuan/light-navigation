@@ -23,6 +23,6 @@ waypoint_id 标识点，request_id 标识操作，不能混用。状态和回执
 
 ## 定位恢复后的清空
 
-`LioInfo.recovery_count`在LIO进程内恢复每接受一个历史种子时加一。waypoint_queue订阅`/point_lio_enhance/lio_info`，首个样本只记录基线，其后计数出现任何变化即按CLEAR_ALL语义清空队列并取消活动目标，状态原因记为`lio_recovery`，外部PoseStamped的stamp水位同样提升至当前时刻加50 ms。清空沿用既有取消链：规划器清除have_plan，前向节点清路径并发布零候选，旧MINCO因generation不匹配被拒绝。
+当前LIO沿用历史定位基线，取消进程内历史种子恢复，`LioInfo.recovery_count`兼容保留并固定为0。waypoint_queue订阅`/point_lio_enhance/lio_info`，首个样本只记录基线，相同计数保持队列。既有计数变化处理保留兼容性：其后计数出现任何变化即按CLEAR_ALL语义清空队列并取消活动目标，状态原因记为`lio_recovery`，外部PoseStamped的stamp水位同样提升至当前时刻加50 ms。清空沿用既有取消链：规划器清除have_plan，前向节点清路径并发布零候选，旧MINCO因generation不匹配被拒绝。
 
-历史种子可能把位姿恢复到错误位置，旧目标与旧轨迹针对恢复前的位姿生成，因此恢复后不保留，需要重新设置目标。LIO重新初始化使计数归零同样触发清空。订阅使用SensorDataQoS，计数在后续样本中持续存在，单个样本丢失不影响判定。恢复期间新设置的目标不由本机制拒绝，仍受既有里程计超时约束。隔离ROS测试覆盖首个样本基线、计数不变保留目标、计数变化清空并拒绝旧MINCO，未在实机验证。
+定位进程退出后，托管入口必须重启整个launch。waypoint_queue随进程重新建立session_id并丢弃旧目标，观测器随新session清除旧位姿与地图，调用方必须重新提供目标。单独重启LIO时计数为0到0，不能据此检测地图原点变化，因此不支持保留其它导航进程的局部重启。订阅使用SensorDataQoS。隔离ROS测试覆盖首个样本基线、计数不变保留目标、计数变化清空并拒绝旧MINCO，实机运动未验收。

@@ -45,11 +45,11 @@
         enabled: true # 单次进程内保留长期静态障碍；重启清空，不写磁盘
         evidence_topic: /rog_map/ray_evidence # map系单扫描真实hit/free三维体素证据，不接受occ缺失代替free
         voxel_resolution_m: 0.1 # 必须匹配ROG占据体素分辨率m，中心按round(world/resolution)定位
-        promote_frames: 7 # 同一绝对XYZ晋升所需真实hit扫描数，至少2；按用户要求为7，重启地图节点生效
+        promote_frames: 6 # 同一绝对XYZ晋升所需真实hit扫描数，至少2；按用户要求为7，重启地图节点生效
         promote_span_s: 2.0 # 首末hit最小跨度s；按用户要求为2.0且须同时满足帧数，长期静止人车也可晋升
         clear_frames: 12 # 撤销单个历史XYZ所需连续真实ray-free扫描数；由8上调，其他高度支持保留
         clear_span_s: 3.0 # 连续free首末最小跨度s；由2上调且须同时满足帧数，hit立即重置累计
-        free_max_gap_s: 0.75 # 相邻free证据最大间隔s，超过后重新累计，FOV外或遮挡不清除
+        free_max_gap_s: 0.5 # 相邻free证据最大间隔s，超过后重新累计，FOV外或遮挡不清除
         candidate_ttl_s: 30.0 # 未确认候选无hit达到此时间s后渐进回收；已确认历史无TTL
         max_confirmed_voxels: 10000000 # 已确认世界XYZ体素硬上限，单份紧凑set；满时拒新，不淘汰既有墙
         max_candidates: 200000 # 未确认XYZ的短期命中计时记录硬上限，与确认容量分离

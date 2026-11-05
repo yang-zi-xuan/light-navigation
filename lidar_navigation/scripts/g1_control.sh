@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Longan complete lidar/navigation entry; fusion launch contains no console.
+# Longan complete lidar/navigation entry, including the installed jiarun console.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 action=${1:-start}

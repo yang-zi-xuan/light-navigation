@@ -1,6 +1,6 @@
 # Astra Navigation
 
-新机器人（15号）使用独立Git仓库，开发分支为 `dev`，不继承老机历史。实际工程目录已改为 `/home/unitree/astra-navigation`。旧路径 `/home/unitree/longan-codex-dev` 仅为指向新目录的兼容符号链接，供已编译overlay、虚拟环境和现有进程继续使用，不是第二份代码；暂勿删除该链接。VS Code可打开 `Astra Navigation.code-workspace`。
+新机器人（15号）使用独立Git仓库，主分支为 `master`，后续更新直接提交到主分支，不继承老机历史。实际工程目录已改为 `/home/unitree/astra-navigation`。旧路径 `/home/unitree/longan-codex-dev` 仅为指向新目录的兼容符号链接，供已编译overlay、虚拟环境和现有进程继续使用，不是第二份代码；暂勿删除该链接。VS Code可打开 `Astra Navigation.code-workspace`。
 
 ## 当前雷达同步版本
 

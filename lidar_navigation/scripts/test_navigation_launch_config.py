@@ -1,5 +1,6 @@
 """Check goal ownership and socket claiming without starting ROS or SDK nodes."""
 import importlib.util
+import os
 from pathlib import Path
 import socket
 import tempfile
@@ -81,6 +82,23 @@ class NavigationLaunchConfigTests(unittest.TestCase):
                     self.bridge._claim_bridge_socket(path)
             finally:
                 lease.close()
+
+    def test_managed_console_inherits_owner_and_stops_with_the_launch(self):
+        with patch.object(self.fusion, 'get_package_share_directory', side_effect=lambda name: '/unused/' + name), \
+                patch.object(self.fusion, 'ExecuteProcess', wraps=self.fusion.ExecuteProcess) as execute:
+            self.fusion.generate_launch_description()
+        arguments = execute.call_args.kwargs
+        self.assertEqual(arguments['name'], 'jiarun_console')
+        self.assertEqual(arguments['cmd'][0], 'bash')
+        self.assertNotIn('env', arguments)
+        self.assertEqual(len(arguments['on_exit']), 1)
+        context = LaunchContext()
+        context.launch_configurations['console'] = 'true'
+        self.assertTrue(arguments['condition'].evaluate(context))
+        context.launch_configurations['console'] = 'false'
+        self.assertFalse(arguments['condition'].evaluate(context))
+        with patch.dict(os.environ, G1_CONSOLE_LAUNCHER='/workspace/scripts/run_jiarun_console.sh'):
+            self.assertEqual(arguments['cmd'][1].perform(context), '/workspace/scripts/run_jiarun_console.sh')
 
     def test_existing_socket_is_preserved_and_remains_usable(self):
         with tempfile.TemporaryDirectory() as directory:

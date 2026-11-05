@@ -1,6 +1,5 @@
 // 验证初始姿态、重力及地面参考使用同一 map 坐标系，测试不创建 ROS 节点。
 #include "point_lio_enhance/IMU_Processing.h"
-#include "point_lio_enhance/stationary_imu.h"
 
 #include <gtest/gtest.h>
 
@@ -104,79 +103,4 @@ TEST(ImuInitialization, GroundReferencePreservesBaseOriginPlaneAndImuResidual)
         bias;
     EXPECT_TRUE(new_residual.isApprox(old_residual, kTolerance));
 }
-TEST(StationaryImu, WindowToleratesAnIsolatedSpikeAndRejectsGait)
-{
-    g1_lio::StationaryImuWindow quiet, walking;
-    for (int index = 0; index <= 240; ++index)
-    {
-        const double t = 10.0 + index * 0.005;
-        quiet.append(t, V3D(index == 80 ? 0.8 : 0.0, 0.0, kGravity), V3D::Zero());
-        walking.append(t, V3D(1.5 * std::sin(index * 0.1), 0.0, kGravity),
-                       V3D(0.0, 0.2 * std::cos(index * 0.1), 0.0));
-    }
-    const auto good = quiet.summary(11.2);
-    EXPECT_TRUE(good.ready);
-    EXPECT_TRUE(good.quiet) << good.reason;
-    const auto bad = walking.summary(11.2);
-    EXPECT_TRUE(bad.ready);
-    EXPECT_FALSE(bad.quiet);
-}
-
-TEST(StationaryImu, CausalQueryExcludesFutureMotionAndNewMotionRevokesQuiet)
-{
-    g1_lio::StationaryImuWindow window;
-    for (int index = 0; index <= 240; ++index)
-        window.append(10.0 + index * 0.005, V3D(0.0, 0.0, kGravity), V3D::Zero());
-    window.append(11.205, V3D(0.0, 0.0, kGravity), V3D(0.0, 0.4, 0.0));
-    EXPECT_TRUE(window.summary(11.2).quiet);
-    EXPECT_FALSE(window.summary(11.205).quiet);
-    EXPECT_LE(window.summary(11.15).stamp, 11.15 + 1e-8);
-    EXPECT_TRUE(window.summary(11.15).quiet);
-    EXPECT_FALSE(window.summary(11.4).ready);
-}
-
-TEST(StationaryImu, GapOrClockReversalRequiresANewWindow)
-{
-    g1_lio::StationaryImuWindow window;
-    for (int index = 0; index <= 220; ++index)
-        window.append(10.0 + index * 0.005, V3D(0.0, 0.0, kGravity), V3D::Zero());
-    ASSERT_TRUE(window.summary(11.1).quiet);
-    window.append(11.5, V3D(0.0, 0.0, kGravity), V3D::Zero());
-    EXPECT_FALSE(window.summary(11.5).ready);
-    window.append(9.0, V3D(0.0, 0.0, kGravity), V3D::Zero());
-    EXPECT_FALSE(window.summary(9.0).ready);
-}
-
-
-TEST(ImuInitialization, ProcessCompletesAfterEnoughSamplesWithDuplicateBoundaryThenStaysInitialized)
-{
-    ImuProcess imu;
-    imu.gravity_ = V3D(0,0,-kGravity);
-    PointCloudXYZI::Ptr output(new PointCloudXYZI());
-    const auto sample = [](int index) {
-        auto message = std::make_shared<sensor_msgs::msg::Imu>();
-        message->header.stamp = rclcpp::Time(10000000000LL + index * 5000000LL);
-        message->linear_acceleration.z = kGravity;
-        message->linear_acceleration.x = index == 80 ? 0.8 : 0.0;
-        return message;
-    };
-    for (int frame=0;frame<12;++frame) {
-        MeasureGroup group;
-        group.lidar.reset(new PointCloudXYZI());
-        group.lidar->push_back(PointType());
-        // Repeated frame boundary must not reset initialization.
-        for(int i=frame*20; i<=frame*20+20; ++i) group.imu.push_back(sample(i));
-        imu.Process(group,output);
-    }
-    ASSERT_FALSE(imu.imu_need_init_);
-    const auto accepted_acc=imu.mean_acc;
-    MeasureGroup moving;
-    moving.lidar.reset(new PointCloudXYZI());
-    auto message=sample(250); message->angular_velocity.z=1.0;
-    moving.imu.push_back(message);
-    imu.Process(moving,output);
-    EXPECT_FALSE(imu.imu_need_init_);
-    EXPECT_TRUE(imu.mean_acc.isApprox(accepted_acc,0.0));
-}
-
 } // namespace

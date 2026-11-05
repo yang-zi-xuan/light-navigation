@@ -3,9 +3,11 @@
 #include "point_lio_enhance/ros_output.h"
 #include "point_lio_enhance/pointcloud_input.h"
 #include "point_lio_enhance/sensor_input.h"
-#include "point_lio_enhance/motion_recovery.h"
 #include <csignal>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include "point_lio_enhance/lifecycle_watchdog.h"
 
 using namespace std;
 
@@ -19,7 +21,8 @@ bool initial_pose_ready = false;
 bool flg_reset = false;
 std::atomic<bool> flg_exit{false};
 bool thread_exit = false;
-volatile std::sig_atomic_t shutdown_signal_received = 0;
+static_assert(std::atomic<bool>::is_always_lock_free, "signal flag must be lock-free");
+std::atomic<bool> shutdown_signal_received{false};
 rclcpp::Executor *shutdown_executor = nullptr;
 
 // thread for lio main process
@@ -58,67 +61,11 @@ rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr sub_vel;
 RosOutput ros_output;
 auto LioState = point_lio_enhance::msg::LioState();
 
-// Recovery owns copies only. Healthy scans keep the baseline filter and map updates.
-struct HealthyCheckpoint
-{
-    state_output state;
-    Eigen::Matrix<double, 30, 30> covariance;
-    g1_lio::MotionSample motion;
-    bool continuity_qualified = false;
-};
-g1_lio::MotionRecovery motion_recovery;
-g1_lio::GyroHistory recovery_gyro;
-std::deque<HealthyCheckpoint> healthy_history;
-std::deque<HealthyCheckpoint> recovery_candidates;
-std::optional<HealthyCheckpoint> initial_checkpoint;
-bool recovery_episode_active = false;
-bool recovery_deadline_active = false;
-size_t recovery_attempt = 0;
-std::chrono::steady_clock::time_point recovery_started;
-
-g1_lio::MotionSample currentMotion(double stamp)
-{
-    const auto &x = kf_output.x_;
-    const M3D rotation = x.rot;
-    const V3D offset = rotation * Vehicle_T_wrt_IMU;
-    g1_lio::MotionSample sample;
-    sample.stamp = stamp;
-    sample.position = x.pos + offset;
-    sample.velocity = x.vel + (rotation * x.omg).cross(offset);
-    sample.finite = sample.position.allFinite() && sample.velocity.allFinite() &&
-        rotation.allFinite() && x.acc.allFinite() && x.gravity.allFinite() &&
-        x.bg.allFinite() && x.ba.allFinite() && x.omg.allFinite() && kf_output.P_.allFinite();
-    return sample;
-}
-
-void rememberHealthy(const g1_lio::MotionSample &sample, bool initial, bool quality)
-{
-    if (!sample.finite || !sample.position.allFinite() || !sample.velocity.allFinite()) return;
-    // This is a local continuity prior, not evidence of absolute position accuracy.
-    const bool qualified = quality && sample.velocity.norm() <= motion_recovery.config().trusted_seed_max_speed &&
-        std::max(motion_recovery.speed(), motion_recovery.displacementSpeed()) <=
-        motion_recovery.config().trusted_seed_max_speed;
-    HealthyCheckpoint checkpoint{kf_output.x_, kf_output.P_, sample, qualified};
-    if (initial) initial_checkpoint = checkpoint;
-    healthy_history.push_back(checkpoint);
-    while (healthy_history.size() > 128 || (healthy_history.size() > 1 &&
-           healthy_history.front().motion.stamp < sample.stamp - motion_recovery.config().history_seconds))
-        healthy_history.pop_front();
-}
-
-void logRecovery(double stamp, bool accepted)
-{
-    static std::string previous;
-    static auto last_log = std::chrono::steady_clock::time_point{};
-    const auto now = std::chrono::steady_clock::now();
-    const std::string state_reason = std::string(motion_recovery.stateName()) + ":" + motion_recovery.reason();
-    if (accepted && !recovery_episode_active && state_reason == previous) return;
-    if (state_reason == previous && now - last_log < std::chrono::seconds(5)) return;
-    previous = state_reason; last_log = now;
-    RCLCPP_INFO(logger, "LIO recovery %s stamp=%.6f attempts=%zu mean_speed=%.3f path_speed=%.3f accepted=%d",
-                state_reason.c_str(), stamp, recovery_attempt, motion_recovery.speed(),
-                motion_recovery.displacementSpeed(), accepted);
-}
+// This observer owns no filter state, covariance or map. Its only action is
+// process exit; the launch owner then replaces the complete navigation session.
+g1_lio::LifecycleWatchdog lifecycle_watchdog;
+std::atomic<bool> lifecycle_cleanup_complete{false};
+std::atomic<int> lifecycle_exit_code{0};
 
 std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster;
 std::unique_ptr<tf2_ros::Buffer> tf_buffer;
@@ -298,48 +245,17 @@ bool initializeG1Pose()
 void main_loop()
 {
     auto time_last = std::chrono::high_resolution_clock::now();
-    auto startup_started = std::chrono::steady_clock::now();
-    auto last_complete_scan = startup_started;
     while (true)
     {
         std::unique_lock<std::mutex> lock(lio_mtx);
-        lio_sig.wait_for(lock, std::chrono::seconds(1),
+        lio_sig.wait(lock,
                      []
                      {
                          return flg_exit || (Measures_Thread.lidar_update);
                      });
 
         if (flg_exit) break;
-        const auto wall_now = std::chrono::steady_clock::now();
-        const auto elapsed = [](auto start, auto end) {
-            return std::chrono::duration<double>(end - start).count();
-        };
-        if (init_map && !Measures_Thread.lidar_update &&
-            elapsed(last_complete_scan, wall_now) >= motion_recovery.config().input_timeout_seconds &&
-            !recovery_deadline_active)
-        {
-            motion_recovery.forceRecovery("complete_scan_input_timeout", time_predict_last_const);
-            ros_output.setLocalizationValid(false);
-            recovery_deadline_active = true;
-            recovery_started = wall_now;
-            logRecovery(time_predict_last_const, false);
-        }
-        const bool startup_timeout = !init_map &&
-            elapsed(startup_started, wall_now) >= motion_recovery.config().startup_timeout_seconds;
-        const bool recovery_timeout = recovery_deadline_active &&
-            elapsed(recovery_started, wall_now) >= motion_recovery.config().recovery_timeout_seconds;
-        if (startup_timeout || recovery_timeout)
-        {
-            RCLCPP_ERROR(logger, "LIO lifecycle deadline: %s, reason=%s; process restart required",
-                         startup_timeout ? "initialization_timeout" : "recovery_timeout",
-                         motion_recovery.reason().c_str());
-            ros_output.setLocalizationValid(false);
-            requestExit();
-            break;
-        }
-        if (!Measures_Thread.lidar_update) continue;
-        last_complete_scan = wall_now;
-
+        lifecycle_watchdog.onScan(g1_lio::LifecycleWatchdog::Clock::now());
         auto LioInfo = point_lio_enhance::msg::LioInfo();
 
         LioInfo.imu_size = Measures_Thread.imu.size();
@@ -350,10 +266,6 @@ void main_loop()
         {
             break;
         }
-        for (const auto &imu : Measures_Thread.imu)
-            recovery_gyro.append(get_time_sec(imu->header.stamp),
-                V3D(imu->angular_velocity.x, imu->angular_velocity.y, imu->angular_velocity.z),
-                motion_recovery.config().history_seconds);
         // RCLCPP_INFO(logger, "Start LIDAR point cloud processing");
         if (flg_reset)
         {
@@ -371,11 +283,6 @@ void main_loop()
             flg_reset = false;
             init_map = false;
             initial_pose_ready = false;
-            motion_recovery = g1_lio::MotionRecovery();
-            recovery_gyro = g1_lio::GyroHistory();
-            healthy_history.clear(); recovery_candidates.clear(); initial_checkpoint.reset();
-            recovery_episode_active = false; recovery_deadline_active = false; recovery_attempt = 0;
-            startup_started = last_complete_scan = std::chrono::steady_clock::now();
 
 
             octvox_.reset(new OctVoxMapType(octVoxMap_options_));
@@ -411,7 +318,7 @@ void main_loop()
         }
 
         // 相邻扫描可覆盖同一时间段。采样前统一裁剪，保证特征点和补充点都属于当前时标之后。
-        if (!is_first_frame && !motion_recovery.needsSeed())
+        if (!is_first_frame)
         {
             const auto removed = trimPointsBeforeTime(
                 *feats_undistort, Measures_Thread.lidar_beg_time, time_predict_last_const);
@@ -491,92 +398,11 @@ void main_loop()
             init_map = octvox_->NumValidGrids() >= init_map_size;
             if (init_map)
             {
+                lifecycle_watchdog.onInitialized(g1_lio::LifecycleWatchdog::Clock::now());
                 RCLCPP_INFO(logger, "G1 map initialized with %zu valid grids", octvox_->NumValidGrids());
-                const double stamp = Measures_Thread.lidar_beg_time + feats_down_body->points.back().curvature / 1000.0;
-                const auto sample = currentMotion(stamp);
-                motion_recovery.initialize(sample);
-                rememberHealthy(sample, true, true);
             }
             Measures_Thread.clear();
             continue;
-        }
-        // A fault keeps the existing octvox and its world frame. The first retry
-        // uses recent history immediately; failures rotate a frozen candidate set.
-        if (motion_recovery.state() != g1_lio::TrackingState::Healthy && !recovery_episode_active)
-        {
-            recovery_episode_active = true;
-            if (!recovery_deadline_active)
-            {
-                recovery_started = std::chrono::steady_clock::now();
-                recovery_deadline_active = true;
-            }
-            recovery_attempt = 0;
-            recovery_candidates.clear();
-            const double accepted_stamp = healthy_history.empty() ? 0.0 : healthy_history.back().motion.stamp;
-            for (const auto &checkpoint : healthy_history)
-                if (checkpoint.continuity_qualified && checkpoint.motion.stamp <= accepted_stamp - 0.5)
-                    recovery_candidates.push_back(checkpoint);
-        }
-        if (motion_recovery.needsSeed())
-        {
-            ros_output.setLocalizationValid(false);
-            const double start = Measures_Thread.lidar_beg_time + feats_down_body->points.front().curvature / 1000.0;
-            bool seeded = false;
-            if (motion_recovery.retryReady(start))
-            {
-                const HealthyCheckpoint *checkpoint = initial_checkpoint ? &*initial_checkpoint : nullptr;
-                if (!recovery_candidates.empty())
-                {
-                    const auto choice = g1_lio::recoverySeedChoice(recovery_attempt,
-                        recovery_candidates.size(), initial_checkpoint.has_value());
-                    if (choice.source == g1_lio::RecoverySeedSource::Latest)
-                        checkpoint = &recovery_candidates.back();
-                    else if (choice.source == g1_lio::RecoverySeedSource::History)
-                        checkpoint = &recovery_candidates[choice.history_index];
-                }
-                ++recovery_attempt;
-                if (checkpoint && std::isfinite(start) && start > checkpoint->motion.stamp)
-                {
-                    const double age = start - checkpoint->motion.stamp;
-                    kf_output.x_ = checkpoint->state;
-                    kf_output.P_ = checkpoint->covariance;
-                    M3D rotation = checkpoint->state.rot;
-                    const bool gyro_covered = recovery_gyro.integrate(checkpoint->motion.stamp, start,
-                        checkpoint->state.bg, motion_recovery.config().max_gyro_gap, 0.99 * satu_gyro, rotation);
-                    // A failed integration may have advanced only part of the interval.
-                    if (!gyro_covered) rotation = checkpoint->state.rot;
-                    kf_output.x_.rot = rotation;
-                    const double extrapolate = std::min(age, motion_recovery.config().seed_extrapolation_seconds);
-                    kf_output.x_.pos = checkpoint->motion.position + checkpoint->motion.velocity * extrapolate -
-                        rotation * Vehicle_T_wrt_IMU;
-                    kf_output.x_.vel = checkpoint->motion.velocity -
-                        (rotation * kf_output.x_.omg).cross(rotation * Vehicle_T_wrt_IMU);
-                    kf_output.x_.acc.setZero();
-                    // Historical pose is an uncertain prior. Inflate only inside
-                    // recovery, leaving every Healthy covariance update unchanged.
-                    kf_output.P_.block<3, 3>(0, 0).diagonal().array() += std::min(4.0, 0.04 * age);
-                    kf_output.P_.block<3, 3>(3, 3).diagonal().array() += std::pow(M_PI / 180.0, 2);
-                    double covariance_dt = extrapolate;
-                    kf_output.predict(covariance_dt, input_in, false, true);
-                    time_predict_last_const = time_update_last = start;
-                    is_first_frame = false;
-                    motion_recovery.seedPrepared(checkpoint->motion);
-                    RCLCPP_INFO(logger, "LIO recovery seed source=%.6f target=%.6f gyro_covered=%d map_grids=%zu",
-                                checkpoint->motion.stamp, start, gyro_covered, octvox_->NumValidGrids());
-                    seeded = true;
-                }
-                else motion_recovery.seedUnavailable("no_valid_historical_checkpoint", start);
-            }
-            if (!seeded)
-            {
-                const double end = Measures_Thread.lidar_beg_time + feats_down_body->points.back().curvature / 1000.0;
-                LioInfo.header.stamp = get_ros_time(end); LioInfo.header.frame_id = world_frame;
-                LioInfo.tracking_valid = false; LioInfo.ivox_map_size = octvox_->NumValidGrids();
-                LioInfo.recovery_count = static_cast<uint32_t>(motion_recovery.recoveryCount());
-                ros_output.publishLioInfo(LioInfo); logRecovery(end, false);
-                finishMeasurementGroup(Measures_Thread);
-                continue;
-            }
         }
         // 按点时间组成批次，time_seq 保存每批点数，idx 跟踪上一批末点下标。
         time_seq = time_compressing<int>(feats_down_body);
@@ -691,14 +517,6 @@ void main_loop()
                                     time_predict_last_const;
                         kf_output.predict(dt, input_in, true, true);
                         kf_output.update_iterated_dyn_share_IMU();
-                        if (!currentMotion(get_time_sec(Measures_Thread.imu.front()->header.stamp)).finite)
-                        {
-                            motion_recovery.forceRecovery("nonfinite_imu_update",
-                                get_time_sec(Measures_Thread.imu.front()->header.stamp));
-                            ros_output.setLocalizationValid(false);
-                            frame_time_valid = false;
-                            break;
-                        }
                         // if (vel_en)
                         //   kf_output.update_iterated_dyn_share_VEL(); // 这里加一个0z轴轮速约束
 
@@ -745,7 +563,6 @@ void main_loop()
                     }
                 }
 
-                if (!frame_time_valid) break;
                 if (feats_down_size < 1)
                 {
                     RCLCPP_WARN(logger, "No point, skip this scan!\n");
@@ -758,8 +575,6 @@ void main_loop()
                 if (dt < 0)
                 {
                     RCLCPP_ERROR(logger, "Negative lidar predict dt %.9f s; dropping frame output", dt);
-                    motion_recovery.forceRecovery("negative_filter_dt", time_current);
-                    ros_output.setLocalizationValid(false);
                     frame_time_valid = false;
                     break;
                 }
@@ -770,14 +585,6 @@ void main_loop()
                 time_predict_last_const = time_current;
                 time_update_last = time_current;
 
-                if (!currentMotion(time_current).finite)
-                {
-                    motion_recovery.forceRecovery("nonfinite_filter_prediction", time_current);
-                    ros_output.setLocalizationValid(false);
-                    frame_time_valid = false;
-                    break;
-                }
-
                 batch_TimeBase_ms = point_body.curvature;
 
                 // 无有效点面约束时保留本轮预测状态，后续仍转换整批点；轮速更新依赖匹配成功。
@@ -786,13 +593,6 @@ void main_loop()
                     ++valid_lidar_batches;
                 if (lidar_update_valid && vel_en)
                     kf_output.update_iterated_dyn_share_VEL(); // 这里加一个0z轴轮速约束
-                if (!currentMotion(time_current).finite)
-                {
-                    motion_recovery.forceRecovery("nonfinite_filter_update", time_current);
-                    ros_output.setLocalizationValid(false);
-                    frame_time_valid = false;
-                    break;
-                }
 
                 lidar_end_time = time_current;
 
@@ -848,18 +648,16 @@ void main_loop()
 
         finishMeasurementGroup(Measures_Thread);
 
-        const auto sample = currentMotion(lidar_end_time);
-        const bool tracking_valid = motion_recovery.observe(sample, effct_feat_num, feats_down_size,
-                                                           valid_lidar_batches > 0);
-        ros_output.setLocalizationValid(tracking_valid);
-        logRecovery(lidar_end_time, tracking_valid);
+        const bool tracking_valid = valid_lidar_batches > 0;
         if (tracking_valid)
+            lifecycle_watchdog.onTracking(g1_lio::LifecycleWatchdog::Clock::now());
+        if (!tracking_valid)
         {
-            rememberHealthy(sample, false, motion_recovery.quality(effct_feat_num, feats_down_size));
-            recovery_episode_active = false;
-            recovery_deadline_active = false;
-            recovery_candidates.clear();
+            RCLCPP_WARN(logger,
+                        "No valid lidar constraints at %.6f; odometry/cloud publication and map insertion skipped",
+                        lidar_end_time);
         }
+
         /******* Publish odometry downsample *******/
         if (tracking_valid && !publish_odometry_without_downsample)
         {
@@ -906,7 +704,8 @@ void main_loop()
         LioInfo.lidar_valid_points = effct_feat_num;
         LioInfo.lidar_update_batches = valid_lidar_batches;
         LioInfo.tracking_valid = tracking_valid;
-        LioInfo.recovery_count = static_cast<uint32_t>(motion_recovery.recoveryCount());
+        // Kept for existing consumers. This baseline never reseeds in process.
+        LioInfo.recovery_count = 0;
 
         ros_output.publishLioInfo(LioInfo);
 
@@ -1038,6 +837,43 @@ int main(int argc, char **argv)
             }, accumulated_pub_group);
     }
 
+    // Run independently of ROS callbacks and lio_mtx: a stalled filter must
+    // still reach a lifecycle deadline. No periodic reset of the estimator.
+    std::thread lifecycle_thread([]() {
+        using Clock = g1_lio::LifecycleWatchdog::Clock;
+        bool exiting = false;
+        Clock::time_point exit_started;
+        while (!lifecycle_cleanup_complete.load())
+        {
+            const auto now = Clock::now();
+            // Handle signals even when the executor cannot run sync callbacks.
+            if (shutdown_signal_received.load()) requestExit();
+            if (!exiting)
+            {
+                const char *reason = lifecycle_watchdog.poll(now);
+                if (reason)
+                {
+                    lifecycle_exit_code = EXIT_FAILURE;
+                    requestExit();
+                    std::fprintf(stderr, "LIO lifecycle deadline: %s; whole-stack restart required\n", reason);
+                }
+                if (flg_exit.load())
+                {
+                    exiting = true;
+                    exit_started = now;
+                }
+            }
+            // A blocked worker/executor cannot prevent the process owner from
+            // recovering. Only this abnormal fallback skips buffered CSV/PCD.
+            if (exiting && now - exit_started >= std::chrono::seconds(5))
+            {
+                std::fprintf(stderr, "LIO cleanup exceeded 5 s; forcing process exit\n");
+                std::_Exit(EXIT_FAILURE);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    });
+
     // 默认互斥组串行接收和同步传感器，第二线程可独立发布累计点云。
     lio_thread = std::thread(main_loop);
 
@@ -1087,5 +923,7 @@ int main(int argc, char **argv)
     fout_out.close();
     fout_imu_pbp.close();
     rclcpp::shutdown();
-    return 0;
+    lifecycle_cleanup_complete = true;
+    lifecycle_thread.join();
+    return lifecycle_exit_code.load();
 }

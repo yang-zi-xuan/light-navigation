@@ -390,7 +390,6 @@ size_t RosOutput::getPclWaitSaveSize() const
 
 void RosOutput::publishPrimaryOdom(const nav_msgs::msg::Odometry &odom_imu, double timestamp)
 {
-    if (!localization_valid_.load()) return;
     // 在发布副本中转换 twist，不改变随后 Vehicle 发布使用的内部滤波状态。
     nav_msgs::msg::Odometry odom_pl =
         transform_odom_to_new_frame(odom_imu, Lidar_R_wrt_IMU, Lidar_T_wrt_IMU);
@@ -416,7 +415,6 @@ void RosOutput::publishPrimaryOdom(const nav_msgs::msg::Odometry &odom_imu, doub
 
 void RosOutput::publishVehicleOdom(const nav_msgs::msg::Odometry &odom_imu, double timestamp)
 {
-    if (!localization_valid_.load()) return;
     // base_link 与 IMU、雷达刚性连接，位姿由 IMU 里程计经 base_link 外参直接得到。
     nav_msgs::msg::Odometry odom_base_link_wrt_world =
         transform_odom_to_new_frame(odom_imu, Vehicle_R_wrt_IMU, Vehicle_T_wrt_IMU);
@@ -443,7 +441,6 @@ void RosOutput::publishPrimaryPointcloud(const PointCloudXYZI::Ptr &feats_down_w
                                          const PointCloudXYZI::Ptr &discarded_points,
                                          double timestamp)
 {
-    if (!localization_valid_.load()) return;
     if (!scan_pub_en && !pcd_save_en)
     {
         return;
@@ -508,7 +505,6 @@ void RosOutput::publishPrimaryPointcloud(const PointCloudXYZI::Ptr &feats_down_w
 
 void RosOutput::publishPath(const geometry_msgs::msg::Pose &pose, double timestamp)
 {
-    if (!localization_valid_.load()) return;
 
     geometry_msgs::msg::PoseStamped pose_stamped;
     pose_stamped.header.stamp = get_ros_time(timestamp);
@@ -524,13 +520,6 @@ void RosOutput::publishPath(const geometry_msgs::msg::Pose &pose, double timesta
     pub_path_->publish(path_);
 }
 
-void RosOutput::setLocalizationValid(bool valid)
-{
-    std::lock_guard<std::mutex> lock(acc_pub_mtx_);
-    localization_valid_ = valid;
-    if (!valid && cloud_world_accumulated_) cloud_world_accumulated_->clear();
-}
-
 void RosOutput::publishAccumulatedMap(float filter_size)
 {
     pcl::PointCloud<pcl::PointXYZI>::Ptr cloud_to_pub(new pcl::PointCloud<pcl::PointXYZI>());
@@ -538,7 +527,7 @@ void RosOutput::publishAccumulatedMap(float filter_size)
 
     {
         std::lock_guard<std::mutex> lock(acc_pub_mtx_);
-        if (!localization_valid_.load() || cloud_world_accumulated_->points.size() == 0)
+        if (cloud_world_accumulated_->points.size() == 0)
             return;
 
         std::swap(cloud_to_pub, cloud_world_accumulated_);
@@ -556,9 +545,6 @@ void RosOutput::publishAccumulatedMap(float filter_size)
     pcl::toROSMsg(*cloud_to_pub, laserCloudmsg);
     laserCloudmsg.header.stamp = get_ros_time(timestamp);
     laserCloudmsg.header.frame_id = world_frame;
-    // Linearize with suppression after expensive downsampling; no queued cloud escapes a fault.
-    std::lock_guard<std::mutex> lock(acc_pub_mtx_);
-    if (!localization_valid_.load()) return;
     pub_accumulated_pointcloud_->publish(laserCloudmsg);
 
     cloud_to_pub->clear();

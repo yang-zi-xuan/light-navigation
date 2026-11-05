@@ -250,6 +250,10 @@ def main():
         spin(0.2); commands.clear(); injected.publish(old_goal); minco(old_goal, 1); spin(0.5)
         assert commands and all(m.v_x == 0 and m.v_yaw == 0 for m in commands)
         checks.append("new-session cancel fences delayed old-session active command and trajectory")
+        # This fault-injection writer retains old_goal as TRANSIENT_LOCAL state.
+        # Remove it before a later planner joins; only the real queue may own
+        # the preview scenario's active_goal history.
+        node.destroy_publisher(injected)
         # A seeded LIO recovery (recovery_count change) drops the goal made for the old pose.
         def lio_info(count):
             info = LioInfo(); info.tracking_valid = True; info.recovery_count = count; lio.publish(info)
@@ -272,6 +276,15 @@ def main():
         start("gcopter", "global_planning", ["--ros-args", "--params-file", planner_config,
                                              "-p", "queue.enabled:=true", "-p", "log.enable:=false"])
         assert preview.wait_for_service(timeout_sec=10)
+        # Observer, tracker and the newly started planner must all be matched
+        # before explicitly publishing this scenario's inactive generation.
+        assert spin(3, lambda: node.count_subscribers("/g1/navigation/active_goal") >= 3)
+        preview_clear = manage(4)
+        assert preview_clear.accepted
+        assert spin(2, lambda: not goals[-1].active and
+                    goals[-1].generation == preview_clear.state.generation and
+                    states[-1].generation == preview_clear.state.generation and
+                    not states[-1].active_id and not states[-1].has_final), "preview queue is not inactive"
         grid = SdfMap(); grid.initialize = True; grid.header.frame_id = "map"
         grid.header.stamp = node.get_clock().now().to_msg(); grid.revision = 7
         grid.map_size.x = grid.map_size.y = 100; grid.origin.x = grid.origin.y = -5.0
@@ -279,6 +292,9 @@ def main():
         assert spin(3, lambda: maps.get_subscription_count() > 0)
         maps.publish(grid); spin(0.5)
         count = len(trajectories)
+        result["preview_baseline_trajectory_count"] = count
+        spin(0.3)
+        assert len(trajectories) == count, "inactive planner published MINCO before preview request"
         request = PreviewNavigationSegment.Request(); request.start.x = 0.0; request.goal.x = 2.0
         future = preview.call_async(request)
         assert spin(5, future.done), "preview deadline"
@@ -298,6 +314,12 @@ def main():
         result.update(passed=True, checks=checks, command_samples=len(commands))
     except Exception as error:
         result.update(passed=False, failure=str(error), checks=checks)
+        result["trajectory_tail"] = [dict(session=m.navigation_session, generation=m.navigation_generation,
+            stamp_ns=m.header.stamp.sec*1000000000+m.header.stamp.nanosec,
+            head=list(m.head_position), tail=list(m.tail_position)) for m in trajectories[-20:]]
+        result["active_goal_tail"] = [dict(session=m.session_id, generation=m.generation,
+            active=m.active, waypoint_id=m.waypoint_id,
+            stamp_ns=m.header.stamp.sec*1000000000+m.header.stamp.nanosec) for m in goals[-10:]]
         raise
     finally:
         for process in children:

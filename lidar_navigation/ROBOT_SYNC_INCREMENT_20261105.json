@@ -1,0 +1,2174 @@
+{
+  "synced_at_utc": "2026-11-05T11:30:32.967687+00:00",
+  "source": {
+    "robot_serial": "1424325092443",
+    "root": "/home/unitree/longan-codex-dev",
+    "base_commit": "475835cfeacc173c446dafdc0f9a1a1585301d6f",
+    "head_commit": "2ce6930f69b4d4b06484ce5ab9282bfd3a437be2",
+    "includes_uncommitted_changes": true,
+    "uncommitted_status": " M lidar_navigation/docs/G1_LIFECYCLE.md\n M lidar_navigation/scripts/fusion_control.sh\n M lidar_navigation/scripts/g1_control.sh\n M lidar_navigation/scripts/g1_process_lifecycle.py\n M lidar_navigation/scripts/test_g1_process_lifecycle.py\n M lidar_navigation/scripts/test_navigation_launch_config.py\n M lidar_navigation/src/g1_navigation/g1_navigation_bringup/config/cloud_bridge_param.yaml\n M lidar_navigation/src/g1_navigation/g1_navigation_bringup/launch/fusion.launch.py\n M lidar_navigation/src/g1_navigation/navigation_bridge/WAYPOINT_QUEUE_DESIGN.md\n M lidar_navigation/src/g1_navigation/navigation_bridge/test/test_waypoint_queue_ros.py\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/CMakeLists.txt\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/README.md\n D lidar_navigation/src/shm_lio_group/point_lio_enhance/RECOVERY_DESIGN.md\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/STARTUP_RECOVERY_DESIGN.md\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/config/g1_lio.yaml\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/include/point_lio_enhance/IMU_Processing.h\n D lidar_navigation/src/shm_lio_group/point_lio_enhance/include/point_lio_enhance/motion_recovery.h\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/include/point_lio_enhance/ros_output.h\n D lidar_navigation/src/shm_lio_group/point_lio_enhance/include/point_lio_enhance/stationary_imu.h\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/msg/LioInfo.msg\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/src/IMU_Processing.cpp\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/src/laserMapping.cpp\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/src/parameters.cpp\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/src/ros_output.cpp\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/test/test_g1_initialization.cpp\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/test/test_imu_initialization.cpp\n D lidar_navigation/src/shm_lio_group/point_lio_enhance/test/test_motion_recovery.cpp\n M lidar_navigation/src/shm_lio_group/point_lio_enhance/test/test_ros_output_retention.cpp\n?? lidar_navigation/scripts/run_jiarun_console.sh\n?? lidar_navigation/scripts/test_jiarun_console_entry.py\n?? lidar_navigation/src/shm_lio_group/point_lio_enhance/include/point_lio_enhance/lifecycle_watchdog.h\n?? lidar_navigation/src/shm_lio_group/point_lio_enhance/test/test_lifecycle_watchdog.cpp\n",
+    "snapshot_sha256": "7c42e98fdaf70530dd28820b59ffea638178529c1f03e195ab44ec4b7540f498",
+    "captured_utc": "2026-11-05T11:12:00Z"
+  },
+  "target": {
+    "root": "/home/unitree/astra-navigation",
+    "robot_serial": "1421426022480",
+    "branch": "master",
+    "base_commit": "03c3249afaa9ad8ec07b6ef1fc080986478a73b7"
+  },
+  "adaptations": [
+    "保留新机 Mid360s、DDS、手机采集、运控和 robot_stack 配置，use_ntp=false。",
+    "旧机 g1_console 最小源码纳入本仓库；本地独立依赖与 --no-actuate 只读入口，不依赖外部 jiarun。",
+    "保持新机路径与开发边界，导航说明采用单一来源；保留手机/雷达分类归档。",
+    "仅修正新增 console 预检所需测试夹具与旧说明链接，生产雷达改动完整迁入。",
+    "按用户要求将新机唯一分支改名为 master，后续更新直接提交主分支；本次未切换代码版本。"
+  ],
+  "excluded": [
+    "旧机 Git 历史、build/install、日志、凭据和用户图片",
+    "此前未纳入新机的 API 启动草案文档"
+  ],
+  "console_source_manifest": "src/g1_console/MIGRATION_SOURCE_20261105.json",
+  "validation": "ROBOT_SYNC_INCREMENT_VALIDATION_20261105.json",
+  "changes": [
+    {
+      "path": "AGENTS.md",
+      "before": {
+        "sha256": "d7c3dd7091b34906cc571937f22eb347dffd19464308cfeb703fc530e2f27b32",
+        "kind": "file",
+        "mode": 33188,
+        "size": 7797
+      },
+      "after": {
+        "sha256": "73e2e1595bcad0b1046d26d7020749ed7a426d893ab6e8f0ffc1cce9f4e412d1",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2246
+      }
+    },
+    {
+      "path": "ASTRA_NAVIGATION.md",
+      "before": {
+        "sha256": "6ff1214f7b9a8c9bccdea7d6c5bd72812b199fb51b34519aa295c188ed18fd02",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3088
+      },
+      "after": {
+        "sha256": "1b1bce2213fe07e80b4bfa6c858aecc62cf16e393c0af40e662b7f4965eb69cd",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3127
+      }
+    },
+    {
+      "path": "G1_15_STACK.md",
+      "before": {
+        "sha256": "a293ea5c9ccd20c5c9a76b1e13d756f079c03a3eba21c39c6b4026fc59f1966e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 8034
+      },
+      "after": {
+        "sha256": "376fdb3ac84a023b4de82e4c5502cc67a3c70debf9dd4ac72fbdca6aa88049f3",
+        "kind": "file",
+        "mode": 33188,
+        "size": 8040
+      }
+    },
+    {
+      "path": "README.md",
+      "before": {
+        "sha256": "99116f084db20326083cd4a8ba15c78d78d499d37a0d5355cc01dee6350eda61",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2982
+      },
+      "after": {
+        "sha256": "105909c144d6986e0d9a6bc00c3a32f9081c60af95f16d0151ade61f6a30f9b3",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2415
+      }
+    },
+    {
+      "path": "VERSIONING.md",
+      "before": {
+        "sha256": "ddccaf95c80ef4d2737b63e010b5a179cedf8ae4971c6588102cdf172a038970",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1884
+      },
+      "after": {
+        "sha256": "0068420488dcb8a6b24ed6921c86cb660240fde72cebc23bb03f0da1fd9eeed2",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1948
+      }
+    },
+    {
+      "path": "WORKSPACE_STARTUP.md",
+      "before": {
+        "sha256": "e655dc2c95cc778cb26479f710ea7cc1d55cb37f35ccbd398252a87c553267dd",
+        "kind": "file",
+        "mode": 33188,
+        "size": 31915
+      },
+      "after": {
+        "sha256": "75874fcd805d29d15785d921b618940563cb0bd9f5730ee22bb6c1e0eaad049c",
+        "kind": "file",
+        "mode": 33188,
+        "size": 21004
+      }
+    },
+    {
+      "path": "lidar_navigation/README.md",
+      "before": {
+        "sha256": "ca877b0a3ce9f5453d33c1c005d6ff9bdc64d0ac8414bab6e4c78ff6c15cd72c",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2108
+      },
+      "after": {
+        "sha256": "c558d1a52a00470e5f35dfdc8191638dd5ffee54ef31f7d7aa499b548a92dcd5",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2114
+      }
+    },
+    {
+      "path": "lidar_navigation/docs/G1_LIFECYCLE.md",
+      "before": {
+        "sha256": "fccd4f6c33297edce66dcf2aff43c62c893af8dc292e861155d1da972fdf12ab",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4260
+      },
+      "after": {
+        "sha256": "86f78fce4695094fefdf6a522fd128ea232be5df8e7bb342e58790d3afe3e3be",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4177
+      }
+    },
+    {
+      "path": "lidar_navigation/scripts/fusion_control.sh",
+      "before": {
+        "sha256": "62883e59c9eac3854d72c4795335af2e43142f1d4512e0f05d79cb662aababca",
+        "kind": "file",
+        "mode": 33261,
+        "size": 4949
+      },
+      "after": {
+        "sha256": "e7943d3194a17a650e9472b9605ead0a6f329f66728a6f273bfa1c63a16a25fb",
+        "kind": "file",
+        "mode": 33261,
+        "size": 5378
+      }
+    },
+    {
+      "path": "lidar_navigation/scripts/g1_control.sh",
+      "before": {
+        "sha256": "91517b5371e04710bbc7dd024cf37b17d8c4174d4c8c8fb3f67e87773897e7ad",
+        "kind": "file",
+        "mode": 33261,
+        "size": 542
+      },
+      "after": {
+        "sha256": "72daedc7c2365ddfc66bbfa340e02e0619add154d0ef00d6ed3d970cca25940b",
+        "kind": "file",
+        "mode": 33261,
+        "size": 547
+      }
+    },
+    {
+      "path": "lidar_navigation/scripts/g1_process_lifecycle.py",
+      "before": {
+        "sha256": "8dc73b2a156d896ea46611c7c24fe39d06062fd3a7ae942abaab616421147738",
+        "kind": "file",
+        "mode": 33261,
+        "size": 11147
+      },
+      "after": {
+        "sha256": "fa0510ae6339ab73a95294b7b9daf4b77da6c08a8ed59ef67800accb1d16e918",
+        "kind": "file",
+        "mode": 33261,
+        "size": 11425
+      }
+    },
+    {
+      "path": "lidar_navigation/scripts/run_jiarun_console.sh",
+      "before": null,
+      "after": {
+        "sha256": "14eb62e4b0bf4f86e8c1fd10b7cecfc8ded6ddf2952c4d96d822687c416289ab",
+        "kind": "file",
+        "mode": 33261,
+        "size": 2932
+      }
+    },
+    {
+      "path": "lidar_navigation/scripts/test_fusion_startup.py",
+      "before": {
+        "sha256": "4a2beba9488ff694106d4bf094a0c9ee3299ba931611eeb7ff4a31d553a932e0",
+        "kind": "file",
+        "mode": 33188,
+        "size": 10575
+      },
+      "after": {
+        "sha256": "ff3aa778e81b5c5c1f97298bc9fb2f9aabaf75887b6d5eaee94b0b6cf9f629e5",
+        "kind": "file",
+        "mode": 33188,
+        "size": 10813
+      }
+    },
+    {
+      "path": "lidar_navigation/scripts/test_g1_process_lifecycle.py",
+      "before": {
+        "sha256": "70e9fb1801d6386930a5fc252428a2b0ace0424d362c8cc94f4c8aa960690aba",
+        "kind": "file",
+        "mode": 33261,
+        "size": 3225
+      },
+      "after": {
+        "sha256": "a710a23f5d77a686647c0a19ace828fd5a66bd7c1dd9a3ae38be1fff31b7cb81",
+        "kind": "file",
+        "mode": 33261,
+        "size": 8429
+      }
+    },
+    {
+      "path": "lidar_navigation/scripts/test_jiarun_console_entry.py",
+      "before": null,
+      "after": {
+        "sha256": "c7bdae9977371f184cd3782ac719facc834b195ab0982d35608db03adc40ca09",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5323
+      }
+    },
+    {
+      "path": "lidar_navigation/scripts/test_navigation_launch_config.py",
+      "before": {
+        "sha256": "7b823860684465bc8edf3879889eabddec67523b290fe808ef3656e7e036ee7b",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5069
+      },
+      "after": {
+        "sha256": "3e39999a51809da30577389840192af4d46e94dac732e27d5531cb6d485ebb3a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6189
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/.gitignore",
+      "before": null,
+      "after": {
+        "sha256": "6e223e431ab8a7cb741068ff4a74b3dbfebfc3cdbca4ddeb164ce600d5b76ac3",
+        "kind": "file",
+        "mode": 33188,
+        "size": 26
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/DESIGN.md",
+      "before": null,
+      "after": {
+        "sha256": "869561aa8deaeae8cd23e0f6daa55d80effeea3098103444eaf038da6be44db5",
+        "kind": "file",
+        "mode": 33188,
+        "size": 7257
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/LOCAL_DEPLOYMENT.md",
+      "before": null,
+      "after": {
+        "sha256": "1d948fdc731dd6f7e5212708b5122b6a2fe341bc241eb6b44e5a8010315d8da9",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1853
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/MIGRATION_SOURCE_20261105.json",
+      "before": null,
+      "after": {
+        "sha256": "ee1a595411d354e4e52a3e5b53e07c16bb92ab9690109fd0c1fb406210a99465",
+        "kind": "file",
+        "mode": 33188,
+        "size": 22792
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/PARAMETERS.md",
+      "before": null,
+      "after": {
+        "sha256": "b4c5c69fc62e451ce095d59d49ce811fd3795ee2d6f46de2d1a6579ca363cc1e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 9510
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/README.md",
+      "before": null,
+      "after": {
+        "sha256": "282de8118c66da8ec3c18faeb1f5da177d5d01f71316239a01ff768a9b945b8f",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6836
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/SOURCE_SNAPSHOT.json",
+      "before": null,
+      "after": {
+        "sha256": "29a7ad355a69a481dc53222bd68a867b99c7afbc5fe5cb24aa3164bad646617b",
+        "kind": "file",
+        "mode": 33188,
+        "size": 16835
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/VERIFICATION.md",
+      "before": null,
+      "after": {
+        "sha256": "fa8a841e9da92a74d606df199edbe2ff0543a882121ab2a4c0ca500860e7d74d",
+        "kind": "file",
+        "mode": 33188,
+        "size": 8409
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/config/observe.yaml",
+      "before": null,
+      "after": {
+        "sha256": "3f89406ee3de24e18c4f239a567b24e409265de2685b7c18a5431cc363d497e8",
+        "kind": "file",
+        "mode": 33188,
+        "size": 23612
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/g1_console/__init__.py",
+      "before": null,
+      "after": {
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "file",
+        "mode": 33188,
+        "size": 0
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/g1_console/cloud_delivery.py",
+      "before": null,
+      "after": {
+        "sha256": "050f86c713da92a55a5cf04424cf6b8455c696b76b4376fbe428e6530fa1a7c8",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5078
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/g1_console/cloud_stream.py",
+      "before": null,
+      "after": {
+        "sha256": "10ddb80c39fc52666ccdfefc67e4935352a56bb60e571b3fcef54c3569877f08",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1786
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/g1_console/configuration.py",
+      "before": null,
+      "after": {
+        "sha256": "29d14fadcafa9254d4cb75942d99314a4a9e2eb50e893c6443c8baa69f3ba349",
+        "kind": "file",
+        "mode": 33188,
+        "size": 10702
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/g1_console/display.py",
+      "before": null,
+      "after": {
+        "sha256": "9d8388cca280257a78708dfe6278866fbedcc8225598f89483f3d0091202967a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 13555
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/g1_console/markers.py",
+      "before": null,
+      "after": {
+        "sha256": "b2c779d4649782536b3b025ed22aea74fdd4634deeb6f74402d15f6516cb6de0",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3519
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/g1_console/plot.py",
+      "before": null,
+      "after": {
+        "sha256": "cb1f12cfce6737a99de63dff55ecf041a6b5b0bca204e96c51ba4c21c8766f29",
+        "kind": "file",
+        "mode": 33188,
+        "size": 14059
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/g1_console/ros_gateway.py",
+      "before": null,
+      "after": {
+        "sha256": "0b20ffce8e5864a888c28377c84014574d1006bcb0dc7980caef72b366c47a72",
+        "kind": "file",
+        "mode": 33188,
+        "size": 38604
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/g1_console/server.py",
+      "before": null,
+      "after": {
+        "sha256": "09bea0933fc4457f9c288cc0c9a53c743becee4cdd172f12bc64b387abdd36cd",
+        "kind": "file",
+        "mode": 33188,
+        "size": 36617
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/g1_console/stream_flow.py",
+      "before": null,
+      "after": {
+        "sha256": "0ebcaf19da6d01b893432824d8aac6ca1a79be27e43f498132f08c53a96c9dad",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5000
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/g1_console/stream_packet.py",
+      "before": null,
+      "after": {
+        "sha256": "aa23f03008d7b2e976cb2c9802e598f4459a82e0c7e30d47fd54811d5fb2b761",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3488
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/launch/console.launch.py",
+      "before": null,
+      "after": {
+        "sha256": "7de42f2693ecd426439a4ba00220a1726c96af70a01a09b1f2fbf027aff182ed",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3880
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/package.xml",
+      "before": null,
+      "after": {
+        "sha256": "7522a65dd358344c5a031f9cfb858b97346e66fef3040b921e1d4d02655b54f1",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1288
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/requirements-foxy.txt",
+      "before": null,
+      "after": {
+        "sha256": "c78377b564c25332e12a19023ef5ecb3555c8c2ccda7dd3d2b3b7ca591878559",
+        "kind": "file",
+        "mode": 33188,
+        "size": 137
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/resource/g1_console",
+      "before": null,
+      "after": {
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "file",
+        "mode": 33188,
+        "size": 0
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/setup.cfg",
+      "before": null,
+      "after": {
+        "sha256": "e748a240545fbf5a49dfeaa87fb2a8a5e99b162323b74619d0fb2df7ad810596",
+        "kind": "file",
+        "mode": 33188,
+        "size": 256
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/setup.py",
+      "before": null,
+      "after": {
+        "sha256": "dbbae46914cfea5c680769dd95a710ad8267c234e42c72362437e30aa06aa336",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1701
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/browser_demand.py",
+      "before": null,
+      "after": {
+        "sha256": "304e19aa6c5490ec01ee7db997e24238e70618ce71fe40a938f5ca453d180bc3",
+        "kind": "file",
+        "mode": 33188,
+        "size": 16397
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/browser_goal.py",
+      "before": null,
+      "after": {
+        "sha256": "978067e3952ababa53fd7b8417837c6580088e26691bda4abeb0c4aed84ed625",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2512
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/browser_live_demand.py",
+      "before": null,
+      "after": {
+        "sha256": "2eeff64c94190b4d3d9045dea4b8600458a963271b4a69f28b631750bb2bf535",
+        "kind": "file",
+        "mode": 33188,
+        "size": 12461
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/browser_real.py",
+      "before": null,
+      "after": {
+        "sha256": "f9b3d229fe8bec2ab6f30b5e133f26dd3a65467622f551fc2b5706ab0e7902a7",
+        "kind": "file",
+        "mode": 33188,
+        "size": 17130
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/browser_rviz.py",
+      "before": null,
+      "after": {
+        "sha256": "61c114e2760e2e76b31b538fff7eb2690492f469ed8a2741f77b7265ec34b922",
+        "kind": "file",
+        "mode": 33188,
+        "size": 21929
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/probe_live_priorities.py",
+      "before": null,
+      "after": {
+        "sha256": "cee02a1d67d91772a2d47bd6b284357a59309770ae4165061d67b834641ea09e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5799
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/reference/SOURCES.json",
+      "before": null,
+      "after": {
+        "sha256": "eced733790f2f94d52ae1536ac6d901c09ce5bbec3fd445fbe2a628dc3cf057b",
+        "kind": "file",
+        "mode": 33188,
+        "size": 550
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/reference/ego-planner/navigation_bringup/rviz/nav.rviz",
+      "before": null,
+      "after": {
+        "sha256": "c954c8bbeeda03dc91277ecd1c9530cc67bfe16f4bd2cf1372742c486442fe05",
+        "kind": "file",
+        "mode": 33188,
+        "size": 14444
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/reference/shm_lio_group/livox_driver_2/config/display_point_cloud.rviz",
+      "before": null,
+      "after": {
+        "sha256": "ae7cea85c28bcb532f3504994aa287ad14100048cd53b30821b73df0a1f94e61",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4834
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/reference/shm_lio_group/shm_lio_bringup/rviz_cfg/loam_livox.rviz",
+      "before": null,
+      "after": {
+        "sha256": "3a20cd8d8648e02952a1112f794a7fdf28ce746306e27f0829e12a819c8b5887",
+        "kind": "file",
+        "mode": 33188,
+        "size": 11385
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/run_browser_local.sh",
+      "before": null,
+      "after": {
+        "sha256": "2515a5297bf216440fc02913fce5fdea5dd6217dae7e5cd229892471f2c7ec81",
+        "kind": "file",
+        "mode": 33261,
+        "size": 556
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_cloud_delivery.py",
+      "before": null,
+      "after": {
+        "sha256": "a929066811cd3c3a2687d314c3ede0cee65842609fd4f2049bb65c41c3dc7313",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5289
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_cloud_stream.py",
+      "before": null,
+      "after": {
+        "sha256": "e6387294a05c9fb60bdfa4d5ba213f9cf1e7fa804c042bb7766a23ac297ba3e1",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6604
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_configuration.py",
+      "before": null,
+      "after": {
+        "sha256": "199f881b0a664e8d68dc5f23c41289a3d753343c1bb37a5b8dec743758560de2",
+        "kind": "file",
+        "mode": 33188,
+        "size": 20758
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_console_launch.py",
+      "before": null,
+      "after": {
+        "sha256": "1cb80df1786dfbc49f0d991755d6002fbb5c6145f771a6ebd4582c943313c543",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4679
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_display.py",
+      "before": null,
+      "after": {
+        "sha256": "6a745f40b803802b0353671f51fed9d67424a228d859fbf3e2606edb4dbf9894",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6344
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_display_age.py",
+      "before": null,
+      "after": {
+        "sha256": "7150980e6c348efde1d9e32def75e58f8da692059362e4ef0b7f351d4a836833",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1452
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_marker_gateway.py",
+      "before": null,
+      "after": {
+        "sha256": "db6fccf6eb8307dee1b0788ec4f34f5efd7e8d458b801928d7bde69a3ce06d39",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3445
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_markers.py",
+      "before": null,
+      "after": {
+        "sha256": "acab8ff77e023dd55e931fe7199340736be6146ddc5217b2c6f9126d8491503b",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2531
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_plot.py",
+      "before": null,
+      "after": {
+        "sha256": "ae6dc8f4cde1ce69f27c277a6e7397f50d7e8bbefd63258524c160eabdc6289d",
+        "kind": "file",
+        "mode": 33188,
+        "size": 9004
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_ros_display.py",
+      "before": null,
+      "after": {
+        "sha256": "b205f6fa406e9b17e593efe9e361208ee1dd3c74af7a2632a5c4f26eaab86611",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6015
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_scene_configuration.py",
+      "before": null,
+      "after": {
+        "sha256": "501da8dacebb142fa960306ab7d1d0f8644333607b77186b1e285ecb4927191e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1177
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_sdf_display.py",
+      "before": null,
+      "after": {
+        "sha256": "5e99d0883005e9ce930338fc4f75a3f15ca497e125f8db03379c06bbdeba9f40",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1751
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_se2_display.py",
+      "before": null,
+      "after": {
+        "sha256": "af4076f5f528b3d75e57b7293efac199bf4c8ce1f4be6709fbf93db8d20802d7",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1532
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_server.py",
+      "before": null,
+      "after": {
+        "sha256": "52fe9184e0cac45e08cb33b0b6dc26dc7d1ceec659c505de5b092d7c8c0a649d",
+        "kind": "file",
+        "mode": 33188,
+        "size": 29453
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_startup_goal_mode.py",
+      "before": null,
+      "after": {
+        "sha256": "49c5c36bf00c05f40540236fcb88aefaf6964ada098067b0fac626185f74e5c2",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1136
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_stream_demand.py",
+      "before": null,
+      "after": {
+        "sha256": "29f8ff6e27ec8ab9d469939a8ad4f7de0252c3bfcd8dc546d4bd61c0ecacb897",
+        "kind": "file",
+        "mode": 33188,
+        "size": 14245
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_stream_packet.py",
+      "before": null,
+      "after": {
+        "sha256": "40442c772d742eada5257630e0d890896bf93f119403e3dec90a8a8316174a0f",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4181
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/test/test_tf.py",
+      "before": null,
+      "after": {
+        "sha256": "b32471e13279d2ce3d3b6a858db65c06bc6d7d274b0c9fdf08c5fc3f9517d38a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 7761
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/.prettierrc.json",
+      "before": null,
+      "after": {
+        "sha256": "f583ff6d8ba542b76af46c4c024a0941b77aee51133bb0f69ec6eb1fa613de7e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 67
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/PARAMETERS.md",
+      "before": null,
+      "after": {
+        "sha256": "5865fda4a4a2051662f6bea5b616b6be148cb4738b256aa4237bb5194772c01e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3668
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/index.html",
+      "before": null,
+      "after": {
+        "sha256": "02e05c3a408aacbf88789b7b9fc40c47ecd45e75b42555e69a318864806ee042",
+        "kind": "file",
+        "mode": 33188,
+        "size": 654
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/package-lock.json",
+      "before": null,
+      "after": {
+        "sha256": "a25ead3742a648bb52d0e2d013d4ea4cd21efdb2b9b226faf9d2fd4bcd815e01",
+        "kind": "file",
+        "mode": 33188,
+        "size": 55860
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/package.json",
+      "before": null,
+      "after": {
+        "sha256": "3a25b8af7a077587827f642e998eede33776bf1f1a09ac62980af2ace7dcdf86",
+        "kind": "file",
+        "mode": 33188,
+        "size": 805
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/public/THIRD_PARTY_NOTICES.txt",
+      "before": null,
+      "after": {
+        "sha256": "6a7b622a9a46a8e438c1a5740fa282f6825f276ccd4a1d54463467cf56933845",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6058
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/App.tsx",
+      "before": null,
+      "after": {
+        "sha256": "684d534fc37b3a03eb6f0527bbfb092d9045c5e560a362b904bea3fc50ff8125",
+        "kind": "file",
+        "mode": 33188,
+        "size": 17505
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/client.ts",
+      "before": null,
+      "after": {
+        "sha256": "33979d4f84b3e646fb41fb377906e76ea32048e6b7457b9280cf7d8a3bc2d82e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2985
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/clockSync.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "c05bda4662f2f593bac139819ae1a295a1d3612bf9df3852a313558b0b9dce6a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 876
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/clockSync.ts",
+      "before": null,
+      "after": {
+        "sha256": "3fabe62a12ebfbcc44556095676eb56c94e8822281662cdce16afe8a788f74eb",
+        "kind": "file",
+        "mode": 33188,
+        "size": 617
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/displayAge.ts",
+      "before": null,
+      "after": {
+        "sha256": "a3f1ffce988310d014f03475f1f7e9b38796c4d3abe37af9b4b1be2801dba759",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1026
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/displayBuffer.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "b2325aaea4935571626cf8d255a076c3e19f99f2a91cd2e479bfdf5a6743f37a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5508
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/displayBuffer.ts",
+      "before": null,
+      "after": {
+        "sha256": "57b9a52f3ef6f47a00d45677546a1e8b2d6089933977f381c6c9e7766d9297a8",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3789
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/displayDemand.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "1c4f46a7584f07fe89625d8ffc3651d41494611b6144630b200d2843660abcac",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1427
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/displayDemand.ts",
+      "before": null,
+      "after": {
+        "sha256": "b0a72aa155ab8a18f9c2559055503191b7673305466f85f7df81730f3af0aa64",
+        "kind": "file",
+        "mode": 33188,
+        "size": 914
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/displayFor.ts",
+      "before": null,
+      "after": {
+        "sha256": "41aa4f5198dd69f622531b52a8bd0dc265d2cf63a286ea4b4bdc4b22567a1c75",
+        "kind": "file",
+        "mode": 33188,
+        "size": 372
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/frameRate.ts",
+      "before": null,
+      "after": {
+        "sha256": "74fee14c76238461b7dc50d5d4d81df4f8ff9cb2e2ecc0d0526f7bd62e54fbbc",
+        "kind": "file",
+        "mode": 33188,
+        "size": 453
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/queue.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "40f842ea1f76d75d5239f2e7055d2da7f5f33b390baa8f26e73650352a22ece7",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3093
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/queue.ts",
+      "before": null,
+      "after": {
+        "sha256": "a36d9ecdc86140ee003eb2f7d5baeb5872f3c7994f0017abde4d39adb1b33275",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3448
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/streamPacket.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "bf2cd12ded12eb468359f7d193ad905daa4f45f33fdba586adcc59e65aa126b2",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4601
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/streamPacket.ts",
+      "before": null,
+      "after": {
+        "sha256": "540c30236382dcc0b6fe2998d16b736afe89d6a0d9076106934682d8af564907",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3862
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/types.ts",
+      "before": null,
+      "after": {
+        "sha256": "e6e2df7b6f42c6a5640c9d5e4ca5a390345da2e40e6d37babb1c57cf520b3db2",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5698
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/useConsole.ts",
+      "before": null,
+      "after": {
+        "sha256": "8fb51da58cb3b983e4ef5b8431fd818a1f34cc57bd1831c6335d15724b068870",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5849
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/viewConfiguration.ts",
+      "before": null,
+      "after": {
+        "sha256": "9260c2e995d338bf40125e99a626e697643945139e6737857e8b11ff195a821e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 711
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/viewPreferences.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "0e1acf34ef1422a3f9d47927129bab4a443cf44f33682f51434ccfd1f63b0fc6",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4432
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/api/viewPreferences.ts",
+      "before": null,
+      "after": {
+        "sha256": "036616e658a4975c7a86e278e0e968d0af7d9b86704bdc80c87d2127be8dbe7a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1941
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/components/DataPage.tsx",
+      "before": null,
+      "after": {
+        "sha256": "6f3983e3599279a49bd1bc0fcc62812c484a544c8f52ea32daeef1e208c95fed",
+        "kind": "file",
+        "mode": 33188,
+        "size": 9168
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/components/GoalPanel.tsx",
+      "before": null,
+      "after": {
+        "sha256": "c8591fbea59a7f6b4f1cc82cb5f43522356ffafb299db6e4715fa6714b94149a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5662
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/components/Icon.tsx",
+      "before": null,
+      "after": {
+        "sha256": "2e04351ddd6c1966785f88aa90186b3c4637fc904143134e0a0bc549e8394971",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2250
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/components/ImageDock.tsx",
+      "before": null,
+      "after": {
+        "sha256": "62c63129e9b399640cdc5f081425e0395a54298adb5adcca624b9cd0b5f6d115",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5448
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/components/LayerPanel.tsx",
+      "before": null,
+      "after": {
+        "sha256": "007d31b55b695eab9903ffa4f7d14c50baaa16b47d2bbe8c9902cd7b50bb4f4a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 17638
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/components/NavigationStatus.test.tsx",
+      "before": null,
+      "after": {
+        "sha256": "b404fdcb502de8ccdb1174578f4bff1e763a69dbc9bbd62dba1903a8152e4ce4",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3722
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/components/NavigationStatus.tsx",
+      "before": null,
+      "after": {
+        "sha256": "9eb58775ae89e8a0514ac666b4a851fcd146cbd0cb2de5000a57a10dc738336f",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4855
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/components/QueuePanel.tsx",
+      "before": null,
+      "after": {
+        "sha256": "94e07de0bba480789735a7fb4658d840df12d360d9dd50e3d2d6e7beee4ae27b",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4664
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/components/SettingsPage.tsx",
+      "before": null,
+      "after": {
+        "sha256": "a83b3a26f1cc7847903e4a286d6fcd8b9e2401a41996586c1b765977bf164df7",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4738
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/components/coverage.ts",
+      "before": null,
+      "after": {
+        "sha256": "252d830d0a028a34ddeed0cc23ecfcaf79f5859ef01753fc943f74ea37c0eee9",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3727
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/main.tsx",
+      "before": null,
+      "after": {
+        "sha256": "afdf59b0e9772b3eff4ed58ff24053d9cf402f9a0a45e44d5983bb4a8477353f",
+        "kind": "file",
+        "mode": 33188,
+        "size": 420
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/FieldPicker.tsx",
+      "before": null,
+      "after": {
+        "sha256": "04263b627d6cf3b6ae494bca2e067df9b85c31d0db7e67109cf772bd75afbf9e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6489
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/PlotCanvas.tsx",
+      "before": null,
+      "after": {
+        "sha256": "a4866aafbc32ae7ef93523993a5fc1e140b50139ba76cfa5e3282aec727bb1d2",
+        "kind": "file",
+        "mode": 33188,
+        "size": 8667
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/PlotPage.tsx",
+      "before": null,
+      "after": {
+        "sha256": "c8fc9563eb922deac842bff3e71e6b535b1002871cc081cc8de38b5f6ecdd83a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5655
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/PlotPanel.tsx",
+      "before": null,
+      "after": {
+        "sha256": "42d612c341188c692eed9c2e66a010c7d53791ba192cd1181c596d49da664455",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4932
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/plotLayout.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "b4e2f1a706940d93c78520c6aaf4687cf6023f58534e4aeb7f0cc258830a235d",
+        "kind": "file",
+        "mode": 33188,
+        "size": 686
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/plotLayout.ts",
+      "before": null,
+      "after": {
+        "sha256": "2443386a66d5ca4f245c7ee487079e5864ebb169cb141a4d7cb970e4fd606c0e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4896
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/plotStats.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "80da0f603eeebe5267004f2d488bcec0394de00256991f1eb273e7408f687719",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3430
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/plotStats.ts",
+      "before": null,
+      "after": {
+        "sha256": "33b44b85b859e9822e8cec7a93c7566cbbccf12fffdf7f9d1d2c20154eb2d076",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4691
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/plotStore.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "bd8fcf7008801db2d666825fb3856d33bbabd527ea585faaa5129789cf5fc15a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2175
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/plotStore.ts",
+      "before": null,
+      "after": {
+        "sha256": "bcebfb6b0ca886563b0bd4eb17b5e4938220df325723119fa191a1f25c2705f4",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2364
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/plotView.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "6ac905b2ff4fffa82fc82f60ef1c548106b01972fc48a46cfa48acbfe11ef385",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5570
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/plotView.ts",
+      "before": null,
+      "after": {
+        "sha256": "23c155af103bb90718d3326e05e4ed4a36a7410985da077da855ee2fdb7b1447",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4190
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/seriesLabel.ts",
+      "before": null,
+      "after": {
+        "sha256": "8e55ce39c6927b139b2213cc54a2ba3f6d296fbaa1aea43771f8cb495ee4e66a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 439
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/plot/usePlots.ts",
+      "before": null,
+      "after": {
+        "sha256": "32bff227827057587e973ec85afda99a75e344ef57595f5c0389748922286d63",
+        "kind": "file",
+        "mode": 33188,
+        "size": 7278
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/SceneView.tsx",
+      "before": null,
+      "after": {
+        "sha256": "8d8f16a1f54a3fd3aff5f31fa5efd04d37c7d04097dfac2c27de736adc533fc6",
+        "kind": "file",
+        "mode": 33188,
+        "size": 27960
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/cameraFit.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "1825305408dea055345628a0a8a02579caec833adf7183d7cc3d1fc8cd7f28fd",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6246
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/cameraFit.ts",
+      "before": null,
+      "after": {
+        "sha256": "feb033b8604005f61f32614978b346df82543e92ea2db1db650fd791bb542220",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4784
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/cloudGeometry.ts",
+      "before": null,
+      "after": {
+        "sha256": "801f46ddf3b8c0fa5ecfbd23158577fba626defdaf0a0313989883c9e38b0c7b",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6859
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/cloudHistory.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "6c88839c50084719445e614b2303af7741694c2d69bf6921cc55edada45761e4",
+        "kind": "file",
+        "mode": 33188,
+        "size": 12288
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/cloudHistory.ts",
+      "before": null,
+      "after": {
+        "sha256": "1d76afe8c9ac58ab28222fab5063872854986e939096a94c94da32a59f8efcf7",
+        "kind": "file",
+        "mode": 33188,
+        "size": 9589
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/cloudObjects.ts",
+      "before": null,
+      "after": {
+        "sha256": "3dd1c16c10b7faeeeca5f087b9e75d9bd460b09ca4cda381aecd21ffe78d972a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6689
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/cloudRviz.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "9392e63e633119413092376681f80e735a7da3888a889639d6098bc3b95092cf",
+        "kind": "file",
+        "mode": 33188,
+        "size": 9627
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/colormap.ts",
+      "before": null,
+      "after": {
+        "sha256": "72fc8dde0f8c29e23701ca9dfb91e5216d672790ffb0f8a21c9b22df7e7573aa",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3344
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/covarianceObjects.ts",
+      "before": null,
+      "after": {
+        "sha256": "cf5b4b54ab5a2720048ab700cf58b0a42e43a69ed0801bdff94c54c5e0838297",
+        "kind": "file",
+        "mode": 33188,
+        "size": 7868
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/decode.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "c05933a11674c651c4c47c59d7548ab9ca8dfd2bc288d7101b0a0a37363bbe05",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1793
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/decode.ts",
+      "before": null,
+      "after": {
+        "sha256": "32f251d4f34994ff6b17dfe0aa4ae024b0888c18192ef128eba8a8f3117ca6f9",
+        "kind": "file",
+        "mode": 33188,
+        "size": 8499
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/display.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "66eff13bca54a6573726f2e28a714d077cf701ca26a73389e998c11fff083f1b",
+        "kind": "file",
+        "mode": 33188,
+        "size": 22438
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/image.ts",
+      "before": null,
+      "after": {
+        "sha256": "ba409121bd50b7069e1cd7286542594465f2b16ebdb765e6c3fab134bb05bd71",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3986
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/labels.ts",
+      "before": null,
+      "after": {
+        "sha256": "0479157555efa5257b1c880d0163d1da0ef16d8c9a053e4d4fb5f4f4742e9018",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1598
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/layerKinds.ts",
+      "before": null,
+      "after": {
+        "sha256": "da14f73010941a995a4f9f08a3a669a53139142cea7d2de470cb384bdaa40a7a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1730
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/mapRaster.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "95030ea1900eac0d070fd41df147a039c6c3b69aef64d647aa01f26f1033a6de",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1106
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/mapRaster.ts",
+      "before": null,
+      "after": {
+        "sha256": "a5b782f40dd7839c8662e775e04104de9cae4393856e72b21a6fb842b9d5ea5e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2448
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/markerObjects.ts",
+      "before": null,
+      "after": {
+        "sha256": "98ad12eb0ba73fe8f4be7e0be3bada9d3b4fcb2cdff2f40d5d0aaf9ac75b7a3f",
+        "kind": "file",
+        "mode": 33188,
+        "size": 7307
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/markers.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "d0e7c37f44268fb9eefd43600e96d63d0b11c131b0da31911634ed25288b8d6a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6745
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/markers.ts",
+      "before": null,
+      "after": {
+        "sha256": "a90fea81cd232dd038d9b0ec132a93432845899fea64fb4c0ce2df64bf59dbef",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2589
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/objects.ts",
+      "before": null,
+      "after": {
+        "sha256": "450f35b8e28cd4da6bce49dbc74f0976250dea39b2a5f77cce928b25fc4b8d5d",
+        "kind": "file",
+        "mode": 33188,
+        "size": 15776
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/sceneDecorations.test.ts",
+      "before": null,
+      "after": {
+        "sha256": "46d0ebf9d66d8d82566375b2fbd04c9ac368f11cdb05fe86d2b8efeba3f394ef",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1368
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/sceneDecorations.ts",
+      "before": null,
+      "after": {
+        "sha256": "9ab9efa7a08f569de6af3ae4a98394ff9b95cffb031a293b6d10113097e30408",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1172
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/shapeMaterial.ts",
+      "before": null,
+      "after": {
+        "sha256": "f0ee999955d07de610108419ae02bea3c7a520cc15a621070990ee2283ef2587",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1463
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/sphereListObject.ts",
+      "before": null,
+      "after": {
+        "sha256": "453fa54ff910a23f38e3512b058d79c6ddcfdec105c7d14ff78cdeebc6fbe670",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3657
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/style.ts",
+      "before": null,
+      "after": {
+        "sha256": "2dae3b35ce7fcdbd891ce45e010519a47b6d35c8783dabb4d0a02a8b54b864c1",
+        "kind": "file",
+        "mode": 33188,
+        "size": 8283
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/scene/threeUtils.ts",
+      "before": null,
+      "after": {
+        "sha256": "e8f38560039de5fc049441d07a8dd9dc95b897a82b7148f011840e52a8fe07ef",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6892
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/styles.css",
+      "before": null,
+      "after": {
+        "sha256": "0facac07fcd1a55d3450da56d6edafd085fac345aeb487853072312863824db1",
+        "kind": "file",
+        "mode": 33188,
+        "size": 282
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/styles/base.css",
+      "before": null,
+      "after": {
+        "sha256": "41f26d7dde379ec702a20c0cf6a97c282352db579ba4e065813eaf2d806c77ec",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4779
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/styles/pages.css",
+      "before": null,
+      "after": {
+        "sha256": "8715164fdc1107320ba92890ef0dbcf8a049e9a3523badb3c2e126015d91b13c",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5360
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/styles/panels.css",
+      "before": null,
+      "after": {
+        "sha256": "38fab79c5992772854ba7a34b56859ec3b2b499957affe29703647f0a6aff1d0",
+        "kind": "file",
+        "mode": 33188,
+        "size": 8178
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/styles/plot.css",
+      "before": null,
+      "after": {
+        "sha256": "1c2784a7fc34674ea5e23afa37b3a68596ec7145be7c3b478aa636dcfbdbcff6",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5956
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/styles/responsive.css",
+      "before": null,
+      "after": {
+        "sha256": "3c948ee455c59a2a5548e0144b2d8259e6e8edca109e4a819c8cf9db2cd99932",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4943
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/src/styles/workbench.css",
+      "before": null,
+      "after": {
+        "sha256": "3a76fa08338b765604337cf8d96255374b06c413c0eb1963ac1f511625c04b51",
+        "kind": "file",
+        "mode": 33188,
+        "size": 9409
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/tsconfig.json",
+      "before": null,
+      "after": {
+        "sha256": "1c69783fc54aa6da2c26ad5a82f0575e6660a31aacfad6af2a0d5d8a74547ffc",
+        "kind": "file",
+        "mode": 33188,
+        "size": 419
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_console/web/vite.config.ts",
+      "before": null,
+      "after": {
+        "sha256": "93c26a0efce7e48f106727535cd7369f6e7808b499a1733be81dcb4b5623b00d",
+        "kind": "file",
+        "mode": 33188,
+        "size": 586
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_navigation/g1_navigation_bringup/DIAGNOSTIC_LOGGING.md",
+      "before": {
+        "sha256": "f64746e7fe22af2288b3ca6648fdb26e180208facdb5ad49408c01fb5a46e1eb",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3181
+      },
+      "after": {
+        "sha256": "0651f5b4c6ef7e79f511c3c46c9ec079d2131910e90f3eee468451c1cdf5a32b",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3297
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_navigation/g1_navigation_bringup/config/cloud_bridge_param.yaml",
+      "before": {
+        "sha256": "6567fa4b7e3ee81f37909874c9a94c77a4bc958933c9db7ba0a51ac45c5e7bd4",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5751
+      },
+      "after": {
+        "sha256": "93a8e963c99d7965c6e7c566334e202113ac21a405453c868a2bfe630c56c2e5",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5750
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_navigation/g1_navigation_bringup/launch/fusion.launch.py",
+      "before": {
+        "sha256": "eb1c0471fadebc00b1862c71106223b32d2b73b3305e53380a9dbe25bdffb1ac",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2449
+      },
+      "after": {
+        "sha256": "f380e8bd4273ae0bf6653597e05759ef5ea8295bbd4201ecc4d80dfed4866cac",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2952
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_navigation/navigation_bridge/WAYPOINT_QUEUE_DESIGN.md",
+      "before": {
+        "sha256": "39236e86825a9c55d4ea729022e1052523bf764ed8ef0135077d3b7504f6ece8",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3395
+      },
+      "after": {
+        "sha256": "d8edc5884c71e2cf250c60fed3ad8f51211611de7cff5c07377620689443e019",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3474
+      }
+    },
+    {
+      "path": "lidar_navigation/src/g1_navigation/navigation_bridge/test/test_waypoint_queue_ros.py",
+      "before": {
+        "sha256": "509d6edbe01cba756dd828d1cd3b3345ab45669f8f153df96ec5d37ba0bfcce0",
+        "kind": "file",
+        "mode": 33188,
+        "size": 21280
+      },
+      "after": {
+        "sha256": "a0e2d75eb6ba9def2de625ed06e69fc47aa605987c1a26a3004642b54a10e460",
+        "kind": "file",
+        "mode": 33188,
+        "size": 22875
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/CMakeLists.txt",
+      "before": {
+        "sha256": "20bbe30f7093b0c3ad144e0c8f8b9e81362a07457e8738209684bc89aac9286e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6059
+      },
+      "after": {
+        "sha256": "e1a31593559ad23cacfd9b47e9045851612020f2d39edf006d089e6c42fa4a36",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6131
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/README.md",
+      "before": {
+        "sha256": "bd787a2f1f0a794ba8bd55334f1fdd179210aaf7b1c1899af75d609c538b9705",
+        "kind": "file",
+        "mode": 33188,
+        "size": 16700
+      },
+      "after": {
+        "sha256": "ce560f6017d47bf46c272d1e82815d1424e573d89504ff258c9088d4242824e0",
+        "kind": "file",
+        "mode": 33188,
+        "size": 16418
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/RECOVERY_DESIGN.md",
+      "before": {
+        "sha256": "86b34890a79cce60f89dc7d400a7e3935f3fcd56c963cc50c4f6f4113e756266",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3750
+      },
+      "after": null
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/STARTUP_RECOVERY_DESIGN.md",
+      "before": {
+        "sha256": "3fecaf1fae72ebcea6dc01e12a22487bdd2823c43562c0152fa2de07735d5e10",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1867
+      },
+      "after": {
+        "sha256": "d52a1d3247b7c50c7cb1cded0a7bdf8d560e779495eb53f936ee2e96a5bf51bc",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2509
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/config/g1_lio.yaml",
+      "before": {
+        "sha256": "87e613fb8f360bd64f14e923e99b4ade1d106d317aa49a9c0869d88266ab965a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 8634
+      },
+      "after": {
+        "sha256": "0dc8d1f8f2263a930cc020a4701117a830fc6f9a1bd8ac1bc08b2e3bcf2f6606",
+        "kind": "file",
+        "mode": 33188,
+        "size": 8651
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/include/point_lio_enhance/IMU_Processing.h",
+      "before": {
+        "sha256": "c7236b79f2e08a5a82c38ba15d47360a34ac12211eb2c428e27a5f4b15c331be",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3750
+      },
+      "after": {
+        "sha256": "069a8849b581e73958d106779964521d785d8fbb102790a6dc4606ab23b6a63f",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4072
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/include/point_lio_enhance/lifecycle_watchdog.h",
+      "before": null,
+      "after": {
+        "sha256": "5a511da3c6fd3eb91132c478bbe17319867c635d21927d9998a9ce52c3824ac0",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4329
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/include/point_lio_enhance/motion_recovery.h",
+      "before": {
+        "sha256": "b3f027589393d03d817f8de5a804c928b9517a656b1064070189c68cc00597dd",
+        "kind": "file",
+        "mode": 33188,
+        "size": 14361
+      },
+      "after": null
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/include/point_lio_enhance/ros_output.h",
+      "before": {
+        "sha256": "f37bda894e08aae86353e4ca4e3fe96fa8133e438d1209ce4b97699070709e05",
+        "kind": "file",
+        "mode": 33188,
+        "size": 7610
+      },
+      "after": {
+        "sha256": "c6308914c69f85814ccb9da8f7afd290f7dfdf4fd8a2b2068877673cf3fb7c0e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 7403
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/include/point_lio_enhance/stationary_imu.h",
+      "before": {
+        "sha256": "674054160cf91ccb331bbc7536e397f7bc12660327a2c27539976ef915b10602",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6131
+      },
+      "after": null
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/msg/LioInfo.msg",
+      "before": {
+        "sha256": "eb772b65f9a4ee03f1ccc79294efba5c9ccf0962a2f7396062323e90800c3821",
+        "kind": "file",
+        "mode": 33188,
+        "size": 809
+      },
+      "after": {
+        "sha256": "5c4097341ec8c63ae00559a02e9a49851f7ee14a8e8a1015b17425453885239e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 750
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/src/IMU_Processing.cpp",
+      "before": {
+        "sha256": "a9f2ce846a73f87a0ac134fc224486bd41203f9c6fcdb98033ae7ee18ba8dd23",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3405
+      },
+      "after": {
+        "sha256": "bb71bd4e352adfc8651fb1717224a0a4fbb565dc475d710387590be4cbd2709f",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3888
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/src/laserMapping.cpp",
+      "before": {
+        "sha256": "811b53a738c9b0b8c63e828eed327f3c7511f2bb33c88bb31e93d84a2316e5d2",
+        "kind": "file",
+        "mode": 33188,
+        "size": 48643
+      },
+      "after": {
+        "sha256": "5d8920cb9c8c4484635a1ce662b7308f1f4770014459dbc976b4a9b3145e7153",
+        "kind": "file",
+        "mode": 33188,
+        "size": 38839
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/src/parameters.cpp",
+      "before": {
+        "sha256": "4a0ba7d483e2c106d4742683b32e4a2d59166a12715eac4c4066a4f4de84a3d5",
+        "kind": "file",
+        "mode": 33188,
+        "size": 19298
+      },
+      "after": {
+        "sha256": "bb6646461c6ccb3dbfd05681484f8e65467c9312105a73297bdf573b2710cc17",
+        "kind": "file",
+        "mode": 33188,
+        "size": 19815
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/src/ros_output.cpp",
+      "before": {
+        "sha256": "439e8646664b65af97e44006bea1af67bdc79ec6336dfa3605040626e4270713",
+        "kind": "file",
+        "mode": 33188,
+        "size": 31323
+      },
+      "after": {
+        "sha256": "8dc0bb72d7a16d0fe41b7d1807ab5d993a1be47e9e86b29d3ae01018e797b19f",
+        "kind": "file",
+        "mode": 33188,
+        "size": 30700
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/test/test_g1_initialization.cpp",
+      "before": {
+        "sha256": "86314c7b8ef4cfd28d1c89dff3224efe4da6eb5789c7a7303285ea0ce53c0f93",
+        "kind": "file",
+        "mode": 33188,
+        "size": 11040
+      },
+      "after": {
+        "sha256": "02c43d91f03ca2be5c74f947727fc6673bf74eddec838d2543bba0c1abfb7b9a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 9560
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/test/test_imu_initialization.cpp",
+      "before": {
+        "sha256": "f57a5fed93de7b0ca92bcf014881a28a1ac87db97a35fdb5e0fb50b34453b4b9",
+        "kind": "file",
+        "mode": 33188,
+        "size": 8040
+      },
+      "after": {
+        "sha256": "bbf8c6945ca08a3db252c59748d0699d6f04d0590a0ca313cf24773c56be7abb",
+        "kind": "file",
+        "mode": 33188,
+        "size": 4982
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/test/test_lifecycle_watchdog.cpp",
+      "before": null,
+      "after": {
+        "sha256": "bcb07012a8e4b060af09600b6e5c2563b96e1de2cd926710e485d99c6ab3f5af",
+        "kind": "file",
+        "mode": 33188,
+        "size": 8014
+      }
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/test/test_motion_recovery.cpp",
+      "before": {
+        "sha256": "58a4d14b8d1065f0ef76556856e20278bdb7ef9b27566fe3868ce5628f4dd72a",
+        "kind": "file",
+        "mode": 33188,
+        "size": 6234
+      },
+      "after": null
+    },
+    {
+      "path": "lidar_navigation/src/shm_lio_group/point_lio_enhance/test/test_ros_output_retention.cpp",
+      "before": {
+        "sha256": "93590f5e43af1fd38de6e4cabd943d1b073d1a56e5153ca1ffc3737226577ed1",
+        "kind": "file",
+        "mode": 33188,
+        "size": 27607
+      },
+      "after": {
+        "sha256": "687917c71d14e9058ae6f6091ef3be35d5c3b1622460f596d5ba4d4ade014eed",
+        "kind": "file",
+        "mode": 33188,
+        "size": 26712
+      }
+    },
+    {
+      "path": "vln_demo/CODEX.md",
+      "before": {
+        "sha256": "7e5ef2f2a66f3a066a179d00f802d2a1332f4753951274b9c60e49e18aa93b83",
+        "kind": "file",
+        "mode": 33188,
+        "size": 18649
+      },
+      "after": {
+        "sha256": "b8260f689cd625db8b33e24d444d22cc396fa112da4fb895c153683faac3487e",
+        "kind": "symlink",
+        "mode": 40960,
+        "size": 40
+      }
+    },
+    {
+      "path": "vln_demo/README.md",
+      "before": {
+        "sha256": "093218116389713b06264f32252f640dd52f567d8215bd8832a68d3c393d3656",
+        "kind": "file",
+        "mode": 33188,
+        "size": 2882
+      },
+      "after": {
+        "sha256": "eff133a730a6a5654cc182e39b15be0f25d48187f9a40e067e484e16cd270428",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1128
+      }
+    },
+    {
+      "path": "vln_demo/agent_harness/archive_directories.py",
+      "before": null,
+      "after": {
+        "sha256": "638b4ec97a58423ec60feaa981c96f6bbb1af34acd34dd5812c0bca70cebc207",
+        "kind": "file",
+        "mode": 33188,
+        "size": 5024
+      }
+    },
+    {
+      "path": "vln_demo/agent_harness/codex_mcp.py",
+      "before": {
+        "sha256": "45db2c057a1996a0aaec62a6eeee8614f7f5287eda202fae8780572ee346be99",
+        "kind": "file",
+        "mode": 33188,
+        "size": 10517
+      },
+      "after": {
+        "sha256": "bdee18f7b404deb7fab782078b5d71f9be509dcfc935f0260364453de42a7138",
+        "kind": "file",
+        "mode": 33188,
+        "size": 3745
+      }
+    },
+    {
+      "path": "vln_demo/agent_harness/information_archive.py",
+      "before": {
+        "sha256": "85337d0b215ec43c9148444b1c8598c91c2f0999098ba2bfdeb68e82ad56bb0d",
+        "kind": "file",
+        "mode": 33188,
+        "size": 10930
+      },
+      "after": {
+        "sha256": "95329c32cea1e1914afbc712afd5247079ad2a628526cab4c1489cd7656e4682",
+        "kind": "file",
+        "mode": 33188,
+        "size": 11309
+      }
+    },
+    {
+      "path": "vln_demo/agent_harness/lidar_goal_archive.py",
+      "before": {
+        "sha256": "f11b3c5abec52bf08f7fa16dbd30f543a72df9c3f7e76517f33fcc066a44e0a5",
+        "kind": "file",
+        "mode": 33188,
+        "size": 12256
+      },
+      "after": {
+        "sha256": "1cb042b8d85b7b444cb99f3786c8970b3f40f8f35f9b272db2e2ee85208983ff",
+        "kind": "file",
+        "mode": 33188,
+        "size": 12560
+      }
+    },
+    {
+      "path": "vln_demo/agent_harness/navigation_instructions.md",
+      "before": null,
+      "after": {
+        "sha256": "ba3059bbf1b736800105adf467d091eb8c78c9990901c7c79838d9417eac7466",
+        "kind": "file",
+        "mode": 33188,
+        "size": 8385
+      }
+    },
+    {
+      "path": "vln_demo/pyproject.toml",
+      "before": {
+        "sha256": "856a2e56564810d3fb8d73153c19c70738d59f131d85d02118dea7cac41c0ec5",
+        "kind": "file",
+        "mode": 33188,
+        "size": 986
+      },
+      "after": {
+        "sha256": "50f7e8508ffe3174314714bdcf3abc98a304d23a36c293eea833c073c00042d5",
+        "kind": "file",
+        "mode": 33188,
+        "size": 1033
+      }
+    },
+    {
+      "path": "vln_demo/tests/test_archive_directories.py",
+      "before": null,
+      "after": {
+        "sha256": "aa0747a8e89bc4de684aab80dfdeb9eab1c5c92525e948490056794b478a1817",
+        "kind": "file",
+        "mode": 33188,
+        "size": 9755
+      }
+    },
+    {
+      "path": "vln_demo/tests/test_codex_protocol.py",
+      "before": {
+        "sha256": "bd1a658bc5bc8f08d78308dbaa8b81c28add6afecbf8f6047f04998fb543c475",
+        "kind": "file",
+        "mode": 33188,
+        "size": 21368
+      },
+      "after": {
+        "sha256": "9db04922034fdd5b52e59a48b61c6c03b8f67fba955a27387c95867db999f05e",
+        "kind": "file",
+        "mode": 33188,
+        "size": 21715
+      }
+    }
+  ]
+}

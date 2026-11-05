@@ -1,0 +1,29 @@
+{
+  "name": "g1-console",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc -b && vite build",
+    "test": "vitest run",
+    "format": "prettier --write src index.html vite.config.ts tsconfig.json package.json .prettierrc.json",
+    "format:check": "prettier --check src index.html vite.config.ts tsconfig.json package.json .prettierrc.json"
+  },
+  "dependencies": {
+    "fflate": "0.8.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "three": "0.186.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@types/three": "0.186.0",
+    "@vitejs/plugin-react": "6.1.2",
+    "vite": "8.3.4",
+    "typescript": "7.0.2",
+    "vitest": "5.0.5",
+    "prettier": "3.9.10"
+  }
+}

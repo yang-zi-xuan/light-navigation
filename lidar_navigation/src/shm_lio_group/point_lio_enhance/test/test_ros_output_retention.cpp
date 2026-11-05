@@ -264,26 +264,6 @@ class RosOutputRetentionTest : public ::testing::Test
     std::vector<OdometryMessage> gravity_aligned_messages_;
 };
 
-TEST_F(RosOutputRetentionTest, InvalidLocalizationDiscardsQueuedCloudAndSuppressesOdom)
-{
-    accumulate_publish_en = true;
-    publishFrame(40.0F, 100.0);
-    ASSERT_TRUE(spinUntil([&] { return primary_messages_.size() == 1; }));
-    output_.setLocalizationValid(false);
-    output_.publishAccumulatedMap(0.1F);
-    publishFrame(80.0F, 101.0);
-    OdometryMessage odom;
-    odom.pose.pose.orientation.w = 1;
-    output_.publishVehicleOdom(odom, 101.0);
-    EXPECT_FALSE(spinUntil([&] { return primary_messages_.size() > 1 ||
-        !accumulated_messages_.empty() || !vehicle_messages_.empty(); }, 100ms));
-    output_.setLocalizationValid(true);
-    publishFrame(90.0F, 102.0);
-    output_.publishAccumulatedMap(0.1F);
-    ASSERT_TRUE(spinUntil([&] { return accumulated_messages_.size() == 1; }));
-    EXPECT_EQ(xCoordinates(accumulated_messages_.front()), (std::vector<float>{90,91,92}));
-}
-
 // 固定朝向输出沿用 reference 的三维位置和 world 线速度，原六自由度输出继续随姿态变化。
 TEST_F(RosOutputRetentionTest, GravityAlignedOdometryKeepsIdentityThroughTiltLyingAndYaw)
 {

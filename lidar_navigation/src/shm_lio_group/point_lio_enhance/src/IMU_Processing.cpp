@@ -1,5 +1,4 @@
-// IMU 初始化。沿用 BPX batch_lio 参考实现：累积 IMU 样本求均值，样本数超过 MAX_INI_COUNT 后结束，
-// 不检查是否静止。姿态不限定为直立。
+// G1 静态 IMU 初始化。以连续静止时间建立重力和零偏初值，姿态不限定为直立。
 #include "point_lio_enhance/IMU_Processing.h"
 #include <stdexcept>
 
@@ -17,6 +16,8 @@ void ImuProcess::Reset()
     after_imu_init_ = false;
     b_first_frame_ = true;
     init_iter_num = 0;
+    first_static_stamp_ = -1.0;
+    last_static_stamp_ = -1.0;
     time_last_scan = 0.0;
 }
 
@@ -34,55 +35,67 @@ void ImuProcess::Set_init(const Eigen::Vector3d &acc, Eigen::Matrix3d &rot, doub
           Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX());
 }
 
-// 与参考实现一致：首个数据组先以第一个样本作为均值、N 记为 1，随后把该组全部样本
-// 逐个并入累积均值。meas.imu 必须非空。
-void ImuProcess::IMU_init(const MeasureGroup &meas, int &N)
+bool ImuProcess::stationary(const MeasureGroup &meas) const
 {
-    V3D cur_acc, cur_gyr;
-    if (b_first_frame_)
+    if (meas.imu.empty())
+        return false;
+    const auto &first_acc = meas.imu.front()->linear_acceleration;
+    const V3D reference_acc = init_iter_num > 0 ? mean_acc : V3D(first_acc.x, first_acc.y, first_acc.z);
+    // 首批缓存同样检查方向变化，防止长窗口中的运动读数直接完成初始化。
+    for (const auto &imu : meas.imu)
+    {
+        const auto &a = imu->linear_acceleration;
+        const auto &w = imu->angular_velocity;
+        const V3D acc(a.x, a.y, a.z), gyro(w.x, w.y, w.z);
+        if (!acc.allFinite() || !gyro.allFinite() || gyro.norm() > stationary_gyro_rad_s ||
+            std::abs(acc.norm() - expected_acc_norm) > expected_acc_norm * 0.15 ||
+            (acc - reference_acc).norm() > expected_acc_norm * stationary_accel_ratio)
+            return false;
+    }
+    return true;
+}
+
+void ImuProcess::IMU_init(const MeasureGroup &meas, int &count)
+{
+    if (!stationary(meas))
     {
         Reset();
-        N = 1;
-        b_first_frame_ = false;
-        const auto &imu_acc = meas.imu.front()->linear_acceleration;
-        const auto &gyr_acc = meas.imu.front()->angular_velocity;
-        mean_acc << imu_acc.x, imu_acc.y, imu_acc.z;
-        mean_gyr << gyr_acc.x, gyr_acc.y, gyr_acc.z;
+        return;
     }
     for (const auto &imu : meas.imu)
     {
-        const auto &imu_acc = imu->linear_acceleration;
-        const auto &gyr_acc = imu->angular_velocity;
-        cur_acc << imu_acc.x, imu_acc.y, imu_acc.z;
-        cur_gyr << gyr_acc.x, gyr_acc.y, gyr_acc.z;
-        mean_acc = (mean_acc * N + cur_acc) / (N + 1);
-        mean_gyr = (mean_gyr * N + cur_gyr) / (N + 1);
-        N++;
+        const double stamp = get_time_sec(imu->header.stamp);
+        if (last_static_stamp_ >= 0.0 && (stamp <= last_static_stamp_ || stamp - last_static_stamp_ > 0.1))
+        {
+            Reset();
+            return;
+        }
+        if (first_static_stamp_ < 0.0)
+            first_static_stamp_ = stamp;
+        last_static_stamp_ = stamp;
+        const auto &a = imu->linear_acceleration;
+        const auto &w = imu->angular_velocity;
+        ++count;
+        mean_acc += (V3D(a.x, a.y, a.z) - mean_acc) / count;
+        mean_gyr += (V3D(w.x, w.y, w.z) - mean_gyr) / count;
     }
-    RCLCPP_INFO(logger, "IMU Initializing: %.1f%%", double(N) / MAX_INI_COUNT * 100);
+    b_first_frame_ = false;
 }
 
 void ImuProcess::Process(const MeasureGroup &meas, PointCloudXYZI::Ptr &cloud)
 {
-    // 初始化只在启动阶段运行；样本数超过 MAX_INI_COUNT 的那个数据组即完成，
-    // 完成前不输出点云。
     if (imu_need_init_)
     {
-        if (meas.imu.empty())
-        {
-            cloud->clear();
-            return;
-        }
         IMU_init(meas, init_iter_num);
-        if (init_iter_num <= MAX_INI_COUNT)
+        if (init_iter_num < MAX_INI_COUNT || last_static_stamp_ - first_static_stamp_ < stationary_duration_s)
         {
             cloud->clear();
             return;
         }
         imu_need_init_ = false;
         after_imu_init_ = true;
-        RCLCPP_INFO(logger, "IMU initialization accepted: %d samples, no stationarity check",
-                    init_iter_num);
+        RCLCPP_INFO(logger, "G1 stationary IMU initialization accepted: %d samples, %.3f s",
+                    init_iter_num, last_static_stamp_ - first_static_stamp_);
     }
     cloud = meas.lidar;
 }

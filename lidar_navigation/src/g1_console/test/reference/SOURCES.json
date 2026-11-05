@@ -1,0 +1,14 @@
+[
+  {
+    "source": "BPX_Robot_ws/src/shm_lio_group/livox_driver_2/config/display_point_cloud.rviz",
+    "sha256": "ae7cea85c28bcb532f3504994aa287ad14100048cd53b30821b73df0a1f94e61"
+  },
+  {
+    "source": "BPX_Robot_ws/src/shm_lio_group/shm_lio_bringup/rviz_cfg/loam_livox.rviz",
+    "sha256": "3a20cd8d8648e02952a1112f794a7fdf28ce746306e27f0829e12a819c8b5887"
+  },
+  {
+    "source": "BPX_Robot_ws/src/ego-planner/navigation_bringup/rviz/nav.rviz",
+    "sha256": "c954c8bbeeda03dc91277ecd1c9530cc67bfe16f4bd2cf1372742c486442fe05"
+  }
+]

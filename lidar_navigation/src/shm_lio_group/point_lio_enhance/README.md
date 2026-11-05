@@ -1,8 +1,6 @@
 # point-lio-enhance G1 迁移说明
 
-本轮定位算法和参数以 `428ef10` 为基线。当前完整入口见 [启动与重启说明](../../../docs/G1_LIFECYCLE.md)，初始化和退出见 [启动设计](STARTUP_RECOVERY_DESIGN.md)，历史恢复与超时边界见 [恢复设计](RECOVERY_DESIGN.md)。
-
-本目录为 point-lio-enhance 的 G1 Foxy 迁移版本，来源是 BPX 中原名 batch_lio 的定位代码。当前 ROS 包和节点名为 point_lio_enhance，可执行文件为 point_lio_enhance_node。直接订阅 `/utlidar/cloud_livox_mid360` 与 `/utlidar/imu_livox_mid360`，由进程内 `SensorInput` 统一采样时钟并将加速度从 g 转成 SI，再交给 LIO 同步器。默认入口不启动独立 bridge，不依赖 livox_ros_driver2 消息和驱动。任意初始姿态通过 IMU 样本均值的重力方向建立 map 水平方向，起始参考点 XYZ 默认为零，后续保留完整三维位移；地面可见性不参与启动判断。权威参数为本包 [config/g1_lio.yaml](config/g1_lio.yaml)，完整启动入口见 [g1_navigation_bringup](../../g1_navigation/g1_navigation_bringup/README.md)。
+本目录为 point-lio-enhance 的 G1 Foxy 迁移版本，来源是 BPX 中原名 batch_lio 的定位代码。当前 ROS 包和节点名为 point_lio_enhance，可执行文件为 point_lio_enhance_node。直接订阅 `/utlidar/cloud_livox_mid360` 与 `/utlidar/imu_livox_mid360`，由进程内 `SensorInput` 统一采样时钟并将加速度从 g 转成 SI，再交给 LIO 同步器。默认入口不启动独立 bridge，不依赖 livox_ros_driver2 消息和驱动。任意静止初始姿态通过 IMU 重力建立 map 水平方向，起始参考点 XYZ 默认为零，后续保留完整三维位移；地面可见性不参与启动判断。权威参数为本包 [config/g1_lio.yaml](config/g1_lio.yaml)，完整启动入口见 [g1_navigation_bringup](../../g1_navigation/g1_navigation_bringup/README.md)。
 
 G1 使用用户指定的合肥重力加速度 9.7947 m/s²。mapping.gravity 默认 [0,0,-9.7947]，SI 输入对应的 mapping.acc_norm 默认 9.7947。Estimator 中 G_m_s2 在首帧按配置重力模长赋值，IMU 初始化、零偏计算、观测与状态输出沿用同一换算比例 G_m_s2 / acc_norm，G1 配置下该比例为 1。
 

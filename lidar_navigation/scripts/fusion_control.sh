@@ -66,6 +66,13 @@ case "$action" in
       echo "已有定位或导航入口运行，请先退出原入口。" >&2
       exit 1
     fi
+    # Keep the console reservation during whole-stack backoff as well.
+    exec 16>"$shared_locks/web.lock"
+    flock -n 16 || { echo "已有 console 入口运行，请先在所属工作区关闭。" >&2; exit 1; }
+    export G1_CONSOLE_LAUNCHER="$ROOT/scripts/run_jiarun_console.sh"
+    export G1_CONSOLE_WORKSPACE="$ROOT"
+    export G1_CONSOLE_ENABLE_GOALS="$actuate"
+    bash "$G1_CONSOLE_LAUNCHER" --check-only
     if [[ "$actuate" == true ]]; then
       exec 17>"$shared_locks/bridge.lock"
       flock -n 17 || { echo "已有 SDK 桥入口运行，请先退出原入口。" >&2; exit 1; }
@@ -101,7 +108,7 @@ PY
     # The owner alone retains FD 9; children close it, so an orphan cannot keep
     # the startup lock forever. Explicit signals cancel automatic recovery.
     exec /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --run-owned "$ROOT" \
-      -- ros2 launch g1_navigation_bringup fusion.launch.py "actuate:=$actuate"
+      -- ros2 launch g1_navigation_bringup fusion.launch.py "actuate:=$actuate" console:=true
     ;;
   pause|stop) exec ros2 service call /g1/navigation/pause std_srvs/srv/Trigger '{}' ;;
   resume) exec ros2 service call /g1/navigation/resume std_srvs/srv/Trigger '{}' ;;

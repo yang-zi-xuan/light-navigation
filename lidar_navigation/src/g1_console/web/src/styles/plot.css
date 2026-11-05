@@ -1,0 +1,371 @@
+/* 曲线页：左侧话题字段列表，右侧图表网格。 */
+
+.plot-page {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 12px;
+  padding: 14px 16px;
+  height: calc(100vh - 69px);
+  min-height: 520px;
+}
+
+.field-picker {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 14px;
+  overflow: auto;
+  min-height: 0;
+}
+
+.field-picker h3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 18px 0 8px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.field-picker .search {
+  margin-bottom: 4px;
+}
+
+.topic-fields {
+  border-bottom: 1px solid var(--line-soft);
+  padding: 6px 0;
+}
+
+.topic-fields > summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style-position: outside;
+}
+
+.topic-fields > summary strong {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.topic-fields > summary small {
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.topic-fields details {
+  margin: 4px 0 0 4px;
+}
+
+.topic-fields details > summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  padding: 3px 0;
+}
+
+.topic-fields details > summary small {
+  color: var(--ink-3);
+  margin-left: 4px;
+}
+
+.topic-fields ul,
+.graph-topics {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.topic-fields li button {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 14px;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  background: none;
+  padding: 5px 6px;
+  border-radius: 4px;
+  text-align: left;
+  font-size: 11.5px;
+  color: var(--ink);
+}
+
+.topic-fields li button:hover {
+  background: var(--blue-soft);
+}
+
+.topic-fields li button span {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.topic-fields li button code {
+  font-family: var(--mono);
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.field-error {
+  margin: 4px 0;
+  font-size: 11.5px;
+  color: var(--red-ink);
+}
+
+.graph-topics li button {
+  width: 100%;
+  display: block;
+  text-align: left;
+  border: 0;
+  background: none;
+  padding: 7px 6px;
+  border-radius: 4px;
+  color: var(--ink);
+}
+
+.graph-topics li button:hover:enabled {
+  background: var(--blue-soft);
+}
+
+.graph-topics strong {
+  display: block;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.graph-topics small {
+  display: block;
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+
+.plot-main {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.plot-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.plot-spacer {
+  flex: 1;
+}
+
+.plot-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  gap: 10px;
+  overflow: auto;
+  grid-auto-rows: minmax(300px, 1fr);
+}
+
+.plot-grid.panels-1 {
+  grid-template-rows: minmax(300px, 1fr);
+}
+
+.plot-grid.panels-3,
+.plot-grid.panels-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.plot-grid.panels-3 .plot-panel:first-child {
+  grid-column: span 2;
+}
+
+.plot-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+
+.plot-panel.active {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 1px var(--blue);
+}
+
+.plot-panel > header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.plot-panel > header h2 {
+  font-size: 13px;
+}
+
+.plot-panel > header .segmented {
+  margin-left: auto;
+}
+
+.plot-active-tag {
+  font-size: 11px;
+  color: #1f4f86;
+  background: var(--blue-soft);
+  padding: 2px 8px;
+  border-radius: 10px;
+}
+
+.plot-canvas {
+  position: relative;
+  flex: 1;
+  min-height: 170px;
+}
+
+.plot-canvas canvas {
+  display: block;
+}
+
+.plot-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 24px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--ink-3);
+  pointer-events: none;
+}
+
+.plot-tip {
+  position: absolute;
+  z-index: 2;
+  width: 176px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 4px 16px #14283a29;
+  font-size: 11px;
+  pointer-events: none;
+}
+
+.plot-tip b {
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.plot-tip span {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.plot-tip i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.plot-tip em {
+  font-style: normal;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plot-tip code {
+  font-family: var(--mono);
+}
+
+.series-table {
+  border-top: 1px solid var(--line-soft);
+  font-size: 11.5px;
+}
+
+.series-table th,
+.series-table td {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.series-table thead th {
+  font-weight: 500;
+  color: var(--ink-3);
+  text-align: right;
+  font-size: 10.5px;
+}
+
+.series-table thead th:first-child,
+.series-table tbody th {
+  text-align: left;
+}
+
+.series-table tbody th {
+  font-weight: 500;
+  max-width: 0;
+  width: 46%;
+}
+
+.series-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.series-name span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+}
+
+.series-table td {
+  text-align: right;
+  font-family: var(--mono);
+  color: var(--ink-2);
+}
+
+.series-table tr.dim {
+  opacity: 0.5;
+}
+
+.swatch-button {
+  border: 0;
+  background: none;
+  padding: 3px;
+  display: inline-flex;
+}
+
+.swatch-button i {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+}
+
+.axis-tag {
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: #e8eef4;
+  font-size: 10px;
+  font-weight: 600;
+}

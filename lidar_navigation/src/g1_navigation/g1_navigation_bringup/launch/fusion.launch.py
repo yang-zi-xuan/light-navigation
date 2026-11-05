@@ -2,12 +2,12 @@
 import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler, EmitEvent
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler, EmitEvent, ExecuteProcess
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import EnvironmentVariable, LaunchConfiguration
 from launch_ros.actions import Node
 
 
@@ -21,6 +21,11 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('actuate', default_value='false', description='Explicitly enable SDK motor-command bridge'),
         DeclareLaunchArgument('localization', default_value='true', description='Start this workspace LIO'),
+        DeclareLaunchArgument('console', default_value='false', description='Start jiarun console through the managed shell entry'),
+        ExecuteProcess(cmd=['bash', EnvironmentVariable('G1_CONSOLE_LAUNCHER', default_value='')],
+                       name='jiarun_console', output='screen',
+                       condition=IfCondition(LaunchConfiguration('console')),
+                       on_exit=[EmitEvent(event=Shutdown(reason='jiarun console exited'))]),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(os.path.join(share, 'launch', 'localization.launch.py')),
                                  condition=IfCondition(LaunchConfiguration('localization'))),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(os.path.join(share, 'launch', 'navigation.launch.py')),

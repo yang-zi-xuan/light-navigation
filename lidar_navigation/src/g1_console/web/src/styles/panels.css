@@ -1,0 +1,532 @@
+/* 右侧上下文面板、遥控按键、图层和目标输入控件。 */
+
+.inspector {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  align-self: stretch;
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-height: 0;
+  min-width: 0;
+}
+
+.inspector-tabs {
+  display: flex;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line-soft);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--paper);
+}
+
+.inspector-tabs button {
+  flex: 1;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  padding: 17px 0 14px;
+  color: #7c8fa1;
+  font-size: 12px;
+}
+
+.inspector-tabs button.selected {
+  color: #2461a8;
+  border-color: #2868bd;
+  font-weight: 650;
+}
+
+.panel-section {
+  padding: 20px 18px;
+  border-bottom: 1px solid #e9eef3;
+}
+
+.panel-section:last-child {
+  border-bottom: 0;
+}
+
+.section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.section-title h2 {
+  font-size: 13px;
+}
+
+.small-note {
+  font-size: 10px;
+  color: #697f93;
+}
+
+.status-tag {
+  font-size: 10px;
+  color: #6a7f93;
+  background: #f0f4f8;
+  padding: 4px 7px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.status-tag.good {
+  color: #338d79;
+  background: #eaf6f1;
+}
+
+.state-list,
+.detail-list {
+  margin: 0;
+}
+
+.state-list > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 10px 0;
+  font-size: 11px;
+}
+
+.state-list dt {
+  color: #8898a7;
+}
+
+.state-list dd {
+  margin: 0;
+  text-align: right;
+  color: #516981;
+  max-width: 170px;
+  overflow-wrap: anywhere;
+}
+
+.hint {
+  font-size: 11px;
+  color: #61768b;
+  line-height: 1.8;
+}
+
+.drive-pad {
+  display: grid;
+  grid-template-columns: repeat(3, 46px);
+  grid-template-rows: repeat(3, 44px);
+  gap: 6px;
+  justify-content: center;
+  margin: 16px 0;
+}
+
+.drive-key {
+  border: 1px solid #d8e2eb;
+  border-radius: 5px;
+  background: #f6f9fc;
+  color: #44617f;
+  font-size: 22px;
+  touch-action: none;
+  user-select: none;
+}
+
+.drive-key.pressed {
+  background: #2868bd;
+  color: white;
+  border-color: #2868bd;
+}
+
+.drive-key.turnLeft,
+.drive-key.turnRight {
+  font-size: 20px;
+  background: #fff;
+}
+
+.drive-center {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  color: #8da3b7;
+  background: #eff4f9;
+  border-radius: 5px;
+}
+
+.velocity {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 9px;
+  color: #8698a9;
+}
+
+.velocity b {
+  font-size: 11px;
+  color: #546e88;
+  font-family: Consolas, monospace;
+  font-weight: 400;
+}
+
+.quick-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+  margin-bottom: 10px;
+}
+
+.quick-actions .button {
+  padding: 8px 6px;
+}
+
+.goal-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 30px 0;
+  color: #8fa6bc;
+  font-size: 12px;
+}
+
+.goal-coordinates {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.goal-coordinates .field:last-child {
+  grid-column: span 2;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 15px 0;
+  font-size: 12px;
+  color: #637a91;
+}
+
+.field input,
+.search input {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #cfdae5;
+  border-radius: 5px;
+  background: white;
+  color: #304b65;
+  padding: 10px;
+  font-size: 12px;
+}
+
+.field input[type='checkbox'] {
+  width: auto;
+  align-self: start;
+}
+
+.field small {
+  color: #90a0ae;
+  line-height: 1.5;
+}
+
+.field input:focus,
+.search input:focus {
+  border-color: #6c9fce;
+}
+
+.goal-coordinates .field {
+  margin: 0;
+}
+
+.goal-panel .detail-list {
+  margin: 20px 0;
+}
+
+.detail-list > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 11px 0;
+  border-bottom: 1px solid #edf1f5;
+  font-size: 11px;
+}
+
+.detail-list dt {
+  color: #6c8092;
+  flex-shrink: 0;
+}
+
+.detail-list dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+  color: #526f89;
+}
+
+.notice {
+  background: #f3f6f9;
+  color: #687e93;
+  font-size: 11px;
+  line-height: 1.7;
+  padding: 12px;
+  border-radius: 4px;
+  margin-top: 18px;
+}
+
+.notice.error {
+  color: #ae4851;
+  background: #fff1f2;
+}
+
+.note-box {
+  background: #f1f6fb;
+  color: #788fa5;
+  font-size: 11px;
+  line-height: 1.8;
+  padding: 12px;
+  margin-top: 20px;
+  border-left: 2px solid #b7d0e8;
+}
+
+/* 图层面板：分组、状态词、频率与就地样式调节。 */
+.layer-bulk {
+  display: flex;
+  gap: 16px;
+  margin-bottom: 4px;
+}
+
+.layer-group h3 {
+  display: flex;
+  justify-content: space-between;
+  margin: 16px 0 2px;
+  font-size: 12px;
+  color: var(--ink-2);
+  font-weight: 650;
+}
+
+.layer-group h3 small {
+  color: var(--ink-3);
+  font-weight: 400;
+}
+
+.layer-row {
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.layer-row.off .layer-text {
+  opacity: 0.55;
+}
+
+.layer-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  cursor: pointer;
+}
+
+.layer-main input {
+  accent-color: var(--blue);
+  margin: 3px 0 0;
+  flex-shrink: 0;
+}
+
+.layer-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.layer-text strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.layer-topic {
+  display: block;
+  margin-top: 3px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+.status-chip {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 10.5px;
+  background: #eef2f6;
+  color: var(--ink-3);
+}
+
+.status-chip.live {
+  background: var(--teal-soft);
+  color: var(--teal-ink);
+}
+
+.status-chip.stale {
+  background: var(--amber-soft);
+  color: var(--amber-ink);
+}
+
+.status-chip.error {
+  background: var(--red-soft);
+  color: var(--red-ink);
+}
+
+.status-chip.off {
+  background: none;
+  border: 1px solid var(--line);
+}
+
+.layer-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+  margin: 4px 0 0 25px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.layer-meta .layer-style-toggle {
+  margin-left: auto;
+  gap: 4px;
+  padding: 4px 7px;
+  border: 1px solid var(--line);
+  color: var(--blue);
+  font-size: 12px;
+}
+
+.layer-style-toggle[aria-expanded='true'] {
+  background: var(--blue-soft);
+}
+
+.layer-meta .error-text,
+.error-text {
+  color: var(--red-ink);
+}
+
+.layer-warning {
+  margin: 4px 0 0 25px;
+  font-size: 11px;
+  color: var(--amber-ink);
+}
+
+.layer-style {
+  display: grid;
+  gap: 9px;
+  margin: 8px 0 2px 25px;
+  padding: 10px 12px;
+  background: var(--canvas);
+  border-radius: 6px;
+}
+
+.layer-style label {
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.layer-style label.inline {
+  grid-template-columns: auto 1fr;
+}
+
+.layer-style select,
+.layer-style input[type='number'],
+.layer-style input[type='color'] {
+  min-width: 0;
+  height: 28px;
+  border: 1px solid #c8d4df;
+  border-radius: 4px;
+  background: var(--paper);
+  padding: 0 4px;
+  font-size: 12px;
+}
+
+.layer-style input[type='number'] {
+  width: 100%;
+}
+
+.layer-style input[type='color'] {
+  width: 44px;
+  padding: 1px;
+}
+
+.layer-style input[type='range'] {
+  min-width: 0;
+  accent-color: var(--blue);
+}
+
+.layer-style output {
+  min-width: 42px;
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.layer-style .link-button {
+  justify-self: start;
+}
+
+.queue-panel {
+  margin-top: 8px;
+  border-top: 1px solid #edf1f5;
+}
+
+.queue-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.queue-status {
+  margin: 8px 0;
+  font-size: 12px;
+  color: #526f89;
+}
+
+.queue-list {
+  list-style: none;
+  margin: 8px 0 14px;
+  padding: 0;
+}
+
+.queue-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 6px;
+  border-bottom: 1px solid #edf1f5;
+  font-size: 12px;
+}
+
+.queue-list li.active {
+  background: #fff6ea;
+  border-radius: 4px;
+}
+
+.queue-index {
+  flex: 0 0 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #ff9f43;
+  color: white;
+  text-align: center;
+  line-height: 22px;
+  font-weight: 600;
+}
+
+.queue-point {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.queue-point small {
+  color: #6c8092;
+}

@@ -21,7 +21,6 @@
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
 #include <mutex>
-#include <atomic>
 #include <fstream>
 #include <string>
 
@@ -95,8 +94,6 @@ class RosOutput
      */
     void publishAccumulatedMap(float filter_size);
 
-    // Suppression also discards queued incremental cloud; accepted historical PCD stays intact.
-    void setLocalizationValid(bool valid);
     void publishPath(const geometry_msgs::msg::Pose &pose, double timestamp);
     // =========================================================================
     // LIO 信息发布接口
@@ -160,7 +157,6 @@ class RosOutput
     pcl::PointCloud<pcl::PointXYZI>::Ptr cloud_world_accumulated_;
     pcl::PointCloud<pcl::PointXYZI>::Ptr pcl_wait_save_;
     std::mutex acc_pub_mtx_;
-    std::atomic<bool> localization_valid_{true};
     double accumulated_timestamp_ = 0.0; // 与累计点云由 acc_pub_mtx_ 一同保护。
     mutable std::mutex pcl_wait_mtx_; // 保护 pcl_wait_save_
     nav_msgs::msg::Path path_;

@@ -84,6 +84,9 @@ void readParameters(shared_ptr<rclcpp::Node> &nh)
     gravity_reference_frame =
         nh->declare_parameter<std::string>("common.gravity_reference_frame", "g1_world_base");
     p_pre->max_scan_ms = nh->declare_parameter<double>("preprocess.max_scan_ms", 200.0);
+    p_imu->stationary_duration_s = nh->declare_parameter<double>("init.stationary_duration_s", 1.0);
+    p_imu->stationary_gyro_rad_s = nh->declare_parameter<double>("init.stationary_gyro_rad_s", 0.08);
+    p_imu->stationary_accel_ratio = nh->declare_parameter<double>("init.stationary_accel_ratio", 0.04);
 
     nh->declare_parameter<int>("system.tbb_max_thread_global", 1);
     nh->declare_parameter<double>("system.imu_wait_timeout_s", 2.0);
@@ -287,13 +290,16 @@ void readParameters(shared_ptr<rclcpp::Node> &nh)
         throw std::invalid_argument("mapping.gravity must have a finite nonzero norm");
     }
     p_imu->gravity_ << VEC_FROM_ARRAY(gravity);
+    p_imu->expected_acc_norm = acc_norm;
     const auto positive = [](double value) { return std::isfinite(value) && value > 0.0; };
     if (!positive(imu_wait_timeout_s))
         throw std::invalid_argument("system.imu_wait_timeout_s must be finite and positive");
     if (imu_frame.empty() || lidar_frame.empty() || reference_frame.empty() ||
         imu_frame == lidar_frame || imu_frame == reference_frame || lidar_frame == reference_frame ||
-        !positive(acc_norm) || !positive(p_pre->max_scan_ms))
-        throw std::invalid_argument("invalid G1 input frames or scan duration");
+        !positive(acc_norm) || !positive(p_pre->max_scan_ms) ||
+        !positive(p_imu->stationary_duration_s) || !positive(p_imu->stationary_gyro_rad_s) ||
+        !positive(p_imu->stationary_accel_ratio))
+        throw std::invalid_argument("invalid G1 input frames or stationary initialization thresholds");
     if (std::abs(gravity[0]) > 1e-8 || std::abs(gravity[1]) > 1e-8 || gravity[2] >= 0.0)
         throw std::invalid_argument("G1 gravity-aligned map requires vertical negative mapping.gravity");
     if (gravity_reference_frame.empty() || gravity_reference_frame == world_frame ||

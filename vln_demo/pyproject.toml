@@ -25,4 +25,5 @@ build-backend = "setuptools.build_meta"
 include = ["agent_harness*", "agent_context*"]
 
 [tool.setuptools.package-data]
+agent_harness = ["navigation_instructions.md"]
 agent_context = ["*.json", "*.md", "documents/*.md", "rules/*.md", "tool_notes/*.md"]

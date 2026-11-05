@@ -242,6 +242,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 async with ClientSession(read, write) as client:
                     initialized = await client.initialize()
                     self.assertIn('可以移动就立刻下发移动目标', initialized.instructions)
+                    self.assertEqual(initialized.instructions, (ROOT / 'CODEX.md').read_text(encoding='utf-8'))
                     listed = await client.list_tools()
                     self.assertEqual(len(listed.tools), 14)
                     self.assertEqual({t.name for t in listed.tools}, {'robot_status', 'robot_observe', 'robot_move',
@@ -352,11 +353,14 @@ class BlockModels:
             raise RuntimeError('model SDK import prohibited')
 sys.meta_path.insert(0, BlockModels())
 from agent_harness import codex_mcp, codex_cli
+from pathlib import Path
+assert codex_mcp.INSTRUCTIONS == Path(codex_mcp.__file__).with_name('navigation_instructions.md').read_text(encoding='utf-8')
 print('api-free')
 '''
-        completed = await asyncio.to_thread(subprocess.run, [sys.executable, '-c', program],
-                                             env={'PATH': os.environ['PATH'], 'PYTHONPATH': str(ROOT)},
-                                             capture_output=True, text=True, timeout=10)
+        with tempfile.TemporaryDirectory() as directory:
+            completed = await asyncio.to_thread(subprocess.run, [sys.executable, '-c', program],
+                                                 env={'PATH': os.environ['PATH'], 'PYTHONPATH': str(ROOT)},
+                                                 cwd=directory, capture_output=True, text=True, timeout=10)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(completed.stdout.strip(), 'api-free')
 

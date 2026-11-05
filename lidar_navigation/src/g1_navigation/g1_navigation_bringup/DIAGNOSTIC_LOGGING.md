@@ -7,7 +7,7 @@
 - `/Odometry_to_base_link` 的完整位置、四元数、child坐标表达的速度与角速度。
 - `/point_lio_enhance/lio_info` 的有效匹配数、更新批次、tracking_valid、处理耗时和地图数量。
 - `/g1/sensors/status` 中 `g1_sensor_input` 的输入计数、消息年龄、NTP偏移和回调延迟。
-- `/point_lio_enhance/tracking_status` 中 `g1_lio_tracking` 的Healthy、Suspect、Recovering状态、失效原因、速度阈值、恢复次数、种子和匹配支持。最近8次state或reason变化保留在每秒摘要中，短暂失效可在后续快照追溯。
+- 兼容订阅 `/point_lio_enhance/tracking_status` 的 `g1_lio_tracking` 诊断。当前 LIO 基线不发布该恢复状态话题，因此不会生成 Healthy、Suspect、Recovering 或恢复种子的时间线；仅在接入确实发布该话题的兼容实现时记录其最近8次 state 或 reason 变化。当前定位信息以实际 `LioInfo` 和进程生命周期日志为准。
 - `/g1/navigation/state` 中当前地图会话、规划窗口、目标、状态、停止原因及来源年龄。不保存图像、轨迹数组或任意工具输入。
 - 主机1/5/15分钟负载、MemAvailable和Swap等低成本资源信息。
 

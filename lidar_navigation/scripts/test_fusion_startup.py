@@ -29,6 +29,9 @@ class FusionStartupTests(unittest.TestCase):
         shutil.copy2(Path(__file__).with_name('g1_process_lifecycle.py'), scripts/'g1_process_lifecycle.py')
         # Installation validation has separate fixtures; this suite exercises lifecycle only.
         (scripts/'check_navigation_install.py').write_text('import os, sys\nsys.exit(int(os.environ.get("TEST_INSTALL_RESULT", "0")))\n')
+        # Console preflight has separate tests; never start a server in lifecycle fixtures.
+        (scripts/'run_jiarun_console.sh').write_text(
+            '#!/usr/bin/env bash\n[[ $# == 1 && \"$1\" == --check-only ]]\n')
         (self.root/'dds.bash').write_text('true\n')
         (self.root/'install/setup.bash').write_text('export PATH="$TEST_BIN:$PATH"\n')
         (scripts/'build_g1_workspace.sh').write_text('echo build >> "$TEST_EVENTS"\n')
@@ -98,7 +101,7 @@ if sys.argv[1] == 'launch':
         result = self.run_entry('start')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.events.read_text().splitlines(), [
-            'guard', 'ros2 launch g1_navigation_bringup fusion.launch.py actuate:=true'])
+            'guard', 'ros2 launch g1_navigation_bringup fusion.launch.py actuate:=true console:=true'])
         self.assertIsNone(self.child.poll())
         self.assertEqual(self.run_entry('shutdown').returncode, 0)
         self.assertEqual(self.child.wait(timeout=5), 0)

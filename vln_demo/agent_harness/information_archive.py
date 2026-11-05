@@ -17,6 +17,7 @@ import time
 
 from PIL import Image
 
+from .archive_directories import task_directories
 from .lidar_goal_archive import _atomic_write, _safe_name, default_archive_dir
 
 
@@ -30,6 +31,7 @@ class InformationArchive:
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(name + " must be a positive integer")
         self.root = Path(root if root is not None else default_archive_dir()).expanduser().absolute()
+        self._directories = task_directories(self.root)
         self.max_jobs, self.max_bytes, self.max_completed = max_jobs, max_bytes, max_completed
         self._condition = threading.Condition()
         self._pending = deque()
@@ -91,7 +93,7 @@ class InformationArchive:
             stamp = payload["returned_ns"]
             date = datetime.fromtimestamp(stamp // 1000000000, timezone.utc).strftime("%Y%m%dT%H%M%S")
             basename = "{}.{:09d}Z_{}".format(date, stamp % 1000000000, _safe_name(observation_id))
-            directory = self.root / _safe_name(task_id) / "提取信息"
+            directory = self._directories.directory_for(task_id) / "提取信息"
             descriptions = [{"source": frame["source"], "image_index": frame["image_index"],
                              "mime_type": frame["mime_type"], "status": "queued",
                              "path": str(directory / (basename + "_{:02d}_{}".format(
@@ -164,6 +166,11 @@ class InformationArchive:
     def _save(self, job):
         payload = job["payload"]
         description = copy.deepcopy(job["description"])
+        try:
+            self._directories.persist(payload["task_id"], _atomic_write)
+        except Exception as exc:
+            description.update(status="error", error="archive_record_write_failed", exception=type(exc).__name__)
+            return description
         record = {"version": 1, "kind": "information", "observation_id": payload["observation_id"],
                   "task_id": payload["task_id"], "owner_id": payload.get("owner_id"),
                   "tool": payload["tool"], "arguments": payload["arguments"], "result": payload["result"],

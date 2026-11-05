@@ -23,6 +23,6 @@ int32 lidar_valid_points
 int32 lidar_update_batches
 bool tracking_valid
 
-# 进程内恢复每接受一个历史种子加一。计数变化表示位姿已由历史状态重置，
-# 此前的目标与轨迹针对旧位姿生成，导航队列据此清空。LIO 重新初始化时从 0 重计，任何变化都视为重置。
+# 兼容既有导航消费者，当前基线不执行进程内历史种子恢复，固定为0。
+# 定位故障必须重启整组，导航队列生成新session并清除旧目标及轨迹。
 uint32 recovery_count
