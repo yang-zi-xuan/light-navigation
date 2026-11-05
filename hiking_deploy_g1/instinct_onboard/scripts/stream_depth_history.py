@@ -234,35 +234,27 @@ class RecordingServer:
             context.term()
 
 
-def capture(args):
-    if args.config:
-        camera = load_policy_config(args.config)["camera"]
-        args.width, args.height = map(int, camera["raw_size"])
-        args.fps = int(camera.get("stream_fps", args.fps))
-        if not args.color_bind:
-            args.color_bind = str(camera.get("color_zmq_addr") or "tcp://127.0.0.1:5558")
-    if not args.color_bind:
-        args.color_bind = "tcp://127.0.0.1:5558"
-    if not args.imu_bind:
-        args.imu_bind = str(camera.get("imu_zmq_addr") or "tcp://127.0.0.1:5560") if args.config else "tcp://127.0.0.1:5560"
-    if args.fps < 30 or args.fps % 30:
-        raise ValueError("--fps must be a multiple of 30 so the native raw stream remains exactly 30 Hz")
-    rs_context = rs.context()
-    devices = [device for device in rs_context.query_devices()
-               if not args.serial or device.get_info(rs.camera_info.serial_number) == args.serial]
-    if not devices:
-        raise RuntimeError("Requested RealSense device not found")
-    device = devices[0]
-    desired = {rs.stream.depth: (rs.format.z16, args.fps, (args.width, args.height)),
-               rs.stream.color: (rs.format.rgb8, 30, (848, 480)),
-               rs.stream.accel: (rs.format.motion_xyz32f, 200, None),
-               rs.stream.gyro: (rs.format.motion_xyz32f, 400, None)}
+def profile_description(profile):
+    if profile.is_video_stream_profile():
+        video = profile.as_video_stream_profile()
+        return f"{video.width()}x{video.height()}@{profile.fps()}"
+    return f"{profile.fps()} Hz"
+
+
+def select_profiles(device, desired):
+    """Validate exact stream requirements without opening or changing any sensor."""
     selected, groups = [], []
+    available = {stream: set() for stream in desired}
     for sensor in device.query_sensors():
         profiles = []
+        supported = sensor.get_stream_profiles()
         for stream, (fmt, fps, size) in desired.items():
-            for profile in sensor.get_stream_profiles():
-                if profile.stream_type() != stream or profile.format() != fmt or profile.fps() != fps:
+            candidates = [
+                profile for profile in supported if profile.stream_type() == stream and profile.format() == fmt
+            ]
+            available[stream].update(profile_description(profile) for profile in candidates)
+            for profile in candidates:
+                if profile.fps() != fps:
                     continue
                 if size:
                     video = profile.as_video_stream_profile()
@@ -273,8 +265,69 @@ def capture(args):
                 break
         if profiles:
             groups.append((sensor, profiles))
-    if set(profile.stream_type() for profile in selected) != set(desired):
-        raise RuntimeError("The requested depth/RGB/accel/gyro profiles are not all supported")
+    missing = set(desired) - {profile.stream_type() for profile in selected}
+    if missing:
+        usb = (
+            device.get_info(rs.camera_info.usb_type_descriptor)
+            if device.supports(rs.camera_info.usb_type_descriptor)
+            else "unknown"
+        )
+        details = [
+            f"Unsupported RealSense stream profiles for {device.get_info(rs.camera_info.name)} "
+            f"(serial {device.get_info(rs.camera_info.serial_number)}, USB {usb}):"
+        ]
+        for stream, (fmt, fps, size) in desired.items():
+            if stream not in missing:
+                continue
+            requested = f"{size[0]}x{size[1]}@{fps}" if size else f"{fps} Hz"
+            choices = ", ".join(sorted(available[stream])) or "none"
+            details.append(f"  {stream}: requested {fmt} {requested}; supported {fmt}: {choices}")
+        if usb.startswith("2."):
+            details.append(
+                "USB 2.x connection detected. Check the camera cable, port and hub; " "reconnect via USB 3.x and retry."
+            )
+        details.append("Depth resolution and FPS are not reduced automatically because they must match the policy.")
+        raise RuntimeError("\n".join(details))
+    return selected, groups
+
+
+def prepare_capture(args):
+    """Check the configured profiles before interrupting the existing video service."""
+    if args.config:
+        camera = load_policy_config(args.config)["camera"]
+        args.width, args.height = map(int, camera["raw_size"])
+        args.fps = int(camera.get("stream_fps", args.fps))
+        if not args.color_bind:
+            args.color_bind = str(camera.get("color_zmq_addr") or "tcp://127.0.0.1:5558")
+    if not args.color_bind:
+        args.color_bind = "tcp://127.0.0.1:5558"
+    if not args.imu_bind:
+        args.imu_bind = (
+            str(camera.get("imu_zmq_addr") or "tcp://127.0.0.1:5560") if args.config else "tcp://127.0.0.1:5560"
+        )
+    if args.fps < 30 or args.fps % 30:
+        raise ValueError("--fps must be a multiple of 30 so the native raw stream remains exactly 30 Hz")
+    rs_context = rs.context()
+    devices = [
+        device
+        for device in rs_context.query_devices()
+        if not args.serial or device.get_info(rs.camera_info.serial_number) == args.serial
+    ]
+    if not devices:
+        raise RuntimeError("Requested RealSense device not found")
+    device = devices[0]
+    desired = {
+        rs.stream.depth: (rs.format.z16, args.fps, (args.width, args.height)),
+        rs.stream.color: (rs.format.rgb8, 30, (848, 480)),
+        rs.stream.accel: (rs.format.motion_xyz32f, 200, None),
+        rs.stream.gyro: (rs.format.motion_xyz32f, 400, None),
+    }
+    selected, groups = select_profiles(device, desired)
+    return rs_context, device, selected, groups
+
+
+def capture(args, prepared):
+    rs_context, device, selected, groups = prepared
     calibration = {"name": device.get_info(rs.camera_info.name),
                    "serial": device.get_info(rs.camera_info.serial_number),
                    "firmware": device.get_info(rs.camera_info.firmware_version),
@@ -529,6 +582,7 @@ def video_hub_running(proc_root=Path("/proc")):
 
 def main():
     args = parse_args()
+    prepared = prepare_capture(args)
     restore_video = False
     service = ["/unitree/sbin/mscli"]
     try:
@@ -548,7 +602,7 @@ def main():
                 if time.monotonic() >= deadline:
                     raise RuntimeError("video_hub_pc4 did not release the camera within 5 seconds")
                 time.sleep(0.1)
-        capture(args)
+        capture(args, prepared)
     finally:
         if restore_video:
             result = subprocess.run(service + ["startservice", "video_hub_pc4"])

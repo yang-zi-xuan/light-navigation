@@ -10,14 +10,15 @@ from unittest.mock import Mock, patch
 SCRIPT = Path(__file__).with_name("stream_depth_history.py")
 
 
-def entry(run, running=None, clock=None):
+def entry(run, running=None, clock=None, prepare=None):
     tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
     tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"]
     capture = Mock()
     namespace = {"subprocess": SimpleNamespace(run=run, PIPE=-1, STDOUT=-2, DEVNULL=-3),
                  "time": SimpleNamespace(monotonic=clock or Mock(return_value=1), sleep=Mock()),
                  "video_hub_running": running or Mock(side_effect=[False, True]),
-                 "parse_args": Mock(return_value="test-config"), "capture": capture}
+                 "parse_args": Mock(return_value="test-config"), "capture": capture,
+                 "prepare_capture": prepare or Mock(return_value="prepared-camera")}
     exec(compile(tree, str(SCRIPT), "exec"), namespace)
     return namespace["main"], capture
 
@@ -32,7 +33,7 @@ class ServiceStartupTests(unittest.TestCase):
         run = Mock(return_value=state(1, 1))
         main, capture = entry(run)
         main()
-        capture.assert_called_once_with("test-config")
+        capture.assert_called_once_with("test-config", "prepared-camera")
         self.assertEqual(run.call_count, 1)
 
     def test_running_service_is_stopped_and_restored(self):
@@ -74,6 +75,16 @@ class ServiceStartupTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "test capture failure"):
             main()
         self.assertEqual(run.call_args_list[2].args[0], ["/unitree/sbin/mscli", "startservice", "video_hub_pc4"])
+
+    def test_unsupported_profiles_leave_existing_video_service_untouched(self):
+        run = Mock()
+        prepare = Mock(side_effect=RuntimeError("Unsupported RealSense stream profiles: USB 2.1"))
+        main, capture = entry(run, prepare=prepare)
+        with self.assertRaisesRegex(RuntimeError, "USB 2.1"):
+            main()
+        prepare.assert_called_once_with("test-config")
+        run.assert_not_called()
+        capture.assert_not_called()
 
 
 def process_check():
@@ -141,7 +152,7 @@ class VideoProcessTests(unittest.TestCase):
 
             main, capture = entry(service, running=lambda: running(root))
             main()
-            capture.assert_called_once_with("test-config")
+            capture.assert_called_once_with("test-config", "prepared-camera")
             self.assertEqual(calls, ["getservice", "stopservice", "startservice"])
             self.assertEqual((root / "11/stat").read_text().split(") ")[1][0], "Z")
 

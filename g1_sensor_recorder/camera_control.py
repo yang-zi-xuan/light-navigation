@@ -92,11 +92,11 @@ def _wait_stopped(pid):
         PID_FILE.unlink(missing_ok=True)
 
 
-def _log_tail():
+def _log_tail(start_offset=0):
     if not LOG_FILE.exists():
         return ''
     with LOG_FILE.open('rb') as source:
-        source.seek(max(0, LOG_FILE.stat().st_size - 6000))
+        source.seek(max(0, start_offset, LOG_FILE.stat().st_size - 6000))
         return source.read().decode('utf-8', errors='replace')
 
 
@@ -166,6 +166,7 @@ def acquire(owner, pid, config=None):
                               else ROOT / 'instinct_onboard/configs/g1_four_policies.yaml')
             deploy, command, environment = _capture_launch(capture_config)
             with LOG_FILE.open('ab', buffering=0) as log:
+                startup_log_offset = log.tell()
                 process = subprocess.Popen(command, cwd=str(deploy), env=environment,
                                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                            start_new_session=True)
@@ -177,10 +178,10 @@ def acquire(owner, pid, config=None):
                     break
                 if not _alive(process.pid):
                     _wait_stopped(process.pid)
-                    raise RuntimeError('Shared camera startup failed.\n' + _log_tail())
+                    raise RuntimeError('Shared camera startup failed.\n' + _log_tail(startup_log_offset))
                 time.sleep(0.1)
             if status is None:
-                raise TimeoutError('Shared camera did not become ready.\n' + _log_tail())
+                raise TimeoutError('Shared camera did not become ready.\n' + _log_tail(startup_log_offset))
         _check_config(status, config)
         return _request({'op': 'acquire', 'owner': owner, 'pid': int(pid)})
 
