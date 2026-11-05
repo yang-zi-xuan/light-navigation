@@ -19,7 +19,7 @@ def generate_launch_description():
              name="navigation_diagnostics", parameters=[os.path.join(
                  bringup_share, "config", "diagnostic_logging.yaml")], output="both"),
         Node(package="point_lio_enhance", executable="point_lio_enhance_node", name="point_lio_enhance",
-             parameters=[LaunchConfiguration("lio_config")], output="both",
+             parameters=[LaunchConfiguration("lio_config"), os.path.join(lio_share, "config", "lifecycle_restart.yaml")], output="both",
              sigterm_timeout="3", sigkill_timeout="2",
              on_exit=[EmitEvent(event=Shutdown(reason="LIO process exited"))]),
     ])

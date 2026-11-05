@@ -648,6 +648,16 @@ void main_loop()
 
         finishMeasurementGroup(Measures_Thread);
 
+        // Observe the completed state independently of matching acceptance.
+        // A latched restart stops this frame before odometry/cloud/map output.
+        lifecycle_watchdog.onState(lidar_end_time,
+            {kf_output.x_.pos.x(), kf_output.x_.pos.y(), kf_output.x_.pos.z()},
+            {kf_output.x_.vel.x(), kf_output.x_.vel.y(), kf_output.x_.vel.z()},
+            kf_output.x_.rot.matrix().allFinite() && kf_output.x_.acc.allFinite() &&
+            kf_output.x_.bg.allFinite() && kf_output.x_.ba.allFinite() &&
+            kf_output.x_.omg.allFinite() && kf_output.x_.gravity.allFinite());
+        if (lifecycle_watchdog.poll()) break;
+
         const bool tracking_valid = valid_lidar_batches > 0;
         if (tracking_valid)
             lifecycle_watchdog.onTracking(g1_lio::LifecycleWatchdog::Clock::now());
@@ -750,6 +760,21 @@ int main(int argc, char **argv)
     // rclcpp::AsyncSpinner spinner(0);
     // spinner.start();
     readParameters(nh);
+    g1_lio::LifecycleWatchdog::Config restart_config;
+    restart_config.startup_timeout_s = nh->declare_parameter<double>("restart.startup_timeout_s", 60.0);
+    restart_config.scan_timeout_s = nh->declare_parameter<double>("restart.scan_timeout_s", 2.0);
+    restart_config.tracking_timeout_s = nh->declare_parameter<double>("restart.tracking_timeout_s", 2.0);
+    restart_config.speed_window_s = nh->declare_parameter<double>("restart.speed_window_s", 1.0);
+    restart_config.max_mean_speed_m_s = nh->declare_parameter<double>("restart.max_mean_speed_m_s", 6.0);
+    restart_config.max_state_gap_s = nh->declare_parameter<double>("restart.max_state_gap_s", 0.5);
+    restart_config.state_timeout_s = nh->declare_parameter<double>("restart.state_timeout_s", 2.0);
+    restart_config.window_timeout_s = nh->declare_parameter<double>("restart.window_timeout_s", 3.0);
+    restart_config.max_position_jump_m = nh->declare_parameter<double>("restart.max_position_jump_m", 2.0);
+    restart_config.position_jump_max_dt_s = nh->declare_parameter<double>("restart.position_jump_max_dt_s", 0.25);
+    lifecycle_watchdog.configure(restart_config);
+    RCLCPP_INFO(logger, "Restart observer: mean speed >= %.3f m/s over %.3f s; scan %.3f s; no match %.3f s",
+        restart_config.max_mean_speed_m_s, restart_config.speed_window_s,
+        restart_config.scan_timeout_s, restart_config.tracking_timeout_s);
 
     cout << "lidar_type: " << lidar_type << endl;
     octvox_.reset(new OctVoxMapType(octVoxMap_options_));
@@ -855,7 +880,11 @@ int main(int argc, char **argv)
                 {
                     lifecycle_exit_code = EXIT_FAILURE;
                     requestExit();
-                    std::fprintf(stderr, "LIO lifecycle deadline: %s; whole-stack restart required\n", reason);
+                    const auto evidence = lifecycle_watchdog.evidence();
+                    std::fprintf(stderr, "LIO lifecycle deadline: %s; whole-stack restart required; "
+                        "last_accepted_source=%.9f mean_speed=%.6f path_speed=%.6f window_covered=%d\n",
+                        reason, evidence.source_stamp_s, evidence.mean_speed_m_s,
+                        evidence.path_speed_m_s, evidence.window_covered ? 1 : 0);
                 }
                 if (flg_exit.load())
                 {
