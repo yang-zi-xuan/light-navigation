@@ -30,7 +30,7 @@
       image_resolution_m_per_pixel: 0.1 # 图像像素边长，单位 m/pixel
       map_resolution_m_per_cell: 0.1 # SDF 栅格边长，单位 m/cell
       rolling_enabled: true # 开启当前位置中心滚动工作地图；false使用600m静态全图，重启节点生效
-      rolling_size_m: 200.0 # 滚动工作地图XY边长m，0.1m下2000x2000格；越窗目标拒绝，按用户要求由100改为200
+      rolling_size_m: 100.0 # 滚动工作地图XY边长m；100m×100m在0.1m下为1000×1000格，越窗目标拒绝，重启地图节点生效
       rolling_guard_margin_m: 25.0 # 接纳后台窗口时当前位置至边界最小余量m，覆盖局部障碍半范围；中心跳变超余量丢弃候选
       rolling_update_period_s: 10.0 # 后台占据快照重建与移窗最短间隔s；初次立即准备，动态障碍仍按ROG 5Hz更新
       odom_child_frame: g1_base_link # 高度参考里程计 child frame，必须与 LIO 输出一致
@@ -65,5 +65,5 @@
       parallel_compute_threshold: 50 # SDF 全量并行更新切换阈值
       sdf_eps_m: 0.1 # SDF 更新误差容限，单位 m
       sdf_check_stride: 50 # 每处理此数量点云帧检查并修正 SDF，非正值关闭检查
-      max_cell_count: 36000000 # 回退600m全图上限；默认200m滚动窗口只分配4000000格
+      max_cell_count: 36000000 # 回退600m全图上限；当前100m滚动窗口只分配1000000格
       time_logging: false # 是否输出点云预处理与 SDF 更新平均耗时

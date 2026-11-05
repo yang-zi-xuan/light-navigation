@@ -1,11 +1,11 @@
 /**:
   ros__parameters:
     restart:
-      startup_timeout_s: 60.0 # 初始化截止时间，秒；保留现有静止初始化条件。
+      startup_timeout_s: 20.0 # 初始化截止时间，秒；保留现有静止初始化条件。
       scan_timeout_s: 2.0 # 完整扫描处理无进展截止时间，单调时钟秒。
       tracking_timeout_s: 2.0 # 距上次现有有效匹配的截止时间，单调时钟秒；输入恢复不清零。
       speed_window_s: 1.0 # 速度模长和位姿累计路程使用的完整源时间窗口，秒。
-      max_mean_speed_m_s: 6.0 # 完整窗口的平均速度或路程速度达到此值触发重启，m/s。
+      max_mean_speed_m_s: 3.0 # 完整窗口的平均速度或路程速度达到此值触发重启，m/s。
       max_state_gap_s: 0.5 # 窗口内允许插值的最大相邻状态源间隔，秒；超出清窗口。
       state_timeout_s: 2.0 # 已有首个状态后无新源时间状态的截止时间，单调时钟秒。
       window_timeout_s: 3.0 # 已有首个状态后持续无法组成完整窗口的截止时间，单调时钟秒。

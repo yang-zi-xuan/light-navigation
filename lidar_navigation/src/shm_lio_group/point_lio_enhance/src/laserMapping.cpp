@@ -761,11 +761,11 @@ int main(int argc, char **argv)
     // spinner.start();
     readParameters(nh);
     g1_lio::LifecycleWatchdog::Config restart_config;
-    restart_config.startup_timeout_s = nh->declare_parameter<double>("restart.startup_timeout_s", 60.0);
+    restart_config.startup_timeout_s = nh->declare_parameter<double>("restart.startup_timeout_s", 20.0);
     restart_config.scan_timeout_s = nh->declare_parameter<double>("restart.scan_timeout_s", 2.0);
     restart_config.tracking_timeout_s = nh->declare_parameter<double>("restart.tracking_timeout_s", 2.0);
     restart_config.speed_window_s = nh->declare_parameter<double>("restart.speed_window_s", 1.0);
-    restart_config.max_mean_speed_m_s = nh->declare_parameter<double>("restart.max_mean_speed_m_s", 6.0);
+    restart_config.max_mean_speed_m_s = nh->declare_parameter<double>("restart.max_mean_speed_m_s", 3.0);
     restart_config.max_state_gap_s = nh->declare_parameter<double>("restart.max_state_gap_s", 0.5);
     restart_config.state_timeout_s = nh->declare_parameter<double>("restart.state_timeout_s", 2.0);
     restart_config.window_timeout_s = nh->declare_parameter<double>("restart.window_timeout_s", 3.0);

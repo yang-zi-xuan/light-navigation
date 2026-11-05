@@ -250,16 +250,16 @@ TEST(LifecycleWatchdog, StateMonitoringStartsOnlyAfterTheFirstState)
     }
 }
 
-TEST(LifecycleWatchdog, MeanSpeedBelowSixPassesAndExactlySixTriggers)
+TEST(LifecycleWatchdog, MeanSpeedBelowThreePassesAndExactlyThreeTriggers)
 {
-    for (double speed : {5.999, 6.0})
+    for (double speed : {2.999, 3.0})
     {
         Watchdog watchdog(origin);
         watchdog.onInitialized(origin);
         for (int i = 0; i <= 8; ++i)
             state(watchdog, i * 0.125, zero, {{speed, 0, 0}});
         EXPECT_NEAR(speed, watchdog.evidence().mean_speed_m_s, 1e-9);
-        if (speed < 6.0) EXPECT_EQ(nullptr, watchdog.poll(at(1.0)));
+        if (speed < 3.0) EXPECT_EQ(nullptr, watchdog.poll(at(1.0)));
         else EXPECT_STREQ("mean_speed_exceeded", watchdog.poll(at(1.0)));
     }
 }
@@ -291,7 +291,9 @@ TEST(LifecycleWatchdog, IncompleteWindowDoesNotTriggerMeanSpeed)
 
 TEST(LifecycleWatchdog, IrregularSamplingInterpolatesTheSlidingWindowBoundary)
 {
-    Watchdog watchdog(origin);
+    Watchdog::Config config;
+    config.max_mean_speed_m_s = 6.0; // Isolate interpolation from the new 3 m/s production limit.
+    Watchdog watchdog(config, origin);
     watchdog.onInitialized(origin);
     for (double t : {0.0, 0.25, 0.625, 1.0, 1.375})
         state(watchdog, t, {{2*t + t*t, 0, 0}}, {{2 + 2*t, 0, 0}});
@@ -581,3 +583,23 @@ TEST(LifecycleWatchdog, ConcurrentStateUpdatesPollingAndEvidenceRemainConsistent
     EXPECT_EQ(nullptr, watchdog.poll(at(0.5)));
 }
 } // namespace
+
+TEST(LifecycleWatchdog, DefaultStartupDeadlineIsTwentySeconds)
+{
+    Watchdog watchdog(origin);
+    for (int second = 1; second < 20; ++second) watchdog.onScan(at(second));
+    EXPECT_EQ(nullptr, watchdog.poll(at(19.999)));
+    EXPECT_STREQ("initialization_timeout", watchdog.poll(at(20.0)));
+}
+
+TEST(LifecycleWatchdog, PositionPathBelowThreePassesAndExactlyThreeTriggers)
+{
+    for (double speed : {2.999, 3.0})
+    {
+        Watchdog watchdog(origin);
+        watchdog.onInitialized(origin);
+        for (int i = 0; i <= 8; ++i) state(watchdog, i * .125, {{speed * i * .125, 0, 0}});
+        if (speed < 3.0) EXPECT_EQ(nullptr, watchdog.poll(at(1.0)));
+        else EXPECT_STREQ("path_speed_exceeded", watchdog.poll(at(1.0)));
+    }
+}

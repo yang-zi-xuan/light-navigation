@@ -19,12 +19,12 @@ public:
     using TimePoint = Clock::time_point;
     struct Config
     {
-        double startup_timeout_s = 60.0; // Initialization deadline, seconds.
+        double startup_timeout_s = 20.0; // Initialization deadline, seconds.
         double scan_timeout_s = 2.0; // Complete measurement progress deadline, seconds.
         double tracking_timeout_s = 2.0; // Time since any baseline valid match, seconds.
         double scan_freshness_s = 1.0; // Retained configuration compatibility, seconds.
         double speed_window_s = 1.0; // Full source-time averaging window, seconds.
-        double max_mean_speed_m_s = 6.0; // Mean speed/path speed restart threshold, m/s.
+        double max_mean_speed_m_s = 3.0; // Mean speed/path speed restart threshold, m/s.
         double max_state_gap_s = 0.5; // Largest interpolated source interval, seconds.
         double state_timeout_s = 2.0; // No new state source stamp, monotonic seconds.
         double window_timeout_s = 3.0; // No complete averaging window, monotonic seconds.

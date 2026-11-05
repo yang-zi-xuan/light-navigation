@@ -205,6 +205,8 @@ def run_owned(root, command):
             print('G1 stack launch PID {}, attempt {}'.format(child.pid, state['attempt']), flush=True)
             while not stopping and child.poll() is None:
                 time.sleep(.05)
+            # Cleanup time does not make a failed startup a healthy generation.
+            run_seconds = time.monotonic()-started
             stop_owned_children(state)
             child.wait(timeout=1)
             if stopping:
@@ -217,9 +219,12 @@ def run_owned(root, command):
                 break
             # Whole launch generation restarts: map origin, manager and targets
             # are recreated together. No remembered goal is sent after restart.
-            if time.monotonic()-started >= 30.0:
+            if run_seconds >= 30.0:
                 state['attempt'] = 0
-            delay = min(5.0, 1.0+state['attempt'])
+                delay = .2
+            else:
+                # Bound the exponent as well as the delay for persistent failure.
+                delay = min(5.0, .4 * 2**min(state['attempt']-1, 4))
             state.update(phase='backoff', last_exit=child.returncode, retry_seconds=delay)
             write_owned_state(root, state)
             print('G1 stack launch exited {}; retry in {:.1f}s'.format(child.returncode, delay), flush=True)

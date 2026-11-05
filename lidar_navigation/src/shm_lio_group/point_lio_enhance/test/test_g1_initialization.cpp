@@ -241,3 +241,30 @@ TEST(G1Odometry, KeepsVerticalDisplacementAndVelocityForTiltedReference)
     EXPECT_TRUE((orientation * child_velocity).isApprox(V3D(0, 0, 0.7), 1e-9));
 }
 } // namespace
+
+TEST(G1ImuInitializationDiagnostics, ReportsMotionAndTimeResetWithoutAcceptingThem)
+{
+    ImuProcess imu;
+    MeasureGroup measure;
+    auto sample = std::make_shared<sensor_msgs::msg::Imu>();
+    sample->header.stamp = get_ros_time(10.0);
+    sample->linear_acceleration.z = 9.7947;
+    sample->angular_velocity.x = 0.4;
+    measure.imu.push_back(sample);
+    PointCloudXYZI::Ptr cloud(new PointCloudXYZI());
+    imu.Process(measure, cloud);
+    EXPECT_TRUE(imu.imu_need_init_);
+    EXPECT_STREQ("angular_motion", imu.initializationWaitReason());
+    sample->angular_velocity.x = 0;
+    imu.Process(measure, cloud);
+    EXPECT_STREQ("collecting_stationary_window", imu.initializationWaitReason());
+    imu.Process(measure, cloud);
+    EXPECT_TRUE(imu.imu_need_init_);
+    EXPECT_STREQ("imu_stamp_not_increasing", imu.initializationWaitReason());
+    sample->header.stamp = get_ros_time(11.0);
+    imu.Process(measure, cloud);
+    sample->header.stamp = get_ros_time(11.2);
+    imu.Process(measure, cloud);
+    EXPECT_TRUE(imu.imu_need_init_);
+    EXPECT_STREQ("imu_gap_over_0.1s", imu.initializationWaitReason());
+}

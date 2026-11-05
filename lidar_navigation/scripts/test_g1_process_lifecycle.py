@@ -69,6 +69,97 @@ class OwnedLifecycleTests(unittest.TestCase):
         send.assert_not_called()
 
 
+class OwnedLifecycleRetryTests(unittest.TestCase):
+    """Run the actual supervision loop with disposable identities and virtual time."""
+
+    def run_generations(self, durations, cleanup_seconds=0, stop_in_backoff=False):
+        clock = [0.0]
+        starts, exits, states, handlers, cleanups = [], [], [], {}, []
+
+        class Child:
+            def __init__(self, duration, returncode, generation):
+                self.pid = 200 + generation
+                self.returncode = None
+                self.deadline = clock[0] + duration
+                self.exit_code = returncode
+
+            def poll(self):
+                if clock[0] + 1e-9 >= self.deadline:
+                    if self.returncode is None:
+                        exits.append(clock[0])
+                    self.returncode = self.exit_code
+                return self.returncode
+
+            def wait(self, timeout):
+                self.returncode = self.exit_code
+                return self.returncode
+
+        def launch(*args, **kwargs):
+            # A reserved ownership refusal ends the harness without another retry.
+            index = len(starts)
+            starts.append(clock[0])
+            duration = durations[index] if index < len(durations) else 0
+            return Child(duration, 7 if index < len(durations) else 73, index)
+
+        def sleep(seconds):
+            clock[0] += seconds
+            if stop_in_backoff and states and states[-1]['phase'] == 'backoff':
+                handlers[signal.SIGTERM]()
+
+        def cleanup(state):
+            cleanups.append(clock[0])
+            clock[0] += cleanup_seconds
+
+        owner = process(100, ['/fake/owner'])
+        with patch.object(lifecycle.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(lifecycle.time, 'sleep', side_effect=sleep), \
+                patch.object(lifecycle.signal, 'SIGHUP', getattr(signal, 'SIGHUP', 1), create=True), \
+                patch.object(lifecycle.signal, 'signal', side_effect=lambda number, fn: handlers.update({number: fn})), \
+                patch.object(lifecycle.os, 'getuid', return_value=UID, create=True), \
+                patch.object(lifecycle, 'read_process', return_value=owner), \
+                patch.object(lifecycle, 'read_owned_state', return_value=None), \
+                patch.object(lifecycle, 'write_owned_state', side_effect=lambda root, state: states.append(dict(state))), \
+                patch.object(lifecycle, 'stop_owned_children', side_effect=cleanup), \
+                patch.object(lifecycle.subprocess, 'Popen', side_effect=launch), \
+                contextlib.redirect_stdout(io.StringIO()):
+            result = lifecycle.run_owned('/test-workspace', ['fake-launch'])
+        return result, starts, exits, states, cleanups
+
+    def test_startup_failure_backoff_follows_exponential_sequence_and_caps(self):
+        result, starts, exits, states, _ = self.run_generations([.1] * 7)
+        backoffs = [state for state in states if state['phase'] == 'backoff']
+        expected = [.4, .8, 1.6, 3.2, 5.0, 5.0, 5.0]
+        self.assertEqual(result, 73)
+        self.assertEqual([state['retry_seconds'] for state in backoffs], expected)
+        for index, delay in enumerate(expected):
+            self.assertGreaterEqual(starts[index + 1] - exits[index], delay - 1e-9)
+            self.assertLess(starts[index + 1] - exits[index], delay + .051)
+
+    def test_healthy_generation_retries_in_point_two_seconds_and_resets_failures(self):
+        result, starts, exits, states, _ = self.run_generations([.1, .1, 30.0, .1])
+        backoffs = [state for state in states if state['phase'] == 'backoff']
+        self.assertEqual(result, 73)
+        self.assertEqual([state['retry_seconds'] for state in backoffs], [.4, .8, .2, .4])
+        self.assertEqual([state['attempt'] for state in backoffs], [1, 2, 0, 1])
+        self.assertGreaterEqual(starts[3] - exits[2], .2 - 1e-9)
+        self.assertLess(starts[3] - exits[2], .251)
+
+    def test_shutdown_cleanup_does_not_count_towards_healthy_runtime(self):
+        _, starts, exits, states, cleanups = self.run_generations([29.9], cleanup_seconds=1.0)
+        backoffs = [state for state in states if state['phase'] == 'backoff']
+        self.assertEqual([state['retry_seconds'] for state in backoffs], [.4])
+        self.assertEqual(backoffs[0]['attempt'], 1)
+        self.assertGreaterEqual(starts[1] - exits[0], 1.4 - 1e-9)
+        self.assertGreaterEqual(starts[1], cleanups[0] + 1.0 + .4 - 1e-9)
+
+    def test_explicit_stop_during_short_backoff_cancels_retry(self):
+        result, starts, _, states, _ = self.run_generations([30.0], stop_in_backoff=True)
+        self.assertEqual(result, 0)
+        self.assertEqual(len(starts), 1)
+        self.assertEqual([state['retry_seconds'] for state in states if state['phase'] == 'backoff'], [.2])
+        self.assertEqual(states[-1]['phase'], 'stopping')
+
+
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc and POSIX signals required')
 class OwnedLifecycleProcessTests(unittest.TestCase):
     """Exercise only disposable Python children; no ROS, sockets or devices."""

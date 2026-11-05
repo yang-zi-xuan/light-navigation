@@ -49,6 +49,8 @@ class ImuProcess
     void Set_init(const Eigen::Vector3d &tmp_gravity, Eigen::Matrix3d &rot, double initial_yaw_rad);
     // 检查初始化窗口的加速度和角速度，出现运动或无效样本时重新积累。
     bool stationary(const MeasureGroup &meas) const;
+    // Diagnostic only. The existing stationary/time/sample acceptance rules are unchanged.
+    const char *initializationWaitReason() const { return init_wait_reason_; }
     double expected_acc_norm = 9.7947;
     double stationary_duration_s = 1.0;
     double stationary_gyro_rad_s = 0.08;
@@ -71,6 +73,9 @@ class ImuProcess
     // 用 meas.imu 的读数更新均值，N 为已累积样本数，随处理的样本递增。
     void IMU_init(const MeasureGroup &meas, int &N);
 
+    const char *stationaryRejection(const MeasureGroup &meas) const;
+    const char *init_wait_reason_ = "waiting_for_samples";
+    rclcpp::Clock init_status_clock_{RCL_STEADY_TIME};
     int init_iter_num = 0;
     double first_static_stamp_ = -1.0;
     double last_static_stamp_ = -1.0;
