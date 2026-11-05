@@ -313,7 +313,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(fake.motions(), [])
                 await runtime.call('robot_observe', {'sources': [source]})
                 self.assertEqual(reader.read.await_count, 2)
-                self.assertEqual(fake.calls, [{'op': 'lidar_state'}])
+                self.assertEqual([p['op'] for p in fake.calls],
+                                 ['lidar_state', 'archive_information', 'archive_information'])
+                self.assertEqual([p['tool'] for p in fake.calls[1:]],
+                                 ['robot_observe', 'robot_observe'])
 
     async def test_phone_route_text_map_and_screen_share_observation_with_correct_image_indices(self):
         runtime, fake = self.runtime('direct')

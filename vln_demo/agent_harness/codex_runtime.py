@@ -424,10 +424,47 @@ class RobotRuntime:
                                         "mime_type": frame.get("mime_type", "image/jpeg")}
                                        for stream, frame in frames.items()]
 
+    async def archive_information(self, name, args, data, images, requested_ns, returned_ns):
+        """Hand actual returned phone pictures to the persistent bridge worker.
+
+        Only an enqueue acknowledgement is awaited. No second camera read,
+        image conversion or local disk write happens in the model client.
+        """
+        selected = [{**frame, "image_index": index} for index, frame in enumerate(images)
+                    if isinstance(frame, dict) and frame.get("source") in {
+                        "phone", "phone_hd", "route_map", "route_screen"} and frame.get("data")]
+        if not selected:
+            return None
+        observation_id = uuid.uuid4().hex
+        try:
+            payload = {"op": "archive_information", "observation_id": observation_id,
+                       "task_id": self.task_id, "owner_id": self.owner, "tool": name,
+                       "arguments": copy.deepcopy(args), "result": copy.deepcopy(data),
+                       "requested_ns": requested_ns, "returned_ns": returned_ns,
+                       "images": copy.deepcopy(selected)}
+            reply = await asyncio.wait_for(self.rpc(payload, 800), timeout=0.8)
+            description = reply.get("information_archive")
+            if isinstance(description, dict) and description.get("status") in {
+                    "queued", "saved", "error", "dropped", "partial"}:
+                return {"observation_id": observation_id, **description}
+            error = reply.get("error", "invalid_archive_reply")
+            if error in {"unknown request", "unknown_operation"}:
+                error = "information_archive_unsupported"
+            return {"status": "error", "error": error, "observation_id": observation_id}
+        except Exception as exc:
+            # An observational archive must never turn a valid read into a
+            # failed read or make the caller lose images already obtained.
+            return {"status": "error", "error": "information_archive_enqueue_failed",
+                    "exception": type(exc).__name__, "observation_id": observation_id}
+
     async def call(self, name, args):
         start = self.clock()
+        requested_ns = time.time_ns()
+        archive_args = None
         try:
             validate(name, args)
+            if name in {"robot_observe", "set_phone_navigation_view"}:
+                archive_args = copy.deepcopy(args)
             if name == "robot_status":
                 data, images = await self.status(**args), []
             elif name == "robot_observe":
@@ -450,6 +487,11 @@ class RobotRuntime:
             # Invalid inputs are tool errors, not transport failures; avoid
             # returning schemas or giant instances from ValidationError.
             data, images = failure(str(exc).split("\n")[0][:500]), []
+        returned_ns = time.time_ns()
+        if archive_args is not None:
+            archive = await self.archive_information(name, archive_args, data, images, requested_ns, returned_ns)
+            if archive is not None:
+                data = {**data, "information_archive": archive}
         data = {**data, "elapsed_ms": round((self.clock() - start) * 1000, 2)}
         return data, images
 

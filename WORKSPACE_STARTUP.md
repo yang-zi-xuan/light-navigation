@@ -507,7 +507,8 @@ bash run_codex.sh --bridge-service stop
 | 位置 | 内容 |
 | --- | --- |
 | `.runtime/codex/<session>/` | 人工 CLI 会话和回执状态；可由 `--state-dir` 或 `LONGAN_CODEX_STATE_DIR` 指定其他目录 |
-| `.runtime/navigation_maps/<任务分类>/` | 目标派发后异步保存的雷达原图、目标标注图和 JSON 回执 |
+| `.runtime/navigation_maps/<任务分类>/提取信息/` | 工具实际返回的手机普通/高清图、导航地图/全屏截图及调用JSON |
+| `.runtime/navigation_maps/<任务分类>/决策/` | 目标派发后异步保存的雷达原图、目标标注图和 JSON 回执 |
 | `shared_knowledge/images/` | 本地静态参考图片 |
 | `shared_knowledge/documents/索引.md` | 用户参考资料的名称、路径与用途 |
 

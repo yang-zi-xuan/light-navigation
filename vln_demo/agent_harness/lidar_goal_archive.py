@@ -96,7 +96,7 @@ class LidarGoalArchive:
                 date = datetime.fromtimestamp(stamp // 1000000000, timezone.utc).strftime("%Y%m%dT%H%M%S")
             basename = "{}.{:09d}Z_{}_{}_{}".format(date, stamp % 1000000000, kind, _safe_name(request_id),
                                                 hashlib.sha256(command_id.encode("utf-8")).hexdigest()[:12])
-            directory = self.root / _safe_name(task_id)
+            directory = self.root / _safe_name(task_id) / "决策"
             description = {"status": "queued", "command_id": command_id, "task_id": str(task_id),
                            "directory": str(directory), "record_path": str(directory / (basename + ".json")),
                            "source_image_path": str(directory / (basename + "_radar.png")),

@@ -18,7 +18,7 @@ CACHE_READS = frozenset({
     "snapshot", "realsense_color", "phone_image", "phone_image_hd", "pocket3_image",
     "pocket3_image_hd", "pocket3_state", "phone_gps", "phone_navigation",
 })
-CACHE_READ_OPS = frozenset({"capabilities", "lidar_state", "observe_lidar", "status"})
+CACHE_READ_OPS = frozenset({"capabilities", "lidar_state", "observe_lidar", "status", "archive_information"})
 
 
 def dispatch_request(request, node, lidar, pocket3, cfg):
@@ -52,9 +52,24 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
             return {"ok": True, "protocol_version": 2,
                     "motion_backend": cfg.motion_backend,
                     "lidar_goal_archive": getattr(lidar, "archive", None) is not None,
+                    "information_archive": getattr(node, "information_archive", None) is not None,
                     "direct_protocol": 1 if lidar is None else None,
                     "direct_duration_min_s": 0.1,
                     "direct_duration_max_s": 5.0}
+        if op == "archive_information":
+            archive = getattr(node, "information_archive", None)
+            if archive is None:
+                description = {"status": "error", "error": "information_archive_unavailable"}
+                if getattr(node, "information_archive_error", None):
+                    description["exception"] = node.information_archive_error
+            else:
+                try:
+                    description = archive.enqueue(payload)
+                except Exception as exc:
+                    description = {"status": "error", "error": "information_archive_enqueue_failed",
+                                   "exception": type(exc).__name__}
+            return {"ok": description.get("status") in {"queued", "saved"},
+                    "information_archive": description}
         if op in {"lidar_state", "observe_lidar", "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "query_lidar_goal", "cancel_lidar_goal"}:
             return lidar.request(payload) if lidar else {"ok": False, "error": "lidar_backend_disabled"}
         if op == "pocket3_control":
@@ -170,6 +185,15 @@ def main():
         pocket3_image_hd_jpeg_quality=cfg.pocket3_image_hd_jpeg_quality,
         pocket3_image_hd_freshness_ms=cfg.pocket3_image_hd_freshness_ms,
     )
+    # Separate from the motion backend so direct-mode observations are also
+    # archived. Initialization failure affects only archive metadata.
+    node.information_archive = None
+    node.information_archive_error = None
+    try:
+        from .information_archive import InformationArchive
+        node.information_archive = InformationArchive()
+    except Exception as exc:
+        node.information_archive_error = type(exc).__name__
     lidar = None
     if cfg.motion_backend == "lidar":
         from .lidar_ros import LidarRosBridge
@@ -192,6 +216,8 @@ def main():
         socket.close(0)
         if lidar is not None:
             lidar.close()
+        if node.information_archive is not None:
+            node.information_archive.close()
         node.shutdown_gate()
         executor.shutdown(timeout_sec=2.0)
         node.destroy_node()

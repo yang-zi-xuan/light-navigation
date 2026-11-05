@@ -40,4 +40,4 @@ G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh 
 
 底层运控需已运行；同工作区已有雷达实例时，先在原启动终端退出。`lidar` 与 `direct` 不并行输出，手柄、急停和暂停优先。
 
-导航使用少量有依据的远目标，移动中持续判断任务进展。地理路线只用手机工具；Pocket 3暂禁。目标和中间点的雷达原图、标注图与回执自动保存在 `.runtime/navigation_maps/`，按任务分类。详细操作以Codex工具说明为准。
+导航使用少量有依据的远目标，移动中持续判断任务进展。地理路线只用手机工具；Pocket 3暂禁。手机相机/导航截图和发点时的雷达图自动异步归档到 `.runtime/navigation_maps/`，按任务分成“提取信息”和“决策”两个目录；保存内容与调用说明见 [Codex工具](vln_demo/CODEX.md)。详细操作以Codex工具说明为准。

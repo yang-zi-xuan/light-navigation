@@ -16,7 +16,7 @@ from mcp.client.stdio import stdio_client
 
 from agent_harness.codex_mcp import INSTRUCTIONS
 from agent_harness.codex_runtime import RobotRuntime
-from agent_harness.codex_tools import validate
+from agent_harness.codex_tools import TOOLS, validate
 from agent_harness import phone_navigation_map as maps
 from test_phone_navigation_map import snapshot
 
@@ -49,12 +49,12 @@ def response(args=None):
 
 
 class ContractTests(unittest.IsolatedAsyncioTestCase):
-    async def test_defaults_and_views_work_on_both_backends_without_robot_rpc(self):
+    async def test_defaults_and_views_work_on_both_backends_without_motion_rpc(self):
         for backend in ('lidar', 'direct'):
             for source in ('route_map', 'route_screen'):
                 with self.subTest(backend=backend, source=source):
                     runtime = RobotRuntime(backend)
-                    runtime.rpc = AsyncMock(side_effect=AssertionError('view adjustment must not access robot bridge'))
+                    runtime.rpc = AsyncMock(return_value={'ok': True, 'information_archive': {'status': 'queued'}})
                     args = {'request_id': 'view_test_01', 'source': source}
                     expected = command(source=source)
                     raw = response(expected)
@@ -77,7 +77,11 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(runtime.dispatched)
                     execute.assert_awaited_once()
                     await runtime.close()
-                    runtime.rpc.assert_not_awaited()
+                    runtime.rpc.assert_awaited_once()
+                    archive = runtime.rpc.await_args.args[0]
+                    self.assertEqual(archive["op"], "archive_information")
+                    self.assertEqual(archive["tool"], "set_phone_navigation_view")
+                    self.assertEqual(archive["images"][0]["data"], raw["png_base64"])
 
     async def test_invalid_arguments_do_not_start_a_reader(self):
         cases = [{}, command(zoom=True), command(zoom=0), command(zoom=.124), command(zoom=8.001),
@@ -172,7 +176,7 @@ print(json.dumps(r))
                 env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(listed.returncode, 0, listed.stderr)
             definitions = json.loads(listed.stdout)
-            self.assertEqual(len(definitions), 13)
+            self.assertEqual(set(definitions), set(TOOLS))
             schema = definitions['set_phone_navigation_view']['inputSchema']
             self.assertEqual(schema['required'], ['request_id'])
             self.assertEqual(schema['properties']['zoom']['default'], 1)
@@ -205,7 +209,7 @@ print(json.dumps(r))
                     initialized = await client.initialize()
                     self.assertIn('set_phone_navigation_view', initialized.instructions)
                     listed = await client.list_tools()
-                    self.assertEqual(len(listed.tools), 13)
+                    self.assertEqual({tool.name for tool in listed.tools}, set(TOOLS))
                     tool = next(t for t in listed.tools if t.name == 'set_phone_navigation_view')
                     self.assertFalse(tool.annotations.model_dump(by_alias=True)['readOnlyHint'])
                     for source in ('route_map', 'route_screen'):

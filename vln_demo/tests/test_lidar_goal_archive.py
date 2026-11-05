@@ -159,7 +159,8 @@ class LidarGoalArchiveTests(unittest.TestCase):
         result = self.completed()
         self.assertEqual(result["status"], "saved")
         directory = Path(result["directory"])
-        self.assertEqual(directory.parent, Path(self.temp.name))
+        self.assertEqual(directory.name, "决策")
+        self.assertEqual(directory.parent.parent, Path(self.temp.name))
         self.assertEqual(Path(result["image_path"]).parent, directory)
         self.assertIn("request", Path(result["image_path"]).name)
 
