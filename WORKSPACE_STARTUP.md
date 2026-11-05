@@ -78,7 +78,7 @@ G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh 
 
 ## 连接模型与查看地图
 
-联合入口会启动已安装的工具桥。单独查看或启动它：
+联合入口会启动已安装的工具桥 `robot-navigation-bridge.service`。单独查看或启动它：
 
 ```bash
 cd /home/unitree/astra-navigation/vln_demo
@@ -144,7 +144,7 @@ bash /home/unitree/astra-navigation/vln_demo/run_codex.sh --bridge-service stop
 联合服务日志使用 `bash robot_stack.sh logs`；前台程序的日志在各自终端。工具桥日志：
 
 ```bash
-journalctl --user -u longan-codex-bridge.service -n 80 -f
+journalctl --user -u robot-navigation-bridge.service -n 80 -f
 ```
 
 | 路径 | 内容 |

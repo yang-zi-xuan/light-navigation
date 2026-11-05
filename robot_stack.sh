@@ -37,7 +37,7 @@ case "$ACT" in
   start_unit astra-lidar-observe "$ROOT/lidar_navigation/scripts/start_g1_15_observe.sh"
   start_unit astra-sensors "$ROOT/run_g1_15_sensors.sh"
   # Existing MCP sensor service: read-only until an explicit tool command.
-  systemctl --user start longan-codex-bridge.service
+  systemctl --user start robot-navigation-bridge.service
   echo "已启动采集与雷达定位（actuate=false）。正在初始化；用 status / logs 查看。"
   ;;
  stop)
@@ -48,14 +48,14 @@ case "$ACT" in
   echo "本脚本的采集/定位已停止。独立运控与 Codex 常驻桥未被重启或停止。"
   ;;
  status)
-  for unit in "${UNITS[@]}" longan-codex-bridge; do
+  for unit in "${UNITS[@]}" robot-navigation-bridge; do
     echo "--- $unit ---"
     systemctl --user show "$unit" -p ActiveState -p SubState -p MainPID -p ExecMainStatus
   done
   ;;
  logs)
   exec journalctl --user-unit=astra-mid360s --user-unit=astra-lidar-observe \
-    --user-unit=astra-sensors --user-unit=longan-codex-bridge -n 80 -f
+    --user-unit=astra-sensors --user-unit=robot-navigation-bridge -n 80 -f
   ;;
  *) echo "用法：bash $0 {start|status|logs|stop}" >&2; exit 2 ;;
 esac

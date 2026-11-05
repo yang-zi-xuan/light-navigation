@@ -19,8 +19,8 @@ MCP starts its own ROS subscription bridge unless --attach is supplied.
 CLI only attaches; its default is ipc:///tmp/longan_codex_bridge.sock.
 --bridge-only runs a persistent bridge at that default endpoint, or at
 VLN_SENSOR_BRIDGE_ENDPOINT. It does not start sensors or the controller.
---bridge-service manages a persistent lidar subscription bridge with systemd
---user. Install enables it across logins; it never starts navigation or motion.
+--bridge-service manages robot-navigation-bridge.service with systemd --user.
+Install enables it across logins; it never starts navigation or motion.
 Use -- before CLI arguments that overlap launcher options.
 
 VLN_CODEX_PYTHON selects Python >=3.10 with requirements-codex.txt installed.

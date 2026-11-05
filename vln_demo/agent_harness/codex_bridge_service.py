@@ -14,7 +14,7 @@ import sys
 import time
 
 
-UNIT = "longan-codex-bridge.service"
+UNIT = "robot-navigation-bridge.service"
 DEFAULT_ENDPOINT = "ipc:///tmp/longan_codex_bridge.sock"
 
 
@@ -38,7 +38,7 @@ def render_unit(vln, python, endpoint, domain):
     return "\n".join([
         "# Managed by run_codex.sh --bridge-service install.",
         "[Unit]",
-        "Description=Longan Codex lidar observation and request bridge",
+        "Description=Robot navigation observation and request bridge",
         "StartLimitIntervalSec=0",
         "", "[Service]", "Type=exec",
         "WorkingDirectory=" + quote_unit(vln)[1:-1],
