@@ -107,3 +107,6 @@ navigation_diagnostics/
 *.keystore
 *.jks
 *.apk
+
+# Canonical entry may be a symlink to an independently validated install.
+/lidar_navigation/install
