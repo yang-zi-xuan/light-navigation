@@ -1,5 +1,6 @@
 """Archive hooks observe actual dispatches without changing motion outcomes."""
 from concurrent.futures import Future
+import base64
 import json
 from pathlib import Path
 import tempfile
@@ -146,6 +147,10 @@ class ArchiveAcrossCallsTests(unittest.IsolatedAsyncioTestCase):
                     completed = archive.lookup(result["command_id"])
                     self.assertEqual(completed["status"], "saved", completed)
                     self.assertTrue(Path(completed["image_path"]).is_file())
+                    self.assertEqual(Path(completed["source_image_path"]).read_bytes(),
+                                     base64.b64decode(frame["images"]["local"]))
+                    record = json.loads(Path(completed["record_path"]).read_text())
+                    self.assertEqual(record["overlay"]["view"], "local")
                     restored = RobotRuntime(request=request, saved=saved)
                     replay, _ = await restored.call("robot_add_waypoint", {
                         "request_id": "door", "waypoint_id": "door", "x": 2, "y": 3,

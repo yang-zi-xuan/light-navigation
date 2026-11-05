@@ -18,13 +18,18 @@ from agent_harness.lidar_goal_trace import MODEL_TARGET
 
 
 def snapshot(stamp=110, session="map-one", target=None):
-    output = io.BytesIO()
-    Image.new("RGB", (360, 400), (45, 51, 59)).save(output, format="PNG")
+    images = {}
+    for view, size, color in (("overview", (360, 400), (12, 34, 56)), ("local", (260, 340), (45, 51, 59))):
+        output = io.BytesIO()
+        Image.new("RGB", size, color).save(output, format="PNG")
+        images[view] = base64.b64encode(output.getvalue()).decode("ascii")
     value = {"map_session_id": session, "snapshot_id": session + ":1", "rendered_stamp_ns": stamp,
              "observation_stamp_ns": 90, "frame_id": "map", "pose": {"x": 0, "y": 0, "yaw": 0},
-             "images": {"overview": base64.b64encode(output.getvalue()).decode("ascii")},
+             "images": images,
              "views": {"overview": {"xmin": -13, "xmax": 13, "ymin": -11, "ymax": 11,
-                                     "pixels_per_metre": 10, "plot_rect": [60, 65, 320, 285]}}}
+                                     "pixels_per_metre": 10, "plot_rect": [60, 65, 320, 285]},
+                       "local": {"xmin": -8, "xmax": 8, "ymin": -8, "ymax": 8,
+                                 "pixels_per_metre": 10, "plot_rect": [60, 65, 220, 225]}}}
     if target:
         value["active_goal"] = target
     return value
@@ -78,11 +83,14 @@ class LidarGoalArchiveTests(unittest.TestCase):
         record = self.record(result)
         self.assertEqual(record["receipt"], receipt)
         self.assertEqual(record["snapshot"]["rendered_stamp_ns"], 110)
-        self.assertEqual(record["overlay"]["target_pixel"], [210, 145])
+        self.assertEqual(record["snapshot"]["view"], "local")
+        self.assertEqual(record["overlay"]["view"], "local")
+        self.assertEqual(record["overlay"]["source_image_size"], [260, 340])
+        self.assertEqual(record["overlay"]["target_pixel"], [160, 115])
         self.assertNotIn("images", record["snapshot"])
-        self.assertEqual(Path(result["source_image_path"]).read_bytes(), base64.b64decode(source["images"]["overview"]))
+        self.assertEqual(Path(result["source_image_path"]).read_bytes(), base64.b64decode(source["images"]["local"]))
         with Image.open(result["image_path"]) as image:
-            self.assertEqual(image.getpixel((210, 145)), MODEL_TARGET)
+            self.assertEqual(image.getpixel((160, 115)), MODEL_TARGET)
         self.assertEqual((source, command, receipt), original)
 
     def test_no_pre_submission_frame_is_relabelled_as_post_submission(self):
@@ -166,18 +174,21 @@ class LidarGoalArchiveTests(unittest.TestCase):
 
     def test_outside_target_uses_existing_edge_marker(self):
         command = payload()
-        command["x"] = 100
+        command["x"] = 10  # Visible in overview, but outside the local viewport.
         self.enqueue(command)
         self.archive.update_snapshot(snapshot())
         result = self.completed()
         self.assertEqual(result["status"], "saved")
         overlay = self.record(result)["overlay"]
+        self.assertEqual(overlay["view"], "local")
         self.assertFalse(overlay["target_visible"])
-        self.assertEqual(overlay["requested"]["x"], 100)
-        self.assertLessEqual(overlay["marker_pixel"][0], 320)
+        self.assertEqual(overlay["requested"]["x"], 10)
+        self.assertLessEqual(overlay["marker_pixel"][0], 220)
+        self.assertGreater(overlay["target_pixel"][0], 220)
 
     def test_missing_or_corrupt_image_writes_failure_metadata(self):
-        for index, images in enumerate(({}, {"overview": "not base64"})):
+        overview = snapshot()["images"]["overview"]
+        for index, images in enumerate(({}, {"overview": overview}, {"local": "not base64", "overview": overview})):
             wire = "bad-" + str(index)
             source = snapshot(stamp=200 + index)
             source["images"] = images
@@ -185,8 +196,21 @@ class LidarGoalArchiveTests(unittest.TestCase):
             self.archive.update_snapshot(source)
             result = self.completed(wire)
             self.assertEqual(result["status"], "error")
+            if "local" not in images:
+                self.assertEqual(result["error"], "local_map_image_unavailable")
             self.assertFalse(Path(result["image_path"]).exists())
+            self.assertFalse(Path(result["source_image_path"]).exists())
             self.assertEqual(self.record(result)["receipt"]["accepted"], True)
+
+    def test_missing_local_geometry_never_uses_overview_geometry(self):
+        source = snapshot()
+        source["views"].pop("local")
+        self.enqueue()
+        self.archive.update_snapshot(source)
+        result = self.completed()
+        self.assertEqual(result["error"], "missing_map_bounds")
+        self.assertEqual(Path(result["source_image_path"]).read_bytes(), base64.b64decode(source["images"]["local"]))
+        self.assertFalse(Path(result["image_path"]).exists())
 
     def test_disk_failure_does_not_escape_worker_or_change_receipt(self):
         self.archive.close()

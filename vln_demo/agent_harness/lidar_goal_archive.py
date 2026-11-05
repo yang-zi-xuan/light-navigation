@@ -1,4 +1,4 @@
-"""Asynchronous, task-grouped radar pictures for dispatched navigation points.
+"""Asynchronous, task-grouped local radar pictures for dispatched navigation points.
 
 This observer never publishes motion. Its callback and enqueue methods perform
 no filesystem work, and failures remain archive metadata rather than command
@@ -202,9 +202,9 @@ class LidarGoalArchive:
         try:
             if snapshot is not None:
                 images = snapshot.get("images", {})
-                view = next((name for name in ("overview", "local") if isinstance(images, dict) and images.get(name)), None)
-                if view is None:
-                    raise GoalOverlayUnavailable("map_image_unavailable", "No radar PNG in post-submit snapshot")
+                view = "local"
+                if not isinstance(images, dict) or not images.get(view):
+                    raise GoalOverlayUnavailable("local_map_image_unavailable", "No local radar PNG in post-submit snapshot")
                 metadata = copy.deepcopy({key: value for key, value in snapshot.items() if key != "images"})
                 metadata["view"] = view
                 record["snapshot"] = metadata
