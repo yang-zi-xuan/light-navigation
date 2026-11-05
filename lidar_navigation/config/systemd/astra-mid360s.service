@@ -1,0 +1,27 @@
+[Unit]
+Description=G1 15 Mid360s raw point cloud and IMU acquisition
+# Keep retrying after boot-time network delays or repeated driver failures.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+WorkingDirectory=%h/astra-navigation/lidar_navigation
+Environment=ROS_DOMAIN_ID=0
+Environment=ROS_LOCALHOST_ONLY=0
+Environment=LANG=C.UTF-8
+# The dedicated DDS and LiDAR UDP configuration bind to this eth0 address.
+ExecStartPre=/bin/sh -c '/usr/sbin/ip -4 -o addr show dev eth0 | /bin/grep -q "inet 192.168.123.164/"'
+ExecStart=/bin/bash %h/astra-navigation/lidar_navigation/scripts/start_g1_15_mid360s.sh
+# Also recover a driver that exits cleanly without an explicit service stop.
+Restart=always
+RestartSec=3
+# Stop both ros2 run and its driver child, releasing the single-instance lock.
+KillMode=control-group
+KillSignal=SIGINT
+TimeoutStartSec=30
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -6,5 +6,6 @@ source /opt/ros/foxy/setup.bash
 cd "$workspace_dir"
 export CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-2}
 export MAKEFLAGS=${MAKEFLAGS:--j2}
-colcon build --base-paths src --executor sequential \
+# Keep installed launch/config files linked to this workspace source.
+colcon build --symlink-install --base-paths src --executor parallel --parallel-workers 2 \
     --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "$@"

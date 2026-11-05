@@ -13,7 +13,37 @@ bash robot_stack.sh logs
 bash robot_stack.sh stop
 ```
 
-`start` 使用临时用户服务启动 Mid360s 驱动、LIO/规划/二维地图和导航用 sensor_hub，并确保已有的 Codex 桥服务运行。重复启动保留已运行的进程；从 phone-only 切换时先关闭其服务，避免两个进程抢手机。`start` 是启动请求，初始化结果以日志和 status 为准。这三个临时服务没有设成开机自动启动。
+`start` 复用持久用户服务 `astra-mid360s.service` 运行 Mid360s 驱动，使用临时用户服务启动 LIO/规划/二维地图和导航用 sensor_hub，并确保已有的 Codex 桥服务运行。重复启动保留已运行的进程；从 phone-only 切换时先关闭其服务，避免两个进程抢手机。`start` 是启动请求，初始化结果以日志和 status 为准。
+
+### Mid360s 开机采集与故障恢复
+
+仅雷达原始点云与 IMU 发布已设置为开机自启动，用户 `unitree` 的 linger 已启用，退出 SSH 后继续运行。LIO、规划、网页控制台、其他传感器和运动控制沿用各自启动方式。服务固定 ROS 域为 `0`，等待 `eth0` 的本机雷达地址就绪；驱动退出后每 3 秒重试，无重试次数上限。已有采集脚本的板卡检查和单实例锁保持有效。
+
+服务源文件为 `lidar_navigation/config/systemd/astra-mid360s.service`，安装位置为 `~/.config/systemd/user/astra-mid360s.service`。首次安装或更新服务文件：
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp lidar_navigation/config/systemd/astra-mid360s.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable astra-mid360s.service
+# 先退出原终端的手工驱动，再启动服务，避免单实例锁冲突
+systemctl --user start astra-mid360s.service
+```
+
+日常检查与管理：
+
+```bash
+systemctl --user status astra-mid360s.service
+journalctl --user-unit=astra-mid360s.service -n 60 -f
+# 明确停止不会触发自动重启；下次开机仍自动采集
+systemctl --user stop astra-mid360s.service
+systemctl --user start astra-mid360s.service
+# 如需取消开机采集并立即停止
+systemctl --user disable --now astra-mid360s.service
+```
+
+发布话题为 `/utlidar/cloud_livox_mid360` 与 `/utlidar/imu_livox_mid360`。`robot_stack.sh stop` 也会明确停止该雷达服务；再次 `robot_stack.sh start` 会恢复采集。自动恢复针对进程退出，未配置数据停滞看门狗。开机行为以 enable 和 linger 配置保证，本次未重启机器人进行整机开机验收。
+
 
 雷达已同步老机完整提交 `475835c` 的原生队列、规划、跟踪与地图渲染。`fusion_control.sh start` 和 `restart` 现在默认启用 SDK 输出；新机 `start_g1_15_observe.sh` 显式使用 `start --no-actuate`，所以此联合入口保持 `actuate=false`，不会启动实际运控、SDK运动输出，也不设置导航目标。手机双路图为 640×360 和 1280×720，均 1 Hz，直接发布、不进入图像 buffer。GPS、手机导航、D435深度/RGB/IMU及机体里程计由 sensor_hub 采集。原生 G1 状态/IMU 和 Livox 点云/IMU 仍由既有硬件与雷达驱动提供给运控/LIO；日常导航不再额外启动它们的规范化转发器和重复buffer，给实时运控保留CPU空间。GPS无卫星定位时返回无定位，不用网络定位伪装GPS；手机未设目的地时导航状态为 idle。Pocket 3和自动录制保持关闭。
 
