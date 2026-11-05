@@ -45,8 +45,8 @@ scripts/start_g1_15_observe.sh selects the isolated DDS configuration and calls 
 Temporary persistent-session units were started with:
 
 ```bash
-systemd-run --user --unit=g1-15-mid360s --property=Restart=no --collect /bin/bash /home/unitree/longan-codex-dev/lidar_navigation/scripts/start_g1_15_mid360s.sh
-systemd-run --user --unit=g1-15-lidar-observe --property=Restart=no --collect /bin/bash /home/unitree/longan-codex-dev/lidar_navigation/scripts/start_g1_15_observe.sh
+systemd-run --user --unit=g1-15-mid360s --property=Restart=no --collect /bin/bash /home/unitree/astra-navigation/lidar_navigation/scripts/start_g1_15_mid360s.sh
+systemd-run --user --unit=g1-15-lidar-observe --property=Restart=no --collect /bin/bash /home/unitree/astra-navigation/lidar_navigation/scripts/start_g1_15_observe.sh
 systemctl --user status g1-15-mid360s g1-15-lidar-observe
 ```
 

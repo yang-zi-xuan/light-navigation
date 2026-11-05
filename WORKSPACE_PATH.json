@@ -1,0 +1,38 @@
+{
+  "project": "Astra Navigation",
+  "renamed_at": "2026-11-05T10:35:37.780172",
+  "old_path": "/home/unitree/longan-codex-dev",
+  "canonical_path": "/home/unitree/astra-navigation",
+  "old_path_kind": "compatibility symlink to canonical_path",
+  "method": "atomic renameat2 RENAME_EXCHANGE; no old-path disappearance",
+  "before_commit": "93e68469c7dbebe90a127b5843b00cca2468a06f",
+  "updated_files": [
+    ".codex/config.toml",
+    "WORKSPACE_STARTUP.md",
+    "hiking_deploy_g1/setup_g1_foxy.sh",
+    "lidar_navigation/docs/G1_15_MID360S_DEPLOYMENT.md",
+    "vln_demo/CODEX.md",
+    "vln_demo/README.md",
+    "vln_demo/config/codex.toml.example",
+    "README.md",
+    "G1_15_DEPLOYMENT.md",
+    "ASTRA_NAVIGATION.md",
+    "VERSIONING.md"
+  ],
+  "service_configuration": "/home/unitree/.config/systemd/user/longan-codex-bridge.service",
+  "daemon_reloaded": true,
+  "service_restarted": false,
+  "bridge_pid_before_and_after": "2528",
+  "historical_manifests": "Old source/import paths intentionally retained in provenance manifests.",
+  "compatibility": "Existing ELF/colcon/virtualenv absolute paths continue through old symlink; no rebuild necessary.",
+  "apk_sha256": "42c877111394d9fba7a461e6708a107df38706d867878b8e8c571aff86270ef3",
+  "validation": {
+    "old_and_new_same_directory": true,
+    "launcher_help_and_shell_syntax": "passed",
+    "codex_python_311_imports": "passed in separate clean environment",
+    "foxy_local_overlays": "all four package prefixes resolve within astra-navigation",
+    "lidar_installed_dependencies": "resolved",
+    "apk_sha256_unchanged": true,
+    "workspace_file": "Astra Navigation.code-workspace uses relative root ."
+  }
+}

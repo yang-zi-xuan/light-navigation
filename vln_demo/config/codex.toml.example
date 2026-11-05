@@ -1,5 +1,5 @@
 # After preparing this checkout, install its persistent subscription bridge:
-# bash /home/unitree/longan-codex-dev/vln_demo/run_codex.sh --bridge-service install
+# bash /home/unitree/astra-navigation/vln_demo/run_codex.sh --bridge-service install
 # This checkout already provides .codex/config.toml at the repository root.
 # Trusted-project clients load it when connecting/reconnecting; it sets no model.
 # For another checkout/client, merge the desired server below into its config.
@@ -16,7 +16,7 @@ model_reasoning_effort = "low"
 
 [mcp_servers.longan_robot]
 command = "bash"
-args = ["/home/unitree/longan-codex-dev/vln_demo/run_codex.sh", "--backend", "lidar", "--attach", "ipc:///tmp/longan_codex_bridge.sock"]
+args = ["/home/unitree/astra-navigation/vln_demo/run_codex.sh", "--backend", "lidar", "--attach", "ipc:///tmp/longan_codex_bridge.sock"]
 startup_timeout_sec = 20
 tool_timeout_sec = 30
 

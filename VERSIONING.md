@@ -10,3 +10,5 @@
 - 来源清单保留在 `WORKSPACE_MANIFEST.json`、`lidar_navigation/IMPORT_MANIFEST.json`、`lidar_navigation/UPSTREAM_SYNC_MANIFEST.json` 和 `zixuan.yang-dev/SENSOR_IMPORT_MANIFEST.json`；它们用于溯源，不代表运行部署状态。
 - 凭据、实际API/高德配置、环境、模型资产、build/install、日志、录制、图片、trace和备份不入库。保留模板，不删除用户数据来清理说明。
 - 版本历史用 `git log`、`git show` 查询；当前文档只描述现行操作，不保留开发流水和候选版本叙事。
+
+当前实际目录为 `/home/unitree/astra-navigation`；旧目录名是兼容链接，两者指向同一仓库和同一dev分支，不是独立工作树。

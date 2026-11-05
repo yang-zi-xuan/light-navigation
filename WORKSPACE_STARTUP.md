@@ -1,6 +1,6 @@
 # Longan 工作区启动、联网与模型导航指南
 
-适用目录：`/home/unitree/longan-codex-dev`。本文按本工作区现有脚本和工具契约整理，供操作员启动系统、切换网络，以及给新模型交接导航任务使用。
+适用目录：`/home/unitree/astra-navigation`。本文按本工作区现有脚本和工具契约整理，供操作员启动系统、切换网络，以及给新模型交接导航任务使用。
 
 日常顺序是：**准备机器人与原始雷达数据 → 启动底层运控 → 启动手机采集 → 启动雷达导航 → 启动持久工具桥 → 连接模型客户端 → 下发导航任务**。已有对应进程时复用，不能重复启动同一设备的采集或控制。
 
@@ -44,7 +44,7 @@ adb devices -l
 底层运控与模型引擎：
 
 ```bash
-cd /home/unitree/longan-codex-dev/hiking_deploy_g1
+cd /home/unitree/astra-navigation/hiking_deploy_g1
 source setup_g1_foxy.sh
 python instinct_onboard/scripts/build_tensorrt.py --all
 cmake -S instinct_onboard/cpp -B instinct_onboard/cpp/build
@@ -54,21 +54,21 @@ cmake --build instinct_onboard/cpp/build -j2
 本地传感器 overlay：
 
 ```bash
-cd /home/unitree/longan-codex-dev/zixuan.yang-dev
+cd /home/unitree/astra-navigation/zixuan.yang-dev
 bash sensor_hub/scripts/build_sensor_hub.sh
 ```
 
 本地雷达导航 overlay：
 
 ```bash
-cd /home/unitree/longan-codex-dev/lidar_navigation
+cd /home/unitree/astra-navigation/lidar_navigation
 bash scripts/fusion_control.sh build
 ```
 
 模型工具使用独立的 Python 3.10 以上环境，以下以已安装的 Python 3.11 为例：
 
 ```bash
-cd /home/unitree/longan-codex-dev/vln_demo
+cd /home/unitree/astra-navigation/vln_demo
 python3.11 -m venv .venv-codex
 .venv-codex/bin/python -m pip install -r requirements-codex.txt
 bash run_codex.sh --cli --list-tools
@@ -85,7 +85,7 @@ bash run_codex.sh --cli --list-tools
 实机运控命令：
 
 ```bash
-cd /home/unitree/longan-codex-dev/hiking_deploy_g1
+cd /home/unitree/astra-navigation/hiking_deploy_g1
 ./run_d435_cpp.sh --nodryrun
 ```
 
@@ -106,7 +106,7 @@ dry-run 不向真实控制话题发送电机命令，但仍可能采集设备数
 当前 Pocket 3 工具暂禁，日常使用仅手机配置：
 
 ```bash
-cd /home/unitree/longan-codex-dev/zixuan.yang-dev
+cd /home/unitree/astra-navigation/zixuan.yang-dev
 bash sensor_hub/scripts/start_sensor_hub.sh \
   config:="$PWD/sensor_hub/config/sensors.yaml"
 ```
@@ -120,7 +120,7 @@ bash sensor_hub/scripts/start_sensor_hub.sh \
 实机导航使用：
 
 ```bash
-cd /home/unitree/longan-codex-dev/lidar_navigation
+cd /home/unitree/astra-navigation/lidar_navigation
 bash scripts/fusion_control.sh start --actuate
 ```
 
@@ -137,7 +137,7 @@ bash scripts/fusion_control.sh start
 第一次安装用户服务：
 
 ```bash
-cd /home/unitree/longan-codex-dev/vln_demo
+cd /home/unitree/astra-navigation/vln_demo
 bash run_codex.sh --bridge-service install
 ```
 
@@ -162,7 +162,7 @@ bash run_codex.sh --bridge-service status
 ```toml
 [mcp_servers.longan_robot]
 command = "bash"
-args = ["/home/unitree/longan-codex-dev/vln_demo/run_codex.sh", "--backend", "lidar", "--attach", "ipc:///tmp/longan_codex_bridge.sock"]
+args = ["/home/unitree/astra-navigation/vln_demo/run_codex.sh", "--backend", "lidar", "--attach", "ipc:///tmp/longan_codex_bridge.sock"]
 startup_timeout_sec = 20
 tool_timeout_sec = 30
 ```
@@ -172,7 +172,7 @@ Codex 支持在受信项目的 `.codex/config.toml` 中配置 MCP。客户端建
 若使用已安装的 Codex CLI，可从工作区启动客户端：
 
 ```bash
-cd /home/unitree/longan-codex-dev
+cd /home/unitree/astra-navigation
 codex
 ```
 
@@ -181,7 +181,7 @@ codex
 其他模型客户端需支持原生 MCP 工具及图片结果，并在能访问本工作区、Python 环境和 IPC 的机器人主机环境执行以下 **STDIO 服务命令**：
 
 ```bash
-bash /home/unitree/longan-codex-dev/vln_demo/run_codex.sh \
+bash /home/unitree/astra-navigation/vln_demo/run_codex.sh \
   --backend lidar --attach ipc:///tmp/longan_codex_bridge.sock
 ```
 
@@ -299,7 +299,7 @@ sudo nmcli connection delete id "<要删除的连接名>"
 可将以下内容连同实际目的地交给新模型：
 
 ```text
-工作区：/home/unitree/longan-codex-dev。
+工作区：/home/unitree/astra-navigation。
 先读 AGENTS.md 和 vln_demo/CODEX.md，遵守当前原生 longan_robot MCP 工具契约。
 操作员负责在任务前启动底层运控、采集、雷达和工具桥。
 实时取图直接调用原生 robot_observe，同次接收文字与图片并看图；不用 CLI 路径替代。
@@ -454,7 +454,7 @@ set_phone_navigation_view({"request_id":"phone_view01","zoom":0.5,"offset_east_m
 人工查看全部参数、单次调试可使用 JSON CLI：
 
 ```bash
-cd /home/unitree/longan-codex-dev/vln_demo
+cd /home/unitree/astra-navigation/vln_demo
 bash run_codex.sh --cli --list-tools
 bash run_codex.sh --cli --session manual01 robot_status '{"detail":true}'
 ```
@@ -479,7 +479,7 @@ CLI 的图像结果只返回文件路径；导航模型必须使用原生 MCP �
 4. 无需继续提供工具时，再停止持久工具桥。
 
 ```bash
-cd /home/unitree/longan-codex-dev/lidar_navigation
+cd /home/unitree/astra-navigation/lidar_navigation
 bash scripts/fusion_control.sh pause
 ```
 
@@ -494,7 +494,7 @@ bash scripts/fusion_control.sh resume
 停止工具桥：
 
 ```bash
-cd /home/unitree/longan-codex-dev/vln_demo
+cd /home/unitree/astra-navigation/vln_demo
 bash run_codex.sh --bridge-service stop
 ```
 

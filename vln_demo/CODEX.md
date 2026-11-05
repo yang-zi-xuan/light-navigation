@@ -133,14 +133,14 @@ bash run_codex.sh --cli --session walk01 robot_stop '{"reason":"任务结束"}'
 在本检出目录准备各子项目的独立 overlay，依次按各自说明启动底层运控、采集与雷达。不要并行启动同设备采集，或改动外部 pihai/传感器工程。
 
 ```bash
-cd /home/unitree/longan-codex-dev/lidar_navigation
+cd /home/unitree/astra-navigation/lidar_navigation
 bash scripts/fusion_control.sh start --actuate
 ```
 
 `--actuate` 启用实机运动输出；省略时只定位、建图和规划。已有本工作区雷达实例时先在其终端退出，再启动。手柄、急停和显式暂停始终优先。
 
 ```bash
-cd /home/unitree/longan-codex-dev/vln_demo
+cd /home/unitree/astra-navigation/vln_demo
 bash run_codex.sh --bridge-service install
 bash run_codex.sh --backend lidar --attach ipc:///tmp/longan_codex_bridge.sock
 ```

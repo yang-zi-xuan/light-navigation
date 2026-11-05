@@ -1,6 +1,6 @@
 # Astra Navigation
 
-新机器人（15号）使用独立Git仓库，开发分支为 `dev`，不继承老机历史。工程目录保留 `/home/unitree/longan-codex-dev`，避免现有服务、overlay及构建产物中的绝对路径失效。VS Code可打开 `Astra Navigation.code-workspace`。
+新机器人（15号）使用独立Git仓库，开发分支为 `dev`，不继承老机历史。实际工程目录已改为 `/home/unitree/astra-navigation`。旧路径 `/home/unitree/longan-codex-dev` 仅为指向新目录的兼容符号链接，供已编译overlay、虚拟环境和现有进程继续使用，不是第二份代码；暂勿删除该链接。VS Code可打开 `Astra Navigation.code-workspace`。
 
 ## 本次同步
 
@@ -32,7 +32,7 @@ APK共90546字节，与老机Longan集成版最终签名包一致。它包含统
 本机可独立查看版本：
 
 ```bash
-cd /home/unitree/longan-codex-dev
+cd /home/unitree/astra-navigation
 git status
 git log --oneline -5
 ```

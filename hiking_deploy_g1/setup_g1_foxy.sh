@@ -12,4 +12,4 @@ export PYTHONPATH="$ROOT/instinct_onboard/scripts:${PYTHONPATH:-}"
 export LD_PRELOAD="/lib/aarch64-linux-gnu/libgomp.so.1${LD_PRELOAD:+:$LD_PRELOAD}"
 export PYTHONPATH="$ROOT/.venv/lib/python3.8/site-packages:${PYTHONPATH:-}"
 
-source /home/unitree/longan-codex-dev/robot_interfaces_ws/install/local_setup.bash
+source /home/unitree/astra-navigation/robot_interfaces_ws/install/local_setup.bash

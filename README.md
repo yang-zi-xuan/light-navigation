@@ -1,6 +1,6 @@
 # Astra Navigation
 
-新机器人独立工作区，开发分支 `dev`。部署与版本说明见 [ASTRA_NAVIGATION.md](ASTRA_NAVIGATION.md)。15号硬件启动优先参考 [G1_15_DEPLOYMENT.md](G1_15_DEPLOYMENT.md)；保留现有目录路径以兼容服务和构建产物。
+新机器人独立工作区，开发分支 `dev`。部署与版本说明见 [ASTRA_NAVIGATION.md](ASTRA_NAVIGATION.md)。15号硬件启动优先参考 [G1_15_DEPLOYMENT.md](G1_15_DEPLOYMENT.md)；实际目录为 `/home/unitree/astra-navigation`；旧目录名仅保留兼容链接，供现有构建产物和运行进程使用。
 
 Codex 通过 MCP 或 JSON CLI 调用手机、雷达和运控工具。高层负责理解任务与选择路线，雷达负责局部规划、避障和跟踪；工具本身不调用模型API。
 
@@ -17,7 +17,7 @@ Codex 通过 MCP 或 JSON CLI 调用手机、雷达和运控工具。高层负�
 ## Codex接入
 
 ```bash
-cd /home/unitree/longan-codex-dev/vln_demo
+cd /home/unitree/astra-navigation/vln_demo
 python3.11 -m venv .venv-codex
 .venv-codex/bin/python -m pip install -r requirements-codex.txt
 bash run_codex.sh --cli --list-tools
@@ -30,7 +30,7 @@ MCP配置见 [codex.toml.example](vln_demo/config/codex.toml.example)。多轮CL
 工具桥只连接已运行的采集和雷达，不启动底层控制器。雷达默认启动只观察、规划；启用实际运动输出使用：
 
 ```bash
-cd /home/unitree/longan-codex-dev/lidar_navigation
+cd /home/unitree/astra-navigation/lidar_navigation
 bash scripts/fusion_control.sh start --actuate
 ```
 

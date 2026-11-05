@@ -40,19 +40,19 @@ TF观察到map到g1_base_link及g1_world_base。最终日志无FATAL。测试结
 机器人重启后，先在独立终端运行：
 
 ```bash
-bash /home/unitree/longan-codex-dev/lidar_navigation/scripts/start_g1_15_mid360s.sh
+bash /home/unitree/astra-navigation/lidar_navigation/scripts/start_g1_15_mid360s.sh
 ```
 
 再在独立终端运行观测与规划：
 
 ```bash
-bash /home/unitree/longan-codex-dev/lidar_navigation/scripts/start_g1_15_observe.sh
+bash /home/unitree/astra-navigation/lidar_navigation/scripts/start_g1_15_observe.sh
 ```
 
 需要采集其余传感器时，在独立终端运行：
 
 ```bash
-bash /home/unitree/longan-codex-dev/run_g1_15_sensors.sh
+bash /home/unitree/astra-navigation/run_g1_15_sensors.sh
 ```
 
 最后一项显式选择15号profile，启动共享相机并由前台ROS启动进程持有owner，退出后既有管理器回收该owner；其他owner保持原有管理。终端Ctrl+C结束自己的入口；当前临时雷达单元可通过 `systemctl --user stop g1-15-lidar-observe g1-15-mid360s` 停止。工具桥仅订阅与转接，不启动运动输出。

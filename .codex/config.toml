@@ -3,6 +3,6 @@
 # Attach only: the operator prepares the persistent bridge and devices beforehand.
 [mcp_servers.longan_robot]
 command = "bash"
-args = ["/home/unitree/longan-codex-dev/vln_demo/run_codex.sh", "--backend", "lidar", "--attach", "ipc:///tmp/longan_codex_bridge.sock"]
+args = ["/home/unitree/astra-navigation/vln_demo/run_codex.sh", "--backend", "lidar", "--attach", "ipc:///tmp/longan_codex_bridge.sock"]
 startup_timeout_sec = 20
 tool_timeout_sec = 30

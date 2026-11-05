@@ -9,7 +9,7 @@
 以下接入由操作员在任务前完成；实机雷达用 `fusion_control.sh start --actuate`，多轮调用使用持久工具桥：
 
 ```bash
-cd /home/unitree/longan-codex-dev/vln_demo
+cd /home/unitree/astra-navigation/vln_demo
 bash run_codex.sh --bridge-service install
 # 然后在此受信工作区建立或重新连接Codex客户端，加载仓库.codex/config.toml。
 # 模型直接调用longan_robot的robot_observe，一次结果同时收到状态和原生图片。
