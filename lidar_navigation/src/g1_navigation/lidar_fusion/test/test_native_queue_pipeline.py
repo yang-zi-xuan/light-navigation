@@ -1,4 +1,4 @@
-"""Original Codex RPCs against local native queue + observer + native grid.
+"""Original Codex RPCs against a local queue, observer and fused map sources.
 
 Only synthetic sensors in ROS domain 191 on loopback; no SDK or hardware node.
 """
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ if ENABLED:
     from ament_index_python.packages import get_package_prefix
     from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
     from nav_msgs.msg import Odometry, OccupancyGrid
+    from sensor_msgs.msg import PointCloud2, PointField
     from std_msgs.msg import String
     from std_srvs.srv import Trigger
     from point_lio_enhance.msg import LioInfo
@@ -51,6 +53,8 @@ class NativeQueuePipeline(unittest.TestCase):
         self.controller = self.node.create_publisher(String, '/g1/controller/status', 10)
         self.odom = self.node.create_publisher(Odometry, '/Odometry_to_base_link', qos_profile_sensor_data)
         self.grid = self.node.create_publisher(OccupancyGrid, '/g1/navigation/local_grid', qos_profile_sensor_data)
+        self.esdf = self.node.create_publisher(OccupancyGrid, '/esdf_map', latched)
+        self.obstacles = self.node.create_publisher(PointCloud2, '/dynamic_obstacles', qos_profile_sensor_data)
         self.lio = self.node.create_publisher(LioInfo, '/point_lio_enhance/lio_info', qos_profile_sensor_data)
         self.node.create_service(Trigger, '/g1/navigation/bridge_resume', self.sdk_resume)
         self.node.create_timer(.1, self.sensors)
@@ -80,6 +84,16 @@ class NativeQueuePipeline(unittest.TestCase):
         grid.info.origin.position.x = grid.info.origin.position.y = -10.0
         grid.info.origin.orientation.w = 1.0; grid.data = [0] * 400
         self.grid.publish(grid)
+        grid.data = [1] * 400
+        self.esdf.publish(grid)
+        cloud = PointCloud2()
+        cloud.header.frame_id = 'map'; cloud.header.stamp = stamp
+        cloud.height = 1; cloud.width = 1
+        cloud.fields = [PointField(name=name, offset=index * 4, datatype=PointField.FLOAT32, count=1)
+                        for index, name in enumerate(('x', 'y', 'z'))]
+        cloud.point_step = cloud.row_step = 12
+        cloud.is_dense = True; cloud.data = struct.pack('<fff', .25, .25, .2)
+        self.obstacles.publish(cloud)
         lio = LioInfo(); lio.header.frame_id = 'map'; lio.header.stamp = stamp
         lio.tracking_valid = True; self.lio.publish(lio)
 
@@ -166,12 +180,14 @@ class NativeQueuePipeline(unittest.TestCase):
         self.until(lambda: not self.goals[-1].active)
         current = self.rpc(op='query_lidar_goal', goal_id='append-b')
         self.assertEqual(current.get('status'), 'reached', current)
-        # Native image + original geometry/token contract is still available.
-        self.until(lambda: self.bridge.observe(include_image=True, view='grid').get('ok'), 12)
-        observed = self.rpc(op='observe_lidar', include_image=True, view='grid')
+        # The ESDF + obstacle image retains the original geometry/token contract.
+        self.until(lambda: self.bridge.observe(include_image=True, view='fused').get('ok'), 12)
+        observed = self.rpc(op='observe_lidar', include_image=True, view='fused')
         self.assertTrue(observed.get('ok'), observed)
         self.assertIn('image_base64', observed)
-        self.assertIn('plot_rect', observed['views']['grid'])
+        self.assertIn('plot_rect', observed['views']['fused'])
+        self.assertEqual(observed['source_topics'], ['/esdf_map', '/dynamic_obstacles'])
+        self.assertFalse(self.rpc(op='observe_lidar', include_image=True, view='grid')['ok'])
 
     def test_scope_cancel_and_manual_flags_not_historical_reason(self):
         first = self.edit('owner-one-point', 1, 'one', owner='owner-one')

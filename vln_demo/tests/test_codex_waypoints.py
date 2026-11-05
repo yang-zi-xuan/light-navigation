@@ -11,7 +11,7 @@ class WaypointToolTests(unittest.IsolatedAsyncioTestCase):
     async def setup_runtime(self, backend='lidar', **kwargs):
         fake = Backend()
         runtime = RobotRuntime(backend, request=fake.request, **kwargs)
-        observed, _ = await runtime.call('robot_observe', {'sources': ['map_grid']}) if backend == 'lidar' else (None, None)
+        observed, _ = await runtime.call('robot_observe', {'sources': ['map_fused']}) if backend == 'lidar' else (None, None)
         token = (observed['observations'][0]['observation_token'] if observed else
                  (await runtime.status())['observation_token'])
         binding = {'request_id': 'edit', 'observation_token': token, 'reason': 'ordered task route'}

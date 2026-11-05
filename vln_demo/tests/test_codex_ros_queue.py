@@ -3,7 +3,7 @@
 Opt in with RUN_ROS_CODEX_QUEUE_TESTS=1, source the built Foxy overlay, set
 ROS_LOCALHOST_ONLY=1 and a free ROS_DOMAIN_ID in 181..190. Run with Codex's venv.
 The ROS-side interpreter defaults to the workspace's Foxy bridge Python 3.8 venv.
-The existing bridge reads the synthetic OccupancyGrid directly for images.
+The bridge combines synthetic ESDF and obstacle projection messages for images.
 """
 import asyncio
 import base64
@@ -97,9 +97,12 @@ class ActualRosQueueTests(unittest.IsolatedAsyncioTestCase):
                                     await asyncio.sleep(.05)
 
                             await until_state(lambda state: state.get('ready'))
+                            disabled = await call('robot_observe', {'sources': ['map_grid']})
+                            self.assertFalse(disabled['ok'])
+                            self.assertEqual(disabled['observations'][0]['error'], 'source_temporarily_unavailable')
                             deadline = asyncio.get_running_loop().time() + 8
                             while True:
-                                image_result = await client.call_tool('robot_observe', {'sources': ['map_grid']})
+                                image_result = await client.call_tool('robot_observe', {'sources': ['map_fused']})
                                 observed = payload(image_result)
                                 info = observed['observations'][0]
                                 if info.get('observation_token'):
@@ -107,6 +110,7 @@ class ActualRosQueueTests(unittest.IsolatedAsyncioTestCase):
                                 self.assertLess(asyncio.get_running_loop().time(), deadline, observed)
                                 await asyncio.sleep(.1)
                             token = info['observation_token']
+                            self.assertEqual(info['source_topics'], ['/esdf_map', '/dynamic_obstacles'])
                             native_image = next(item for item in image_result.content if item.type == 'image')
                             png = base64.b64decode(native_image.data)
                             self.assertEqual(png[:8], b'\x89PNG\r\n\x1a\n')

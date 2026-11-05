@@ -53,7 +53,7 @@
       "document": "phone_navigation"
     },
     "observe_lidar": {
-      "brief": "只读map位姿/目标/进度；include_image=true附发布的完整占据栅格原图（约50米方形）。",
+      "brief": "只读map位姿/目标/进度；include_image=true附完整ESDF距离场与当前障碍融合图（view=fused）；旧grid暂不可用。",
       "document": "lidar_navigation"
     },
     "set_lidar_goal": {

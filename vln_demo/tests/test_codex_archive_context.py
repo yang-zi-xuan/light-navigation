@@ -45,7 +45,7 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(tool=name):
                 backend = Backend()
                 runtime = RobotRuntime(request=backend.request, task_id='pixels')
-                observed, _ = await runtime.call('robot_observe', {'sources': ['map_grid']})
+                observed, _ = await runtime.call('robot_observe', {'sources': ['map_fused']})
                 reply, _ = await runtime.call(name, {
                     'request_id': 'pixel_01', 'reason': 'door passage', 'u': 80, 'v': 70,
                     'observation_token': observed['observations'][0]['observation_token'], **options})
@@ -62,7 +62,7 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_metric_decision_uses_last_read_frame_after_restore_without_another_read(self):
         backend = Backend()
         runtime = RobotRuntime(request=backend.request, task_id='same_picture')
-        await runtime.call('robot_observe', {'sources': ['map_grid']})
+        await runtime.call('robot_observe', {'sources': ['map_fused']})
         await runtime.status()  # A later status token must not hide the image token.
         restored = RobotRuntime(request=backend.request, saved=copy.deepcopy(runtime.export()))
         backend.calls.clear()
@@ -78,7 +78,7 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_image_token_keeps_its_frame_after_a_newer_read(self):
         backend = Backend()
         runtime = RobotRuntime(request=backend.request)
-        first, _ = await runtime.call('robot_observe', {'sources': ['map_grid']})
+        first, _ = await runtime.call('robot_observe', {'sources': ['map_fused']})
         token = first['observations'][0]['observation_token']
         request = backend.request
 
@@ -89,7 +89,7 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
             return reply
 
         runtime.request = new_frame
-        await runtime.call('robot_observe', {'sources': ['map_grid']})
+        await runtime.call('robot_observe', {'sources': ['map_fused']})
         result, _ = await runtime.call('robot_goal', {'request_id': 'selected_frame',
             'reason': 'use original evidence', 'x': 2, 'y': 1, 'observation_token': token})
         self.assertTrue(result['accepted'], result)
@@ -98,7 +98,7 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_rotation_does_not_implicitly_archive_another_owners_picture(self):
         backend = Backend()
         runtime = RobotRuntime(request=backend.request)
-        await runtime.call('robot_observe', {'sources': ['map_grid']})
+        await runtime.call('robot_observe', {'sources': ['map_fused']})
         await runtime.call('robot_goal', {'request_id': 'before', 'reason': 'first', 'x': 1, 'y': 1})
         await runtime.call('robot_stop', {'reason': 'stop'})
         await runtime.call('robot_goal', {'request_id': 'after', 'reason': 'continue', 'x': 2, 'y': 1})

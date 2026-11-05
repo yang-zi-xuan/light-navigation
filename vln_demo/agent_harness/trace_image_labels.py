@@ -131,7 +131,7 @@ def image_source_title(metadata=None, image=None, source_hint=""):
         title = "RealSense D435 深度预览"
     elif family == "lidar":
         raw_view = metadata.get("view")
-        view = {"grid": "发布栅格", "overview": "总览", "local": "局部"}.get(raw_view, "视图未标明") if isinstance(raw_view, str) else "视图未标明"
+        view = {"fused": "ESDF与障碍融合图", "grid": "发布栅格", "overview": "总览", "local": "局部"}.get(raw_view, "视图未标明") if isinstance(raw_view, str) else "视图未标明"
         title = "雷达二维图 · " + view
     else:
         title = "来源未知图像"

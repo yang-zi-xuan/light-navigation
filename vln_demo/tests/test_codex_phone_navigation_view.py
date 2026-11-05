@@ -87,7 +87,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         cases = [{}, command(zoom=True), command(zoom=0), command(zoom=.124), command(zoom=8.001),
                  command(zoom=float('nan')), command(zoom=float('inf')), command(zoom='1'),
                  command(offset_east_m=50001), command(offset_north_m=-50001),
-                 command(offset_north_m=True), command(source='map_grid'),
+                 command(offset_north_m=True), command(source='map_fused'),
                  command(request_id='unsafe;id'), {**command(), 'observation_token': 'unused'},
                  {**command(), 'destination': {'longitude': 116.4, 'latitude': 39.9}}]
         runtime = RobotRuntime()

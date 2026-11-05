@@ -102,13 +102,14 @@ class LidarSensorBridgeTests(unittest.TestCase):
             self.assertLessEqual(clients, service_names(manager.read_text(encoding="utf8"), "create_service"))
 
     def test_snapshot_returns_one_requested_image_without_mutating_cache_or_time(self):
-        from test_lidar_grid import bridge_fixture, grid_message
+        from test_lidar_grid import bridge_fixture, grid_message, cloud_message
         bridge = bridge_fixture()
         source = copy.deepcopy(bridge.state_cache)
         stamp = time.time_ns()
-        bridge.update_grid(grid_message(stamp=stamp))
-        result = bridge.observe(True, "grid")
-        self.assertEqual(result["image_base64"], bridge.snapshot_cache["images"]["grid"])
+        bridge.update_esdf(grid_message(stamp=stamp))
+        bridge.update_obstacles(cloud_message(stamp=stamp))
+        result = bridge.observe(True, "fused")
+        self.assertEqual(result["image_base64"], bridge.snapshot_cache["images"]["fused"])
         self.assertNotIn("images", result)
         self.assertEqual(result["stamp_ns"], stamp)
         self.assertEqual(bridge.state_cache, source)

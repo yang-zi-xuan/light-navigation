@@ -156,14 +156,14 @@ async def list_tools(ctx, params) -> ListToolsResult:
         tools.append(Tool(
             name="observe_lidar",
             description=("Read map-frame pose, goal and progress while moving. include_image=true adds one "
-                         "complete /g1/navigation/local_grid occupancy grid (about 50 metres square) for selecting a goal. "
+                         "complete fused /esdf_map distance-field and /dynamic_obstacles projection picture for selecting a goal. "
                          "Lidar owns planning and avoidance; do not audit its path. Coordinates are map metres, "
-                         "not GPS. Unknown areas are not free space. This read-only tool never stops the robot."),
+                         "not GPS. Bright distance-field cells are not observed free space; use camera semantics. The old grid view is temporarily unavailable. This read-only tool never stops the robot."),
             inputSchema={"type": "object", "properties": {
                 "include_image": {"type": "boolean", "default": False,
-                                  "description": "true 返回完整发布栅格原图；false 仅读取状态。"},
-                "view": {"type": "string", "enum": ["grid"], "default": "grid",
-                         "description": "grid：直接将发布的完整占据栅格逐格转换为图片；黑为占据、白为空闲、灰为未知。像素坐标以原图几何为准。"}},
+                                  "description": "true 返回完整ESDF与障碍融合图；false 仅读取状态。"},
+                "view": {"type": "string", "enum": ["fused"], "default": "fused",
+                         "description": "fused：ESDF距离场灰度底图叠加橙红当前障碍；亮色仅表示距离较远，不能据此认定可通行。保留两层源时间戳，像素坐标以原图几何为准。"}},
                 "additionalProperties": False}))
     for tool in tools:
         if tool.name.startswith("observe_pocket3_") or tool.name == "set_pocket3_control":

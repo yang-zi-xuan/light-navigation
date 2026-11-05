@@ -148,12 +148,12 @@ def prepare_goal_visual(frame, store=None):
         except (AttributeError, OSError, KeyError, ValueError, TypeError) as exc:
             errors.append(type(exc).__name__)
     for payload, metadata, source in originals():
-        view = metadata.get("view", "grid")
+        view = metadata.get("view", "fused")
         views = metadata.get("views", {})
         if metadata.get("map_session_id") != receipt.get("map_session_id") or not isinstance(views, dict) or not isinstance(views.get(view), dict):
             continue
         identity = (source.get("image_id"), metadata.get("snapshot_id"), view)
-        if any(identity == (old_source.get("image_id"), old_metadata.get("snapshot_id"), old_metadata.get("view", "grid"))
+        if any(identity == (old_source.get("image_id"), old_metadata.get("snapshot_id"), old_metadata.get("view", "fused"))
                for _, old_metadata, old_source in candidates):
             continue
         candidates.append((bytes(payload), copy.deepcopy(metadata), copy.deepcopy(source)))

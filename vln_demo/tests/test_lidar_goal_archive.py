@@ -1,4 +1,4 @@
-"""Exact observed-grid pairing and target geometry, with no robot commands."""
+"""Exact observed-fused-frame pairing and target geometry, with no robot commands."""
 import base64
 import copy
 import io
@@ -19,12 +19,19 @@ from agent_harness.lidar_goal_trace import MODEL_TARGET
 
 def snapshot(stamp=110, session="map-one", target=None):
     output = io.BytesIO()
-    Image.new("RGB", (505, 505), (45, 51, 59)).save(output, format="PNG")
+    image = Image.new("RGB", (505, 505), (45, 51, 59))
+    image.putpixel((200, 201), (230, 81, 0))
+    image.save(output, format="PNG")
     value = {"map_session_id": session, "snapshot_id": session + ":" + str(stamp),
              "rendered_stamp_ns": stamp, "observation_stamp_ns": 90, "frame_id": "map",
+             "source_topics": ["/esdf_map", "/dynamic_obstacles"],
+             "source_stamps_ns": {"/esdf_map": 80, "/dynamic_obstacles": 90},
+             "source_ages_s": {"/esdf_map": 0.03, "/dynamic_obstacles": 0.02},
+             "source_skew_s": 0.00000001,
+             "layer_legend": {"esdf": "distance field", "obstacles": "#e65100"},
              "pose": {"x": 0, "y": 0, "yaw": 0},
-             "images": {"grid": base64.b64encode(output.getvalue()).decode("ascii")},
-             "views": {"grid": {"xmin": -25.2, "xmax": 25.2, "ymin": -25.2, "ymax": 25.2,
+             "images": {"fused": base64.b64encode(output.getvalue()).decode("ascii")},
+             "views": {"fused": {"xmin": -25.2, "xmax": 25.2, "ymin": -25.2, "ymax": 25.2,
                                 "pixels_per_metre": 10, "plot_rect": [0, 0, 504, 504]}}}
     if target:
         value["active_goal"] = target
@@ -79,12 +86,14 @@ class LidarGoalArchiveTests(unittest.TestCase):
         self.assertEqual(record["receipt"], receipt)
         self.assertEqual(record["source_snapshot_id"], source["snapshot_id"])
         self.assertLess(record["snapshot"]["rendered_stamp_ns"], record["submitted_ns"])
-        self.assertEqual(record["snapshot"]["view"], "grid")
+        self.assertEqual(record["snapshot"]["view"], "fused")
+        for key in ("source_topics", "source_stamps_ns", "source_ages_s", "source_skew_s", "layer_legend"):
+            self.assertEqual(record["snapshot"][key], source[key])
         self.assertEqual(record["overlay"]["source_image_size"], [505, 505])
         for value, expected in zip(record["overlay"]["target_pixel"], [272, 222]):
             self.assertAlmostEqual(value, expected)
         self.assertNotIn("images", record["snapshot"])
-        self.assertEqual(Path(result["source_image_path"]).read_bytes(), base64.b64decode(source["images"]["grid"]))
+        self.assertEqual(Path(result["source_image_path"]).read_bytes(), base64.b64decode(source["images"]["fused"]))
         with Image.open(result["image_path"]) as image:
             self.assertEqual(image.getpixel((272, 222)), MODEL_TARGET)
         self.assertEqual((source, command, receipt), original)
@@ -182,14 +191,15 @@ class LidarGoalArchiveTests(unittest.TestCase):
         result = self.completed()
         self.assertEqual(result["status"], "saved")
         overlay = self.record(result)["overlay"]
-        self.assertEqual(overlay["view"], "grid")
+        self.assertEqual(overlay["view"], "fused")
         self.assertFalse(overlay["target_visible"])
         self.assertEqual(overlay["source_image_size"], [505, 505])
         self.assertLessEqual(overlay["marker_pixel"][0], 504)
         self.assertGreater(overlay["target_pixel"][0], 504)
 
-    def test_missing_or_corrupt_image_writes_failure_metadata(self):
-        for index, images in enumerate(({}, {"overview": snapshot()["images"]["grid"]}, {"grid": "not base64"})):
+    def test_missing_or_corrupt_image_never_falls_back_to_disabled_grid(self):
+        for index, images in enumerate(({}, {"overview": snapshot()["images"]["fused"]},
+                                        {"grid": snapshot()["images"]["fused"]}, {"fused": "not base64"})):
             wire = "bad-" + str(index)
             source = snapshot(stamp=300 + index)
             source["images"] = images
@@ -199,20 +209,20 @@ class LidarGoalArchiveTests(unittest.TestCase):
             self.enqueue(command)
             result = self.completed(wire)
             self.assertEqual(result["status"], "error")
-            if "grid" not in images:
-                self.assertEqual(result["error"], "grid_image_unavailable")
+            if "fused" not in images:
+                self.assertEqual(result["error"], "fused_image_unavailable")
             self.assertFalse(Path(result["image_path"]).exists())
             self.assertFalse(Path(result["source_image_path"]).exists())
             self.assertTrue(self.record(result)["receipt"]["accepted"])
 
     def test_missing_geometry_keeps_original_without_annotation(self):
         source = snapshot()
-        source["views"].pop("grid")
+        source["views"].pop("fused")
         self.archive.update_snapshot(source)
         self.enqueue()
         result = self.completed()
         self.assertEqual(result["error"], "missing_map_bounds")
-        self.assertEqual(Path(result["source_image_path"]).read_bytes(), base64.b64decode(source["images"]["grid"]))
+        self.assertEqual(Path(result["source_image_path"]).read_bytes(), base64.b64decode(source["images"]["fused"]))
         self.assertFalse(Path(result["image_path"]).exists())
 
     def test_disk_failure_does_not_escape_worker_or_change_receipt(self):

@@ -1,20 +1,22 @@
 """Archive hooks observe actual dispatches without changing motion outcomes."""
 from concurrent.futures import Future
 import base64
+import io
 import json
 from pathlib import Path
 import tempfile
-import threading
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from PIL import Image
+
 from agent_harness.lidar_ros import LidarRosBridge
 from agent_harness.lidar_goal_archive import LidarGoalArchive
 from agent_harness.codex_runtime import RobotRuntime
 from test_codex_bridge_resilience import bridge as rpc_bridge
-from test_lidar_grid import bridge_fixture, grid_message
+from test_lidar_grid import bridge_fixture, grid_message, cloud_message
 
 
 class Request:
@@ -25,11 +27,8 @@ class Request:
 
 
 def bridge(receipt=None):
-    value = object.__new__(LidarRosBridge)
-    value.lock = threading.Lock()
-    value.state_cache = {"map_session_id": "actual-map"}
-    value.snapshot_cache = None
-    value.received = {}
+    value = bridge_fixture()
+    value.state_cache["map_session_id"] = "actual-map"
     value.archive = Mock()
     value.archive.enqueue.return_value = {"status": "queued", "record_path": "/task/point.json"}
     future = Future()
@@ -115,14 +114,15 @@ class ArchiveBridgeTests(unittest.TestCase):
         value.archive.enqueue.assert_not_called()
         client.call_async.assert_called_once()
 
-    def test_bad_archive_callback_cannot_interrupt_live_grid_read(self):
+    def test_bad_archive_callback_cannot_interrupt_live_fused_read(self):
         value = bridge_fixture()
         value.archive = Mock()
         value.archive.update_snapshot.side_effect = RuntimeError("recording problem")
-        value.update_grid(grid_message())
-        observed = value.observe(True, "grid")
+        value.update_esdf(grid_message())
+        value.update_obstacles(cloud_message())
+        observed = value.observe(True, "fused")
         self.assertTrue(observed["ok"])
-        self.assertEqual(observed["image_base64"], value.snapshot_cache["images"]["grid"])
+        self.assertEqual(observed["image_base64"], value.snapshot_cache["images"]["fused"])
         value.archive.update_snapshot.assert_called_once_with(value.snapshot_cache)
 
 
@@ -136,8 +136,10 @@ class ArchiveAcrossCallsTests(unittest.IsolatedAsyncioTestCase):
                 with rpc_bridge(lidar=value) as request:
                     runtime = RobotRuntime(request=request, task_id="library")
                     value.received["state"] = time.monotonic()
-                    value.update_grid(grid_message())
-                    observed, frames = await runtime.call("robot_observe", {"sources": ["map_grid"]})
+                    value.state_cache["observation_stamp_ns"] = time.time_ns()
+                    value.update_esdf(grid_message())
+                    value.update_obstacles(cloud_message(points=((10.05, -3.85),)))
+                    observed, frames = await runtime.call("robot_observe", {"sources": ["map_fused"]})
                     self.assertTrue(observed["ok"])
                     source_snapshot_id = observed["observations"][0]["snapshot_id"]
                     result, _ = await runtime.call("robot_add_waypoint", {
@@ -147,16 +149,21 @@ class ArchiveAcrossCallsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["radar_archive"]["status"], "queued")
                     saved = runtime.export()
                     await runtime.close(cancel=False)
-                    value.update_grid(grid_message(cells=[100, 100, 100, 100, 100, 100]))
-                    value.observe(True, "grid")
+                    value.update_esdf(grid_message(cells=[91] * 6))
+                    value.update_obstacles(cloud_message())
+                    value.observe(True, "fused")
                     archive.close()
                     completed = archive.lookup(result["command_id"])
                     self.assertEqual(completed["status"], "saved", completed)
                     self.assertTrue(Path(completed["image_path"]).is_file())
                     self.assertEqual(Path(completed["source_image_path"]).read_bytes(),
                                      base64.b64decode(frames[0]["data"]))
+                    with Image.open(io.BytesIO(base64.b64decode(frames[0]["data"]))) as picture:
+                        self.assertEqual(picture.getpixel((0, 0)), (230, 81, 0))
                     record = json.loads(Path(completed["record_path"]).read_text())
-                    self.assertEqual(record["overlay"]["view"], "grid")
+                    self.assertEqual(record["overlay"]["view"], "fused")
+                    self.assertEqual(record["snapshot"]["source_stamps_ns"],
+                                     observed["observations"][0]["source_stamps_ns"])
                     self.assertEqual(record["source_snapshot_id"], source_snapshot_id)
                     restored = RobotRuntime(request=request, saved=saved)
                     replay, _ = await restored.call("robot_add_waypoint", {

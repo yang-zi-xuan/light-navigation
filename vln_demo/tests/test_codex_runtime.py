@@ -180,7 +180,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stop_preserves_lidar_pixel_geometry_and_direct_binding_stays_required(self):
         runtime, fake = self.runtime()
-        observed, _ = await runtime.call('robot_observe', {'sources': ['map_grid']})
+        observed, _ = await runtime.call('robot_observe', {'sources': ['map_fused']})
         token = observed['observations'][0]['observation_token']
         pixel = {'request_id': 'first', 'observation_token': token, 'reason': 'test', 'u': 80, 'v': 70}
         self.assertTrue((await runtime.call('robot_goal_pixel', pixel))[0]['accepted'])
@@ -212,7 +212,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         runtime, fake = self.runtime()
         fake.state['map_session_id'] = None
         fake.state['control_epoch'] = None
-        observed, _ = await runtime.call('robot_observe', {'sources': ['map_grid']})
+        observed, _ = await runtime.call('robot_observe', {'sources': ['map_fused']})
         token = observed['observations'][0]['observation_token']
         self.assertTrue(token)
         self.assertTrue((await runtime.call('robot_goal_pixel', {
@@ -223,7 +223,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_map_pixels_use_original_geometry_and_image_bytes(self):
         runtime, fake = self.runtime()
-        observed, images = await runtime.call('robot_observe', {'sources': ['map_grid']})
+        observed, images = await runtime.call('robot_observe', {'sources': ['map_fused']})
         token = observed['observations'][0]['observation_token']
         self.assertEqual(images[0]['data'], fake.image)
         self.assertEqual([p['op'] for p in fake.calls], ['observe_lidar', 'archive_information'])
@@ -238,7 +238,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_map_margin_and_status_tokens_rejected(self):
         for u, v in [(0, 0), (19, 30), (121, 80), (60, 131)]:
             runtime, fake = self.runtime()
-            observed, _ = await runtime.call('robot_observe', {'sources': ['map_grid']})
+            observed, _ = await runtime.call('robot_observe', {'sources': ['map_fused']})
             token = observed['observations'][0]['observation_token']
             result, _ = await runtime.call('robot_goal_pixel', {'request_id': 'p', 'observation_token': token,
                                                                'reason': 'test', 'u': u, 'v': v})
@@ -251,7 +251,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('map_image_token_required', result['error'])
 
     def test_native_grid_pixels_map_to_cell_centers_including_last_row_and_column(self):
-        binding = {'view': 'grid', 'snapshot_id': 'grid-frame', 'geometry': {
+        binding = {'view': 'fused', 'snapshot_id': 'grid-frame', 'geometry': {
             'xmin': -24.95, 'xmax': 25.45, 'ymin': 4.05, 'ymax': 54.45,
             'pixels_per_metre': 10, 'plot_rect': [0, 0, 504, 504]}}
         for pixel, expected in [((0, 0), (-24.95, 54.45)),
@@ -273,15 +273,58 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(images, [])
         self.assertEqual(fake.calls, [])
 
+    async def test_grid_is_temporarily_disabled_without_reads_images_or_tokens(self):
+        runtime, fake = self.runtime()
+        for include_state in (False, True):
+            result, images = await runtime.call('robot_observe', {
+                'sources': ['map_grid'], 'include_state': include_state})
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['observations'][0]['error'], 'source_temporarily_unavailable')
+            self.assertEqual(result['observations'][0]['replacement'], 'map_fused')
+            self.assertIsNone(result['observations'][0]['observation_token'])
+            self.assertEqual(images, [])
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(runtime.tokens, {})
+
+    async def test_saved_grid_pixel_token_cannot_dispatch_motion(self):
+        runtime, fake = self.runtime()
+        runtime.tokens['old-grid'] = {'view': 'grid', 'snapshot_id': 'old-grid-frame',
+                                     'geometry': copy.deepcopy(GEOMETRY), 'owner': runtime.owner,
+                                     'map_session_id': 'map-1', 'control_epoch': 1}
+        result, _ = await runtime.call('robot_goal_pixel', {
+            'request_id': 'old-grid-motion', 'observation_token': 'old-grid',
+            'reason': 'must not use disabled source', 'u': 80, 'v': 70})
+        self.assertFalse(result['ok'])
+        self.assertIn('map_image_token_required', result['error'])
+        self.assertEqual(fake.motions(), [])
+
+    async def test_fused_observation_keeps_layer_times_and_semantics(self):
+        runtime, fake = self.runtime()
+        metadata = {'source_topics': ['/esdf_map', '/dynamic_obstacles'],
+                    'source_stamps_ns': {'/esdf_map': 123, '/dynamic_obstacles': 456},
+                    'source_ages_s': {'/esdf_map': 8.0, '/dynamic_obstacles': 0.1},
+                    'source_received_ages_s': {'/esdf_map': 7.9, '/dynamic_obstacles': 0.05},
+                    'source_skew_s': 7.9,
+                    'synchronized': False, 'esdf_snapshot_reused': True,
+                    'freshness_basis': 'live navigation and obstacles; reusable session ESDF',
+                    'layer_legend': {'esdf': 'distance field', 'obstacles': '#e65100'}}
+        fake.state.update(copy.deepcopy(metadata))
+        result, images = await runtime.call('robot_observe', {'sources': ['map_fused']})
+        self.assertTrue(result['ok'])
+        self.assertEqual(images[0]['data'], fake.image)
+        for key, expected in metadata.items():
+            self.assertEqual(result['observations'][0][key], expected)
+        self.assertEqual(fake.calls[0], {'op': 'observe_lidar', 'include_image': True, 'view': 'fused'})
+
     async def test_snapshot_age_is_reported_without_redundant_gate_and_missing_map_has_no_token(self):
         runtime, fake = self.runtime()
         fake.state['fresh'] = False
-        observed, _ = await runtime.call('robot_observe', {'sources': ['map_grid']})
+        observed, _ = await runtime.call('robot_observe', {'sources': ['map_fused']})
         self.assertFalse(observed['observations'][0]['fresh'])
         self.assertIsNotNone(observed['observations'][0]['observation_token'])
         fake.state['fresh'] = True
         fake.image = None
-        observed, _ = await runtime.call('robot_observe', {'sources': ['map_grid']})
+        observed, _ = await runtime.call('robot_observe', {'sources': ['map_fused']})
         self.assertIsNone(observed['observations'][0]['observation_token'])
 
     async def test_schema_rejects_unknown_fields_nonfinite_bool_axes_and_backend(self):

@@ -68,7 +68,7 @@ def _font(size):
 
 
 def _geometry(metadata, width, height):
-    view = metadata.get("view", "grid")
+    view = metadata.get("view", "fused")
     views = metadata.get("views")
     bounds = views.get(view) if isinstance(views, dict) else None
     if not isinstance(bounds, dict):
@@ -86,7 +86,7 @@ def _geometry(metadata, width, height):
     rect = bounds.get("plot_rect", metadata.get("plot_rect"))
     if isinstance(rect, dict):
         rect = [rect.get(key) for key in ("left", "top", "right", "bottom")]
-    if rect is None and view != "grid":
+    if rect is None and view not in {"grid", "fused"}:
         # Layout of the existing lidar_fusion.render.render_map PNG. Older
         # snapshots contain bounds and scale but predate explicit plot_rect.
         if width <= 100 or height <= 180:

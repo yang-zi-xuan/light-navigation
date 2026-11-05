@@ -1,4 +1,4 @@
-"""Archive dispatched targets on the exact full grid image used for a decision.
+"""Archive dispatched targets on the exact fused map image used for a decision.
 
 This observer never publishes motion. Its callback and enqueue methods perform
 no filesystem work, and failures remain archive metadata rather than command
@@ -112,7 +112,7 @@ class LidarGoalArchive:
                     return dict(old["description"])
                 if self._closed:
                     return {"status": "error", "error": "archive_closed", "command_id": command_id}
-                # Capture the already observed frame now. A later grid must
+                # Capture the already observed frame now. A later fused frame must
                 # never replace the one on which the model based this command.
                 snapshot = self._snapshots.get(source_snapshot_id) if not error else None
                 if not error:
@@ -185,9 +185,9 @@ class LidarGoalArchive:
         try:
             if snapshot is not None:
                 images = snapshot.get("images", {})
-                view = "grid"
+                view = "fused"
                 if not isinstance(images, dict) or not images.get(view):
-                    raise GoalOverlayUnavailable("grid_image_unavailable", "No original grid PNG in the observed snapshot")
+                    raise GoalOverlayUnavailable("fused_image_unavailable", "No original fused PNG in the observed snapshot; disabled grids are not a fallback")
                 metadata = copy.deepcopy({key: value for key, value in snapshot.items() if key != "images"})
                 metadata["view"] = view
                 record["snapshot"] = metadata

@@ -57,7 +57,7 @@ class InformationArchiveTests(unittest.TestCase):
         return json.loads(Path(description["record_path"]).read_text())
 
     def test_preserves_original_bytes_dimensions_source_indices_and_times(self):
-        value = payload(sources=("phone", "phone_hd", "route_map", "route_screen", "map_grid"))
+        value = payload(sources=("phone", "phone_hd", "route_map", "route_screen", "map_fused"))
         # The tools may return either PNG screenshots or JPEG camera frames.
         value["images"][0].update(mime_type="image/jpeg", data=base64.b64encode(image_bytes("JPEG")).decode("ascii"))
         before = copy.deepcopy(value)
@@ -78,27 +78,30 @@ class InformationArchiveTests(unittest.TestCase):
         self.assertNotIn('"data":', Path(saved["record_path"]).read_text())
         self.assertEqual(value, before)
 
-    def test_mixed_legacy_request_saves_grid_and_phone_but_never_overview(self):
-        value = payload(sources=("map_overview", "phone", "map_grid"))
+    def test_mixed_request_saves_fused_and_phone_but_never_disabled_grid(self):
+        value = payload(sources=("map_grid", "phone", "map_fused", "map_overview"))
         # Excluded frames must not be decoded or prevent the useful images saving.
         value["images"][0]["data"] = "not base64"
+        value["images"][3]["data"] = "not base64"
         before = copy.deepcopy(value)
         self.assertEqual(self.archive.enqueue(value)["status"], "queued")
         saved = self.completed()
         self.assertEqual(saved["status"], "saved")
         self.assertEqual([(image["source"], image["image_index"]) for image in saved["images"]],
-                         [("phone", 2), ("map_grid", 3)])
-        for frame, image in zip(value["images"][1:], saved["images"]):
+                         [("phone", 2), ("map_fused", 3)])
+        for frame, image in zip(value["images"][1:3], saved["images"]):
             self.assertEqual(Path(image["path"]).read_bytes(), base64.b64decode(frame["data"]))
         self.assertEqual(self.record(saved)["result"], value["result"])
         self.assertEqual(len(list(Path(self.temp.name).rglob("*.png"))), 2)
         self.assertFalse(list(Path(self.temp.name).rglob("*map_overview*")))
+        self.assertFalse(list(Path(self.temp.name).rglob("*map_grid*")))
         self.assertEqual(value, before)
 
-    def test_overview_only_request_writes_nothing(self):
-        result = self.archive.enqueue(payload(sources=("map_overview",)))
-        self.assertEqual(result["status"], "skipped")
-        self.assertEqual(result["reason"], "retired_map_not_archived")
+    def test_disabled_or_retired_map_only_request_writes_nothing(self):
+        for source in ("map_grid", "map_overview", "map_local"):
+            result = self.archive.enqueue(payload(sources=(source,)))
+            self.assertEqual(result["status"], "skipped")
+            self.assertEqual(result["reason"], "retired_map_not_archived")
         self.assertIsNone(self.archive.lookup("observation-one"))
         self.assertEqual(self.archive._active_count, 0)
         self.assertEqual(self.archive._active_bytes, 0)

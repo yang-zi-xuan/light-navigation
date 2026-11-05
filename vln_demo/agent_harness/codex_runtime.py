@@ -47,7 +47,10 @@ def compact_state(state):
             "observation_stamp_ns", "distances", "active", "remaining_s", "deadline_monotonic_s",
             "direct_protocol", "motion_backend", "snapshot_id", "health", "waypoint_queue",
             "planning_bounds_m", "history", "observation_ages", "navigation_state_ok",
-            "state_bridge_age_s", "state_source_age_s")
+            "state_bridge_age_s", "state_source_age_s", "source_topics", "source_stamps_ns",
+            "source_ages_s", "source_skew_s", "layer_legend", "source_grid_topic",
+            "esdf_reused", "esdf_age_s", "obstacles_age_s", "source_received_ages_s",
+            "synchronized", "esdf_snapshot_reused", "freshness_basis")
     result = {key: state[key] for key in keys if key in state}
     for key in ("active_goal", "pending_goal", "last_goal"):
         if isinstance(state.get(key), dict):
@@ -137,6 +140,9 @@ class RobotRuntime:
 
     async def observation(self, source):
         if source == "map_grid":
+            return failure("source_temporarily_unavailable", source=source,
+                           replacement="map_fused", observation_token=None), []
+        if source == "map_fused":
             if self.backend != "lidar":
                 return failure("requires_lidar_backend", source=source), []
             view = source[4:]
@@ -181,8 +187,8 @@ class RobotRuntime:
                 if encoded and data.get("ok") and data.get("fresh", True) else [])
 
     async def observe(self, sources, include_state=False):
-        has_map = "map_grid" in sources
-        need_state = not has_map and (include_state or not any(
+        has_map = "map_fused" in sources
+        need_state = sources != ["map_grid"] and not has_map and (include_state or not any(
             token.get("owner") == self.owner for token in self.tokens.values()))
         tasks = [self.observation(source) for source in sources]
         if need_state:
@@ -246,7 +252,7 @@ class RobotRuntime:
     @staticmethod
     def pixel(binding, u, v):
         g = binding.get("geometry")
-        if not g or binding.get("view") != "grid" or not binding.get("snapshot_id"):
+        if not g or binding.get("view") != "fused" or not binding.get("snapshot_id"):
             raise ValueError("map_image_token_required")
         left, top, right, bottom = g["plot_rect"]
         scale = g["pixels_per_metre"]
@@ -313,10 +319,10 @@ class RobotRuntime:
                                    yaw=math.radians(args.get("yaw_deg", 0)))
                     # Bind decision evidence to a picture already returned to this
                     # owner. Metric goals still need no token or extra sensor read.
-                    archive_binding = binding if binding.get("view") == "grid" else None
+                    archive_binding = binding if binding.get("view") == "fused" else None
                     if not args.get("observation_token"):
                         archive_binding = next((entry for entry in reversed(list(self.tokens.values()))
-                            if entry.get("owner") == self.owner and entry.get("view") == "grid"
+                            if entry.get("owner") == self.owner and entry.get("view") == "fused"
                             and entry.get("snapshot_id")), None)
                     payload["archive_context"] = {"task_id": self.task_id,
                                                   "request_id": rid, "tool": name}
@@ -442,14 +448,14 @@ class RobotRuntime:
                                        for stream, frame in frames.items()]
 
     async def archive_information(self, name, args, data, images, requested_ns, returned_ns):
-        """Hand returned phone and complete grid pictures to the persistent bridge worker.
+        """Hand returned phone and fused map pictures to the persistent bridge worker.
 
         Only an enqueue acknowledgement is awaited. No second sensor read,
         image conversion or local disk write happens in the model client.
         """
         selected = [{**frame, "image_index": index} for index, frame in enumerate(images)
                     if isinstance(frame, dict) and frame.get("source") in {
-                        "phone", "phone_hd", "route_map", "route_screen", "map_grid"}
+                        "phone", "phone_hd", "route_map", "route_screen", "map_fused"}
                     and frame.get("data")]
         if not selected:
             return None

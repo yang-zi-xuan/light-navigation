@@ -39,13 +39,13 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mixed_sources_preserve_original_indices_and_metadata(self):
         runtime, calls = self.runtime()
-        frames = [picture("map_grid"), picture("depth", "ZGVwdGg="), picture("phone_hd", "aGQ=")]
+        frames = [picture("map_fused"), picture("depth", "ZGVwdGg="), picture("phone_hd", "aGQ=")]
         original = {"ok": True, "observations": [
-            {"source": "map_grid", "image_indices": [0]},
+            {"source": "map_fused", "image_indices": [0]},
             {"source": "depth", "image_indices": [1]},
             {"source": "phone_hd", "image_indices": [2], "stamp_ns": 123, "width": 1280}]}
         runtime.observe = AsyncMock(return_value=(original, frames))
-        args = {"sources": ["map_grid", "depth", "phone_hd"]}
+        args = {"sources": ["map_fused", "depth", "phone_hd"]}
         before_args, before_data, before_frames = map(copy.deepcopy, (args, original, frames))
         result, images = await runtime.call("robot_observe", args)
         self.assertTrue(result["ok"])
@@ -53,7 +53,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
         payload, timeout = calls[0]
         self.assertEqual(timeout, 800)
-        self.assertEqual([f["source"] for f in payload["images"]], ["map_grid", "phone_hd"])
+        self.assertEqual([f["source"] for f in payload["images"]], ["map_fused", "phone_hd"])
         self.assertEqual([f["image_index"] for f in payload["images"]], [0, 2])
         self.assertEqual(payload["result"], before_data)
         self.assertEqual(payload["arguments"], before_args)
@@ -104,7 +104,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         for response, status, error in cases:
             with self.subTest(error=error):
                 runtime, calls = self.runtime(response=response)
-                sources = ["phone", "map_grid"]
+                sources = ["phone", "map_fused"]
                 frames = [picture(source) for source in sources]
                 runtime.observe = AsyncMock(return_value=({"ok": True, "marker": 7}, frames))
                 data, images = await runtime.call("robot_observe", {"sources": sources})
@@ -181,7 +181,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_radar_reads_save_exact_grid_images_beside_phone_images(self):
         encoded = {}
-        for source, color in (("phone", "red"), ("grid", "green")):
+        for source, color in (("phone", "red"), ("fused", "green")):
             raw = io.BytesIO()
             Image.new("RGB", (17, 11), color).save(raw, format="PNG")
             encoded[source] = base64.b64encode(raw.getvalue()).decode("ascii")
@@ -204,7 +204,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
                 runtime = RobotRuntime(request=request, task_id="same-task")
                 results = []
-                for sources in (["phone", "map_grid"], ["map_grid"]):
+                for sources in (["phone", "map_fused"], ["map_fused"]):
                     data, frames = await runtime.call("robot_observe", {"sources": sources})
                     self.assertTrue(data["ok"])
                     self.assertEqual([frame["source"] for frame in frames], sources)
@@ -240,11 +240,11 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(paths[0].parent.name, "提取信息")
             self.assertEqual(calls.count("phone_image"), 1)
             self.assertCountEqual([p["view"] for p in calls if isinstance(p, dict) and p["op"] == "observe_lidar"],
-                                  ["grid", "grid"])
+                                  ["fused", "fused"])
             self.assertEqual(len(calls), 5)  # Three sensor reads and one enqueue per tool call.
 
     async def test_radar_without_returned_image_never_enqueues_archive(self):
-        for source in ("map_grid",):
+        for source in ("map_fused",):
             for reply in ({"ok": True}, {"ok": False, "image_base64": "aW1hZ2U="}):
                 with self.subTest(source=source, reply=reply):
                     calls = []

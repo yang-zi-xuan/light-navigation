@@ -296,7 +296,9 @@ def _visible_metadata(metadata):
     keep = {"role", "source", "source_tool", "source_stream", "sensor", "view",
             "stamp_ns", "historical", "fresh", "width", "height", "jpeg_width", "jpeg_height",
             "frame_id", "angle_reference", "requested_position", "reported_position", "resolution",
-            "reference_id", "name", "imported_at_unix_ns", "map_session_id", "pose", "pose_stamp_ns"}
+            "reference_id", "name", "imported_at_unix_ns", "map_session_id", "pose", "pose_stamp_ns",
+            "source_topics", "source_stamps_ns", "source_ages_s", "source_received_ages_s",
+            "source_skew_s", "synchronized", "esdf_snapshot_reused", "freshness_basis", "layer_legend"}
     result = {key: value for key, value in metadata.items() if key in keep and value is not None}
     if "source_tool" in result:
         result.pop("source", None)

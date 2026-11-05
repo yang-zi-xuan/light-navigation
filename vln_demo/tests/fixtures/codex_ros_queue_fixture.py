@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import struct
 import sys
 import threading
 
@@ -26,9 +27,10 @@ def main():
     import rclpy
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
-    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
     from std_msgs.msg import String
     from nav_msgs.msg import Odometry, OccupancyGrid
+    from sensor_msgs.msg import PointCloud2, PointField
     from point_lio_enhance.msg import LioInfo
     from plan_interfaces.msg import NavigationGoal, NavigationEvent
     import zmq
@@ -50,6 +52,9 @@ def main():
     bridge_pub = fixture.create_publisher(String, '/g1/navigation/bridge_state', 10)
     odom_pub = fixture.create_publisher(Odometry, '/Odometry_to_base_link', qos_profile_sensor_data)
     grid_pub = fixture.create_publisher(OccupancyGrid, '/g1/navigation/local_grid', qos_profile_sensor_data)
+    latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    esdf_pub = fixture.create_publisher(OccupancyGrid, '/esdf_map', latched)
+    obstacles_pub = fixture.create_publisher(PointCloud2, '/dynamic_obstacles', qos_profile_sensor_data)
     lio_pub = fixture.create_publisher(LioInfo, '/point_lio_enhance/lio_info', qos_profile_sensor_data)
     event_pub = fixture.create_publisher(NavigationEvent, '/g1/navigation/events', 10)
 
@@ -74,6 +79,17 @@ def main():
         grid.info.origin.position.x = grid.info.origin.position.y = -1.
         grid.data = [0]*400
         grid_pub.publish(grid)
+        grid.data = [1]*400
+        esdf_pub.publish(grid)
+        cloud = PointCloud2()
+        cloud.header.frame_id, cloud.header.stamp = 'map', stamp
+        cloud.width = cloud.height = 1
+        cloud.fields = [PointField(name=name, offset=index * 4, datatype=PointField.FLOAT32, count=1)
+                        for index, name in enumerate(('x', 'y', 'z'))]
+        cloud.point_step = cloud.row_step = 12
+        cloud.is_dense = True
+        cloud.data = struct.pack('<fff', .25, .25, .2)
+        obstacles_pub.publish(cloud)
         lio = LioInfo()
         lio.header.frame_id, lio.header.stamp = 'map', stamp
         lio.tracking_valid = diagnostic_ready[0]

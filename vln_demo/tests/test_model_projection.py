@@ -20,6 +20,24 @@ def project(tool, value, arguments=None):
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_fused_view_keeps_layer_ages_and_does_not_imply_synchronization(self):
+        geometry = {'xmin': 10.05, 'xmax': 159.95, 'ymin': -4.95, 'ymax': 144.95,
+                    'plot_rect': [0, 0, 1499, 1499], 'pixels_per_metre': 10,
+                    'source_topics': ['/esdf_map', '/dynamic_obstacles']}
+        layers = {'source_topics': ['/esdf_map', '/dynamic_obstacles'],
+                  'source_stamps_ns': {'/esdf_map': 100, '/dynamic_obstacles': 200},
+                  'source_ages_s': {'/esdf_map': 30.0, '/dynamic_obstacles': 0.1},
+                  'source_skew_s': 29.9, 'synchronized': False,
+                  'esdf_snapshot_reused': True,
+                  'freshness_basis': 'live navigation and obstacles; reusable session ESDF',
+                  'layer_legend': {'esdf': 'distance field', 'obstacles': '#e65100'}}
+        payload = {'ok': True, 'fresh': True, 'view': 'fused',
+                   'views': {'grid': {'legacy': True}, 'fused': geometry}, **layers}
+        result, _, _ = project('observe_lidar', payload)
+        self.assertEqual(result['views'], {'fused': geometry})
+        for key, expected in layers.items():
+            self.assertEqual(result[key], expected)
+
     def test_lidar_selected_view_retains_coordinate_and_health_contract(self):
         view = {"xmin":-4.5,"xmax":6.0,"ymin":-3.0,"ymax":5.0,
                 "pixels_per_metre":31.2,"plot_rect":[60,65,920,605],

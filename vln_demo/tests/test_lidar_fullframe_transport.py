@@ -92,7 +92,7 @@ class LidarFullframeTransportTests(unittest.IsolatedAsyncioTestCase):
                 store.close()
 
     async def test_grid_preserves_original_png_until_actual_model_request(self):
-        await self.check_view("grid")
+        await self.check_view("fused")
 
 
 if __name__ == "__main__":
