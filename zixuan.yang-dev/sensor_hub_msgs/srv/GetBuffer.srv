@@ -1,0 +1,15 @@
+string stream_name
+string query
+uint32 count
+bool has_start_timestamp
+int64 start_timestamp_ns
+bool has_end_timestamp
+int64 end_timestamp_ns
+bool has_target_timestamp
+int64 target_timestamp_ns
+bool has_max_age
+float64 max_age_seconds
+---
+bool success
+string error
+sensor_hub_msgs/BufferedSample[] samples

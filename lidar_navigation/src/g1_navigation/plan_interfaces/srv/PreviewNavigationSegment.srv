@@ -1,0 +1,7 @@
+# Advisory preplan only. World map coordinates, metres, no command publication.
+geometry_msgs/Point start
+geometry_msgs/Point goal
+---
+bool accepted
+string reason
+NavigationSegmentPreview preview

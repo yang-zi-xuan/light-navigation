@@ -1,0 +1,10 @@
+# Per-workspace generated state; shared root rules also apply.
+/build/
+/install/
+/log/
+/lio_log/
+/runtime/
+/Testing/
+/.venv*/
+/*.pcd
+/*.ply

@@ -1,0 +1,92 @@
+"""加载 G1 地图、旧 ESDF/JPS/GCOPTER 规划和前向轨迹控制。"""
+import os
+import yaml
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, EmitEvent, RegisterEventHandler, OpaqueFunction
+from launch.event_handlers import OnProcessExit
+from launch.events import Shutdown
+from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import ComposableNodeContainer, Node
+from launch_ros.descriptions import ComposableNode
+from launch_ros.parameter_descriptions import ParameterValue
+
+
+def _critical_process_exited(event, context):
+    # Includes the optional legacy MPC launch; map consumers stop together.
+    if context.is_shutdown:
+        return []
+    return [EmitEvent(event=Shutdown(reason="Navigation process exited, code " + str(event.returncode)))]
+
+
+def _navigation_nodes(context):
+    """Select one controller for the original MINCO planning chain."""
+    backend = LaunchConfiguration("navigation_backend").perform(context)
+    fusion = LaunchConfiguration("fusion_mode").perform(context).lower() == "true"
+    if fusion and backend != "classic":
+        raise ValueError("fusion_mode requires classic backend")
+    # The fusion manager owns accepted goals and control epochs. The standalone
+    # queue is an alternative owner, never another writer in a fusion session.
+    queue_enabled = backend == "classic" and not fusion
+    share = get_package_share_directory("g1_navigation_bringup")
+    mpc_share = get_package_share_directory("mpc_tracking")
+    planner = Node(package="gcopter", executable="global_planning", name="g1_gcopter",
+                   parameters=[os.path.join(share, "config", "gcopter_param.yaml"),
+                               {"fusion_mode": fusion, "queue.enabled": queue_enabled}], output="screen")
+    relative = Node(package="navigation_bridge", executable="relative_goal_bridge", name="relative_goal_bridge",
+                    parameters=[{"relative_goal.output_observation_stamp": queue_enabled}], output="screen")
+    if backend == "legacy":
+        return [relative, planner,
+            IncludeLaunchDescription(PythonLaunchDescriptionSource(os.path.join(
+                mpc_share, "launch", "mpc_tracking_launch.py")),
+                condition=IfCondition(LaunchConfiguration("mpc"))),
+        ]
+    if backend != "classic":
+        raise ValueError("navigation_backend must be classic or legacy")
+    parameters = [
+        os.path.join(share, "config", "gcopter_param.yaml"),
+        os.path.join(mpc_share, "config", "g1_mpc.yaml"),
+        os.path.join(mpc_share, "config", "mpc_param.yaml"),
+        os.path.join(get_package_share_directory("navigation_bridge"), "config", "navigation_bridge.yaml"),
+        os.path.join(mpc_share, "config", "forward_tracking.yaml"),
+        {"fusion_mode": fusion, "queue.enabled": queue_enabled},
+    ]
+    return [relative] + ([
+        Node(package="navigation_bridge", executable="waypoint_queue", name="waypoint_queue", output="screen"),
+    ] if queue_enabled else []) + [
+        planner,
+        Node(package="mpc_tracking", executable="forward_path_tracking", name="g1_forward_path_tracking",
+             parameters=parameters, output="screen", condition=IfCondition(LaunchConfiguration("mpc"))),
+    ]
+
+
+def generate_launch_description():
+    share = get_package_share_directory("g1_navigation_bringup")
+    with open(os.path.join(share, "config", "cloud_bridge_param.yaml"), encoding="utf-8") as stream:
+        bridge = yaml.safe_load(stream)["/**"]["ros__parameters"]
+    # Foxy 组合节点显式传入字典，避免参数文件的通配节点名在加载组件时丢失。
+    with open(os.path.join(share, "config", "rog_map_param.yaml"), encoding="utf-8") as stream:
+        rog_parameters = yaml.safe_load(stream)["/**"]["ros__parameters"]
+    bridge["cloud_bridge"]["image_path"] = os.path.join(share, "maps", bridge["cloud_bridge"]["image_filename"])
+    bridge["cloud_bridge"]["prior_free_map_path"] = ""
+    container = ComposableNodeContainer(
+        name="g1_map_components", namespace="", package="rclcpp_components",
+        executable="component_container_mt", output="screen",
+        composable_node_descriptions=[
+            ComposableNode(package="rog_map", plugin="rog_map::Component_ROGMap", name="g1_rog_map",
+                           parameters=[rog_parameters, {"fusion_grid_enabled": ParameterValue(
+                               LaunchConfiguration("fusion_mode"), value_type=bool)}]),
+            ComposableNode(package="map_bridge", plugin="Component_Map_Bridge", name="g1_map_bridge",
+                           parameters=[bridge]),
+        ])
+    return LaunchDescription([
+        RegisterEventHandler(OnProcessExit(on_exit=_critical_process_exited)),
+        DeclareLaunchArgument("mpc", default_value="true", description="Start selected trajectory controller"),
+        DeclareLaunchArgument("fusion_mode", default_value="false", description="Use owned absolute goals and control epochs"),
+        DeclareLaunchArgument("navigation_backend", default_value="classic",
+                              description="MINCO chain controller: classic or legacy"),
+        container,
+        OpaqueFunction(function=_navigation_nodes),
+    ])

@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Acquire or release the single camera capture shared by hiking and recording."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import zmq
+
+
+DEPLOY_ROOT_ENV = os.environ.get('HIKING_DEPLOY_ROOT')
+if DEPLOY_ROOT_ENV:
+    ROOT = Path(DEPLOY_ROOT_ENV).expanduser().resolve()
+else:
+    ROOT = (Path(__file__).resolve().parent.parent / 'hiking_deploy_g1').resolve()
+PID_FILE = ROOT / '.shared_camera.pid'
+LOCK_FILE = ROOT / '.shared_camera.flock'
+LOG_FILE = ROOT / '.d435_validation/shared_camera.log'
+ADDRESS = 'tcp://127.0.0.1:5559'
+
+
+def _request(payload, timeout=5):
+    context = zmq.Context()
+    socket = context.socket(zmq.REQ)
+    socket.setsockopt(zmq.SNDTIMEO, int(timeout * 1000))
+    socket.setsockopt(zmq.RCVTIMEO, int(timeout * 1000))
+    try:
+        socket.connect(ADDRESS)
+        socket.send_json(payload)
+        reply = socket.recv_json()
+    except zmq.Again as error:
+        raise TimeoutError('Shared camera control timed out') from error
+    finally:
+        socket.close(0)
+        context.term()
+    if not reply.get('ok'):
+        raise RuntimeError(reply.get('error', 'Shared camera request failed'))
+    return reply
+
+
+def _status():
+    try:
+        return _request({'op': 'status'}, timeout=0.5)
+    except TimeoutError:
+        return None
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        stat = Path('/proc/{}/stat'.format(pid)).read_text()
+        return stat.split(') ', 1)[1].split()[0] != 'Z'
+    except (ProcessLookupError, FileNotFoundError):
+        return False
+
+
+def _saved_pid():
+    try:
+        raw = PID_FILE.read_text(encoding='ascii').strip()
+    except FileNotFoundError:
+        return None
+    if not raw:
+        return None
+    try:
+        pid = int(raw)
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
+def _save_pid(pid):
+    temporary = PID_FILE.with_name(PID_FILE.name + '.tmp.' + str(os.getpid()))
+    try:
+        temporary.write_text(str(int(pid)), encoding='ascii')
+        os.replace(str(temporary), str(PID_FILE))
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def _wait_stopped(pid):
+    deadline = time.monotonic() + 30
+    while _alive(pid):
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Shared camera has not finished closing sensors and restoring video; see ' + str(LOG_FILE))
+        time.sleep(0.1)
+    if _saved_pid() == pid:
+        PID_FILE.unlink(missing_ok=True)
+
+
+def _log_tail():
+    if not LOG_FILE.exists():
+        return ''
+    with LOG_FILE.open('rb') as source:
+        source.seek(max(0, LOG_FILE.stat().st_size - 6000))
+        return source.read().decode('utf-8', errors='replace')
+
+
+def _check_config(status, config):
+    if config is None:
+        return
+    sys.path.insert(0, str(ROOT / 'instinct_onboard'))
+    from instinct_onboard.policy_config import load_policy_config
+    camera = load_policy_config(Path(config))['camera']
+    requested = (int(camera['raw_size'][0]), int(camera['raw_size'][1]), int(camera.get('stream_fps', 60)))
+    depth = next(p for p in status['calibration']['profiles'] if p['stream'] == 'stream.depth')
+    actual = (depth['intrinsics']['width'], depth['intrinsics']['height'], depth['fps'])
+    if actual != requested:
+        raise RuntimeError('Shared camera depth profile {} differs from requested {}; stop its current users before changing profiles'.format(actual, requested))
+
+
+def _capture_launch(capture_config):
+    """Start the streamer that belongs to this config, including RGB when it supports it."""
+    deploy = capture_config.resolve().parents[2]
+    script = deploy / 'instinct_onboard/scripts/stream_depth_history.py'
+    if not script.is_file():
+        deploy = ROOT
+        script = ROOT / 'instinct_onboard/scripts/stream_depth_history.py'
+    python = deploy / '.venv/bin/python'
+    if not python.is_file():
+        python = ROOT / '.venv/bin/python'
+    color_bind = 'tcp://127.0.0.1:5558'
+    for line in capture_config.read_text().splitlines():
+        stripped = line.strip()
+        if stripped.startswith('color_zmq_addr:'):
+            color_bind = stripped.split(':', 1)[1].strip().strip('"').strip("'")
+            break
+    command = [str(python), '-u', str(script),
+               '--config', str(capture_config.resolve()),
+               '--raw-bind', 'tcp://127.0.0.1:5556', '--history-bind', 'tcp://127.0.0.1:5557']
+    if '--color-bind' in script.read_text(errors='replace'):
+        command.extend(['--color-bind', color_bind])
+    environment = os.environ.copy()
+    environment['PYTHONPATH'] = str(deploy / 'instinct_onboard') + os.pathsep + environment.get('PYTHONPATH', '')
+    return deploy, command, environment
+
+
+def acquire(owner, pid, config=None):
+    """Register a live owner, starting shared capture only when absent."""
+    if not owner or int(pid) <= 0:
+        raise ValueError('A nonempty owner and positive PID are required')
+    os.kill(int(pid), 0)
+    with LOCK_FILE.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        status = _status()
+        saved_pid = _saved_pid()
+        if status is None and saved_pid is not None and _alive(saved_pid):
+            deadline = time.monotonic() + 10
+            while status is None and _alive(saved_pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+                status = _status()
+            if status is None and _alive(saved_pid):
+                raise RuntimeError('Shared camera process exists but its control interface is unavailable.\n' + _log_tail())
+        if status is not None and status.get('shutting_down'):
+            _wait_stopped(status['pid'])
+            status = None
+        if status is None:
+            if saved_pid is not None:
+                _wait_stopped(saved_pid)
+            LOG_FILE.parent.mkdir(exist_ok=True)
+            capture_config = (Path(config).expanduser().resolve() if config is not None
+                              else ROOT / 'instinct_onboard/configs/g1_four_policies.yaml')
+            deploy, command, environment = _capture_launch(capture_config)
+            with LOG_FILE.open('ab', buffering=0) as log:
+                process = subprocess.Popen(command, cwd=str(deploy), env=environment,
+                                           stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                           start_new_session=True)
+            _save_pid(process.pid)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                status = _status()
+                if status is not None:
+                    break
+                if not _alive(process.pid):
+                    _wait_stopped(process.pid)
+                    raise RuntimeError('Shared camera startup failed.\n' + _log_tail())
+                time.sleep(0.1)
+            if status is None:
+                raise TimeoutError('Shared camera did not become ready.\n' + _log_tail())
+        _check_config(status, config)
+        return _request({'op': 'acquire', 'owner': owner, 'pid': int(pid)})
+
+
+def release(owner):
+    """Release one owner and wait for final sensor/video cleanup if it was last."""
+    with LOCK_FILE.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        status = _status()
+        if status is None:
+            pid = _saved_pid()
+            if pid is not None:
+                _wait_stopped(pid)
+            return {'ok': True, 'recording': False, 'owners': {}}
+        result = _request({'op': 'release', 'owner': owner}, timeout=30)
+        if result.get('shutting_down'):
+            _wait_stopped(result['pid'])
+        return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('operation', choices=('acquire', 'release'))
+    parser.add_argument('--owner', required=True)
+    parser.add_argument('--pid', type=int)
+    parser.add_argument('--config', type=Path)
+    args = parser.parse_args()
+    if args.operation == 'acquire':
+        if args.pid is None:
+            parser.error('acquire requires --pid')
+        result = acquire(args.owner, args.pid, args.config)
+    else:
+        result = release(args.owner)
+    print(json.dumps({key: result[key] for key in ('recording', 'owners')}))
+
+
+if __name__ == '__main__':
+    main()

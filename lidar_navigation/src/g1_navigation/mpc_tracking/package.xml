@@ -1,0 +1,46 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>mpc_tracking</name>
+  <version>0.0.1</version>
+  <description>MPC trajectory tracking controller</description>
+  <maintainer email="kevinshaoyy2003@gmail.com">Yiyang Shao</maintainer>
+  <license>TODO</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>eigen</depend>
+  <depend>libopencv-dev</depend>
+
+  <!-- 节点、定时器、话题与时间接口 -->
+  <depend>rclcpp</depend>
+  <!-- 查找 gcopter 等包的 share 目录，解析狗洞 mask 图的相对路径 -->
+  <depend>ament_index_cpp</depend>
+  <!-- 消息类型: Twist 与 TwistStamped、PoseStamped (geometry_msgs)，Odometry 与 Path (nav_msgs)，
+       Marker 与 MarkerArray (visualization_msgs)，Empty 与 UInt8 (std_msgs) -->
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>visualization_msgs</depend>
+  <depend>std_msgs</depend>
+  <!-- tf2 与 tf2_ros: 把非 map 坐标系的里程计位姿变换到 map；
+       tf2_geometry_msgs: geometry_msgs 与 tf2 类型互转。
+       tf2_sensor_msgs 已声明，当前源码未包含其头文件 -->
+  <depend>tf2</depend>
+  <depend>tf2_geometry_msgs</depend>
+  <depend>tf2_ros</depend>
+  <depend>tf2_sensor_msgs</depend>
+  <!-- plan_interfaces: 订阅的 MincoTrajectory 与发布的 CmdVelOri 消息定义 -->
+  <depend>plan_interfaces</depend>
+  <depend>sdf_interfaces</depend>
+  <!-- Fusion execution checks localization validity directly, independently of map display/status polling. -->
+  <!-- gcopter: MINCO 轨迹类 (minco.hpp、trajectory.hpp) 与狗洞 mask 图所在的 share 目录 -->
+  <depend>gcopter</depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+
+  <test_depend>ament_lint_auto</test_depend>
+  <test_depend>ament_lint_common</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

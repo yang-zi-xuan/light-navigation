@@ -1,0 +1,201 @@
+from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import threading
+import zmq
+from .config import Settings
+from .pocket3_control import Pocket3Controller
+from .ros_subscribers import RosSensorNode, ROS_AVAILABLE, SingleThreadedExecutor, rclpy
+
+ENDPOINT = os.getenv("VLN_SENSOR_BRIDGE_ENDPOINT", "ipc:///tmp/vln_sensor_bridge.sock")
+
+MOTION_WRITES = frozenset({
+    "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "cancel_lidar_goal",
+    "step", "direct_step", "direct_cancel", "stop",
+})
+CACHE_READS = frozenset({
+    "snapshot", "realsense_color", "phone_image", "phone_image_hd", "pocket3_image",
+    "pocket3_image_hd", "pocket3_state", "phone_gps", "phone_navigation",
+})
+CACHE_READ_OPS = frozenset({"capabilities", "lidar_state", "observe_lidar", "status"})
+
+
+def dispatch_request(request, node, lidar, pocket3, cfg):
+    if request == "snapshot":
+        response = node.snapshot()
+        response["sensors"]["pocket3_state"] = pocket3.state()
+        return response
+    if request == "realsense_color":
+        return node.color_frame()
+    if request == "phone_image":
+        return node.phone_frame()
+    if request == "phone_image_hd":
+        return node.phone_hd_frame()
+    if request == "pocket3_image":
+        return node.pocket3_frame()
+    if request == "pocket3_image_hd":
+        return node.pocket3_hd_frame()
+    if request == "pocket3_state":
+        return pocket3.state()
+    if request == "phone_gps":
+        return node.gps_fix()
+    if request == "phone_navigation":
+        return node.phone_navigation()
+    if request.startswith("{"):
+        try:
+            payload = json.loads(request)
+        except json.JSONDecodeError:
+            payload = {}
+        op = payload.get("op") if isinstance(payload, dict) else None
+        if op == "capabilities":
+            return {"ok": True, "protocol_version": 2,
+                    "motion_backend": cfg.motion_backend,
+                    "lidar_goal_archive": getattr(lidar, "archive", None) is not None,
+                    "direct_protocol": 1 if lidar is None else None,
+                    "direct_duration_min_s": 0.1,
+                    "direct_duration_max_s": 5.0}
+        if op in {"lidar_state", "observe_lidar", "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "query_lidar_goal", "cancel_lidar_goal"}:
+            return lidar.request(payload) if lidar else {"ok": False, "error": "lidar_backend_disabled"}
+        if op == "pocket3_control":
+            return pocket3.set_control({key: value for key, value in payload.items() if key != "op"})
+        if op == "step":
+            return node.legacy_step(payload)
+        if op in {"direct_step", "direct_query", "direct_cancel"}:
+            return node.direct_request(payload)
+        if op == "stop":
+            return node.stop_vln()
+        if op == "status":
+            return node.vln_status()
+    return {"ok": False, "error": "unknown request"}
+
+
+def encode_response(request, node, lidar, pocket3, cfg):
+    """Dispatch once; a bad sample or handler must not break the RPC exchange."""
+    try:
+        if isinstance(request, bytes):
+            request = request.decode("utf-8")
+        response = dispatch_request(request, node, lidar, pocket3, cfg)
+        return json.dumps(response, separators=(",", ":"), allow_nan=False)
+    except Exception as exc:
+        response = {"ok": False, "error": "bridge_request_failed",
+                    "exception": type(exc).__name__}
+        try:
+            payload = json.loads(request)
+        except Exception:
+            payload = None
+        if (isinstance(payload, dict) and isinstance(payload.get("op"), str)
+                and payload["op"] in MOTION_WRITES):
+            # The handler may have dispatched before failing, or only its
+            # reply encoding failed. Never report rejection or retry motion.
+            response["command_outcome_unknown"] = True
+        return json.dumps(response, separators=(",", ":"), allow_nan=False)
+
+
+def is_cache_read(request):
+    """Only known cache reads may run alongside the serial ROS service lane."""
+    try:
+        text = request.decode("utf-8") if isinstance(request, bytes) else request
+        if text in CACHE_READS:
+            return True
+        payload = json.loads(text)
+        return (isinstance(payload, dict) and isinstance(payload.get("op"), str)
+                and payload["op"] in CACHE_READ_OPS)
+    except Exception:
+        return False
+
+
+def serve_requests(socket, executor_thread, node, lidar, pocket3, cfg, ros_ok):
+    # ROS caches return locked snapshots. Keep all service calls (including
+    # queries) and writes in one FIFO lane; no new rclpy Client concurrency.
+    readers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bridge-read")
+    commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-command")
+    pending = {}
+    try:
+        while ros_ok():
+            if not executor_thread.is_alive():
+                # A live IPC socket with a dead ROS executor cannot recover by
+                # itself. Exit so the service manager can restart this bridge.
+                raise RuntimeError("ros_executor_stopped")
+            for future in list(pending):
+                if future.done():
+                    envelope = pending.pop(future)
+                    response = future.result().encode("utf-8")
+                    try:
+                        socket.send_multipart(envelope + [response], zmq.NOBLOCK)
+                    except zmq.Again:
+                        # A timed-out/slow client must not block observations.
+                        # Its motion outcome remains unknown; never redispatch.
+                        pass
+            if socket.poll(20 if pending else 250, zmq.POLLIN):
+                frames = socket.recv_multipart()
+                request = frames[-1]
+                pool = readers if is_cache_read(request) else commands
+                future = pool.submit(encode_response, request, node, lidar, pocket3, cfg)
+                # Preserve the REQ identity/delimiter (and optional request ID).
+                # Only this thread touches the ZeroMQ socket.
+                pending[future] = frames[:-1]
+    finally:
+        # Do not start queued writes after ROS failure or bridge shutdown.
+        for future in pending:
+            future.cancel()
+        readers.shutdown(wait=True)
+        commands.shutdown(wait=True)
+
+
+def main():
+    if not ROS_AVAILABLE:
+        raise SystemExit("ROS2 Python modules not found. Run this with hiking_deploy_g1/setup_g1_foxy.sh sourced.")
+    cfg = Settings()
+    os.environ["ROS_DOMAIN_ID"] = cfg.ros_domain_id
+    rclpy.init()
+    node = RosSensorNode(
+        cfg.livox_cloud_topic, cfg.livox_imu_topic, cfg.joystick_topic,
+        cfg.realsense_color_topic, cfg.realsense_color_max_width, cfg.realsense_color_jpeg_quality,
+        cfg.phone_image_topic, cfg.phone_image_freshness_ms, cfg.realsense_color_zmq_addr,
+        phone_image_hd_topic=cfg.phone_image_hd_topic,
+        phone_image_hd_max_width=cfg.phone_image_hd_max_width,
+        phone_image_hd_jpeg_quality=cfg.phone_image_hd_jpeg_quality,
+        phone_image_hd_freshness_ms=cfg.phone_image_hd_freshness_ms,
+        phone_gps_topic=cfg.phone_gps_topic,
+        phone_gps_freshness_ms=cfg.phone_gps_freshness_ms,
+        phone_navigation_topic=cfg.phone_navigation_topic,
+        phone_navigation_freshness_ms=cfg.phone_navigation_freshness_ms,
+        pocket3_image_topic=cfg.pocket3_image_topic,
+        pocket3_image_max_width=cfg.pocket3_image_max_width,
+        pocket3_image_jpeg_quality=cfg.pocket3_image_jpeg_quality,
+        pocket3_image_freshness_ms=cfg.pocket3_image_freshness_ms,
+        pocket3_image_hd_topic=cfg.pocket3_image_hd_topic,
+        pocket3_image_hd_max_width=cfg.pocket3_image_hd_max_width,
+        pocket3_image_hd_jpeg_quality=cfg.pocket3_image_hd_jpeg_quality,
+        pocket3_image_hd_freshness_ms=cfg.pocket3_image_hd_freshness_ms,
+    )
+    lidar = None
+    if cfg.motion_backend == "lidar":
+        from .lidar_ros import LidarRosBridge
+        lidar = LidarRosBridge(node)
+    pocket3 = Pocket3Controller(node, cfg)
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    spin_thread = threading.Thread(target=executor.spin, daemon=True)
+    spin_thread.start()
+    context = zmq.Context.instance()
+    socket = context.socket(zmq.ROUTER)
+    socket.setsockopt(zmq.LINGER, 0)
+    socket.bind(ENDPOINT)
+    print("VLN ROS sensor bridge ready", flush=True)
+    try:
+        serve_requests(socket, spin_thread, node, lidar, pocket3, cfg, rclpy.ok)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        socket.close(0)
+        if lidar is not None:
+            lidar.close()
+        node.shutdown_gate()
+        executor.shutdown(timeout_sec=2.0)
+        node.destroy_node()
+        rclpy.shutdown()
+
+if __name__ == "__main__":
+    main()

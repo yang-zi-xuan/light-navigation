@@ -1,0 +1,114 @@
+/**:
+    ros__parameters:
+          # If [enable = true], the ROG-Map will actively take ros topic as input.
+        #  else user should call function [updateMap] to update the map.
+        rog_map:
+          resolution: 0.1 # 概率地图栅格边长，单位 m
+          inflation_resolution: 0.2 # 历史配置兼容项，单位 m；当前 ProbMap 未维护膨胀图
+          inflation_step: 1 # 历史配置兼容项，当前占据输出使用原始概率图
+          unk_inflation_en: false # 历史配置兼容项，当前不提供未知区域膨胀输出
+          unk_inflation_step: 1 # 历史配置兼容项，当前不参与规划障碍距离计算
+          map_size: [50.6, 50.6, 1.25] # XY预留对齐余量以完整覆盖25m半范围；奇数inflation_ratio=3，实际505x505x13格即50.5x50.5x1.3m
+          # If the map rolling is disable, the map origin [m] should be set.
+          fix_map_origin: [0.0, 0.0, 0.0] # 关闭滑动时使用的固定地图中心，单位 m
+          frontier_extraction_en: false # 是否维护前沿栅格
+
+          fading_time_cnt: 10 # 最后hit后第11次已处理更新遗忘至unknown，原100为第101次，残留上限降至0.109倍；无新输入不计数
+          ray_evidence:
+            max_rate_hz: 10.0 # 真实扫描3D hit/free证据最大发送频率Hz；仅有订阅者才生成，不加入网页profile
+            max_free_voxels: 20000 # 单扫描free证据上限；超额省略，缺失不表示free
+            max_hit_voxels: 40000 # 单扫描真实hit证据上限；全部hit始终参与free排除，总上限60000点
+          
+          tbb_max_thread_global: 4 # TBB 最大并行线程数
+          # 2D 球面角度降采样：水平360桶 x 垂直(FOV内)桶数
+          # 总桶数为 h_num * v_num，分别配置水平与垂直角度桶。
+          cloud_filter:
+            cloud_filter_en: false # 是否启用球面角度分桶降采样
+            cloud_filter_h_num: 180       # 水平方位角桶数，覆盖 0 到 360 度
+            cloud_filter_v_num: 50        # 垂直俯仰角桶数 (elev_min~elev_max范围内)
+            cloud_filter_elev_min: -25.0  # 俯仰角下界 (度)
+            cloud_filter_elev_max:  75.0  # 俯仰角上界 (度)
+
+          # Virtual ceil and ground
+          virtual_ceil_height: 9999.0 # 虚拟顶面高度，单位 m
+          virtual_ground_height: -9999.0 # 虚拟地面高度，单位 m
+
+          # block_inf_pt: false
+          # kd_tree_en: false
+          # safe_margin: 0.0
+
+          load_pcd_en: false # 是否从配置的 PCD 文件加载地图
+          #  pcd_name: "/home/yunfan/Workspace/rog_ws/src/ROG-Map/examples/rog_map_example/PCD/small_forest_002.pcd"
+
+          ros_callback:
+            enable: true # 通过 ROS 订阅更新点云和里程计
+            cloud_topic: "/cloud_registered" # 注册点云输入
+            odom_topic: "/Odometry_to_base_link" # 机体里程计输入
+            odom_lidar_topic: "/odometry/primary_lidar" # 雷达原点里程计，射线起点与点云原点一致
+            # cloud_topic: "/sim_lio/pointcloud"
+            # odom_topic: "/sim_odom"
+            # odom_lidar_topic: "/sim_odom"
+            odom_timeout: 2.0 # 里程计过期阈值，单位 s，超时丢弃输入点云帧
+
+          map_sliding:
+            enable: true # 是否随机器人位置滑动局部地图
+            # The minimum distance [m] to slide the map.
+            threshold: 0.1 # 触发地图滑动的最小位移，单位 m
+
+          esdf:
+            enable: false # 是否维护 ROGMap 自身的 ESDF
+            resolution: 0.1 # ESDF 栅格边长，单位 m
+            # The range of esdf around the odom [m].
+            local_update_box: [5.0, 5.0, 3.0] # 里程计周围 ESDF 更新盒边长，单位 m
+
+          visualization:
+            enable: true # 是否发布地图可视化
+            # when enabled, use rqt_reconfigure to change the visualization parameters.
+            use_dynamic_reconfigure: false # 可视化动态参数开关，按 Config 读取
+            # The rate of visualization [Hz], if set to 0, the visualization will not be triggered by frame.
+            time_rate: 5.0 # 整图定时发布频率，单位 Hz；/rog_map/occ 同时驱动二维 SDF，限制整图复制和投影负载
+            # 当前 frame_rate 仅加载保存，未接入发布逻辑。
+            frame_rate: 0 # Config 读取后无调用方，当前不控制发布频率
+            # visualization range along the odom [m].
+            range: [50.0, 50.0, 3.0] # /rog_map/occ导出XY半范围25m，机器人周围盒边长，单位 m，任一非正分量关闭显示
+            frame_id: "map" # Config 读取后未用于输出，当前发布消息固定为 map
+            pub_unknown_map_en: false # 是否发布未知区域地图
+
+          # Intensity filter for input point cloud. If the point intensity is less than this value,
+          # it will be ignored (to avoid noise like dusk).
+          intensity_thresh: -10 # 正值启用强度过滤，丢弃低于阈值的点
+          # The temporal downsample rate for input point cloud.
+          #  e.g. if set to k, the point cloud will be downsampled to 1/k.
+          point_filt_num: 1 # 每此数量输入点保留一个，不足 1 按 1 处理
+          # 去重体素参数当前仅加载并计算倒数；非正值回退为地图分辨率。
+          dedup_voxel_size: 0.1 # 去重体素边长，单位 m
+
+          # Probabilistc update
+          raycasting:
+            # if disable, the map will only maintain occupied information, and all other grid
+            # will be considered as unknown.
+            enable: true # 启用射线空闲更新；关闭时只维护命中占据
+            # blind_filter_en: false
+            # blind_filter_dis: 1.0
+            batch_update_size: 1 # 累计点云帧数达到此值时合并更新概率
+            local_update_box: [50.0, 50.0, 4.0] # 射线更新XY半范围25m，盒边长，单位 m
+            # The range of raycasting [m].
+            ray_range: [0.0, 30.0] # 射线最小与最大距离，单位 m
+
+            p_min: 0.12 # 占据概率下限
+            p_miss: 0.49 # 射线穿过栅格的未命中更新概率
+            p_free: 0.499 # 空闲分类概率阈值
+            p_occ: 0.85 # 占据分类概率阈值
+            p_hit: 0.9 # 射线终点命中的更新概率
+            p_max: 0.98 # 占据概率上限
+            # The threshold of a non-occupied inf map grid to be considered as free. [0.0-1.0]
+            # for counter map, if each cell contains N cells in prob map, then only when
+            # N_unk > N * unk_thresh cells are unknown, the cell will be considered as unknown.
+            # example: 1) if unk_thresh is set 0.0, then once at least one cell in prob map is unknown,
+            #             the cell will be considered as unknown.
+            #         2) if unk_thresh is set to 1.0, then only all cells in prob map are unknown,
+            #             the cell will be considered as unknown.
+            # in all, 1.0 is more aggressive while 0.0 is more conservative.
+            unk_thresh: 1.0 # ESDF 计数地图未知比例阈值，范围 0 到 1
+
+            use_dirty_indices: true # 仅遍历本轮缓存的变更栅格以更新概率

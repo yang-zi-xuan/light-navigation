@@ -1,0 +1,22 @@
+.env
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.venv-agent/
+.runtime/
+traces/
+
+# Local credentials, tools, backups, and runtime outputs
+.env.*
+!.env.example
+.aws/
+.codex/
+.agents/
+.backups/
+.api_profiles/
+logs/
+log/
+*.log
+data/
+recordings/

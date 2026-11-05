@@ -1,0 +1,21 @@
+{
+  "atol": 0.0001,
+  "inputs": {
+    "proprio_history": [
+      1,
+      1920
+    ]
+  },
+  "kind": "lsio",
+  "max_abs_error": 6.8247318267822266e-06,
+  "mean_abs_error": 9.950057346941321e-07,
+  "outputs": {
+    "actions": [
+      1,
+      29
+    ]
+  },
+  "passed": true,
+  "rtol": 0.0001,
+  "samples": 8
+}

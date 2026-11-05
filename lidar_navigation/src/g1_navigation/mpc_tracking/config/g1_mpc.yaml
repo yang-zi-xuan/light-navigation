@@ -1,0 +1,140 @@
+# mpc_tracking 节点参数，由 MpcTrackingNode 构造函数读取，只在节点启动时生效。
+# 状态和预测值位于 frames.world，CmdVelOri 位于期望航向平面。单位为 m、s、rad。
+/**: # 通配节点名，本包 launch 中的节点名为 mpc_tracking
+  ros__parameters:
+    frames:
+      world: map # 轨迹与水平速度的世界系
+      body: g1_base_link # G1 机体里程计 child frame。
+      command_reference: g1_mpc_reference # CmdVelOri 的期望航向平面标识，不是机体 TF
+    visualization:
+      z_m: 0.0 # 三类轨迹 Marker 的世界 z 高度 (m)，不表示实测地面
+    mpc:
+      # 状态顺序 x, y, yaw, v_x, v_y, v_yaw，单位 m, m, rad, m/s, m/s, rad/s
+      q_weight: [1e4, 1e4, 1e4, 1.0, 1.0, 0.1] # 必填状态误差权重，长度 6，每项须为有限非负值
+      # 控制量顺序 F_x, F_y, tau_z，单位 N, N, N·m
+      r_weight: [1e-4, 1e-4, 1e-4] # 必填控制量权重，长度 3，每项须为有限非负值
+      max_horizon: 20 # 预测步数 N，变步长时须等于 variable_dt_steps 之和
+      dt: 0.05 # 固定预测步长 (s)，未启用变步长或变步长配置无效时使用
+      # true 且配置有效时，B 矩阵位置行含 0.5*dt^2/m 项，各步 Q、R 按 dt_i/dt_ref 缩放
+      enable_variable_dt: true # 是否启用变步长预测网格
+      dt_ref: 0.05 # 代价缩放参考步长 (s)，通常取与 dt 相同
+      variable_dt_steps: [5, 5, 10] # 各段步数，与 variable_dt_values 等长，每项大于 0
+      # 当前三段依次为 5 步 10ms、5 步 20ms、10 步 50ms，预测总时长 0.65s
+      variable_dt_values: [0.01, 0.02, 0.05] # 各段步长 (s)，每项大于 1e-6
+      max_force: 100.0 # F_x、F_y 单轴限幅 (N)，同时是力滤波输出的幅值上限
+      max_torque: 5.0 # tau_z 限幅 (N·m)，同时是力矩滤波输出的幅值上限
+      mass: 20.0 # BPX 算法基线质量 (kg)，仅用于候选计算，尚无 G1 动力学标定
+      inertial_z: 1.0 # BPX 算法基线绕 z 轴转动惯量 (kg·m^2)，用于力矩到角加速度的换算
+    controller:
+      odom_timeout_s: 0.5 # 里程计接收和 ROS 时间戳有效期 (s)，须大于 0
+      timer_interval: 0.01 # 控制定时器周期 (s)，取整毫秒，并决定滤波采样频率
+      # 用于选取 MPC 输出步 delay_index，以及延迟补偿时状态前推的时长
+      delay_time: 0.0 # 控制链路延迟 (s)
+      # true: 把当前状态按已发布命令历史前推 delay_time 得到 x_unlock，
+      #       作为 MPC 初始状态，并取第 1 步控制作为命令
+      # false: 以 delay_time 对应的预测步 delay_index 输出命令
+      enable_delay_buffer_compensation: false # 是否启用基于命令历史的延迟补偿
+      buffer_horizon_time: 0.4 # 命令历史在 delay_time 之外多保留的时长 (s)
+      # 小于 timer_interval 时，启动阶段会抬高到 timer_interval
+      lock_propagation_dt: 0.01 # 状态前推的积分步长 (s)
+      # 前推速度 = blend*已发布速度命令 + (1-blend)*由力换算的速度增量，范围 0 到 1
+      buffer_velocity_blend: 0.5 # 已发布速度命令的融合比例
+      # true: 命令历史覆盖不足时放弃前推，回退为 delay_index 输出
+      # false: 覆盖不足时改用预测速度继续前推
+      keep_legacy_delay_steps_fallback: true # 命令历史覆盖不足时的处理方式
+      cross_hole:
+        # false 时不读取 mask 图，cross_hole_deform 恒为 0，本组其余开关均不生效
+        enable: false # G1 无该 BPX 伸缩能力，禁用狗洞逻辑
+        # 下面两行 image_path 与 image_origin_m 是另一张地图的取值，当前未启用
+        # image_path: "config/cross_hole.png" # 另一张地图的 mask 图路径
+        # image_origin_m: [-14.075, -7.575] # 另一张地图的左下角像素中心坐标 (m)
+        # 绝对路径原样使用，相对路径按 gcopter 包 share 目录解析，
+        # 也可写 package://gcopter/config/f11.png，读取失败时只告警，按位置的判断恒为否
+        image_path: "config/f11.png" # 狗洞 mask 图路径
+        # 须与导航侧 CrossHole.ImageOrigin 一致，列表长度不足 2 时保持代码默认值 [-14.1, -7.6]
+        image_origin_m: [-9.125, -2.025] # 图片左下角像素中心在 map 系的坐标 [x, y] (m)
+        # 须大于 1e-9 并与导航侧一致，否则不加载 mask 图
+        image_resolution_m_per_pixel: 0.05 # 单像素边长 (m/pixel)
+        black_threshold: 128 # 灰度阈值 (0 到 255)，灰度小于等于该值的像素视为狗洞区域
+        # 机器人位于膨胀后的区域内时 cross_hole_deform 置 1，0 表示不膨胀
+        hold_dilate_px: 4 # 狗洞区域的膨胀半径 (pixel)
+        # 轨迹消息 header 时间戳距今超过该值后，不再按轨迹时间区间触发伸缩，按位置的判断不受影响
+        stale_traj_timeout: 0.35 # 轨迹过期时间 (s)，0 表示不检查
+        # true: 伸缩准备时间不足时，在进入狗洞前原地等待，等待期间发布零速度零力命令
+        enable_pretime_wait: false # 是否启用 pre_time 不足时的原地等待
+        # 等待时长 = pre_time - 距进入狗洞的轨迹时间 - 已持续伸缩的时间
+        pre_time: 1.6 # 进入狗洞区域前需要预留的伸缩准备时间 (s)，负值按 0 处理
+        # 轨迹时间落在狗洞生效区间内时，参考速度 v_x、v_y 乘以该系数，非负有限值，否则回退为 1.0
+        velocity_scale: 1.5 # 狗洞区间内的参考速度缩放系数
+        # 守卫生效条件: 已收到 gimbal_mode，消息未超时，机器人位于狗洞区域或即将进入，
+        # 且 gimbal_mode 不等于 gimbal_mode_stowed_value。此时原地保持，cross_hole_deform 置 1
+        enable_gimbal_stow_guard: false # gimbal_mode 守卫开关
+        # 距进入狗洞区域的轨迹时间不超过该值时开始检查 gimbal_mode
+        gimbal_stow_guard_time: 0.12 # 守卫提前检查的时间 (s)，负值按 0 处理
+        # 超时按无数据处理，守卫不生效
+        gimbal_mode_timeout: 1.0 # gimbal_mode 消息的有效期 (s)，0 表示不检查，负值按 0 处理
+        gimbal_mode_stowed_value: 3 # 视为已收起的 gimbal_mode 取值 (UInt8)，超出 0 到 255 时截断
+      # 期望航向 = alpha*上一步期望航向 + (1-alpha)*轨迹切向航向，0 表示不滤波
+      lowpass_yaw_alpha: 0.0 # 期望航向低通系数，范围 0 到 1
+      stop_threshold: 0.1 # 到轨迹终点距离小于该值 (m) 时，发布零速度零力命令
+      close_threshold: 0.2 # 到轨迹终点距离小于该值 (m) 时关闭最小速度补偿，保留终端航向控制
+      # 机器人 (x, y, yaw) 三元组的范数不超过 0.5 时，投影时间不小于该值
+      min_project_time: 0.1 # 投影时间下限 (s)
+      # 到终点距离大于 close_threshold 时，命令线速度低于该值会被抬高，方向指向 MPC 预测轨迹末点
+      # 本地直连参考 (replan.consider_previous_trajectory 为 false) 也以该值作为速度下限
+      min_lin_vel: 0.8 # 最小线速度 (m/s)，距终点大于 close_threshold 时生效
+      final_yaw_tolerance_deg: 15.0 # 到点后允许的终端航向误差，单位 degree，范围 10 到 20。
+      final_yaw_kp: 1.5 # 到点原地转向比例增益，单位 (rad/s)/rad。
+      final_yaw_rate_max: 0.6 # 到点原地转向角速度上限，单位 rad/s。
+    # 力前馈滤波器，对 MPC 输出转换到机体系的 f_x、f_y、tau_z 滤波后再发布
+    # 下列取值按 max_force=100N, max_torque=5N·m, mass=22kg, 控制频率 100Hz 设计，
+    # 当前 mpc.mass 为 20.0，采样频率取 1/controller.timer_interval
+    # 瞬时截止频率与 fc_base 相差超过 1Hz 时才重算滤波系数
+    force_filter:
+      enable: true # 是否启用滤波，false 时力与力矩不经滤波直接发布
+      force_gain: 0.0 # 力前馈增益，发布的 f_x、f_y、tau_z 均乘以该值，0 表示不下发力前馈
+      # 力滤波参数，用于 f_x、f_y，单位 N，输出幅值上限为 mpc.max_force
+      force:
+        # 相邻两次输入之差超过该值时，按 ramp_rate 限制这次跳变，当前为 max_force 的 40%
+        spike_threshold: 40.0 # 尖峰检测阈值 (N)
+        ramp_rate: 400.0 # 尖峰期间输入的最大变化率 (N/s)
+        fc_base: 20.0 # 基础截止频率 (Hz)，当前为控制频率 100Hz 的 1/5
+        fc_min: 5.0 # 自适应截止频率下限 (Hz)
+        fc_max: 40.0 # 自适应截止频率上限 (Hz)，须小于采样频率的一半
+        # 截止频率 = fc_base + adapt_gain*输入变化率，再限制在 fc_min 与 fc_max 之间
+        adapt_gain: 0.05 # 自适应增益 (Hz 每 N/s)
+        rate_limit: 120.0 # 输出最大变化率 (N/s)
+        # 滤波输出幅值小于该值时置 0，当前为 max_force 的 0.5%
+        deadzone: 0.5 # 死区 (N)
+      # 力矩滤波参数，用于 tau_z，单位 N·m，输出幅值上限为 mpc.max_torque
+      # 设计依据 max_torque=5N·m, inertial_z=1.0, 最大角加速度 5rad/s^2
+      torque:
+        spike_threshold: 2.5 # 尖峰检测阈值 (N·m)，当前为 max_torque 的 50%
+        ramp_rate: 5.0 # 尖峰期间输入的最大变化率 (N·m/s)，等于最大角加速度乘 inertial_z
+        fc_base: 10.0 # 基础截止频率 (Hz)
+        fc_min: 5.0 # 自适应截止频率下限 (Hz)
+        fc_max: 20.0 # 自适应截止频率上限 (Hz)，须小于采样频率的一半
+        adapt_gain: 0.1 # 自适应增益 (Hz 每 N·m/s)，力矩变化相对敏感
+        rate_limit: 4.0 # 输出最大变化率 (N·m/s)，略小于 ramp_rate
+        deadzone: 0.025 # 死区 (N·m)，滤波输出幅值小于该值时置 0，当前为 max_torque 的 0.5%
+    pub:
+      cmd_vel_ori_topic: /g1/cmd_vel_ori # 原算法候选，仅观察
+      map_velocity_topic: /g1/mpc/map_velocity # TwistStamped，世界系速度候选，仅观察
+      target_pose_topic: /g1/mpc_target_pose # MPC 预测终点 PoseStamped
+      received_traj_marker_topic: /g1/controller/received_trajectory # 输入轨迹 Marker
+      planned_traj_marker_topic: /g1/controller/planned_trajectory # 预测轨迹 Marker
+      mpc_expected_traj_marker_topic: /g1/controller/mpc_expected_trajectory # 参考轨迹 Marker
+    sub:
+      # nav_msgs/Odometry，QoS 为 SensorDataQoS
+      # frame_id 不是 frames.world 时查询该时刻 TF；无变换时拒绝输入
+      # child_frame_id 必须为 frames.body；twist 用完整姿态旋转到世界系后取平面分量
+      odom_topic: "/Odometry_to_base_link" # 里程计话题
+      # std_msgs/UInt8，QoS 为 SensorDataQoS，仅供上方 gimbal_mode 守卫使用
+      gimbal_mode_topic: "/mcu_bridge/gimbal_mode" # gimbal_mode 话题
+    replan:
+      deviation_threshold: 1.2 # 当前位置距投影轨迹点超过该值 (m) 时发布 /force_replan，0 或负值关闭
+      cooldown: 2.0 # 两次发布 /force_replan 的最小间隔 (s)，计时从节点启动开始
+      # true: 只发布 /force_replan，继续沿用旧轨迹跟踪
+      # false: 除发布 /force_replan 外，改用直连旧轨迹终点的本地参考，直到收到新轨迹
+      consider_previous_trajectory: true # 重规划期间是否沿用旧轨迹
+    # /force_replan 由 MPC 发布，启动入口可通过 remap 改名。

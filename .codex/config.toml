@@ -1,0 +1,8 @@
+# Native image results are delivered by this MCP server in one robot_observe call.
+# Loaded by Codex clients for this trusted project when they connect/reconnect.
+# Attach only: the operator prepares the persistent bridge and devices beforehand.
+[mcp_servers.longan_robot]
+command = "bash"
+args = ["/home/unitree/longan-codex-dev/vln_demo/run_codex.sh", "--backend", "lidar", "--attach", "ipc:///tmp/longan_codex_bridge.sock"]
+startup_timeout_sec = 20
+tool_timeout_sec = 30

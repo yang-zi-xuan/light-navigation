@@ -1,0 +1,134 @@
+{
+  "tools": {
+    "observe_d435": {
+      "brief": "读脚前局部米制深度摘要/灰度预览。",
+      "document": "realsense"
+    },
+    "observe_realsense_color": {
+      "brief": "读向下机位的脚前RGB图，不是深度图或远景。",
+      "document": "realsense"
+    },
+    "observe_phone_image": {
+      "brief": "读胸前640×360彩色图，不转相机。",
+      "document": "phone_camera"
+    },
+    "observe_phone_image_hd": {
+      "brief": "读同一胸前机位1280×720彩色图，适合文字/小物体，不要求先普通图。",
+      "document": "phone_camera"
+    },
+    "observe_pocket3_image": {
+      "brief": "Pocket 3目前暂时禁用，用户明确恢复前不得调用。",
+      "document": "pocket3"
+    },
+    "observe_pocket3_image_hd": {
+      "brief": "Pocket 3目前暂时禁用，用户明确恢复前不得调用。",
+      "document": "pocket3"
+    },
+    "observe_pocket3_state": {
+      "brief": "Pocket 3目前暂时禁用，用户明确恢复前不得调用。",
+      "document": "pocket3"
+    },
+    "observe_pocket3_at": {
+      "brief": "Pocket 3暂禁，用户恢复前不得调用。恢复后pan_deg/tilt_deg为设备绝对角；resolution=low 640×360、hd 1280×720、both两张，均1Hz。",
+      "document": "pocket3"
+    },
+    "set_pocket3_control": {
+      "brief": "Pocket 3目前暂时禁用，用户明确恢复前不得调用。",
+      "document": "pocket3"
+    },
+    "observe_phone_gps": {
+      "brief": "读WGS84 GPS和质量，仅has_fix/fresh有效时使用；无fix不可用。",
+      "document": "phone_navigation"
+    },
+    "observe_phone_coarse_location": {
+      "brief": "读独立近似位置及可用目标距离/地理方位。",
+      "document": "phone_navigation"
+    },
+    "observe_phone_navigation": {
+      "brief": "只读现有手机路线和下一指引，仅使用ok/fresh/navigable且目标ID匹配的指引。",
+      "document": "phone_navigation"
+    },
+    "set_phone_navigation_target": {
+      "brief": "用有来源的GCJ02终点及≤8有序途经点设置手机目标。",
+      "document": "phone_navigation"
+    },
+    "observe_lidar": {
+      "brief": "只读map位姿/目标/进度；include_image=true附overview或半径25米local图。",
+      "document": "lidar_navigation"
+    },
+    "set_lidar_goal": {
+      "brief": "提交map绝对x/y米制目标，yaw_deg从+X逆时针、省略不强制对向；单目标替换并清空旧队列。",
+      "document": "lidar_navigation"
+    },
+    "step": {
+      "brief": "仅兼容direct：lx右移/ly前进/rx右转，[-1,1]、死区0.15；duration_s=1–60秒，按距离/预计速度选择。",
+      "document": "direct_motion"
+    },
+    "finish_navigation": {
+      "brief": "仅任务到达、用户停止、手柄接管、急停或显式暂停时结束推理；缺失信息或工具报错不单独结束任务。不撤销雷达目标，不等于停车。",
+      "document": null
+    },
+    "answer_user": {
+      "brief": "完整回答独立问答或澄清，不发运动；导航未完成时不用来中途退出。",
+      "document": null
+    },
+    "memory_overview": {
+      "brief": "刷新当前任务计数、轮次和最近20条元数据，不是内容摘要。",
+      "document": "memory"
+    },
+    "memory_list": {
+      "brief": "按kind/cycle/source/image_id分页列元数据与编号，limit=1–100；latest_only仅列最新总结。",
+      "document": "memory"
+    },
+    "memory_read": {
+      "brief": "按record_id读取相关原文页；offset/limit按字符，单页≤16000，next_offset表示后页。",
+      "document": "memory"
+    },
+    "memory_read_image": {
+      "brief": "按image_id取归档原图及原始来源/时间，latest_annotation仅是总结索引。",
+      "document": "memory"
+    },
+    "observe_phone_history": {
+      "brief": "按cycle读该轮已保存普通手机图；未必每轮有图，不自动对应高清。",
+      "document": "memory"
+    },
+    "sensor_health": {
+      "brief": "只读任务所需的数据可用性/年龄，不用于预检或故障排查。",
+      "document": "sensor_status"
+    }
+  },
+  "documents": {
+    "phone_camera": {
+      "path": "documents/phone_camera.md",
+      "title": "胸部手机相机"
+    },
+    "pocket3": {
+      "path": "documents/pocket3.md",
+      "title": "Pocket 3 云台、画面与控制"
+    },
+    "realsense": {
+      "path": "documents/realsense.md",
+      "title": "RealSense 近地彩色与深度"
+    },
+    "lidar_navigation": {
+      "path": "documents/lidar_navigation.md",
+      "title": "雷达地图与目标导航"
+    },
+    "phone_navigation": {
+      "path": "documents/phone_navigation.md",
+      "title": "手机地理定位和导航"
+    },
+    "memory": {
+      "path": "documents/memory.md",
+      "title": "当前任务原文与图片记忆"
+    },
+    "direct_motion": {
+      "path": "documents/direct_motion.md",
+      "title": "direct 后端动作"
+    },
+    "sensor_status": {
+      "path": "documents/sensor_status.md",
+      "title": "数据可用性"
+    }
+  }
+}

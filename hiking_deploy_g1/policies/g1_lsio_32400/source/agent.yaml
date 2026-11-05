@@ -1,0 +1,131 @@
+seed: 42
+device: cuda:0
+num_steps_per_env: 24
+max_iterations: 50000
+empirical_normalization: true
+policy:
+  class_name: ActorCriticLSIO
+  per_frame_proprio_dim: 96
+  short_history_len: 3
+  proprio_history_len: 20
+  actor_hidden_dims:
+  - 256
+  - 256
+  - 128
+  critic_hidden_dims:
+  - 256
+  - 256
+  - 128
+  activation: elu
+  init_noise_std: 1.0
+  noise_std_type: scalar
+algorithm:
+  class_name: ReconstructorAMPPPO
+  num_learning_epochs: 5
+  num_mini_batches: 4
+  learning_rate: 0.001
+  schedule: adaptive
+  gamma: 0.99
+  lam: 0.95
+  entropy_coef: 0.005
+  desired_kl: 0.01
+  max_grad_norm: 1.0
+  value_loss_coef: 1.0
+  use_clipped_value_loss: true
+  clip_param: 0.2
+  normalize_advantage_per_mini_batch: false
+  symmetry_cfg: null
+  rnd_cfg: null
+  amp:
+    enable_amp: true
+    motion_files:
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u539F\
+      \u5730\u8F6C\u5708_\u52A0\u51CF\u901F_\u9006\u65F6\u9488_\u5C0F\u6446\u624B\
+      .txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u539F\
+      \u5730\u8F6C\u5708_\u52A0\u51CF\u901F_\u9006\u65F6\u9488_\u5C0F\u6446\u624B\
+      _mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u539F\
+      \u5730\u8F6C\u5708_\u52A0\u51CF\u901F_\u987A\u65F6\u9488_\u5C0F\u6446\u624B\
+      .txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u539F\
+      \u5730\u8F6C\u5708_\u52A0\u51CF\u901F_\u987A\u65F6\u9488_\u5C0F\u6446\u624B\
+      _mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u540E\
+      \u9000_\u4E2D\u901F_\u5C0F\u6446\u624B_000.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u540E\
+      \u9000_\u4E2D\u901F_\u5C0F\u6446\u624B_000_mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u540E\
+      \u9000_\u4F4E\u901F_\u5C0F\u6446\u624B_001.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u540E\
+      \u9000_\u4F4E\u901F_\u5C0F\u6446\u624B_001_mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u5706\
+      .txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u5706\
+      _mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u692D\
+      \u5706.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u692D\
+      \u5706_mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u76F4\
+      \u884C_\u4E2D\u901F_\u6807\u51C6_000.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u76F4\
+      \u884C_\u4E2D\u901F_\u6807\u51C6_000_mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u76F4\
+      \u884C_\u4F4E\u901F_\u6807\u51C6_002.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u76F4\
+      \u884C_\u4F4E\u901F_\u6807\u51C6_002_mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u76F4\
+      \u884C_\u9AD8\u901F_\u6807\u51C6_000.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u76F4\
+      \u884C_\u9AD8\u901F_\u6807\u51C6_000_mirrored.txt"
+    joint_pos_size: 29
+    joint_vel_size: 29
+    remove_joint_pos_indices: []
+    remove_joint_vel_indices: []
+    reward_coef: 0.3
+    loss_coef: 1.0
+    task_reward_lerp: 0.7
+    discr_hidden_dims:
+    - 1024
+    - 512
+    replay_buffer_size: 100000
+    preload_transitions: true
+    num_preload_transitions: 200000
+  reconstructor_learning_rate: 0.001
+  reconstructor_num_learning_epochs: 1
+  reconstructor_num_mini_batches: 1
+  reconstructor_lr_schedule: fixed
+  reconstructor_min_lr: 1.0e-05
+  loss_v_w: 0.0
+  loss_hf_w: 0.0
+  loss_m_w: 0.0
+  loss_m_grad_w: 0.0
+  loss_kl_w: 0.0
+  height_map_height: 32
+  height_map_width: 16
+  max_iterations: 50000
+clip_actions: null
+save_interval: 100
+experiment_name: g1_lsio_29dof_rough
+run_name: lsio_rough_2gpu_8192env
+logger: wandb
+neptune_project: g1_lsio_29dof
+wandb_project: g1_lsio_29dof
+resume: false
+load_run: .*
+load_checkpoint: model_.*.pt
+estimator:
+  proprio_history_len: 20
+  depth_history_len: 4
+  proprio_dim: 96
+  depth_height: 64
+  depth_width: 113
+  latent_dim_z: 64
+  latent_dim_zm: 64
+  foot_clearance_dim: 110
+  height_map_dim: 512
+  transformer_head_num: 4
+  transformer_layer_num: 2
+  gru_hidden_size: 256
+wandb_upload_checkpoints: false

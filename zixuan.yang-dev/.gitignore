@@ -1,0 +1,79 @@
+# Python bytecode and local environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Build products and generated metadata
+build/
+build-*/
+build_*/
+install/
+log/
+sensor_hub.egg-info/
+sensor_hub_msgs.egg-info/
+phone_gps/android-helper/build/
+dist/
+meson-private/
+meson-logs/
+.ninja_deps
+.ninja_log
+compile_commands.json
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dll
+*.dylib
+*.class
+*.jar.tmp
+
+# Test/lint caches and local logs
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+logs/
+*.log
+.cache/
+
+# IDE and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.tmp
+
+# Host-specific vendored build environment and downloaded packages
+phone-camera/local-python/
+phone-camera/rootfs/
+phone-camera/packages/
+phone-camera/*.deb
+phone-camera/*.tar.gz
+phone-camera/scrcpy-server
+
+# Captured media and temporary camera streams
+phone_camera/output/*
+!phone_camera/output/.gitkeep
+depth_frame_raw.npy
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.jpg
+*.jpeg
+*.png
+!phone-camera/source/app/data/icon.png
+!phone-camera/source/assets/*.jpg
+
+# ROS 2 runtime captures and optional rosbag2 recordings
+data/
+sensor_hub/data/
+gps_recordings/*
+!gps_recordings/.gitkeep
+*.db3

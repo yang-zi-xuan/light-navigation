@@ -1,0 +1,1 @@
+用有来源的GCJ02终点及≤8有序途经点设置手机目标。start_navigation默认false仅设目标，true请求步行导航；不动机器人。受理不代表定位/算路成功；读route核对target_request_id、终点和途经点。未知结果先读当前手机状态，勿换ID重发。

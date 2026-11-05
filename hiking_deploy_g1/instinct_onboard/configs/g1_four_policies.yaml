@@ -1,0 +1,166 @@
+schema_version: 1
+control_frequency_hz: 50
+latency_report_interval_s: 5
+initial_policy: hiking_stand
+transition_duration_s: 0.6
+fsq_recover:
+  path: policies/fsq_recover
+  button: L1+X
+fsq_stand2lie:
+  path: policies/fsq_stand2lie
+  button: L1+up
+onnxruntime:
+  intra_op_num_threads: 2
+  inter_op_num_threads: 1
+robot:
+  class_name: G1_29Dof_TorsoBaseRev1
+  low_state_topic: /lowstate
+  low_cmd_topic: /lowcmd
+  torso_imu_topic: /secondary_imu
+  joystick_topic: /wirelesscontroller
+  vln_stick_topic: /vln/stick
+  vln_stick_timeout_s: 0.2
+  joint_pos_protect_ratio: 2.0
+camera:
+  zmq_addr: tcp://127.0.0.1:5556
+  history_zmq_addr: tcp://127.0.0.1:5557
+  color_zmq_addr: tcp://127.0.0.1:5558
+  # raw_size: [424, 240]
+  raw_size: [640, 480]
+  stream_fps: 60
+  depth_scale: 0.001
+  capture_frequency_hz: 50
+policies:
+  hiking_stand:
+    type: hiking_stand
+    path: hiking-in-the-wild_Data&Model/data&model/checkpoints/stand_onboard
+    imu_source: torso
+  lsio:
+    type: leggedlab
+    path: policies/g1_lsio_32400
+    # model_path: policies/g1_lsio_32400/policy.onnx
+    # model_path: policies/g1_lsio_32400/2026-09-27_21-31-05_resume49999_dual_amp_mirror_rewards/exported/59700/policy_59700.onnx
+    # model_path: policies/g1_lsio_32400/teacher_resume78300/exported/72000/policy_72000.engine
+    # model_path: policies/g1_lsio_32400/2026-09-29_18-11-51Z_lsio_response_resume73000_response_softlanding_force5_task07_amp03_08c6aea4/exported/80500/policy_80500.engine
+    # model_path: policies/g1_lsio_32400/2026-09-30_10-59-51Z_lsio_response_resume81000_split151570_air1_smooth02_force5_508c84e9/exported/90000/policy_90000.engine
+    # model_path: policies/g1_lsio_32400/2026-10-01_07-00-07Z_lsio_response_resume90000_split151570_air1_smooth02_force10_b8c17d98/exported/105500/policy_105500.engine
+    # model_path: policies/g1_lsio_32400/2026-10-02_09-11-39Z_lsio_direction_resume107500_amp40202020_stand29_force10_befd1ffb/exported/111000/policy_111000.engine
+    # model_path: policies/g1_lsio_32400/2026-10-03_08-00-37Z_lsio_transition_resume111500_settle_split252550_torso02_ampdevfix_9038e512/exported/130000/policy_130000.engine
+    model_path: policies/g1_lsio_32400/2026-10-04_18-21-59Z_lsio_robust_resume113000_settle_kickpull_recovery_fullamp_d1087eda/exported/118500/policy_118500.engine
+    imu_source: pelvis
+    providers: [CUDAExecutionProvider, CPUExecutionProvider]
+    command:
+      forward_scale: 1.0
+      backward_scale: 0.5
+      lateral_scale: 0.5
+      yaw_scale: 1.5
+  d435_student:
+    type: leggedlab
+    backend: tensorrt
+    path: policies/g1_d435_5800
+    variant: temporal  # legacy or temporal; restart the launcher after changing.
+    variants:
+      legacy:
+        model_path: policies/g1_d435_5800/2026-09-22_15-09-45_resume13200_teacher69300_torque_dr_mse5/exported/14600/policy_debug_14600.onnx
+        engine_path: policies/g1_d435_5800/2026-09-22_15-09-45_resume13200_teacher69300_torque_dr_mse5/exported/14600/policy_debug_14600.engine
+        stream_fps: 30
+        proprio_history_length: 10
+        depth:
+          history_length: 4
+          sample_offsets: [0, 3, 6, 9]
+          min_depth_m: 0.3
+          max_depth_m: 3.0
+          norm_divisor: 3.0
+      temporal:
+        # model_path: policies/g1_d435_5800/2026-09-28_19-26-44Z_student_combo_student30000_teacher80500_temporal_cross1_rsm_anneal5k_freshrecon_amp_753e3140/exported/4500/policy_debug_4500.onnx
+        # engine_path: policies/g1_d435_5800/2026-09-28_19-26-44Z_student_combo_student30000_teacher80500_temporal_cross1_rsm_anneal5k_freshrecon_amp_753e3140/exported/4500/policy_debug_4500.engine
+        # model_path: policies/g1_d435_5800/2026-09-30_12-23-41Z_student_combo_resume_resume10000_teacher91000_temporal_rsm_mse1_fullamp_8d575d99/exported/14500/policy_debug_14500.onnx
+        # engine_path: policies/g1_d435_5800/2026-09-30_12-23-41Z_student_combo_resume_resume10000_teacher91000_temporal_rsm_mse1_fullamp_8d575d99/exported/14500/policy_debug_14500.engine
+        # model_path: policies/g1_d435_5800/2026-10-01_18-19-08Z_student_combo_rl_resume17000_rl_fov640_depth06_air1_singleamp502525_style_afdcb76c/exported/21000/policy_21000.onnx
+        # engine_path: policies/g1_d435_5800/2026-10-01_18-19-08Z_student_combo_rl_resume17000_rl_fov640_depth06_air1_singleamp502525_style_afdcb76c/exported/21000/policy_debug_21000.engine
+        # model_path: policies/g1_d435_5800/2026-10-02_10-15-03Z_student_combo_rl_distill_resume22500_teacher102500_mse5_singleamp_0890abee/exported/24000/policy_debug_24000.onnx
+        # engine_path: policies/g1_d435_5800/2026-10-02_10-15-03Z_student_combo_rl_distill_resume22500_teacher102500_mse5_singleamp_0890abee/exported/24000/policy_debug_24000.engine
+        # model_path: policies/g1_d435_5800/2026-10-02_10-15-03Z_student_combo_rl_distill_resume22500_teacher102500_mse5_singleamp_0890abee/exported/30000/policy_debug_30000.onnx
+        # engine_path: policies/g1_d435_5800/2026-10-02_10-15-03Z_student_combo_rl_distill_resume22500_teacher102500_mse5_singleamp_0890abee/exported/30000/policy_debug_30000.engine
+        # model_path: policies/g1_d435_5800/2026-10-04_07-58-37Z_student_gap_stride_resume30000_teacher120000_mse5_singleamp9010_teacherterrain_c9afad4b/exported/32000/policy_debug_32000.onnx
+        # engine_path: policies/g1_d435_5800/2026-10-04_07-58-37Z_student_gap_stride_resume30000_teacher120000_mse5_singleamp9010_teacherterrain_c9afad4b/exported/32000/policy_debug_32000.engine
+        # model_path: /home/unitree/pihai/hiking_deploy_g1/policies/g1_d435_5800/2026-10-05_14-24-54Z_student_platform_gap_resume39500_teacher124000_platformgap_teacherreward_mse5_singleamp9010_f501cb4f/exported/43000/policy_debug_43000.onnx
+        # engine_path: /home/unitree/pihai/hiking_deploy_g1/policies/g1_d435_5800/2026-10-05_14-24-54Z_student_platform_gap_resume39500_teacher124000_platformgap_teacherreward_mse5_singleamp9010_f501cb4f/exported/43000/policy_debug_43000.engine
+        model_path: policies/g1_d435_5800/2026-10-15_16-29-47Z_student_gap_forward_handfix_resume64999_teacher154500_aligned_gapcurriculum_mse5_revisedamp_ee8a1f5a/exported/83000/policy_debug_83000.onnx
+        engine_path: policies/g1_d435_5800/2026-10-15_16-29-47Z_student_gap_forward_handfix_resume64999_teacher154500_aligned_gapcurriculum_mse5_revisedamp_ee8a1f5a/exported/83000/policy_debug_83000.engine
+        stream_fps: 60
+        proprio_history_length: 50
+        depth:
+          history_length: 6
+          sample_offsets: [0, 4, 8, 16, 32, 64]
+          min_depth_m: 0.6
+          max_depth_m: 5.0
+          norm_divisor: 5.0
+    imu_source: pelvis
+    providers: [CUDAExecutionProvider, CPUExecutionProvider]
+    depth:
+      output_size: [85, 48]
+      max_age_s: 0.1
+    command:
+      forward_scale: 0.8
+      backward_scale: 0.8
+      lateral_scale: 0.8
+      yaw_scale: 0.8
+      linear_speed_limit: 0.8
+      yaw_speed_limit: 0.8
+  crouch:
+    type: leggedlab
+    backend: tensorrt
+    path: policies/g1_crouch
+    model_path: policies/g1_crouch/2026-10-04_19-09-46Z_lsio_crouch_resume113000_crouch090_clearance_v2_amp201406_settle12_eedcab65/exported/122500/policy_122500.onnx
+    engine_path: policies/g1_crouch/2026-10-04_19-09-46Z_lsio_crouch_resume113000_crouch090_clearance_v2_amp201406_settle12_eedcab65/exported/122500/policy_122500.engine
+    imu_source: pelvis
+    posture:
+      ramp_duration_s: 1.6
+      low_speed_limit: 0.35
+      low_yaw_limit: 0.2
+    command:
+      forward_scale: 1.0
+      backward_scale: 0.5
+      lateral_scale: 0.5
+      yaw_scale: 1.5
+  lsio_unitree:
+    type: leggedlab
+    backend: tensorrt
+    path: policies/g1_lsio_unitree_134500
+    model_path: policies/g1_lsio_unitree_134500/exported/160000/policy_160000.onnx
+    engine_path: policies/g1_lsio_unitree_134500/exported/160000/policy_160000.engine
+    imu_source: pelvis
+    command:
+      forward_scale: 1.1
+      backward_scale: 0.8
+      lateral_scale: 0.45
+      yaw_scale: 2.0
+  d435_unitree:
+    type: leggedlab
+    backend: tensorrt
+    path: policies/g1_d435_unitree_98500
+    model_path: policies/g1_d435_unitree_98500/policy_debug_98500.onnx
+    engine_path: policies/g1_d435_unitree_98500/policy_debug_98500.engine
+    imu_source: pelvis
+    command:
+      forward_scale: 1.0
+      backward_scale: 0.6
+      lateral_scale: 0.5
+      yaw_scale: 1.57
+buttons:
+  R1: hiking_stand
+  X: lsio
+  Y: d435_student
+  B: crouch
+  A: lsio_unitree
+  down: d435_unitree
+emergency_stop_buttons: [L2, R2]
+command:
+  linear_scale: 0.5
+  lateral_scale: 0.0
+  yaw_scale: 1.0
+  deadband: 0.15
+  forward_accel_limit: 1.5
+  lateral_accel_limit: 1.0
+  yaw_accel_limit: 2.0

@@ -1,0 +1,296 @@
+seed: 42
+device: cuda:0
+num_steps_per_env: 24
+max_iterations: 20000
+empirical_normalization: true
+policy:
+  class_name: HeterogeneousDistillationPolicy
+  student_class_name: ActorCriticAME2WithReconV4
+  student_use_reconstructor: true
+  student_use_gt_map: false
+  use_height_map_logvar: false
+  reconstructor_actor_heightmap_override:
+    enable: false
+    mode: replace_gaussian_flat
+    mean: 0.29
+    std: 0.02
+  student_params:
+    actor_hidden_dims:
+    - 256
+    - 256
+    - 128
+    critic_hidden_dims:
+    - 256
+    - 256
+    - 128
+    activation: elu
+    init_noise_std: 1.0
+    per_frame_proprio_dim: 96
+    proprio_history_len: 10
+    d_prop: 128
+    proprio_mlp_hidden: 256
+    proprio_encoder_type: mlp
+    scan_height: 16
+    scan_width: 32
+    scan_resolution: 0.05
+    scan_y_offset: 0.3
+    d_model: 64
+    num_heads: 4
+    d_local: 48
+    d_pos: 16
+    d_pointwise: 96
+    cnn_downsample: 2
+    use_map_uncertainty: false
+    use_estimator_height_map: true
+    use_estimator_velocity: true
+    use_reconstructor: true
+    depth_history_len: 4
+    reconstructor_params:
+      class_name: QueryReconstructorLight
+      proprio_history_len: 10
+      proprio_dim: 96
+      depth_history_len: 4
+      depth_height: 48
+      depth_width: 85
+      dual_depth: false
+      hidden_dim: 64
+      num_heads: 8
+      num_scan_dots: 512
+      scan_height: 16
+      scan_width: 32
+      fourier_freq_num: 12
+      height_map_dim: 512
+    component_checkpoints:
+      actor_critic: null
+      perception_encoder: null
+      proprio_history_encoder: null
+      reconstructor: null
+    freeze:
+      actor_critic: false
+      perception_encoder: false
+      proprio_history_encoder: false
+      reconstructor: false
+  teacher_class_name: ActorCriticAME2WithReconV4
+  teacher_params:
+    actor_hidden_dims:
+    - 256
+    - 256
+    - 128
+    critic_hidden_dims:
+    - 256
+    - 256
+    - 128
+    activation: elu
+    init_noise_std: 1.0
+    per_frame_proprio_dim: 96
+    proprio_history_len: 10
+    d_prop: 128
+    proprio_mlp_hidden: 256
+    proprio_encoder_type: mlp
+    scan_height: 16
+    scan_width: 32
+    scan_resolution: 0.05
+    scan_y_offset: 0.3
+    d_model: 64
+    num_heads: 4
+    d_local: 48
+    d_pos: 16
+    d_pointwise: 96
+    cnn_downsample: 2
+    use_map_uncertainty: false
+    use_estimator_height_map: false
+    use_estimator_velocity: false
+    use_reconstructor: false
+    depth_history_len: 4
+    reconstructor_params:
+      class_name: QueryReconstructorLight
+      proprio_history_len: 10
+      proprio_dim: 96
+      depth_history_len: 4
+      depth_height: 48
+      depth_width: 85
+      dual_depth: false
+      hidden_dim: 64
+      num_heads: 8
+      num_scan_dots: 512
+      scan_height: 16
+      scan_width: 32
+      fourier_freq_num: 12
+      height_map_dim: 512
+algorithm:
+  class_name: ReconstructorDistillationPPO
+  num_learning_epochs: 5
+  num_mini_batches: 4
+  learning_rate: 0.001
+  schedule: adaptive
+  gamma: 0.99
+  lam: 0.95
+  entropy_coef: 0.002
+  desired_kl: 0.01
+  max_grad_norm: 1.0
+  value_loss_coef: 1.0
+  use_clipped_value_loss: true
+  clip_param: 0.2
+  normalize_advantage_per_mini_batch: false
+  symmetry_cfg: null
+  rnd_cfg: null
+  amp:
+    enable_amp: true
+    motion_files:
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u539F\
+      \u5730\u8F6C\u5708_\u52A0\u51CF\u901F_\u9006\u65F6\u9488_\u5C0F\u6446\u624B\
+      .txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u539F\
+      \u5730\u8F6C\u5708_\u52A0\u51CF\u901F_\u9006\u65F6\u9488_\u5C0F\u6446\u624B\
+      _mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u539F\
+      \u5730\u8F6C\u5708_\u52A0\u51CF\u901F_\u987A\u65F6\u9488_\u5C0F\u6446\u624B\
+      .txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u539F\
+      \u5730\u8F6C\u5708_\u52A0\u51CF\u901F_\u987A\u65F6\u9488_\u5C0F\u6446\u624B\
+      _mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u540E\
+      \u9000_\u4E2D\u901F_\u5C0F\u6446\u624B_000.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u540E\
+      \u9000_\u4E2D\u901F_\u5C0F\u6446\u624B_000_mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u540E\
+      \u9000_\u4F4E\u901F_\u5C0F\u6446\u624B_001.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u540E\
+      \u9000_\u4F4E\u901F_\u5C0F\u6446\u624B_001_mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u5706\
+      .txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u5706\
+      _mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u692D\
+      \u5706.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u692D\
+      \u5706_mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u76F4\
+      \u884C_\u4E2D\u901F_\u6807\u51C6_000.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u76F4\
+      \u884C_\u4E2D\u901F_\u6807\u51C6_000_mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u76F4\
+      \u884C_\u4F4E\u901F_\u6807\u51C6_002.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u76F4\
+      \u884C_\u4F4E\u901F_\u6807\u51C6_002_mirrored.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u76F4\
+      \u884C_\u9AD8\u901F_\u6807\u51C6_000.txt"
+    - "legged_lab/envs/g1/datasets/walking_g1_converted_small_arm/29dof/selected_motion_files/\u76F4\
+      \u884C_\u9AD8\u901F_\u6807\u51C6_000_mirrored.txt"
+    joint_pos_size: 29
+    joint_vel_size: 29
+    remove_joint_pos_indices: []
+    remove_joint_vel_indices: []
+    reward_coef: 0.4
+    loss_coef: 1.0
+    task_reward_lerp: 0.6
+    discr_hidden_dims:
+    - 512
+    - 256
+    replay_buffer_size: 100000
+    preload_transitions: true
+    num_preload_transitions: 200000
+  reconstructor_learning_rate: 0.0005
+  reconstructor_num_learning_epochs: 1
+  reconstructor_num_mini_batches: 128
+  reconstructor_mini_batch_sample_fraction: 0.5
+  reconstructor_lr_schedule: cosine
+  reconstructor_min_lr: 1.0e-05
+  loss_v_w: 1.0
+  loss_hf_w: 0.0
+  loss_m_w: 1.0
+  loss_m_grad_w: 0.0
+  loss_kl_w: 0.0
+  loss_m_aux_w: 0.0
+  nll_beta: 0.5
+  enable_tv_sample_weight: false
+  tv_weight_eps: 1.0e-06
+  height_map_height: 32
+  height_map_width: 16
+  distillation_loss_coef: 2.0
+  teacher_checkpoint_path: /data0/qiang.zhang/pihai/code/perceptive_loco/logs/g1_atten_map_29dof_rough/2026-07-23_06-09-37_g1_atten_map_29dof_rough/model_52200.pt
+  student_checkpoint_path: null
+  enable_distillation: true
+  skip_reconstructor_update: false
+  shaped_reward_coef: 0.0
+  anneal_start: 1
+  anneal_end: 0
+  distillation_method: mse
+  teacher_sigma_scale: 0.2
+  student_load_lstm_only: false
+  enable_dual_value: false
+  gamma_intrinsic: 0.99
+  alpha_intrinsic: 0.5
+  intrinsic_value_hidden_dims:
+  - 512
+  - 256
+  - 128
+  clip_intrinsic_value_loss: true
+  intrinsic_value_clip: 10.0
+  teacher_v_reward_coef: null
+  enable_value_gated_distill: false
+  value_gate_margin: 0.0
+  max_iterations: 20000
+  diagnostic_cfg:
+    enabled: true
+    panel_credit_flow: true
+    panel_contribution: true
+    panel_temporal_health: true
+    panel_attention: true
+    panel_ppo_stability: true
+    panel_distillation: true
+    act_sample_interval: 1
+    weight_log_interval: 1
+    counterfactual_enabled: false
+    counterfactual_interval: 100
+    lstm_drift_enabled: false
+    lstm_drift_interval: 50
+    enable_wandb: true
+    enable_jsonl: true
+    jsonl_subdir: diagnostics
+    write_schema_md: true
+    wandb_prefix: diag
+clip_actions: null
+save_interval: 100
+experiment_name: g1_d435_qr_light_dis_29dof_rough
+run_name: g1_d435_qr_light_dis_29dof_rough
+logger: wandb
+neptune_project: leggedlab
+wandb_project: g1_d435_student
+resume: false
+load_run: .*
+load_checkpoint: model_.*.pt
+diagnostic_cfg:
+  enabled: true
+  panel_credit_flow: true
+  panel_contribution: true
+  panel_temporal_health: true
+  panel_attention: true
+  panel_ppo_stability: true
+  panel_distillation: true
+  act_sample_interval: 1
+  weight_log_interval: 1
+  counterfactual_enabled: false
+  counterfactual_interval: 100
+  lstm_drift_enabled: false
+  lstm_drift_interval: 50
+  enable_wandb: true
+  enable_jsonl: true
+  jsonl_subdir: diagnostics
+  write_schema_md: true
+  wandb_prefix: diag
+initialize_student_from_teacher: true
+wandb_upload_checkpoints: false
+estimator:
+  proprio_history_len: 10
+  depth_history_len: 4
+  proprio_dim: 96
+  depth_height: 48
+  depth_width: 85
+  latent_dim_z: 64
+  latent_dim_zm: 64
+  foot_clearance_dim: 110
+  height_map_dim: 512
+  transformer_head_num: 4
+  transformer_layer_num: 2
+  gru_hidden_size: 256

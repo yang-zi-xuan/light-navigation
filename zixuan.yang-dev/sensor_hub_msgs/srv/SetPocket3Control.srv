@@ -1,0 +1,15 @@
+# Exactly one control per request: pan, tilt, or zoom_raw.
+# pan/tilt use the device's uncalibrated angular convention, in radians.
+# zoom_raw must be an integer in the native range reported in Pocket3State.
+# The target is quantized to the native step; no implicit clamping is applied.
+string control
+float64 value
+---
+# success means the USB write was accepted, not that the camera has arrived.
+bool success
+string message
+# Applied (quantized) command target, in the request's units.
+float64 applied_value
+# Immediate device readback in the same units, or NaN when unavailable.
+float64 current_value
+bool feedback_valid

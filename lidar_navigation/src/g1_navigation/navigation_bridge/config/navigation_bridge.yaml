@@ -1,0 +1,29 @@
+/**:
+  ros__parameters:
+    # MPC command topic. CmdVelOri.v_x/v_y are already in current g1_base_link.
+    input_topic: /g1/cmd_vel_ori
+    # Opt in only from the fusion launch; legacy standalone behavior stays available.
+    fusion_mode: false
+    # Native SDK2 topic consumed by hiking_deploy_g1 robot.vln_stick_topic: /vln/stick.
+    dds_output_topic: rt/vln/stick
+    ipc:
+      # Local bounded transport between the ROS-domain-0 adapter and SDK2 process.
+      socket_path: /tmp/g1_navigation_bridge.sock
+    dds:
+      # Must match the interface passed to run_d435_cpp.sh. The remote controller defaults to eth0.
+      network_interface: eth0
+      domain_id: 0
+    # Must match the Longan controller watchdog in g1_four_policies.yaml.
+    input_timeout_s: 0.2
+    watchdog_period_s: 0.02
+    # Header validation uses ROS time. Zero timestamps are accepted for offline unit tests.
+    input_header_max_age_s: 0.25
+    header_future_tolerance_s: 0.05
+    encoder:
+      # Longan applies the same deadband before converting joystick axes to policy velocity.
+      deadband: 0.15
+      # Policy index 5 d435_unitree scales; deadband and axis signs match main.cpp. Controller yaw limit is separate.
+      forward_speed_mps: 1.0
+      backward_speed_mps: 0.6
+      lateral_speed_mps: 0.5
+      yaw_speed_rad_s: 1.57

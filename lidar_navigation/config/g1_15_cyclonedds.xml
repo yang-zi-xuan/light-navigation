@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- G1 15 LiDAR DDS: 16 MiB receive buffer covers fragmented 440 kB clouds. -->
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain Id="any">
+    <General><Interfaces><NetworkInterface name="eth0" priority="default" multicast="default" /></Interfaces><AllowMulticast>spdp</AllowMulticast></General>
+    <Internal><SocketReceiveBufferSize min="16MiB" max="16MiB" /></Internal>
+  </Domain>
+</CycloneDDS>

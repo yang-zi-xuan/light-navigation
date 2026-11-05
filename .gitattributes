@@ -1,0 +1,6 @@
+# Keep the active Astra source consistent across Windows editing and Linux Git.
+vln_demo/**/*.py text eol=lf
+vln_demo/*.md text eol=lf
+# This modified capture script historically contains mixed line endings.
+hiking_deploy_g1/instinct_onboard/scripts/stream_depth_history.py text eol=lf
+*.sh text eol=lf

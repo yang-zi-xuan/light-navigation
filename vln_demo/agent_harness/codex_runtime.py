@@ -1,0 +1,460 @@
+"""Codex owns decisions; this process only observes, binds and dispatches tools.
+
+No model API, task classifier, automatic observation loop or arrival wait lives here.
+All RPCs use one-shot sockets in worker threads. Motion receipts are persisted by
+the CLI before dispatch and never retried implicitly.
+"""
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import json
+import math
+import os
+import time
+import uuid
+from types import SimpleNamespace
+
+from .codex_tools import validate
+
+
+def failure(error, **extra):
+    return {"ok": False, "accepted": False, "error": error, **extra}
+
+
+def transport(payload, timeout_ms=4500):
+    import zmq
+    sock = zmq.Context.instance().socket(zmq.REQ)
+    sock.setsockopt(zmq.LINGER, 0)
+    sock.setsockopt(zmq.SNDTIMEO, 250)
+    sock.setsockopt(zmq.RCVTIMEO, timeout_ms)
+    sock.connect(os.getenv("VLN_SENSOR_BRIDGE_ENDPOINT", "ipc:///tmp/longan_codex_bridge.sock"))
+    try:
+        sock.send_string(payload if isinstance(payload, str) else json.dumps(payload, allow_nan=False))
+        reply = json.loads(sock.recv_string())
+        return reply if isinstance(reply, dict) else failure("invalid_bridge_reply")
+    except zmq.Again:
+        return failure("bridge_unavailable", transport_unknown=True)
+    finally:
+        sock.close(0)
+
+
+def compact_state(state):
+    keys = ("ok", "error", "ready", "status", "reason", "pose", "frame_id", "units",
+            "map_session_id", "bridge_session_id", "control_epoch", "manual_latched",
+            "remote_active", "operator_paused", "owner_id", "fresh", "bridge_age_s", "source_age_s",
+            "observation_stamp_ns", "distances", "active", "remaining_s", "deadline_monotonic_s",
+            "direct_protocol", "motion_backend", "snapshot_id", "health", "waypoint_queue",
+            "planning_bounds_m", "history", "observation_ages")
+    result = {key: state[key] for key in keys if key in state}
+    for key in ("active_goal", "pending_goal", "last_goal"):
+        if isinstance(state.get(key), dict):
+            result[key] = {k: state[key][k] for k in ("goal_id", "status", "reason", "x", "y", "progress")
+                           if k in state[key]}
+    return result
+
+
+class RobotRuntime:
+    def __init__(self, backend="lidar", request=None, saved=None, checkpoint=None, clock=time.monotonic,
+                 task_id=None):
+        if backend not in ("lidar", "direct"):
+            raise ValueError("backend must be lidar or direct")
+        self.backend, self.request, self.clock = backend, request or transport, clock
+        self.checkpoint = checkpoint or (lambda _: None)
+        saved = saved or {}
+        if saved and saved.get("backend") != backend:
+            raise ValueError("session_backend_changed: use a separate CLI session")
+        self.owner = saved.get("owner") or "codex_" + uuid.uuid4().hex
+        # Task archives survive a stop/continue cycle, which rotates the owner
+        # only to delimit cancellation. CLI supplies its stable --session name.
+        self.task_id = (saved.get("task_id") or task_id or
+                        os.getenv("LONGAN_NAVIGATION_TASK_ID") or self.owner)
+        self.tokens = saved.get("tokens", {})
+        self.records = saved.get("records", {})
+        self.dispatched = saved.get("dispatched", False)
+        self.lock = asyncio.Lock()
+        self.camera_lock = asyncio.Lock()
+        self.phone_view_lock = asyncio.Lock()
+        self.depth = None
+        self.route_map = None
+        self.route_screen = None
+        self.phone_target = None
+
+    def export(self):
+        return {"version": 1, "backend": self.backend, "owner": self.owner, "task_id": self.task_id,
+                "tokens": self.tokens, "records": self.records, "dispatched": self.dispatched}
+
+    def save(self):
+        self.checkpoint(self.export())
+
+    async def rpc(self, payload, timeout_ms=4500):
+        try:
+            return await asyncio.to_thread(self.request, payload, timeout_ms)
+        except Exception as exc:
+            return failure("bridge_exception", detail=str(exc), transport_unknown=True)
+
+    async def state(self):
+        return await self.rpc({"op": "lidar_state" if self.backend == "lidar" else "status"}, 800)
+
+    def bind(self, state, view=None):
+        session_key = "map_session_id" if self.backend == "lidar" else "bridge_session_id"
+        if not state.get("ok"):
+            return None
+        if self.backend == "direct" and (not state.get(session_key) or "control_epoch" not in state):
+            return None
+        token = uuid.uuid4().hex
+        entry = {session_key: state.get(session_key), "control_epoch": state.get("control_epoch"),
+                 "created": self.clock(), "owner": self.owner}
+        if self.backend == "lidar":
+            entry[session_key] = entry[session_key] or ""
+            entry["control_epoch"] = entry["control_epoch"] or 0
+        if view:
+            entry.update(view=view, snapshot_id=state.get("snapshot_id"),
+                         geometry=copy.deepcopy(state.get("views", {}).get(view)))
+        self.tokens[token] = entry
+        while len(self.tokens) > 128:
+            del self.tokens[next(iter(self.tokens))]
+        self.save()
+        return token
+
+    async def status(self, detail=False):
+        if detail:
+            state, sensors = await asyncio.gather(self.state(), self.rpc("snapshot", 800))
+        else:
+            state, sensors = await self.state(), None
+        result = {"ok": bool(state.get("ok")), "backend": self.backend,
+                  "state": compact_state(state), "observation_token": self.bind(state)}
+        if sensors is not None:
+            result["sensors"] = {
+                name: {key: value for key, value in record.items()
+                       if key in {"age_ms", "fresh", "available", "ok", "error", "width", "height"}}
+                for name, record in sensors.get("sensors", {}).items() if isinstance(record, dict)}
+            if not sensors.get("ok"):
+                result["sensor_error"] = sensors.get("error", "snapshot_unavailable")
+        return result
+
+    async def observation(self, source):
+        if source.startswith("map_"):
+            if self.backend != "lidar":
+                return failure("requires_lidar_backend", source=source), []
+            view = source[4:]
+            data = await self.rpc({"op": "observe_lidar", "include_image": True, "view": view})
+            encoded = data.pop("image_base64", None)
+            result = compact_state(data)
+            result.update(source=source, snapshot_id=data.get("snapshot_id"),
+                          view=view, geometry=data.get("views", {}).get(view),
+                          observation_token=self.bind(data, view) if encoded else None)
+            return result, ([{"data": encoded, "mime_type": "image/png", "source": source}]
+                            if encoded and data.get("ok") else [])
+        if source == "depth":
+            from .codex_depth import CodexDepthReader
+            if self.depth is None:
+                self.depth = CodexDepthReader()
+            return await self.depth.read()
+        if source in {"route_map", "route_screen"}:
+            from .phone_navigation_map import PhoneNavigationMapReader
+            reader = getattr(self, source)
+            if reader is None:
+                reader = PhoneNavigationMapReader(source)
+                setattr(self, source, reader)
+            return await reader.read()
+        command = {"phone": "phone_image", "phone_hd": "phone_image_hd", "pocket3": "pocket3_image",
+                   "pocket3_hd": "pocket3_image_hd", "color": "realsense_color", "gps": "phone_gps",
+                   "route": "phone_navigation", "camera_state": "pocket3_state"}[source]
+        if source.startswith("pocket3"):
+            async with self.camera_lock:
+                data = await self.rpc(command, 1500)
+        else:
+            data = await self.rpc(command, 1500)
+        encoded = data.pop("jpeg_base64", None)
+        mime = data.pop("mime_type", "image/jpeg")
+        # Camera metadata is small already. Routes can contain every polyline
+        # point; only the immediate guidance belongs in a decision context.
+        if source == "route":
+            data = {key: value for key, value in data.items() if key not in {"route", "polyline", "raw", "routes"}}
+        return {**data, "source": source}, ([{"data": encoded, "mime_type": mime, "source": source}]
+                if encoded and data.get("ok") and data.get("fresh", True) else [])
+
+    async def observe(self, sources, include_state=False):
+        has_map = any(source.startswith("map_") for source in sources)
+        need_state = not has_map and (include_state or not any(
+            token.get("owner") == self.owner for token in self.tokens.values()))
+        tasks = [self.observation(source) for source in sources]
+        if need_state:
+            tasks.append(self.status())
+        results = await asyncio.gather(*tasks)
+        observations, images = [], []
+        for metadata, frames in results[:len(sources)]:
+            metadata["image_indices"] = list(range(len(images), len(images) + len(frames)))
+            observations.append(metadata)
+            images.extend(frames)
+        data = {"ok": all(item.get("ok", False) for item in observations), "backend": self.backend,
+                "observations": observations}
+        if need_state:
+            data["robot"] = results[-1]
+        return data, images
+
+    async def set_phone_navigation_target(self, args):
+        from .phone_navigation_target import PhoneNavigationTargetWriter
+        if self.phone_target is None:
+            self.phone_target = PhoneNavigationTargetWriter()
+        # Reuse the existing phone-only writer without importing legacy API
+        # configuration or sending a robot bridge/control request.
+        settings = SimpleNamespace(
+            phone_navigation_target_enabled=os.getenv("PHONE_NAVIGATION_TARGET_ENABLED", "1").strip().lower()
+                not in {"0", "false", "no", "off"},
+            phone_navigation_target_reader=os.getenv("VLN_PHONE_NAVIGATION_TARGET_READER", ""),
+            phone_navigation_target_python=os.getenv("VLN_PHONE_NAVIGATION_TARGET_PYTHON", ""))
+        result = await self.phone_target.send(args, settings)
+        # Shared writer messages name the legacy observation tool. Codex uses
+        # the unified observation entry instead.
+        if "message" in result:
+            result["message"] = result["message"].replace(
+                "observe_phone_navigation", "robot_observe sources=['route']")
+        return result
+
+    async def set_phone_navigation_view(self, args):
+        from .phone_navigation_map import PhoneNavigationMapReader
+        async with self.phone_view_lock:
+            source = args.get("source", "route_map")
+            reader = getattr(self, source)
+            if reader is None:
+                reader = PhoneNavigationMapReader(source)
+                setattr(self, source, reader)
+            return await reader.adjust(args)
+
+    async def check_binding(self, token):
+        binding = self.tokens.get(token)
+        if self.backend == "lidar":
+            # Lidar map coordinates do not require an observation permit. A
+            # real saved geometry is required only when converting pixels.
+            return binding or {"map_session_id": "", "control_epoch": 0, "created": self.clock()}
+        if not binding or binding.get("owner") != self.owner:
+            raise ValueError("observation_token_unknown: get robot_status or robot_observe")
+        # The receiver atomically validates session/epoch, readiness and manual
+        # control during submission. A preflight state RPC duplicates that check
+        # and still races with takeover. A fixed token TTL forces redundant
+        # images even when a map-frame goal remains meaningful. Carry the exact
+        # observed binding through unchanged and let the receiver decide once.
+        return binding
+
+    @staticmethod
+    def pixel(binding, u, v):
+        g = binding.get("geometry")
+        if not g or not binding.get("snapshot_id"):
+            raise ValueError("map_image_token_required")
+        left, top, right, bottom = g["plot_rect"]
+        scale = g["pixels_per_metre"]
+        if not math.isfinite(scale) or scale <= 0 or not (left <= u < right and top <= v < bottom):
+            raise ValueError("pixel_outside_map")
+        x, y = g["xmin"] + (u - left) / scale, g["ymax"] - (v - top) / scale
+        if not (g["xmin"] <= x <= g["xmax"] and g["ymin"] <= y <= g["ymax"]):
+            raise ValueError("pixel_outside_map")
+        circle = g.get("circle")
+        if g.get("view_shape") == "circle" and not circle:
+            raise ValueError("invalid_circle_geometry")
+        if circle and math.hypot(x - circle["x"], y - circle["y"]) > circle["radius_m"]:
+            raise ValueError("pixel_outside_local_circle")
+        return x, y
+
+    async def motion(self, name, args):
+        expected = "direct" if name == "robot_move" else "lidar"
+        if self.backend != expected:
+            return failure("backend_mismatch", required_backend=expected, backend=self.backend)
+        async with self.lock:
+            rid = args["request_id"]
+            signature_args = dict(args)
+            if self.backend == "lidar" and "u" not in args:
+                signature_args.pop("observation_token", None)
+            signature = json.dumps([name, signature_args], sort_keys=True, allow_nan=False)
+            if rid in self.records:
+                if self.records[rid]["signature"] != signature:
+                    return failure("request_id_conflict")
+                return {**self.records[rid]["receipt"], "replayed": True}
+            if any(r["receipt"].get("command_outcome_unknown") for r in self.records.values() if r["owner"] == self.owner):
+                return failure("unresolved_motion: query or stop before a new command")
+            binding = await self.check_binding(args.get("observation_token"))
+            # Preserve uniqueness if binding providers are overridden to yield.
+            if rid in self.records:
+                return failure("request_id_conflict")
+            if len(self.records) >= 4096:
+                return failure("session_receipt_limit: stop and start a new session")
+            wire_id = hashlib.sha256((self.owner + ":" + rid).encode()).hexdigest()[:32]
+            if self.backend == "direct":
+                payload = {"op": "direct_step", "owner_id": self.owner, "request_id": wire_id,
+                           "bridge_session_id": binding["bridge_session_id"], "control_epoch": binding["control_epoch"],
+                           **{key: args[key] for key in ("lx", "ly", "rx", "duration_s")}}
+            else:
+                queue_operation = {"robot_set_final": 2, "robot_append_final": 5, "robot_add_waypoint": 1,
+                                   "robot_remove_waypoints": 3}.get(name)
+                payload = {"op": "manage_lidar_queue_v2" if queue_operation else "set_lidar_goal",
+                           "owner_id": self.owner, "map_session_id": binding.get("map_session_id", ""),
+                           "control_epoch": binding.get("control_epoch", 0), "reason": args["reason"]}
+                if queue_operation:
+                    payload.update(request_id=wire_id, operation=queue_operation)
+                    if name == "robot_set_final":
+                        payload["clear_intermediates"] = args["clear_intermediates"]
+                    if name == "robot_remove_waypoints":
+                        payload["ids"] = args["ids"]
+                    else:
+                        payload.update(waypoint_id=args["waypoint_id"], before_id=args.get("before_id", ""))
+                else:
+                    payload["goal_id"] = wire_id
+                if name != "robot_remove_waypoints":
+                    x, y = (self.pixel(binding, args["u"], args["v"]) if "u" in args
+                            else (args["x"], args["y"]))
+                    payload.update(x=float(x), y=float(y), has_yaw="yaw_deg" in args,
+                                   yaw=math.radians(args.get("yaw_deg", 0)))
+                    payload["archive_context"] = {"task_id": self.task_id,
+                                                  "request_id": rid, "tool": name}
+            receipt = failure("receipt_pending", command_outcome_unknown=True, request_id=rid, command_id=wire_id)
+            record = {"signature": signature, "wire_id": wire_id, "owner": self.owner,
+                      "backend": self.backend, "receipt": receipt}
+            self.records[rid] = record
+            self.dispatched = True
+            self.save()  # write-ahead: a killed CLI must never blindly resubmit
+            submitted_at = self.clock()
+            reply = await self.rpc(payload)
+            if name == "robot_append_final" and reply.get("error") in {
+                    "unknown request", "unknown_navigation_operation", "unknown_operation",
+                    "navigation_queue_choice_unsupported"}:
+                # Appending must be atomic at the receiver. An older endpoint
+                # cannot be emulated with separate intermediate/final writes.
+                reply = {**reply, **failure("navigation_queue_append_unsupported")}
+            elif payload["op"] == "manage_lidar_queue_v2" and reply.get("error") in {
+                    "unknown request", "unknown_navigation_operation"}:
+                # An older running bridge must not silently drop the new
+                # clear/retain choice or receive a fallback motion request.
+                reply = failure("navigation_queue_choice_unsupported", dispatched=False)
+            if self.backend == "direct" and reply.get("error") in {"map_session_changed", "control_epoch_changed"}:
+                reply = {**reply, "receiver_error": reply["error"], "error": "control_changed"}
+            uncertain = (reply.get("command_outcome_unknown") or reply.get("transport_unknown") or "accepted" not in reply or
+                         reply.get("error") == "navigation_service_timeout")
+            record["receipt"] = {**reply, "request_id": rid, "command_id": wire_id,
+                                 "command_outcome_unknown": bool(uncertain), "waited_for_arrival": False,
+                                 "timing": {"observation_to_submit_ms": round(max(0, submitted_at - binding["created"]) * 1000, 2),
+                                            "submit_to_receipt_ms": round((self.clock() - submitted_at) * 1000, 2)}}
+            if self.backend == "lidar":
+                record["receipt"]["snapshot_id"] = binding.get("snapshot_id")
+                if "x" in payload:
+                    record["receipt"]["target"] = {"x": payload["x"], "y": payload["y"]}
+            self.save()
+            return record["receipt"]
+
+    async def query(self, request_id):
+        record = self.records.get(request_id)
+        if not record:
+            return failure("request_id_unknown")
+        if record.get("closed"):
+            return record["receipt"]
+        if record["backend"] == "camera":
+            return {**record["receipt"], "hint": "Read camera_state for current device position"}
+        payload = ({"op": "query_lidar_goal", "goal_id": record["wire_id"]} if record["backend"] == "lidar"
+                   else {"op": "direct_query", "request_id": record["wire_id"], "owner_id": record["owner"]})
+        reply = await self.rpc(payload)
+        if reply.get("found") is True:
+            archive = ({"radar_archive": record["receipt"]["radar_archive"]}
+                       if "radar_archive" in record["receipt"] else {})
+            record["receipt"] = {**archive, **reply, "request_id": request_id, "command_id": record["wire_id"],
+                                 "command_outcome_unknown": bool(reply.get("command_outcome_unknown"))}
+            self.save()
+            return record["receipt"]
+        if "radar_archive" in reply:
+            record["receipt"]["radar_archive"] = reply["radar_archive"]
+            self.save()
+        return {**record["receipt"], "query": reply, "current_status_unknown": True}
+
+    async def stop(self, reason):
+        async with self.lock:
+            if not self.dispatched:
+                if self.backend == "direct":
+                    self.tokens.clear()
+                self.save()
+                return {"ok": True, "cancelled": False, "reason": "no_session_motion"}
+            fences = []
+            if self.backend == "lidar":
+                for record in self.records.values():
+                    if (record.get("owner") == self.owner and record.get("backend") == "lidar"
+                            and record.get("receipt", {}).get("command_outcome_unknown")):
+                        cancelled = await self.rpc({"op": "cancel_lidar_goal", "goal_id": record["wire_id"],
+                                                    "owner_id": self.owner, "reason": reason})
+                        fences.append({"command_id": record["wire_id"], **cancelled})
+            payload = ({"op": "cancel_lidar_goal", "goal_id": "", "owner_id": self.owner, "reason": reason}
+                       if self.backend == "lidar" else {"op": "direct_cancel", "owner_id": self.owner, "reason": reason})
+            reply = await self.rpc(payload)
+            if fences:
+                reply = {**reply, "unresolved_cancellations": fences}
+                if not all(fence.get("ok") for fence in fences):
+                    reply.update(ok=False, command_outcome_unknown=True)
+            if reply.get("ok"):
+                # Owner labels identify this cancellation scope, not permission.
+                for record in self.records.values():
+                    if record["owner"] == self.owner and record["backend"] != "camera":
+                        record["closed"] = True
+                        record["receipt"].update(ok=True, status="cancelled", command_outcome_unknown=False, reason=reason)
+                self.owner = "codex_" + uuid.uuid4().hex
+                if self.backend == "direct":
+                    self.tokens.clear()
+                self.dispatched = False
+                self.save()
+            return {**reply, "scope": "this_session"}
+
+    async def camera(self, args):
+        async with self.camera_lock:
+            rid = args["request_id"]
+            signature = json.dumps(["robot_camera", args], sort_keys=True)
+            if rid in self.records:
+                if self.records[rid]["signature"] != signature:
+                    return failure("request_id_conflict"), []
+                return {**self.records[rid]["receipt"], "replayed": True}, []
+            if len(self.records) >= 4096:
+                return failure("session_receipt_limit"), []
+            record = {"signature": signature, "owner": self.owner, "backend": "camera",
+                      "receipt": failure("camera_outcome_unknown", may_have_applied=True)}
+            self.records[rid] = record
+            self.save()
+            from .pocket3_observation import Pocket3Observer
+            observer = Pocket3Observer()
+            metadata, frames = await observer.observe(
+                {key: value for key, value in args.items() if key != "request_id"}, self.rpc)
+            record["receipt"] = {**metadata, "request_id": rid}
+            self.save()
+            return record["receipt"], [{"source": "pocket3_" + stream, "data": frame["jpeg_base64"],
+                                        "mime_type": frame.get("mime_type", "image/jpeg")}
+                                       for stream, frame in frames.items()]
+
+    async def call(self, name, args):
+        start = self.clock()
+        try:
+            validate(name, args)
+            if name == "robot_status":
+                data, images = await self.status(**args), []
+            elif name == "robot_observe":
+                data, images = await self.observe(**args)
+            elif name == "set_phone_navigation_target":
+                data, images = await self.set_phone_navigation_target(args), []
+            elif name == "set_phone_navigation_view":
+                data, images = await self.set_phone_navigation_view(args)
+            elif name in ("robot_move", "robot_goal", "robot_goal_pixel", "robot_set_final", "robot_append_final",
+                          "robot_add_waypoint", "robot_remove_waypoints"):
+                data, images = await self.motion(name, args), []
+            elif name == "robot_query":
+                async with self.lock:
+                    data, images = await self.query(**args), []
+            elif name == "robot_stop":
+                data, images = await self.stop(**args), []
+            else:
+                data, images = await self.camera(args)
+        except Exception as exc:
+            # Invalid inputs are tool errors, not transport failures; avoid
+            # returning schemas or giant instances from ValidationError.
+            data, images = failure(str(exc).split("\n")[0][:500]), []
+        data = {**data, "elapsed_ms": round((self.clock() - start) * 1000, 2)}
+        return data, images
+
+    async def close(self, cancel=True):
+        if cancel:
+            await self.stop("codex_connection_closed")
+        if self.depth is not None:
+            self.depth.close()

@@ -1,0 +1,22 @@
+# 前向轨迹控制器新增参数。既有 controller、encoder、gcopter、replan 参数由旧配置加载。
+/**:
+  ros__parameters:
+    forward:
+      cruise_speed_m_s: 1.0 # 误差不超过full_speed_angle_deg时的前向请求，m/s；下游编码标尺独立
+      turn_speed_m_s: 0.6 # 误差达到rotate_exit_angle_deg时的前向请求，m/s；中间角度线性插值
+      full_speed_angle_deg: 10.0 # 全速角度边界，deg；须小于rotate_exit_angle_deg
+      max_yaw_command_rad_s: 0.8 # 跟踪偏航请求上限，rad/s；独立于第五运控1.57 rad/s摇杆满幅标尺
+      tracking_yaw_gain: 1.35 # 移动偏航请求对几何v*kappa的倍率，无量纲；仍受编码偏航上限约束
+      max_yaw_command_rate_rad_s2: 2.4 # 偏航命令变化率上限，rad/s²；命令约束，未经实机动力学标定
+      lookahead_base_m: 0.60 # 几何前瞻基础距离，m；本地延迟响应回归增大前瞻以减少反复对齐，尚未实机标定
+      lookahead_speed_s: 0.4 # 前瞻距离对速度的系数，s
+      lookahead_curvature_m2: 0.3 # 前瞻距离对曲率幅值的扣减系数，m²
+      heading_kp: 2.2 # 原地对齐的角度反馈，(rad/s)/rad；移动采用几何曲率
+      rotate_enter_angle_deg: 50.0 # 前瞻点方位误差达到此值时制动并原地对齐，deg；须小于90
+      rotate_exit_angle_deg: 30.0 # 误差回到此角度立即恢复边走边转，deg；也是速度映射的低速边界
+      rotation_exit_rate_rad_s: 0.35 # 终端到达判断的实测角速度上限，rad/s；移动对齐退出不等待此条件
+      min_rotation_command_rad_s: 0.35 # 角度容差外持续原地转向的目标下限，rad/s；起止仍受变化率约束，容差内允许归零
+      yaw_damping: 0.2 # 原地对齐实测角速度阻尼系数，无量纲，非负
+      projection_window_m: 2.0 # 单调局部投影的向前搜索距离，m
+      sample_spacing_m: 0.05 # MINCO 在接收回调中的近似空间采样间距，m
+      endpoint_match_tolerance_m: 0.52 # 优化尾点与原目标最大距离，m；包含0.5m优化及数值容差

@@ -1,0 +1,286 @@
+# Pocket 3 only: the same unified launch, supervision and recording interfaces.
+# Other sensor definitions remain available and are disabled in this profile.
+buffer_manager:
+  status_hz: 1.0
+  stale_after_sec: 2.0
+
+drivers:
+  pocket3:
+    enabled: true
+    required: true
+    command: []
+    startup_timeout_sec: 20
+  unitree:
+    enabled: false
+    required: true
+    command: []
+    startup_timeout_sec: 20
+  livox:
+    enabled: false
+    required: true
+    command: []
+    startup_timeout_sec: 20
+  realsense:
+    enabled: false
+    required: true
+    command: []
+    startup_timeout_sec: 20
+  phone:
+    enabled: false
+    required: true
+    command: []
+    startup_timeout_sec: 30
+  odometry:
+    enabled: false
+    required: true
+    command: []
+    startup_timeout_sec: 20
+
+pocket3:
+  roll_helper_path: /dev/pocket3_roll
+  device: /dev/v4l/by-id/usb-DJI_DJIPocket3_123456789ABCDEF-video-index0
+  fourcc: MJPG
+  capture_width: 1280
+  capture_height: 720
+  capture_fps: 30
+  width: 1280
+  height: 720
+  publish_fps: 30
+  hd_width: 1280
+  hd_height: 720
+  hd_publish_fps: 1.0
+  low_width: 640
+  low_height: 360
+  low_publish_fps: 1.0
+  status_poll_hz: 10
+  frame_id: pocket3_camera_optical_frame
+  state_frame_id: pocket3_device_frame
+  reconnect_seconds: 2.0
+  startup_timeout_sec: 10.0
+  frame_timeout_sec: 2.0
+  state_timeout_sec: 2.0
+
+phone_camera:
+  serial: ""
+  facing: back
+  camera_id: ""
+  width: 640
+  height: 360
+  hd_width: 1280
+  hd_height: 720
+  capture_width: 1280
+  capture_height: 720
+  fps: 30
+  read_fps: 1
+  frame_id: phone_camera_optical_frame
+  reconnect_seconds: 5.0
+  startup_timeout_sec: 15.0
+  frame_timeout_sec: 5.0
+
+phone_gps:
+  serial: ""
+  source: gps
+  max_age_seconds: 5.0
+  continuous: true
+  timeout_seconds: 60
+  accuracy_m: 10.0
+  poll_seconds: 2.0
+  frame_id: phone_gps
+
+realsense:
+  # Reuse the D435 capture already owned by pihai's G1 deployment.
+  # Do not set source=local while the shared camera service is running.
+  source: pihai_zmq
+  shared_endpoint: tcp://127.0.0.1:5557
+  shared_rcv_hwm: 2
+  shared_stale_after_sec: 2.0
+  shared_max_capture_age_sec: 2.0
+  shared_future_tolerance_sec: 0.25
+  serial: ""
+  depth_width: 640
+  depth_height: 480
+  depth_fps: 60
+  color_width: 640
+  color_height: 480
+  color_fps: 30
+  allow_partial_streams: true
+  frame_id: realsense_depth_optical_frame
+  color_frame_id: realsense_color_optical_frame
+  reconnect_seconds: 5.0
+
+topics:
+  g1_lowstate: /lowstate
+  g1_imu: /secondary_imu
+  odometry: /dog_odom
+  livox_points: /utlidar/cloud_livox_mid360
+  livox_imu: /utlidar/imu_livox_mid360
+
+g1:
+  family: hg
+  lowstate_type: unitree_hg/msg/LowState
+  imu_type: unitree_hg/msg/IMUState
+  stale_after_sec: 2.0
+  # Fill this list with the robot model's actual motor-name order when known.
+  joint_names: []
+
+livox:
+  stale_after_sec: 2.0
+
+odometry:
+  stale_after_sec: 2.0
+
+streams:
+  pocket3_image:
+    enabled: true
+    driver: pocket3
+    input_topic: /sensors/pocket3/image_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: header
+    required: true
+    stale_after_sec: 2.0
+    buffer: {enabled: false, capacity: 1, sample_hz: 0.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 2}
+  pocket3_image_hd:
+    enabled: true
+    driver: pocket3
+    input_topic: /sensors/pocket3/image_hd_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: header
+    required: true
+    stale_after_sec: 5.0
+    buffer: {enabled: false, capacity: 1, sample_hz: 0.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 2}
+  pocket3_image_low:
+    enabled: true
+    driver: pocket3
+    input_topic: /sensors/pocket3/image_low_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: header
+    required: true
+    stale_after_sec: 5.0
+    buffer: {enabled: false, capacity: 1, sample_hz: 0.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 2}
+  pocket3_state:
+    enabled: true
+    driver: pocket3
+    input_topic: /sensors/pocket3/state
+    message_type: sensor_hub_msgs/msg/Pocket3State
+    timestamp_source: header
+    required: true
+    stale_after_sec: 2.0
+    buffer: {capacity: 200, sample_hz: 10.0, retention_seconds: 20.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 10}
+  phone_image:
+    enabled: false
+    driver: phone
+    input_topic: /sensors/phone/image_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: receive
+    required: true
+    stale_after_sec: 5.0
+    buffer: {enabled: false, capacity: 8, sample_hz: 10.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 2}
+  phone_image_hd:
+    enabled: false
+    driver: phone
+    input_topic: /sensors/phone/image_hd_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: receive
+    required: true
+    stale_after_sec: 5.0
+    buffer: {enabled: false, capacity: 1, sample_hz: 1.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 2}
+  phone_gps:
+    enabled: false
+    driver: phone
+    input_topic: /sensors/phone/gps/fix
+    message_type: sensor_msgs/msg/NavSatFix
+    required: false
+    stale_after_sec: 5.0
+    buffer: {capacity: 120, sample_hz: 1.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 10}
+  g1_imu:
+    enabled: false
+    driver: unitree
+    input_topic: /sensors/g1/imu
+    message_type: sensor_msgs/msg/Imu
+    timestamp_source: receive
+    required: true
+    buffer: {capacity: 1000, sample_hz: 200.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 20}
+  g1_joint_states:
+    enabled: false
+    driver: unitree
+    input_topic: /sensors/g1/joint_states
+    message_type: sensor_msgs/msg/JointState
+    timestamp_source: receive
+    required: true
+    buffer: {capacity: 500, sample_hz: 100.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 10}
+  livox_points:
+    enabled: false
+    driver: livox
+    input_topic: /sensors/livox/points
+    message_type: sensor_msgs/msg/PointCloud2
+    required: true
+    buffer: {capacity: 20, sample_hz: 10.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 2}
+  livox_imu:
+    enabled: false
+    driver: livox
+    input_topic: /sensors/livox/imu
+    message_type: sensor_msgs/msg/Imu
+    required: true
+    buffer: {capacity: 1000, sample_hz: 200.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 20}
+  depth_image:
+    enabled: false
+    driver: realsense
+    input_topic: /sensors/depth/image_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: header
+    required: true
+    buffer: {capacity: 8, sample_hz: 15.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: best_effort, depth: 2}
+  realsense_color:
+    enabled: false
+    driver: realsense
+    input_topic: /sensors/realsense/color/image_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: receive
+    required: false
+    buffer: {capacity: 8, sample_hz: 15.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: best_effort, depth: 2}
+  realsense_imu:
+    enabled: false
+    driver: realsense
+    input_topic: /sensors/realsense/imu
+    message_type: sensor_msgs/msg/Imu
+    timestamp_source: receive
+    required: false
+    buffer: {capacity: 1000, sample_hz: 200.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 20}
+  odometry:
+    enabled: false
+    driver: odometry
+    input_topic: /sensors/odometry/filtered
+    message_type: nav_msgs/msg/Odometry
+    required: true
+    buffer: {capacity: 1000, sample_hz: 100.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 20}
+
+supervisor:
+  startup_timeout_sec: 60.0
+  stale_after_sec: 2.0
+  recovery_timeout_sec: 8.0
+
+recording:
+  enabled: false
+  output_dir: ./data
+  split_size_mb: 1024
+  min_free_mb: 1024
+  topics:
+    - /sensors/pocket3/image_raw
+    - /sensors/pocket3/image_hd_raw
+    - /sensors/pocket3/image_low_raw
+    - /sensors/pocket3/state

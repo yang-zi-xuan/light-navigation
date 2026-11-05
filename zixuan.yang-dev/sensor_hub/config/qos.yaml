@@ -1,0 +1,17 @@
+default:
+  reliability: reliable
+  durability: volatile
+  history: keep_last
+  depth: 10
+image:
+  reliability: best_effort
+  depth: 2
+pointcloud:
+  reliability: reliable
+  depth: 2
+imu:
+  reliability: reliable
+  depth: 20
+gps:
+  reliability: reliable
+  depth: 10

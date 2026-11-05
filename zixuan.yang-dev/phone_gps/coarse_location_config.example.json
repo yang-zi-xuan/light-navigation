@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "provider": "system",
+  "max_location_age_ms": 30000,
+  "max_accuracy_m": 200,
+  "bearing_min_distance_accuracy_ratio": 3
+}

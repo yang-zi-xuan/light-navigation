@@ -1,0 +1,242 @@
+"""Coordinate-correct derived log pictures, without ROS or real model calls."""
+import copy
+import io
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from PIL import Image
+from agent_harness.lidar_goal_trace import (
+    MODEL_TARGET, SNAPSHOT_ACTIVE, GoalOverlayUnavailable,
+    render_goal_overlay, _textbbox,
+)
+
+
+def png(width=960, height=720):
+    output = io.BytesIO()
+    Image.new("RGB", (width, height), (45, 51, 59)).save(output, format="PNG")
+    return output.getvalue()
+
+
+class LidarGoalTraceTests(unittest.TestCase):
+    def test_legacy_pillow_font_metrics_preserve_draw_position(self):
+        class OldDraw:
+            def textsize(self, text, font):
+                return (42, 19)
+        self.assertEqual(_textbbox(OldDraw(), (7, 8), "label", None), (7, 8, 49, 27))
+
+    def setUp(self):
+        self.image = png()
+        self.metadata = {
+            "map_session_id": "map-one", "snapshot_id": "map-one:17", "view": "overview",
+            "frame_id": "map", "observation_stamp_ns": 1700000000123456789,
+            "pose": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            "views": {"overview": {"xmin": -8.6, "xmax": 8.6, "ymin": -5.4, "ymax": 5.4,
+                                    "pixels_per_metre": 50.0, "x_right": True, "y_up": True}},
+        }
+        self.arguments = {"x": 2.0, "y": 3.0, "reason": "next task waypoint"}
+        self.receipt = {"ok": True, "accepted": True, "goal_id": "new-goal", "map_session_id": "map-one"}
+
+    def render(self, **changes):
+        return render_goal_overlay(changes.get("image", self.image),
+                                   changes.get("metadata", self.metadata),
+                                   changes.get("arguments", self.arguments),
+                                   changes.get("receipt", self.receipt),
+                                   snapshot_active=changes.get("snapshot_active"))
+
+    def test_world_coordinate_marker_uses_y_up_and_original_scale(self):
+        output, details = self.render()
+        self.assertAlmostEqual(details["target_pixel"][0], 590)
+        self.assertAlmostEqual(details["target_pixel"][1], 185)
+        with Image.open(io.BytesIO(output)) as image:
+            self.assertEqual(image.getpixel((590, 185)), MODEL_TARGET)
+            self.assertEqual(image.width, 960)
+            self.assertGreater(image.height, 720)
+        self.assertEqual(details["source_snapshot_id"], "map-one:17")
+        self.assertEqual(details["observation_stamp_ns"], self.metadata["observation_stamp_ns"])
+        self.assertEqual(details["status"], "accepted")
+        self.assertTrue(details["accepted_is_not_arrival"])
+        self.assertTrue(any("不是避障规划路径" in line for line in details["legend_lines"]))
+
+    def test_negative_world_coordinates_keep_the_same_orientation(self):
+        output, details = self.render(arguments={"x": -2.0, "y": -3.0})
+        self.assertAlmostEqual(details["target_pixel"][0], 390)
+        self.assertAlmostEqual(details["target_pixel"][1], 485)
+        with Image.open(io.BytesIO(output)) as image:
+            self.assertEqual(image.getpixel((390, 485)), MODEL_TARGET)
+
+    def test_archived_waypoint_is_labelled_as_an_intermediate(self):
+        _, details = self.render(arguments={**self.arguments, "archive_kind": "intermediate", "waypoint_id": "door"})
+        self.assertEqual(details["point_kind"], "intermediate")
+        self.assertEqual(details["waypoint_id"], "door")
+        self.assertTrue(any("中间点" in text and "door" in text for text in details["legend_lines"]))
+
+    def test_plot_rect_metadata_overrides_legacy_layout(self):
+        metadata = copy.deepcopy(self.metadata)
+        metadata["views"]["overview"].update(
+            xmin=0, xmax=16, ymin=0, ymax=14, pixels_per_metre=10,
+            plot_rect={"left": 20, "top": 30, "right": 180, "bottom": 170})
+        metadata["pose"] = {"x": 0, "y": 0}
+        output, details = self.render(image=png(200, 200), metadata=metadata, arguments={"x": 8, "y": 7})
+        self.assertEqual(details["target_pixel"], [100, 100])
+        with Image.open(io.BytesIO(output)) as image:
+            self.assertEqual(image.getpixel((100, 100)), MODEL_TARGET)
+
+    def test_adaptive_portrait_and_landscape_keep_requested_metric_target(self):
+        for width, height in [(368, 960), (960, 440)]:
+            with self.subTest(size=(width, height)):
+                metadata = copy.deepcopy(self.metadata)
+                scale = 12.0
+                left, top, right, bottom = 60, 65, width-40, height-115
+                xmin, ymax = -10.25, 30.0
+                metadata["views"]["overview"].update(
+                    xmin=xmin, xmax=xmin+(right-left)/scale,
+                    ymax=ymax, ymin=ymax-(bottom-top)/scale,
+                    pixels_per_metre=scale, plot_rect=[left, top, right, bottom])
+                target = {"x": 8.0, "y": 3.7}
+                output, details = self.render(image=png(width, height), metadata=metadata, arguments=target)
+                px, py = details["target_pixel"]
+                self.assertAlmostEqual(xmin+(px-left)/scale, target["x"])
+                self.assertAlmostEqual(ymax-(py-top)/scale, target["y"])
+                self.assertEqual(details["requested"], target)
+                self.assertEqual(details["source_image_size"], [width, height])
+                self.assertAlmostEqual(details["scale_x"], details["scale_y"])
+                with Image.open(io.BytesIO(output)) as image:
+                    self.assertEqual(image.width, width)
+
+    def test_circle_target_inside_bbox_but_outside_disk_uses_circle_edge(self):
+        metadata = copy.deepcopy(self.metadata)
+        metadata["views"]["overview"].update(
+            xmin=-25., xmax=25., ymin=-25., ymax=25., pixels_per_metre=10.,
+            plot_rect=[60,65,560,565], view_shape="circle",
+            circle={"x":0., "y":0., "radius_m":25.})
+        for point, visible in [({"x":8., "y":3.7},True), ({"x":20., "y":20.},False)]:
+            with self.subTest(point=point):
+                _,d=self.render(image=png(600,680),metadata=metadata,arguments=point)
+                self.assertEqual(d["target_visible"],visible)
+                self.assertEqual(d["requested"],point)
+                px,py=d["target_pixel"]
+                self.assertAlmostEqual(-25+(px-60)/10,point["x"])
+                self.assertAlmostEqual(25-(py-65)/10,point["y"])
+                if not visible:
+                    mx,my=d["marker_pixel"]
+                    self.assertAlmostEqual(((mx-310)**2+(my-315)**2)**.5,232.)
+
+    def test_out_of_frame_target_is_an_edge_marker_not_a_rescaled_map(self):
+        output, details = self.render(arguments={"x": 100.0, "y": 0.0})
+        self.assertFalse(details["target_visible"])
+        self.assertGreater(details["target_pixel"][0], 960)
+        self.assertLessEqual(details["marker_pixel"][0], 920)
+        self.assertEqual(details["bounds"]["xmin"], -8.6)
+        self.assertEqual(details["source_image_size"], [960, 720])
+        self.assertTrue(any("范围外" in line for line in details["legend_lines"]))
+        with Image.open(io.BytesIO(output)) as image:
+            self.assertEqual(image.width, 960)
+            self.assertEqual(image.getpixel(tuple(round(v) for v in details["marker_pixel"])), MODEL_TARGET)
+
+    def test_offscreen_in_all_quadrants_has_bounded_marker_coordinates(self):
+        for x, y in [(100, 100), (-100, 100), (-100, -100), (100, -100)]:
+            with self.subTest(x=x, y=y):
+                _, details = self.render(arguments={"x": x, "y": y})
+                self.assertFalse(details["target_visible"])
+                px, py = details["marker_pixel"]
+                self.assertTrue(60 <= px <= 920 and 65 <= py <= 605)
+
+    def test_source_image_and_metadata_are_not_mutated(self):
+        source = bytes(self.image)
+        metadata, arguments, receipt = map(copy.deepcopy, (self.metadata, self.arguments, self.receipt))
+        output, details = self.render()
+        self.assertEqual(source, self.image)
+        self.assertEqual(metadata, self.metadata)
+        self.assertEqual(arguments, self.arguments)
+        self.assertEqual(receipt, self.receipt)
+        details["bounds"]["xmin"] = -999
+        self.assertEqual(self.metadata["views"]["overview"]["xmin"], -8.6)
+        with Image.open(io.BytesIO(output)) as image:
+            self.assertEqual(image.getpixel((950, 10)), (45, 51, 59))
+
+    def test_map_session_mismatch_is_never_drawn(self):
+        with self.assertRaises(GoalOverlayUnavailable) as caught:
+            self.render(receipt={**self.receipt, "map_session_id": "another-map"})
+        self.assertEqual(caught.exception.code, "map_session_mismatch")
+
+    def test_missing_map_session_is_explicitly_unavailable(self):
+        metadata = copy.deepcopy(self.metadata)
+        del metadata["map_session_id"]
+        with self.assertRaises(GoalOverlayUnavailable) as caught:
+            self.render(metadata=metadata)
+        self.assertEqual(caught.exception.code, "missing_map_session")
+
+    def test_missing_bounds_uses_no_guessed_projection(self):
+        metadata = copy.deepcopy(self.metadata)
+        del metadata["views"]
+        with self.assertRaises(GoalOverlayUnavailable) as caught:
+            self.render(metadata=metadata)
+        self.assertEqual(caught.exception.code, "missing_map_bounds")
+
+    def test_invalid_axes_bounds_scale_and_rect_are_rejected(self):
+        changes = [({"y_up": False}, "unsupported_map_axes"),
+                   ({"xmin": float("nan")}, "invalid_map_bounds"),
+                   ({"xmax": -8.6}, "invalid_map_bounds"),
+                   ({"pixels_per_metre": 999}, "inconsistent_map_scale"),
+                   ({"plot_rect": [0, 0, 10000, 720]}, "invalid_map_layout")]
+        for changed, code in changes:
+            with self.subTest(changed=changed):
+                metadata = copy.deepcopy(self.metadata)
+                metadata["views"]["overview"].update(changed)
+                with self.assertRaises(GoalOverlayUnavailable) as caught:
+                    self.render(metadata=metadata)
+                self.assertEqual(caught.exception.code, code)
+
+    def test_bad_target_coordinates_and_corrupted_image_fail_explicitly(self):
+        for bad in [{"x": float("nan"), "y": 0}, {"x": True, "y": 0}, {"x": 1.7e308, "y": 0}, {}]:
+            with self.subTest(bad=bad), self.assertRaises(GoalOverlayUnavailable) as caught:
+                self.render(arguments=bad)
+            self.assertEqual(caught.exception.code, "invalid_goal_coordinates")
+        with self.assertRaises(GoalOverlayUnavailable) as caught:
+            self.render(image=b'not png')
+        self.assertEqual(caught.exception.code, "invalid_map_image")
+
+    def test_snapshot_active_is_distinct_from_the_new_accepted_goal(self):
+        active = {"goal_id": "old-goal", "map_session_id": "map-one", "x": -2.0, "y": 0.0,
+                  "actual_endpoint": {"x": -1.5, "y": 0.0}, "status": "superseded"}
+        output, details = self.render(snapshot_active=active)
+        self.assertEqual(details["snapshot_active"]["goal_id"], "old-goal")
+        self.assertEqual(details["snapshot_active"]["x"], -1.5)
+        self.assertIsNone(details["adjusted_endpoint"], 'an old goal endpoint became the new target endpoint')
+        with Image.open(io.BytesIO(output)) as image:
+            self.assertEqual(image.getpixel((415, 335)), SNAPSHOT_ACTIVE)
+            self.assertEqual(image.getpixel((590, 185)), MODEL_TARGET)
+        self.assertTrue(any("取图时执行目标" in line for line in details["legend_lines"]))
+
+    def test_old_session_active_target_is_omitted_with_a_warning(self):
+        _, details = self.render(snapshot_active={"goal_id": "old", "map_session_id": "wrong", "x": 0, "y": 1})
+        self.assertIsNone(details["snapshot_active"])
+        self.assertTrue(details["warnings"])
+
+    def test_only_matching_goal_has_an_adjusted_endpoint_annotation(self):
+        active = {"goal_id": "new-goal", "map_session_id": "map-one", "x": 2, "y": 3,
+                  "actual_endpoint": {"x": 2.5, "y": 3.0}, "status": "tracking"}
+        _, details = self.render(snapshot_active=active)
+        self.assertEqual(details["adjusted_endpoint"], {"x": 2.5, "y": 3.0})
+        _, details = self.render(receipt={**self.receipt, "goal_id": "", "actual_endpoint": {"x": 2.5, "y": 3}})
+        self.assertIsNone(details["adjusted_endpoint"])
+
+    def test_rejection_and_unknown_receipt_never_claim_execution(self):
+        for receipt, status, phrase in [({**self.receipt, "accepted": False}, "rejected", "未接受"),
+                                        ({"map_session_id": "map-one"}, "unknown", "接收结果未知")]:
+            _, details = self.render(receipt=receipt)
+            self.assertEqual(details["status"], status)
+            self.assertTrue(any(phrase in line for line in details["legend_lines"]))
+
+    def test_pose_missing_omits_intention_line_without_fabricating_origin(self):
+        metadata = copy.deepcopy(self.metadata)
+        del metadata["pose"]
+        _, details = self.render(metadata=metadata)
+        self.assertFalse(details["intent_line_drawn"])
+
+
+if __name__ == '__main__':
+    unittest.main()

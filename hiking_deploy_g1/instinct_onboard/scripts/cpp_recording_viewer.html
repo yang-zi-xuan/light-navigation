@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>控制录包回放</title>
+<style>
+body{font:15px system-ui,sans-serif;background:#f7f8fa;color:#17212e;margin:0;padding:24px}main{max-width:1100px;margin:auto}h1{font-size:24px;margin:0 0 8px}h2{font-size:17px;margin:24px 0 8px}p{margin:8px 0;color:#465367}.controls{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:20px 0}button,select{font:inherit;padding:7px 10px}input{flex:1;min-width:200px}canvas{width:100%;height:190px;background:white;display:block;border:1px solid #d7dce3}figure{margin:0}figcaption{margin:7px 0;color:#465367;font-size:13px}.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}.depth{width:100%;image-rendering:pixelated;display:block;max-height:180px;object-fit:contain;background:#20252e}.map{image-rendering:pixelated;width:320px;max-width:100%}.history{display:flex;justify-content:space-around;font-size:13px;margin-top:6px}table{border-collapse:collapse;width:100%;font-size:14px}td,th{padding:7px;text-align:left;border-bottom:1px solid #d7dce3}output{font-variant-numeric:tabular-nums}.legend{font-size:13px;margin-bottom:6px}.badge{color:#465367}.note{font-size:13px} @media(max-width:700px){body{padding:14px}.two{grid-template-columns:1fr}canvas{height:170px}}
+
+.modules{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:20px}.module{min-width:0}.module.wide{grid-column:1/-1}.module h2{margin-top:0;padding:9px 0;touch-action:none;cursor:grab}.module h2::before{content:'⠿';color:#8593a5;margin-right:10px}.module.dragging{opacity:.5}.module.drop-target{outline:2px dashed #1769aa;outline-offset:5px}.timeline-controls{gap:8px}.timeline-controls input{min-width:120px}.timeline-controls output{min-width:190px}.module[hidden]{display:none}@media(max-width:700px){.modules{grid-template-columns:1fr}}
+</style>
+</head>
+<body><main>
+<h1 id="title"></h1><p id="summary"></p>
+<div class="controls"><button id="play" type="button">播放</button><input id="seek" type="range" min="0" value="0" aria-label="回放时间"><label>关节 <select id="joint"></select></label></div>
+<div class="controls timeline-controls"><button id="zoomIn" type="button">时间轴 ＋</button><button id="zoomOut" type="button">时间轴 −</button><button id="resetTime" type="button">完整时间轴</button><label for="timePan">平移</label><input id="timePan" type="range" min="0" step="0.001" value="0" aria-label="平移时间轴"><output id="timeWindow"></output></div>
+<p class="note">拖动模块标题调整顺序；在曲线上滚轮缩放时间轴，使用平移滑条查看其他时段。</p>
+<output id="detail" aria-live="polite"></output>
+<div id="modules" class="modules"><div id="terrainSection" class="module wide"><h2>估计地形 · 三维点图</h2><canvas id="heightMap" style="height:460px;touch-action:none;cursor:grab" aria-label="可旋转缩放的估计地形三维点图"></canvas><button id="resetHeight" type="button">重置视角</button><p id="heightScale" class="note"></p></div>
+<section id="depthSection" class="module wide"><h2 id="depthTitle">深度网络输入</h2><img id="depth" class="depth" alt="网络使用的四帧深度历史"><div class="history" id="historyLabels"></div><p class="note" id="depthScale"></p></section>
+<figure class="module"><h2>控制与推理延时</h2><div class="legend">蓝：周期耗时 · 橙：推理 · 虚线：控制周期上限</div><canvas id="latency" aria-label="控制与推理延时，单位毫秒"></canvas><figcaption id="timingStats"></figcaption></figure><figure class="module"><h2>输入时效</h2><div class="legend">蓝：深度帧年龄 · 橙：机器人状态年龄</div><canvas id="age" aria-label="输入年龄，单位毫秒"></canvas></figure>
+<figure class="module"><h2>网络动作输出</h2><div class="legend">蓝：actions · 橙：输入中的 last_action</div><canvas id="actions" aria-label="所选关节的原始网络动作"></canvas></figure><figure class="module"><h2>关节目标</h2><div class="legend">蓝：限制处理前的目标 · 橙：下发目标（已换回同一关节坐标）</div><canvas id="targets" aria-label="所选关节目标角度，单位弧度"></canvas></figure><figure class="module"><h2>网络位置输入</h2><canvas id="q" aria-label="所选关节相对位置输入，单位弧度"></canvas></figure><figure class="module"><h2>网络速度输入</h2><canvas id="dq" aria-label="所选关节速度输入，单位弧度每秒"></canvas></figure>
+<figure class="module wide" id="torqueSection"><h2>关节力矩</h2><div class="legend">蓝：请求力矩（限幅前） · 橙：下发指令等效力矩（限幅后） · 绿：实机回传 tau_est</div><canvas id="torque" aria-label="所选关节力矩，单位牛米"></canvas><figcaption id="torqueNote"></figcaption><output id="torqueValues"></output></figure>
+<section class="module wide"><h2>当前帧其他网络输入</h2><table><thead><tr><th>输入</th><th>x / forward</th><th>y / lateral</th><th>z / yaw</th></tr></thead><tbody id="inputs"></tbody></table></section>
+<div id="debug" class="module"><h2>估计速度</h2><div class="legend">蓝：x · 橙：y · 绿：z（模型原始输出）</div><canvas id="velocity" aria-label="估计速度"></canvas></div>
+</div><p id="debugAbsent" class="note"></p>
+</main>
+<script id="recordingData" type="application/json">__RECORDING_DATA__</script>
+<script>
+(()=>{
+const D=JSON.parse(document.getElementById('recordingData').textContent), N=D.network, T=D.timeline;
+const $=id=>document.getElementById(id), colors=['#1769aa','#cb6500','#21864b'];
+let selected=0,joint=0,playing=false,lastImage=-1,startClock=0,startTime=0,lastPaint=0;
+const fmt=x=>Number(x).toFixed(3), duration=T.time.at(-1), limit=1000/D.hz;
+let viewStart=0,viewEnd=Math.max(duration,1/D.hz);
+$('title').textContent=D.name+' · '+D.policy;
+$('summary').textContent=`${duration.toFixed(2)} s · ${T.time.length} 个周期 · ${N.time.length} 次所选网络推理 · ${D.hz} Hz · 缺失周期 ${D.missing}`;
+$('seek').max=N.time.length-1;
+D.joint_names.forEach((name,i)=>{let o=document.createElement('option');o.value=i;o.textContent=name;$('joint').appendChild(o)});
+let sorted=[...T.total].sort((a,b)=>a-b);
+$('timingStats').textContent=`周期耗时：均值 ${fmt(T.total.reduce((a,b)=>a+b,0)/T.total.length)} ms，p95 ${fmt(sorted[Math.floor((sorted.length-1)*.95)])} ms，最大 ${fmt(sorted.at(-1))} ms`;
+$('depthScale').textContent=`颜色范围 0–${D.depth_max} m；暗灰为无效深度。画面按 ${D.image_fps} Hz 抽样，数值曲线保留每次推理；拖动滑条或点击曲线选择时间。`;
+for(let k=0;k<4;k++){let label=document.createElement('span');label.textContent=k?`约 ${(k*D.stride/D.capture_hz).toFixed(2)} s 前`:'最新帧';$('historyLabels').appendChild(label)}
+$('debug').hidden=!D.debug;$('terrainSection').hidden=!D.debug;$('debugAbsent').textContent=D.debug?'':'此包使用普通 engine，没有记录 velocity 和 height_map。';
+if(!D.images.length){$('depthSection').hidden=true;$('depth').hidden=true;$('depthTitle').hidden=true;$('historyLabels').hidden=true;$('depthScale').hidden=true}
+if(D.height_range)$('heightScale').textContent=`拖动旋转，滚轮缩放。512 个点，间距 0.05 m；x 向前、y 向左、z 向上，各轴等比例。z = −height_map − 0.5 m，相对训练扫描器的竖直基准。颜色由蓝到红表示当前帧从低到高；随时间轴显示每次推理。`;
+let azimuth=-.8,elevation=.65,zoom=1,drag=null;
+function terrain(){
+ if(!D.network.height_map?.length)return;
+ const c=$('heightMap'),w=c.clientWidth,h=c.clientHeight,r=devicePixelRatio||1,g=c.getContext('2d');c.width=w*r;c.height=h*r;g.scale(r,r);
+ const grid=D.height_grid,heights=N.height_map[selected],lo=Math.min(...heights),hi=Math.max(...heights),mid=(lo+hi)/2;
+ const scale=Math.min(w*.6,h*.75)/Math.max(1.55,hi-lo,.75)*zoom;
+ const project=(x,y,z)=>{x-=grid.center_x;z-=mid;let u=x*Math.cos(azimuth)-y*Math.sin(azimuth),v=x*Math.sin(azimuth)+y*Math.cos(azimuth);return [w/2+u*scale,h/2+(v*Math.sin(elevation)-z*Math.cos(elevation))*scale,v*Math.cos(elevation)+z*Math.sin(elevation)]};
+ function line(a,b,color,label){let p=project(...a),q=project(...b);g.strokeStyle=color;g.lineWidth=1;g.beginPath();g.moveTo(p[0],p[1]);g.lineTo(q[0],q[1]);g.stroke();if(label){g.fillStyle=color;g.fillText(label,q[0]+5,q[1])}}
+ g.font='13px system-ui';
+ for(let i=0;i<=8;i++){let x=-.475+i*.2;line([x,-.375,lo],[x,.375,lo],'#e1e5eb')}
+ for(let i=0;i<=4;i++){let y=-.375+i*.1875;line([-.475,y,lo],[1.075,y,lo],'#e1e5eb')}
+ line([-.475,-.375,lo],[1.075,-.375,lo],'#be4c3c','x / m');line([-.475,-.375,lo],[-.475,.375,lo],'#25864b','y / m');line([-.475,-.375,lo],[-.475,-.375,Math.max(hi,lo+.3)],'#1769aa','z / m');
+ for(let i=0;i<=3;i++){let z=lo+Math.max(hi-lo,.3)*i/3,p=project(-.475,-.375,z);g.fillStyle='#465367';g.fillText(z.toFixed(2),p[0]-38,p[1])}
+ const dots=N.height_map[selected].map((z,i)=>{let x=grid.center_x+(i%grid.columns-(grid.columns-1)/2)*grid.spacing,y=(Math.floor(i/grid.columns)-(grid.rows-1)/2)*grid.spacing;return {p:project(x,y,z),z}}).sort((a,b)=>a.p[2]-b.p[2]);
+ for(const d of dots){let t=(d.z-lo)/Math.max(hi-lo,1e-9);g.fillStyle=`hsl(${240-240*t} 75% 48%)`;g.beginPath();g.arc(d.p[0],d.p[1],2,0,Math.PI*2);g.fill()}
+ g.fillStyle='#465367';g.fillText(`周期 ${N.cycle[selected]} · 高度 / m`,14,22);
+}
+$('heightMap').onpointerdown=e=>{drag=[e.clientX,e.clientY];$('heightMap').setPointerCapture(e.pointerId)};
+$('heightMap').onpointermove=e=>{if(!drag)return;azimuth+=(e.clientX-drag[0])*.008;elevation=Math.max(.08,Math.min(1.5,elevation+(e.clientY-drag[1])*.008));drag=[e.clientX,e.clientY];terrain()};
+$('heightMap').onpointerup=$('heightMap').onpointercancel=()=>{drag=null};
+$('heightMap').onwheel=e=>{e.preventDefault();zoom=Math.max(.35,Math.min(4,zoom*Math.exp(-e.deltaY*.001)));terrain()};
+$('resetHeight').onclick=()=>{azimuth=-.8;elevation=.65;zoom=1;terrain()};
+function nearest(a,v){let lo=0,hi=a.length-1;while(lo<hi){let m=(lo+hi)>>1;if(a[m]<v)lo=m+1;else hi=m}return lo>0&&Math.abs(a[lo-1]-v)<Math.abs(a[lo]-v)?lo-1:lo}
+function setWindow(start,span){
+ const full=Math.max(duration,1/D.hz);span=Math.max(Math.min(full,4/D.hz),Math.min(full,span));
+ viewStart=Math.max(0,Math.min(full-span,start));viewEnd=viewStart+span;update();
+}
+function zoomTime(factor,anchor){const span=viewEnd-viewStart;setWindow(anchor-(anchor-viewStart)*factor,span*factor)}
+function followSelection(){const t=N.time[selected],span=viewEnd-viewStart;if(t<viewStart||t>viewEnd){viewStart=Math.max(0,Math.min(duration-span,t-span/2));viewEnd=viewStart+span}}
+$('zoomIn').onclick=()=>zoomTime(.5,Math.max(viewStart,Math.min(viewEnd,N.time[selected])));
+$('zoomOut').onclick=()=>zoomTime(2,(viewStart+viewEnd)/2);
+$('resetTime').onclick=()=>setWindow(0,duration);
+$('timePan').oninput=()=>setWindow(Number($('timePan').value),viewEnd-viewStart);
+let draggedModule=null,dropModule=null;
+const modules=$('modules');
+for(const heading of modules.querySelectorAll('h2')){
+ heading.title='拖动调整模块顺序';
+ heading.onpointerdown=e=>{if(e.button!==0)return;draggedModule=heading.closest('.module');draggedModule.classList.add('dragging');heading.setPointerCapture(e.pointerId);e.preventDefault()};
+ heading.onpointermove=e=>{if(!draggedModule)return;const target=document.elementFromPoint(e.clientX,e.clientY)?.closest('.module');if(dropModule)dropModule.classList.remove('drop-target');dropModule=target&&target!==draggedModule?target:null;if(dropModule)dropModule.classList.add('drop-target');if(e.clientY>innerHeight-60)window.scrollBy(0,20);if(e.clientY<60)window.scrollBy(0,-20)};
+ heading.onpointerup=()=>{if(!draggedModule)return;if(dropModule){const list=[...modules.children];modules.insertBefore(draggedModule,list.indexOf(draggedModule)<list.indexOf(dropModule)?dropModule.nextSibling:dropModule);dropModule.classList.remove('drop-target')}draggedModule.classList.remove('dragging');draggedModule=dropModule=null;update()};
+ heading.onpointercancel=()=>{draggedModule?.classList.remove('dragging');dropModule?.classList.remove('drop-target');draggedModule=dropModule=null};
+}
+function chart(id,x,ys,unit,reference){
+ const c=$(id),w=c.clientWidth,h=c.clientHeight,ratio=devicePixelRatio||1;c.width=w*ratio;c.height=h*ratio;const g=c.getContext('2d');g.scale(ratio,ratio);
+ const left=62,right=12,top=14,bottom=32,pw=w-left-right,ph=h-top-bottom,span=viewEnd-viewStart;
+ const begin=Math.max(0,nearest(x,viewStart)-1),end=Math.min(x.length,nearest(x,viewEnd)+2);
+ let low=Infinity,high=-Infinity;for(const y of ys)for(let i=begin;i<end;i++){const v=y[i];if(Number.isFinite(v)){low=Math.min(low,v);high=Math.max(high,v)}}
+ if(reference!==undefined){low=Math.min(low,reference);high=Math.max(high,reference)}
+ if(!Number.isFinite(low)){low=-1;high=1}
+ let margin=Math.max((high-low)*.08,.001);low-=margin;high+=margin;
+ const px=t=>left+(t-viewStart)/span*pw,py=v=>top+(high-v)/(high-low)*ph;
+ g.font='12px system-ui';g.strokeStyle='#d7dce3';g.fillStyle='#465367';g.lineWidth=1;
+ for(let i=0;i<=3;i++){let y=top+i*ph/3,v=high-i*(high-low)/3;g.beginPath();g.moveTo(left,y);g.lineTo(w-right,y);g.stroke();g.fillText(v.toFixed(Math.abs(v)<10?2:0),4,y+4)}
+ for(let i=0;i<=4;i++){let t=viewStart+span*i/4;g.textAlign=i===4?'right':'center';g.fillText(t.toFixed(span<2?3:span<20?1:0),px(t),h-12)}g.textAlign='left';g.fillText(unit,4,12);g.fillText('时间 / s',w-64,h-1);
+ g.save();g.beginPath();g.rect(left,top,pw,ph);g.clip();
+ if(reference!==undefined){g.setLineDash([5,4]);g.strokeStyle='#8593a5';g.beginPath();g.moveTo(left,py(reference));g.lineTo(w-right,py(reference));g.stroke();g.setLineDash([])}
+ ys.forEach((y,k)=>{g.strokeStyle=colors[k];g.lineWidth=1.4;g.beginPath();let connected=false;for(let i=begin;i<end;i++){if(!Number.isFinite(y[i])){connected=false;continue}if(!connected||x[i]-x[i-1]>.15)g.moveTo(px(x[i]),py(y[i]));else g.lineTo(px(x[i]),py(y[i]));connected=true}g.stroke();if(id==='torque'&&D.torque_source==='clipping_log'){g.fillStyle=colors[k];for(let i=begin;i<end;i++)if(Number.isFinite(y[i])){g.beginPath();g.arc(px(x[i]),py(y[i]),2.5,0,Math.PI*2);g.fill()}}});
+ g.strokeStyle='#283648';g.lineWidth=1;g.beginPath();g.moveTo(px(N.time[selected]),top);g.lineTo(px(N.time[selected]),top+ph);g.stroke();g.restore();
+ c.onclick=e=>{const r=c.getBoundingClientRect();selected=nearest(N.time,viewStart+Math.max(0,Math.min(1,(e.clientX-r.left-left)/pw))*span);pause();update()};
+ c.onwheel=e=>{e.preventDefault();const r=c.getBoundingClientRect(),anchor=viewStart+Math.max(0,Math.min(1,(e.clientX-r.left-left)/pw))*span;zoomTime(Math.exp(e.deltaY*.002),anchor)};
+}
+function update(){
+ const t=N.time[selected];$('seek').value=selected;let ti=nearest(T.time,t);
+ const span=viewEnd-viewStart;$('timePan').max=Math.max(0,duration-span);$('timePan').value=viewStart;$('timePan').disabled=span>=duration;
+ $('timeWindow').textContent=`${viewStart.toFixed(3)}–${viewEnd.toFixed(3)} s · ${(Math.max(duration,1/D.hz)/span).toFixed(1)}×`;
+ const torqueKeys=['requested_tau','command_tau','tau_est'];
+ $('torqueNote').textContent=D.torque_source==='recording'?'请求与下发力矩按 PD + 前馈计算；实机力矩为本周期采样状态中的电机估计力矩 tau_est。':D.torque_source==='clipping_log'?'本次原始录包未保存全量力矩；这里只显示匹配到的限幅日志事件，其他时段留空。':'本次录制未保存力矩数据。';
+ $('torque').hidden=D.torque_source==='absent';
+ if(D.torque_source!=='absent'){chart('torque',T.time,torqueKeys.map(key=>D.torque[key].map(a=>a[joint])),'N·m');$('torqueValues').textContent=torqueKeys.map((key,k)=>['请求','下发','实机'][k]+'：'+(Number.isFinite(D.torque[key][ti][joint])?fmt(D.torque[key][ti][joint])+' N·m':'无记录')).join(' · ')}
+ $('detail').textContent=`时间 ${t.toFixed(3)} s · 周期 ${N.cycle[selected]} · 推理 ${fmt(N.inference[selected])} ms · 当前控制策略 ${D.policy_names[T.active[ti]]} · ${['冷启动','稳态','切换'][T.phase[ti]]}`;
+ chart('latency',T.time,[T.total,T.inference],'ms',limit);chart('age',T.time,[T.depth_age,T.state_age],'ms');
+ chart('actions',N.time,[N.actions.map(a=>a[joint]),N.proprio.map(a=>a[67+joint])],'raw');
+ chart('targets',N.time,[N.target.map(a=>a[joint]),N.sent.map(a=>a[joint])],'rad');
+ chart('q',N.time,[N.proprio.map(a=>a[9+joint])],'rad');chart('dq',N.time,[N.proprio.map(a=>a[38+joint])],'rad/s');
+ const p=N.proprio[selected];$('inputs').replaceChildren();[['角速度（模型输入）',0],['投影重力',3],['速度指令',6]].forEach(([name,off])=>{let r=document.createElement('tr');[name,...p.slice(off,off+3).map(fmt)].forEach(v=>{let td=document.createElement('td');td.textContent=v;r.appendChild(td)});$('inputs').appendChild(r)});
+ if(D.images.length){let im=nearest(D.images.map(a=>a.time),t);if(im!==lastImage){lastImage=im;$('depth').src='data:image/png;base64,'+D.images[im].depth}$('depthTitle').textContent=`深度网络输入 · 画面周期 ${D.images[im].cycle}`}
+ if(D.debug){chart('velocity',N.time,[0,1,2].map(k=>N.velocity.map(v=>v[k])),'原始输出');terrain()}
+}
+function pause(){playing=false;$('play').textContent='播放'}
+function animate(now){if(!playing)return;let t=startTime+(now-startClock)/1000;if(now-lastPaint>=100){selected=nearest(N.time,t);followSelection();update();lastPaint=now}if(t>=N.time.at(-1)){pause();return}requestAnimationFrame(animate)}
+$('play').onclick=()=>{if(playing){pause();return}if(selected===N.time.length-1)selected=0;playing=true;startClock=performance.now();startTime=N.time[selected];$('play').textContent='暂停';requestAnimationFrame(animate)};
+$('seek').oninput=()=>{pause();selected=Number($('seek').value);followSelection();update()};$('joint').onchange=()=>{joint=Number($('joint').value);update()};window.addEventListener('resize',update);update();
+})();
+</script></body></html>

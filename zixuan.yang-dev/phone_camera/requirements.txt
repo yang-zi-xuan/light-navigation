@@ -1,0 +1,2 @@
+# System packages used by the example (already installed on this host):
+# adb, gstreamer1.0-tools, gstreamer1.0-libav, python3-opencv, python3-numpy

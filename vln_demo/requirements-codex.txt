@@ -1,0 +1,7 @@
+# Codex supplies reasoning. No API client, API key or Agents SDK is required.
+# Install in Python >=3.10, separately from ROS Foxy's Python 3.8 environment.
+mcp>=2.3.0,<3
+numpy
+pyzmq
+pillow
+jsonschema>=4,<5

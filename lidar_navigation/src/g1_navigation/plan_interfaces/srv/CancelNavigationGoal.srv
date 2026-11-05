@@ -1,0 +1,6 @@
+string owner_id
+string goal_id
+string reason
+---
+bool cancelled
+string result_json

@@ -1,0 +1,8 @@
+# Install in an isolated Python >=3.10 environment, not the ROS Foxy Python 3.8 venv.
+openai-agents
+mcp>=1.19.0,<3
+numpy
+pyzmq
+pillow
+# Support the existing SOCKS proxy environment used by the API client.
+socksio>=1.0,<2

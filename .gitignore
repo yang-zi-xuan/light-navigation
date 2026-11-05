@@ -1,0 +1,92 @@
+# Local secrets and agent/editor state
+.env
+.env.*
+!.env.example
+!.env.template
+.aws/
+.ssh/
+.codex/
+# Track only the shared project MCP configuration; keep local agent state private.
+!/.codex/
+/.codex/*
+!/.codex/config.toml
+.agents/
+.backups/
+.workspace-backups/
+.git-upstream-backup/
+
+# Environments, dependencies and build outputs
+.venv*/
+venv/
+.runtime/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+node_modules/
+build/
+build-*/
+build_*/
+install/
+dist/
+*.egg-info/
+*.o
+*.a
+*.so
+*.so.*
+*.dll
+*.dylib
+
+# Runtime captures, logs and temporary shared-camera state
+traces/
+recordings/
+rosbags/
+log/
+logs/
+data/
+.d435_validation/
+*.log
+*.pid
+*.flock
+*.db3
+*.mcap
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.wandb
+events.out.tfevents.*
+
+# Local bundles, trained weights and generated engines/scenes
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.onnx
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.engine
+*.plan
+*.mjb
+
+# Machine-specific editor state
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Local maintenance backups and private phone service settings
+.codex_g1_d435_fix_*/
+.api_profiles/
+**/phone_gps/amap_config.json
+**/phone_gps/coarse_location_config.json
+# User-owned shared source material; task copies live in ignored trace memory.
+/shared_knowledge/*
+!/shared_knowledge/README.md
+!/shared_knowledge/images/
+!/shared_knowledge/documents/
+!/shared_knowledge/rules/

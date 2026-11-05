@@ -1,0 +1,7 @@
+std_msgs/Header header
+string request_id
+builtin_interfaces/Time reference_stamp
+builtin_interfaces/Time matched_odom_stamp
+bool accepted
+string reason
+geometry_msgs/PoseStamped goal

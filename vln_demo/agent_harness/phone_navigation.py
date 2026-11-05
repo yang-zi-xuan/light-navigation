@@ -1,0 +1,176 @@
+"""Validate optional phone route guidance without coupling it to motor commands."""
+from __future__ import annotations
+
+import json
+import math
+import re
+import time
+
+from . import coarse_location
+
+
+STATES = {"idle", "api_key_missing", "waiting_location", "planning", "navigating", "off_route", "arrived", "error", "stopped"}
+
+
+def _number(value, minimum=0.0):
+    if isinstance(value, bool):
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and value >= minimum else None
+
+
+def _text(value, limit=400):
+    if not isinstance(value, str):
+        return ""
+    value = re.sub(r"https?://\S+", "[endpoint]", value)
+    value = re.sub(r"(?i)(?:key|token|secret)\s*[=:]\s*[^\s,;]+", "[credential]", value)
+    return value[:limit]
+
+
+def _position(value, coordinate_system):
+    if not isinstance(value, dict) or str(value.get("coordinate_system", "")).lower() != coordinate_system:
+        return None
+    longitude = _number(value.get("longitude"), -180)
+    latitude = _number(value.get("latitude"), -90)
+    if longitude is None or latitude is None or longitude > 180 or latitude > 90:
+        return None
+    result = {"longitude": longitude, "latitude": latitude, "coordinate_system": coordinate_system}
+    for key in ["accuracy_m", "age_ms"]:
+        if key in value:
+            result[key] = _number(value[key])
+    if coordinate_system == "wgs84":
+        result["provider"] = _text(value.get("provider"), 32)
+        result["is_mock"] = bool(value.get("is_mock"))
+    if "name" in value:
+        result["name"] = _text(value["name"], 120)
+    return result
+
+
+def _target_waypoints(value):
+    if not isinstance(value, list) or len(value) > 8:
+        return None
+    result = []
+    for item in value:
+        if (not isinstance(item, dict) or item.get("coordinate_system") != "gcj02"
+                or type(item.get("longitude")) not in (int, float) or type(item.get("latitude")) not in (int, float)):
+            return None
+        point = _position(item, "gcj02")
+        name = item.get("name", "")
+        try:
+            if point is None or not isinstance(name, str) or len(name.encode("utf-16-le")) // 2 > 256:
+                return None
+        except UnicodeError:
+            return None
+        result.append({"longitude": point["longitude"], "latitude": point["latitude"],
+                       "coordinate_system": "gcj02", "name": _text(name, 256)})
+    return result
+
+
+def navigation_record_from_message(msg, topic):
+    record = {"receive_time_ns": time.monotonic_ns(), "payload": None}
+    try:
+        if len(msg.data) > 1_000_000:
+            raise ValueError("navigation message too large")
+        payload = json.loads(msg.data)
+        if isinstance(payload, dict) and isinstance(payload.get("coarse_location"), dict):
+            # Independent of strict route validity, GPS, key or nav state.
+            record["coarse_location"] = coarse_location.age_snapshot(payload["coarse_location"], 0)
+            record["coarse_receive_time_ns"] = record["coarse_location"].get("host_age_reference_monotonic_ns", time.monotonic_ns())
+        if (not isinstance(payload, dict) or type(payload.get("schema_version")) is not int
+                or payload["schema_version"] != 1 or payload.get("source") != "amap_web_walking"):
+            raise ValueError("unsupported navigation schema")
+        state = payload.get("state")
+        if state not in STATES:
+            raise ValueError("unknown navigation state")
+        clean = {"schema_version": 1, "source": "amap_web_walking", "state": state,
+                 "session_id": _text(payload.get("session_id"), 128),
+                 "seq": _number(payload.get("seq")),
+                 "message": _text(payload.get("message")),
+                 "error_code": _text(payload.get("error_code"), 80),
+                 "status": _text(payload.get("status"), 80),
+                 "ok": payload.get("ok") is True,
+                 "fresh": payload.get("fresh") is True,
+                 "navigable": payload.get("navigable") is True,
+                 "snapshot_age_seconds": _number(payload.get("snapshot_age_seconds")),
+                 "effective_location_age_seconds": _number(payload.get("effective_location_age_seconds")),
+                 "location": _position(payload.get("location"), "wgs84"),
+                 "map_location": _position(payload.get("map_location"), "gcj02"),
+                 "destination": _position(payload.get("destination"), "gcj02"),
+                 "navigation": None}
+        for key, pattern in (("route_id", r"[A-Za-z0-9_-]{1,100}"),
+                             ("route_version", r"[a-f0-9]{64}")):
+            value = payload.get(key)
+            if isinstance(value, str) and re.fullmatch(pattern, value):
+                clean[key] = value
+        if type(payload.get("route_saved")) is bool:
+            clean["route_saved"] = payload["route_saved"]
+        if isinstance(payload.get("route_name"), str):
+            clean["route_name"] = _text(payload["route_name"], 256)
+        count = payload.get("planning_waypoint_count")
+        if type(count) is int and 0 <= count <= 8:
+            clean["planning_waypoint_count"] = count
+        target_id = payload.get("target_request_id")
+        if isinstance(target_id, str) and (not target_id or re.fullmatch(r"[A-Za-z0-9_-]{1,100}", target_id)):
+            clean["target_request_id"] = target_id
+        if "target_waypoints" in payload:
+            clean["target_waypoints"] = _target_waypoints(payload["target_waypoints"])
+        if isinstance(payload.get("target_update_status"), str) and payload["target_update_status"] in {"accepted", "cleared"}:
+            clean["target_update_status"] = payload["target_update_status"]
+        navigation = payload.get("navigation")
+        if isinstance(navigation, dict):
+            nav = {key: _text(navigation.get(key), 500 if key == "instruction" else 120)
+                   for key in ["instruction", "road", "action", "assistant_action"]}
+            for key in ["step_index", "step_count", "remaining_distance_m", "remaining_duration_s", "distance_to_next_turn_m", "distance_to_destination_m", "off_route_distance_m"]:
+                nav[key] = _number(navigation.get(key))
+            nav["next_waypoint"] = _position(navigation.get("next_waypoint"), "gcj02")
+            if (nav["remaining_distance_m"] is not None and nav["step_index"] is not None
+                    and nav["step_count"] is not None and nav["step_index"] < nav["step_count"]):
+                clean["navigation"] = nav
+        record["payload"] = clean
+    except (ValueError, TypeError, OverflowError):
+        record["error"] = "Invalid phone navigation message"
+    return record
+
+
+def navigation_observation(record, topic, freshness_ms=5000.0):
+    result = {"ok": False, "available": record is not None, "sensor": "phone_navigation", "topic": topic,
+              "fresh": False, "navigable": False, "state": "unavailable", "age_ms": None,
+              "freshness_limit_ms": freshness_ms, "navigation": None}
+    if record is None:
+        result["error"] = "No phone navigation message received"
+        return result
+    delta_ms = max(0.0, (time.monotonic_ns() - record["receive_time_ns"]) / 1e6)
+    if "coarse_location" in record:
+        coarse_delta = max(0.0, (time.monotonic_ns() - record.get("coarse_receive_time_ns", record["receive_time_ns"])) / 1e9)
+        result["coarse_location"] = coarse_location.age_snapshot(record["coarse_location"], coarse_delta)
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        result.update(error=record.get("error", "Invalid phone navigation message"), age_ms=delta_ms)
+        return result
+    result.update(payload)
+    result.update(sensor="phone_navigation", topic=topic, available=True, age_ms=delta_ms,
+                  freshness_limit_ms=freshness_ms)
+    for key in ["snapshot_age_seconds", "effective_location_age_seconds"]:
+        initial = payload.get(key)
+        result[key] = None if initial is None else initial + delta_ms / 1000.0
+    ages = [result[key] for key in ["snapshot_age_seconds", "effective_location_age_seconds"]]
+    mapped = payload.get("map_location")
+    map_age = None if mapped is None else mapped.get("age_ms")
+    result["effective_map_location_age_seconds"] = (None if map_age is None or result["snapshot_age_seconds"] is None
+                                                    else map_age / 1000.0 + result["snapshot_age_seconds"])
+    ages.append(result["effective_map_location_age_seconds"])
+    result["fresh"] = payload["fresh"] and delta_ms <= freshness_ms and all(age is not None and age * 1000 <= freshness_ms for age in ages)
+    location = payload.get("location")
+    positions_valid = (location is not None and not location.get("is_mock")
+                       and payload.get("map_location") is not None and payload.get("destination") is not None)
+    result["ok"] = (payload["ok"] and result["fresh"] and positions_valid and payload.get("navigation") is not None
+                    and (payload["state"] == "arrived" or payload["state"] == "navigating" and payload["navigable"]))
+    result["navigable"] = bool(result["ok"] and payload["state"] == "navigating" and payload["navigable"])
+    if not result["ok"]:
+        result["navigation"] = None
+        result["error"] = ("Phone navigation is stale" if payload["state"] in {"navigating", "arrived"} and not result["fresh"]
+                           else "Phone navigation is not ready: " + payload["state"])
+    return result

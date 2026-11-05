@@ -1,0 +1,27 @@
+{
+  "atol": 0.0001,
+  "inputs": {
+    "depth_history": [
+      1,
+      4,
+      48,
+      85
+    ],
+    "proprio_history": [
+      1,
+      960
+    ]
+  },
+  "kind": "d435",
+  "max_abs_error": 2.193450927734375e-05,
+  "mean_abs_error": 2.9022901344433194e-06,
+  "outputs": {
+    "actions": [
+      1,
+      29
+    ]
+  },
+  "passed": true,
+  "rtol": 0.0001,
+  "samples": 8
+}

@@ -1,0 +1,28 @@
+[project]
+name = "vln-agent-harness"
+version = "0.1.0"
+description = "Codex robot tools with ROS2/ZMQ adapters and an optional legacy API harness"
+requires-python = ">=3.10"
+dependencies = ["mcp>=2.3.0,<3", "numpy", "pyzmq", "pillow", "jsonschema>=4,<5"]
+
+[project.optional-dependencies]
+legacy = ["openai-agents", "socksio>=1.0,<2"]
+
+[project.scripts]
+longan-codex = "agent_harness.codex_cli:main"
+longan-codex-mcp = "agent_harness.codex_mcp:main"
+vln-agent = "agent_harness.agent:main"
+vln-sensor-bridge = "agent_harness.ros_sensor_bridge:main"
+vln-sensors-mcp = "agent_harness.mcp_server:main"
+vln-memory-mcp = "agent_harness.memory_mcp:main"
+vln-lidar-mcp = "agent_harness.lidar_mcp:main"
+
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["agent_harness*", "agent_context*"]
+
+[tool.setuptools.package-data]
+agent_context = ["*.json", "*.md", "documents/*.md", "rules/*.md", "tool_notes/*.md"]

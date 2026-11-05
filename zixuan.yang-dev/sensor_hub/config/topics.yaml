@@ -1,0 +1,6 @@
+topics:
+  g1_lowstate: /lowstate
+  g1_imu: /secondary_imu
+  odometry: /dog_odom
+  livox_points: /utlidar/cloud_livox_mid360
+  livox_imu: /utlidar/imu_livox_mid360

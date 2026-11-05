@@ -1,0 +1,12 @@
+string owner_id
+string goal_id
+string map_session_id
+uint64 control_epoch
+float64 x
+float64 y
+bool has_yaw
+float64 yaw
+string reason
+---
+bool accepted
+string result_json

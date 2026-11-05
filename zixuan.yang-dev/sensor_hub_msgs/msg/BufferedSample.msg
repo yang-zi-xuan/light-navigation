@@ -1,0 +1,11 @@
+string stream_name
+string source_topic
+string message_type
+string time_source
+bool sensor_timestamp_valid
+int64 sensor_timestamp_ns
+int64 receive_timestamp_ns
+uint64 sequence
+bool valid
+float64 age_seconds
+uint8[] serialized_data

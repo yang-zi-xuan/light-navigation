@@ -1,0 +1,369 @@
+"""Draw a decision target on an archived radar snapshot, only for trace output.
+
+No sensor read, tool call, network operation or motion command occurs here.
+The input image and metadata remain untouched. The resulting PNG is a derived
+log illustration; its dashed line is an intention indicator, never a path plan.
+"""
+from __future__ import annotations
+
+import io
+import math
+from functools import lru_cache
+
+from PIL import Image, ImageDraw, ImageFont
+
+
+MODEL_TARGET = (255, 57, 190)
+SNAPSHOT_ACTIVE = (64, 235, 228)
+ADJUSTED_ENDPOINT = (129, 244, 130)
+FOOTER = (24, 28, 36)
+TEXT = (240, 244, 248)
+MUTED = (184, 194, 207)
+
+
+class GoalOverlayUnavailable(ValueError):
+    """An original map cannot safely be used as the plotting coordinate plane."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _textbbox(draw, position, text, font):
+    # The ROS Foxy bridge uses Pillow 7; newer Codex environments have
+    # textbbox. Keep this compatibility local to typography, not geometry.
+    if hasattr(draw, "textbbox"):
+        return draw.textbbox(position, text, font=font)
+    width, height = draw.textsize(text, font=font)
+    return (position[0], position[1], position[0] + width, position[1] + height)
+
+
+def _point(value):
+    if not isinstance(value, dict) or not all(_finite(value.get(key)) for key in ("x", "y")):
+        return None
+    # Prevent floating-point overflow in projection and segment clipping. This
+    # is a rendering guard, not a navigation reachability or motion constraint.
+    if max(abs(value["x"]), abs(value["y"])) > 1e9:
+        return None
+    return float(value["x"]), float(value["y"])
+
+
+@lru_cache(maxsize=4)
+def _font(size):
+    for path in (
+        "C:/Windows/Fonts/msyh.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ):
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
+def _geometry(metadata, width, height):
+    view = metadata.get("view", "overview")
+    views = metadata.get("views")
+    bounds = views.get(view) if isinstance(views, dict) else None
+    if not isinstance(bounds, dict):
+        raise GoalOverlayUnavailable("missing_map_bounds", "缺少该雷达视图的米制坐标范围，不能把目标准确画到原图。")
+    if metadata.get("frame_id", "map") != "map":
+        raise GoalOverlayUnavailable("unsupported_map_frame", "目标和雷达图需要使用同一 map 坐标系。")
+    if bounds.get("x_right", True) is not True or bounds.get("y_up", True) is not True:
+        raise GoalOverlayUnavailable("unsupported_map_axes", "雷达图坐标轴方向与当前绘图接口不一致。")
+    keys = ("xmin", "xmax", "ymin", "ymax")
+    if not all(_finite(bounds.get(key)) for key in keys):
+        raise GoalOverlayUnavailable("invalid_map_bounds", "雷达图坐标范围不是有效有限数值。")
+    xmin, xmax, ymin, ymax = (float(bounds[key]) for key in keys)
+    if xmax <= xmin or ymax <= ymin:
+        raise GoalOverlayUnavailable("invalid_map_bounds", "雷达图坐标范围为空或反向。")
+    rect = bounds.get("plot_rect", metadata.get("plot_rect"))
+    if isinstance(rect, dict):
+        rect = [rect.get(key) for key in ("left", "top", "right", "bottom")]
+    if rect is None:
+        # Layout of the existing lidar_fusion.render.render_map PNG. Older
+        # snapshots contain bounds and scale but predate explicit plot_rect.
+        if width <= 100 or height <= 180:
+            raise GoalOverlayUnavailable("invalid_map_layout", "原图过小，无法使用已有雷达绘图布局。")
+        rect = [60, 65, width - 40, height - 115]
+    if not isinstance(rect, (list, tuple)) or len(rect) != 4 or not all(_finite(v) for v in rect):
+        raise GoalOverlayUnavailable("invalid_map_layout", "雷达图像素绘图区无效。")
+    left, top, right, bottom = map(float, rect)
+    if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+        raise GoalOverlayUnavailable("invalid_map_layout", "雷达图像素绘图区超出原图。")
+    sx, sy = (right-left)/(xmax-xmin), (bottom-top)/(ymax-ymin)
+    if not _finite(sx) or not _finite(sy) or sx <= 0 or sy <= 0:
+        raise GoalOverlayUnavailable("invalid_map_scale", "雷达图坐标范围无法转换为有效比例尺。")
+    scale = bounds.get("pixels_per_metre")
+    if scale is not None and (not _finite(scale) or scale <= 0 or
+            max(abs(sx-scale), abs(sy-scale)) > max(.01, float(scale)*.01)):
+        raise GoalOverlayUnavailable("inconsistent_map_scale", "坐标范围、像素绘图区和比例尺不一致。")
+    geometry = {"view": view, "bounds": dict(zip(keys, (xmin, xmax, ymin, ymax))),
+                "plot_rect": [left, top, right, bottom], "scale_x": sx, "scale_y": sy}
+    if bounds.get("view_shape") == "circle":
+        circle = bounds.get("circle")
+        center = _point(circle)
+        if center is None or not _finite(circle.get("radius_m")) or circle["radius_m"] <= 0:
+            raise GoalOverlayUnavailable("invalid_map_circle", "圆形局部图缺少有效圆心或半径。")
+        if abs(sx-sy) > max(.01, sx*.01):
+            raise GoalOverlayUnavailable("invalid_map_circle", "圆形局部图必须使用相同X/Y比例尺。")
+        geometry["circle"] = {"center_pixel": list(_pixel(center, geometry)),
+                              "radius_px": circle["radius_m"]*sx,
+                              "x": center[0], "y": center[1], "radius_m": circle["radius_m"]}
+    return geometry
+
+
+def _pixel(point, geometry):
+    x, y = point
+    bounds, rect = geometry["bounds"], geometry["plot_rect"]
+    return (rect[0]+(x-bounds["xmin"])*geometry["scale_x"],
+            rect[1]+(bounds["ymax"]-y)*geometry["scale_y"])
+
+
+def _inside(point, rect):
+    return rect[0] <= point[0] <= rect[2] and rect[1] <= point[1] <= rect[3]
+
+
+def _in_plot(point, geometry):
+    circle = geometry.get("circle")
+    return _inside(point, geometry["plot_rect"]) and (not circle or
+        math.hypot(point[0]-circle["center_pixel"][0], point[1]-circle["center_pixel"][1]) <= circle["radius_px"])
+
+
+def _clip_circle(start, end, circle):
+    if not circle:
+        return start, end
+    cx, cy = circle["center_pixel"]
+    dx, dy = end[0]-start[0], end[1]-start[1]
+    ox, oy = start[0]-cx, start[1]-cy
+    a = dx*dx+dy*dy
+    if a < 1e-12:
+        return (start, end) if math.hypot(ox, oy) <= circle["radius_px"] else None
+    b = 2*(ox*dx+oy*dy)
+    c = ox*ox+oy*oy-circle["radius_px"]**2
+    discriminant = b*b-4*a*c
+    if discriminant < 0:
+        return None
+    d = math.sqrt(discriminant)
+    lo, hi = max(0., (-b-d)/(2*a)), min(1., (-b+d)/(2*a))
+    if lo > hi:
+        return None
+    return ((start[0]+lo*dx, start[1]+lo*dy), (start[0]+hi*dx, start[1]+hi*dy))
+
+
+def _clip(start, end, rect):
+    """Liang–Barsky clipping, preserving direction for an off-screen target."""
+    x0, y0 = start
+    dx, dy = end[0]-x0, end[1]-y0
+    a, b = 0.0, 1.0
+    for p, q in ((-dx, x0-rect[0]), (dx, rect[2]-x0),
+                 (-dy, y0-rect[1]), (dy, rect[3]-y0)):
+        if abs(p) < 1e-12:
+            if q < 0:
+                return None
+            continue
+        value = q/p
+        if p < 0:
+            a = max(a, value)
+        else:
+            b = min(b, value)
+        if a > b:
+            return None
+    return (x0+a*dx, y0+a*dy), (x0+b*dx, y0+b*dy)
+
+
+def _dashed(draw, start, end, color, rect, circle=None):
+    clipped = _clip(start, end, rect)
+    if clipped is not None:
+        clipped = _clip_circle(*clipped, circle)
+    if clipped is None:
+        return
+    start, end = clipped
+    distance = math.hypot(end[0]-start[0], end[1]-start[1])
+    if distance < 1e-8:
+        return
+    for index in range(0, int(distance)+1, 17):
+        a, b = index/distance, min(index+10, distance)/distance
+        points = [(start[0]+(end[0]-start[0])*t, start[1]+(end[1]-start[1])*t) for t in (a, b)]
+        draw.line(points, fill=(9, 12, 18), width=7)
+        draw.line(points, fill=color, width=3)
+
+
+def _marker(draw, point, color, label, font, image_width):
+    x, y = point
+    draw.ellipse((x-13, y-13, x+13, y+13), fill=(10, 13, 18), outline=TEXT, width=2)
+    draw.ellipse((x-8, y-8, x+8, y+8), fill=color)
+    draw.line((x-20, y, x-14, y), fill=color, width=3)
+    draw.line((x+14, y, x+20, y), fill=color, width=3)
+    draw.line((x, y-20, x, y-14), fill=color, width=3)
+    draw.line((x, y+14, x, y+20), fill=color, width=3)
+    text_width = _textbbox(draw, (0, 0), label, font)[2]
+    tx = min(max(8, x+17), max(8, image_width-text_width-12))
+    ty = max(3, y-30)
+    box = _textbbox(draw, (tx, ty), label, font)
+    draw.rectangle((box[0]-4, box[1]-3, box[2]+4, box[3]+3), fill=(9, 12, 18))
+    draw.text((tx, ty), label, fill=color, font=font)
+
+
+def _edge_arrow(draw, start, target, geometry, color):
+    left, top, right, bottom = geometry["plot_rect"]
+    inset = [left+18, top+18, right-18, bottom-18]
+    if inset[0] >= inset[2] or inset[1] >= inset[3]:
+        inset = [left, top, right, bottom]
+    if not _inside(start, inset):
+        start = ((left+right)/2, (top+bottom)/2)
+    circle = geometry.get("circle")
+    if circle:
+        circle = dict(circle, radius_px=max(1, circle["radius_px"]-18))
+        if math.hypot(start[0]-circle["center_pixel"][0], start[1]-circle["center_pixel"][1]) > circle["radius_px"]:
+            start = circle["center_pixel"]
+    clipped = _clip(start, target, inset)
+    if clipped is not None:
+        clipped = _clip_circle(*clipped, circle)
+    if clipped is None:
+        return start
+    point = clipped[1]
+    angle = math.atan2(target[1]-start[1], target[0]-start[0])
+    ux, uy, vx, vy = math.cos(angle), math.sin(angle), -math.sin(angle), math.cos(angle)
+    triangle = [(point[0]+ux*11, point[1]+uy*11),
+                (point[0]-ux*12+vx*10, point[1]-uy*12+vy*10),
+                (point[0]-ux*12-vx*10, point[1]-uy*12-vy*10)]
+    draw.polygon(triangle, fill=color, outline=TEXT)
+    return point
+
+
+def _wrapped(draw, text, font, maximum):
+    lines, current = [], ""
+    for character in text:
+        if current and _textbbox(draw, (0, 0), current+character, font)[2] > maximum:
+            lines.append(current)
+            current = character
+        else:
+            current += character
+    return lines + ([current] if current else [])
+
+
+def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_active=None, font=None):
+    """Return ``(derived_png_bytes, details)`` or raise GoalOverlayUnavailable.
+
+    ``arguments`` is the model's submitted x/y, not a guessed map marker.
+    ``receipt`` supplies the accepted goal ID and coordinate-session identity.
+    metadata is the original observe_lidar image metadata, including view/bounds.
+    """
+    if not isinstance(metadata, dict) or not isinstance(arguments, dict) or not isinstance(receipt, dict):
+        raise GoalOverlayUnavailable("missing_goal_context", "缺少目标或雷达图片的原始记录。")
+    requested = _point(arguments)
+    if requested is None:
+        raise GoalOverlayUnavailable("invalid_goal_coordinates", "模型下发目标缺少有效的有限 x/y 坐标。")
+    session, goal_session = metadata.get("map_session_id"), receipt.get("map_session_id")
+    if not isinstance(session, str) or not session or not isinstance(goal_session, str) or not goal_session:
+        raise GoalOverlayUnavailable("missing_map_session", "缺少地图会话编号，不能确定目标坐标与原图属于同一地图。")
+    if session != goal_session:
+        raise GoalOverlayUnavailable("map_session_mismatch", "目标与该雷达图片来自不同地图会话，不能叠加。")
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as original:
+            original.load()
+            canvas = original.convert("RGB")
+    except Exception as exc:
+        raise GoalOverlayUnavailable("invalid_map_image", "雷达原图无法解码。") from exc
+    width, height = canvas.size
+    geometry = _geometry(metadata, width, height)
+    draw = ImageDraw.Draw(canvas)
+    font = font or _font(20)
+    goal_id = str(receipt.get("goal_id") or "编号未返回")
+    accepted = receipt.get("accepted")
+    kind = arguments.get("archive_kind")
+    point_label = {"intermediate": "WAYPOINT", "final": "FINAL TARGET"}.get(kind, "MODEL TARGET")
+    status = "accepted" if accepted is True else "rejected" if accepted is False else "unknown"
+    target_pixel = _pixel(requested, geometry)
+    visible = _in_plot(target_pixel, geometry)
+    robot = _point(metadata.get("pose"))
+    robot_pixel = _pixel(robot, geometry) if robot else None
+    if robot_pixel:
+        _dashed(draw, robot_pixel, target_pixel, MODEL_TARGET, geometry["plot_rect"], geometry.get("circle"))
+    warnings = []
+    active = snapshot_active if snapshot_active is not None else metadata.get("active_goal")
+    active_info = None
+    if isinstance(active, dict):
+        if active.get("map_session_id") == session:
+            active_point = _point(active.get("actual_endpoint")) or _point(active)
+            if active_point:
+                active_pixel = _pixel(active_point, geometry)
+                if _in_plot(active_pixel, geometry):
+                    _marker(draw, active_pixel, SNAPSHOT_ACTIVE, "ACTIVE (snapshot)", font, width)
+                active_info = {"goal_id": active.get("goal_id"), "x": active_point[0], "y": active_point[1],
+                               "status": active.get("status"), "visible": _in_plot(active_pixel, geometry)}
+        else:
+            warnings.append("快照执行目标缺少匹配的地图会话，未叠加该执行目标。")
+    adjusted = _point(receipt.get("actual_endpoint")) if receipt.get("goal_id") else None
+    if adjusted is None and active_info and active_info["goal_id"] == receipt.get("goal_id"):
+        adjusted = _point(active.get("actual_endpoint"))
+    adjusted_info = None
+    if adjusted and math.hypot(adjusted[0]-requested[0], adjusted[1]-requested[1]) > 1e-7:
+        endpoint_pixel = _pixel(adjusted, geometry)
+        if _in_plot(endpoint_pixel, geometry):
+            _marker(draw, endpoint_pixel, ADJUSTED_ENDPOINT, "PLANNED END", font, width)
+        adjusted_info = {"x": adjusted[0], "y": adjusted[1]}
+    if visible:
+        marker_pixel = target_pixel
+        _marker(draw, target_pixel, MODEL_TARGET, point_label, font, width)
+    else:
+        left, top, right, bottom = geometry["plot_rect"]
+        marker_pixel = _edge_arrow(draw, robot_pixel or ((left+right)/2, (top+bottom)/2),
+                                   target_pixel, geometry, MODEL_TARGET)
+        _marker(draw, marker_pixel, MODEL_TARGET, "TARGET OUTSIDE MAP", font, width)
+        # The marker's filled centre remains legible; redraw its directional tip.
+        _edge_arrow(draw, robot_pixel or ((left+right)/2, (top+bottom)/2), target_pixel, geometry, MODEL_TARGET)
+    status_text = {"accepted": "已接受；尚不代表已规划完成或已到达",
+                   "rejected": "未接受；该点不是已执行目标",
+                   "unknown": "接收结果未知；不能据此认定正在执行"}[status]
+    lines = ["模型本轮下发目标：({:.2f}, {:.2f}) m　编号：{}".format(*requested, goal_id),
+             "接收状态："+status_text,
+             "紫红色 {} 为本次提交点；虚线仅表示意图方向，不是避障规划路径。".format(point_label),
+             "原底图中的 GOAL / PATH 属于取图时的状态；本轮新目标以紫红标记和目标编号为准。"]
+    if kind in ("intermediate", "final", "goal"):
+        lines.insert(1, "本次点类型：{}；路点编号：{}".format(
+            {"intermediate": "中间点", "final": "终点", "goal": "单目标"}[kind],
+            arguments.get("waypoint_id") or "无"))
+    if not visible:
+        lines.append("目标位于原图范围外，边缘箭头表示方向；原图范围和比例尺保持不变。")
+    yaw = arguments.get("yaw_deg")
+    if _finite(yaw):
+        lines.append("模型请求到点朝向：{:.1f}°（map +Z 逆时针为正）".format(yaw))
+    if active_info:
+        lines.append("青色 ACTIVE 为取图时执行目标：{}，({:.2f}, {:.2f}) m；不是本轮新目标的执行确认。".format(
+            active_info["goal_id"], active_info["x"], active_info["y"]))
+    if adjusted_info:
+        lines.append("绿色 PLANNED END 为同编号已报告的调整终点：({:.2f}, {:.2f}) m。".format(*adjusted))
+    lines.append("原图视图：{}；快照：{}；原观测时间(ns)：{}".format(
+        geometry["view"], metadata.get("snapshot_id", "未提供"), metadata.get("observation_stamp_ns", metadata.get("stamp_ns", "未提供"))))
+    lines.extend(warnings)
+    wrapped = [line for text in lines for line in _wrapped(draw, text, font, width-32)]
+    line_height = max(24, _textbbox(draw, (0, 0), "Ag测试", font)[3]+7)
+    result = Image.new("RGB", (width, height+26+len(wrapped)*line_height), FOOTER)
+    result.paste(canvas, (0, 0))
+    result_draw = ImageDraw.Draw(result)
+    result_draw.line((0, height, width, height), fill=MODEL_TARGET, width=3)
+    for index, line in enumerate(wrapped):
+        result_draw.text((16, height+12+index*line_height), line, font=font,
+                         fill=TEXT if index < 2 else MUTED)
+    output = io.BytesIO()
+    result.save(output, format="PNG")
+    details = {"kind": "model_goal_overlay", "goal_id": receipt.get("goal_id"),
+               "point_kind": kind, "waypoint_id": arguments.get("waypoint_id"),
+               "map_session_id": session, "source_snapshot_id": metadata.get("snapshot_id"),
+               "observation_stamp_ns": metadata.get("observation_stamp_ns", metadata.get("stamp_ns")),
+               "requested": {"x": requested[0], "y": requested[1]}, "accepted": accepted,
+               "status": status, "accepted_is_not_arrival": True, "target_visible": visible,
+               "target_pixel": list(target_pixel), "marker_pixel": list(marker_pixel),
+               "intent_line_drawn": robot is not None, "snapshot_active": active_info,
+               "adjusted_endpoint": adjusted_info, "source_image_size": [width, height],
+               "output_size": list(result.size), "warnings": warnings, "legend_lines": lines,
+               **geometry}
+    return output.getvalue(), details

@@ -1,0 +1,42 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>sensor_hub</name>
+  <version>0.1.0</version>
+  <description>Configurable ROS 2 multi-sensor publishers and in-memory buffers.</description>
+  <maintainer email="robot-workspace@example.com">Robot Workspace</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+
+  <depend>rclpy</depend>
+  <depend>ament_index_python</depend>
+  <depend>diagnostic_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>rosidl_runtime_py</depend>
+  <depend>sensor_hub_msgs</depend>
+
+  <!-- Device message packages are supplied by the Unitree overlay. -->
+  <exec_depend>unitree_hg</exec_depend>
+  <exec_depend>unitree_go</exec_depend>
+  <exec_depend>image_transport</exec_depend>
+  <exec_depend>ros2_numpy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>python3-zmq</exec_depend>
+  <exec_depend>ros2bag</exec_depend>
+  <exec_depend>rosbag2_storage_default_plugins</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+
+  <test_depend>ament_lint_auto</test_depend>
+  <test_depend>ament_lint_common</test_depend>
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

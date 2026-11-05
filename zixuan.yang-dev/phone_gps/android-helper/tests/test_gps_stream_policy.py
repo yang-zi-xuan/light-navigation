@@ -1,0 +1,23 @@
+"""Execute the Android GPS publication policy on the JVM without a phone."""
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_gps_fix_validity_boundaries_and_provider_failures(tmp_path):
+    if not shutil.which("javac") or not shutil.which("java"):
+        pytest.skip("JDK required for the Android GPS policy")
+    subprocess.run([
+        "javac", "-d", str(tmp_path),
+        str(ROOT / "src/org/robotworkspace/phonegps/GpsStreamPolicy.java"),
+        str(ROOT / "tests/GpsStreamPolicyTest.java"),
+    ], check=True, capture_output=True, text=True, timeout=30)
+    result = subprocess.run([
+        "java", "-cp", str(tmp_path), "org.robotworkspace.phonegps.GpsStreamPolicyTest",
+    ], check=True, capture_output=True, text=True, timeout=10)
+    assert result.stdout.strip() == "19 GPS/location validity cases passed"
