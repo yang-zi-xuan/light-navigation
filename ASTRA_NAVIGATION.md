@@ -13,7 +13,7 @@ jiarun约定雷达包的最新LIO与诊断实现已集成到上述版本；保�
 - 独立Mid360s驱动发布本机ROS epoch时间；`g1_lio.yaml` 保持 `sensor_input.use_ntp: false`，其余LIO配置采用此次最新源码。
 - 保留新机DDS配置、Livox SDK/驱动、雷达采集脚本与ROS消息包。
 - 保留 `odometry_node.py` 的源QoS适配，以及 `realsense_node.py` 和共享相机的接口适配。
-- 15号传感器profile维持现有选择；手机/Pocket未在本次开启。仅准备最新APK，不安装ADB、不连接手机安装。
+- 15号全传感器profile维持现有选择。后续手机接入已完成：使用独立 `sensors_phone.yaml` 和 `run_phone_sensors.sh`，详见 `PHONE_SETUP.md`；Pocket仍关闭。
 
 ## 最新APK
 

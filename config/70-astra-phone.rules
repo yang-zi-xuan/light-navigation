@@ -1,0 +1,2 @@
+# Install to /etc/udev/rules.d/70-astra-phone.rules for OnePlus/OPPO USB access.
+SUBSYSTEM=="usb", ATTR{idVendor}=="22d9", MODE="0660", GROUP="plugdev", TAG+="uaccess"

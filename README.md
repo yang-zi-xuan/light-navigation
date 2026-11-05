@@ -1,5 +1,7 @@
 # Astra Navigation
 
+手机接入、采集启动与日志见 [PHONE_SETUP.md](PHONE_SETUP.md)。
+
 新机器人独立工作区，开发分支 `dev`。部署与版本说明见 [ASTRA_NAVIGATION.md](ASTRA_NAVIGATION.md)。15号硬件启动优先参考 [G1_15_DEPLOYMENT.md](G1_15_DEPLOYMENT.md)；实际目录为 `/home/unitree/astra-navigation`；旧目录名仅保留兼容链接，供现有构建产物和运行进程使用。
 
 Codex 通过 MCP 或 JSON CLI 调用手机、雷达和运控工具。高层负责理解任务与选择路线，雷达负责局部规划、避障和跟踪；工具本身不调用模型API。
