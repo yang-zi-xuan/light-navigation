@@ -1,20 +1,22 @@
 """Exercise the real streamer entry point without opening sensors or controllers."""
 import ast
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 SCRIPT = Path(__file__).with_name("stream_depth_history.py")
 
 
-def entry(run):
+def entry(run, running=None, clock=None):
     tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
     tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"]
     capture = Mock()
     namespace = {"subprocess": SimpleNamespace(run=run, PIPE=-1, STDOUT=-2, DEVNULL=-3),
-                 "time": SimpleNamespace(monotonic=Mock(return_value=1), sleep=Mock()),
+                 "time": SimpleNamespace(monotonic=clock or Mock(return_value=1), sleep=Mock()),
+                 "video_hub_running": running or Mock(side_effect=[False, True]),
                  "parse_args": Mock(return_value="test-config"), "capture": capture}
     exec(compile(tree, str(SCRIPT), "exec"), namespace)
     return namespace["main"], capture
@@ -35,23 +37,21 @@ class ServiceStartupTests(unittest.TestCase):
 
     def test_running_service_is_stopped_and_restored(self):
         run = Mock(side_effect=[state(0, 0), SimpleNamespace(returncode=1),
-                                SimpleNamespace(returncode=1), SimpleNamespace(returncode=1),
-                                SimpleNamespace(returncode=0)])
+                                SimpleNamespace(returncode=1)])
         main, capture = entry(run)
         main()
         capture.assert_called_once()
         operations = [call.args[0] for call in run.call_args_list]
         self.assertEqual(operations[1], ["/unitree/sbin/mscli", "stopservice", "video_hub_pc4"])
-        self.assertEqual(operations[3], ["/unitree/sbin/mscli", "startservice", "video_hub_pc4"])
+        self.assertEqual(operations[2], ["/unitree/sbin/mscli", "startservice", "video_hub_pc4"])
 
     def test_a_running_service_is_handled_even_when_autostart_is_disabled(self):
         run = Mock(side_effect=[state(0, 0, enable=0), SimpleNamespace(returncode=0),
-                                SimpleNamespace(returncode=1), SimpleNamespace(returncode=0),
                                 SimpleNamespace(returncode=0)])
         main, capture = entry(run)
         main()
         capture.assert_called_once()
-        self.assertEqual(run.call_count, 5)
+        self.assertEqual(run.call_count, 3)
 
     def test_actual_query_errors_are_not_mistaken_for_a_stopped_service(self):
         for query in [SimpleNamespace(returncode=1, stdout="get service state failed"),
@@ -68,13 +68,101 @@ class ServiceStartupTests(unittest.TestCase):
 
     def test_capture_failure_still_restores_the_previously_running_service(self):
         run = Mock(side_effect=[state(0, 0), SimpleNamespace(returncode=0),
-                                SimpleNamespace(returncode=1), SimpleNamespace(returncode=0),
                                 SimpleNamespace(returncode=0)])
         main, capture = entry(run)
         capture.side_effect = RuntimeError("test capture failure")
         with self.assertRaisesRegex(RuntimeError, "test capture failure"):
             main()
-        self.assertEqual(run.call_args_list[3].args[0], ["/unitree/sbin/mscli", "startservice", "video_hub_pc4"])
+        self.assertEqual(run.call_args_list[2].args[0], ["/unitree/sbin/mscli", "startservice", "video_hub_pc4"])
+
+
+def process_check():
+    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "video_hub_running"]
+    namespace = {"Path": Path}
+    exec(compile(tree, str(SCRIPT), "exec"), namespace)
+    return namespace["video_hub_running"]
+
+
+def fake_process(root, pid, state, name="videohub_pc4"):
+    path = root / str(pid)
+    path.mkdir(exist_ok=True)
+    (path / "stat").write_text("%d (%s) %s 1 0 0\n" % (pid, name, state))
+    return path
+
+
+class VideoProcessTests(unittest.TestCase):
+    def test_running_and_sleeping_processes_hold_the_camera(self):
+        running = process_check()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for state_code in ("R", "S", "D", "T"):
+                fake_process(root, 11, state_code)
+                with self.subTest(state=state_code):
+                    self.assertTrue(running(root))
+
+    def test_dead_children_do_not_hold_the_camera_or_prove_restart(self):
+        running = process_check()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_process(root, 11, "Z")
+            fake_process(root, 12, "X")
+            fake_process(root, 13, "S", "other_service")
+            self.assertFalse(running(root))
+            fake_process(root, 14, "S")
+            self.assertTrue(running(root))
+
+    def test_process_exit_during_stat_read_is_ignored(self):
+        running = process_check()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_process(root, 11, "R")
+            for error in (FileNotFoundError(), ProcessLookupError()):
+                with self.subTest(error=type(error).__name__), patch.object(Path, "read_text", side_effect=error):
+                    self.assertFalse(running(root))
+
+    def test_stop_can_leave_a_zombie_and_restart_needs_a_live_process(self):
+        running = process_check()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_process(root, 11, "R")
+            calls = []
+
+            def service(command, **kwargs):
+                calls.append(command[1])
+                if command[1] == "getservice":
+                    return state(0, 0)
+                if command[1] == "stopservice":
+                    fake_process(root, 11, "Z")
+                elif command[1] == "startservice":
+                    self.assertFalse(running(root))
+                    fake_process(root, 12, "S")
+                return SimpleNamespace(returncode=0)
+
+            main, capture = entry(service, running=lambda: running(root))
+            main()
+            capture.assert_called_once_with("test-config")
+            self.assertEqual(calls, ["getservice", "stopservice", "startservice"])
+            self.assertEqual((root / "11/stat").read_text().split(") ")[1][0], "Z")
+
+    def test_stop_timeout_stays_five_seconds_and_restores_service(self):
+        run = Mock(side_effect=[state(0, 0), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0)])
+        main, capture = entry(run, running=Mock(return_value=True), clock=Mock(side_effect=[1, 6, 7]))
+        with self.assertRaisesRegex(RuntimeError, "did not release the camera within 5 seconds"):
+            main()
+        capture.assert_not_called()
+        self.assertEqual(run.call_args_list[-1].args[0][1], "startservice")
+
+    def test_zombie_does_not_short_circuit_restart_timeout(self):
+        running = process_check()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_process(root, 11, "Z")
+            run = Mock(side_effect=[state(0, 0), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0)])
+            main, capture = entry(run, running=lambda: running(root), clock=Mock(side_effect=[1, 2, 7]))
+            with self.assertRaisesRegex(RuntimeError, "did not restart within 5 seconds"):
+                main()
+            capture.assert_called_once()
 
 
 if __name__ == "__main__":

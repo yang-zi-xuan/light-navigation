@@ -1,4 +1,4 @@
-# G1 15: one shared D435 owner; phone and Pocket disabled.
+# G1 15: shared D435, G1/Livox/odometry, phone low/HD image, GPS and navigation. Pocket disabled.
 buffer_manager:
   status_hz: 1.0
   stale_after_sec: 2.0
@@ -19,8 +19,8 @@ drivers:
     command: []
     startup_timeout_sec: 20
   phone:
-    enabled: false
-    required: false
+    enabled: true
+    required: true
     command: []
     startup_timeout_sec: 30
   odometry:
@@ -34,15 +34,20 @@ phone_camera:
   serial: ''
   facing: back
   camera_id: ''
-  width: 1280
-  height: 720
+  width: 640
+  height: 360
+  hd_width: 1280
+  hd_height: 720
+  capture_width: 1280
+  capture_height: 720
   fps: 30
+  read_fps: 1
   frame_id: phone_camera_optical_frame
   reconnect_seconds: 5.0
   startup_timeout_sec: 15.0
   frame_timeout_sec: 5.0
 phone_navigation:
-  enabled: false
+  enabled: true
   serial: ''
   poll_seconds: 1.0
   max_snapshot_age_seconds: 5.0
@@ -98,22 +103,24 @@ odometry:
     depth: 20
 streams:
   phone_image:
+    enabled: true
     driver: phone
     input_topic: /sensors/phone/image_raw
     message_type: sensor_msgs/msg/Image
     timestamp_source: receive
-    required: false
+    required: true
     stale_after_sec: 5.0
     buffer:
+      enabled: false
       capacity: 8
       sample_hz: 10.0
       drop_policy: drop_oldest
       copy_values: true
     qos:
-      reliability: best_effort
+      reliability: reliable
       depth: 2
-    enabled: false
   phone_gps:
+    enabled: true
     driver: phone
     input_topic: /sensors/phone/gps/fix
     message_type: sensor_msgs/msg/NavSatFix
@@ -127,7 +134,6 @@ streams:
     qos:
       reliability: reliable
       depth: 10
-    enabled: false
   g1_imu:
     driver: unitree
     input_topic: /sensors/g1/imu
@@ -237,6 +243,23 @@ streams:
     qos:
       reliability: reliable
       depth: 20
+  phone_image_hd:
+    enabled: true
+    driver: phone
+    input_topic: /sensors/phone/image_hd_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: receive
+    required: true
+    stale_after_sec: 5.0
+    buffer:
+      enabled: false
+      capacity: 1
+      sample_hz: 1.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: reliable
+      depth: 2
 supervisor:
   startup_timeout_sec: 60.0
   stale_after_sec: 2.0
@@ -248,6 +271,7 @@ recording:
   min_free_mb: 1024
   topics:
   - /sensors/phone/image_raw
+  - /sensors/phone/image_hd_raw
   - /sensors/phone/gps/fix
   - /sensors/g1/imu
   - /sensors/g1/joint_states

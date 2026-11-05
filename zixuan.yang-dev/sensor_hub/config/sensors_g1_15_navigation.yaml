@@ -1,0 +1,288 @@
+# G1 #15 navigation: native controller/LIO keep raw G1/Livox inputs.
+# Avoid their duplicate normalized publishers/buffers; full profile remains sensors_g1_15.yaml.
+buffer_manager:
+  status_hz: 1.0
+  stale_after_sec: 2.0
+drivers:
+  unitree:
+    enabled: false
+    required: true
+    command: []
+    startup_timeout_sec: 20
+  livox:
+    enabled: false
+    required: true
+    command: []
+    startup_timeout_sec: 20
+  realsense:
+    enabled: true
+    required: true
+    command: []
+    startup_timeout_sec: 20
+  phone:
+    enabled: true
+    required: true
+    command: []
+    startup_timeout_sec: 30
+  odometry:
+    enabled: true
+    required: true
+    command: []
+    startup_timeout_sec: 20
+  pocket3:
+    enabled: false
+phone_camera:
+  serial: ''
+  facing: back
+  camera_id: ''
+  width: 640
+  height: 360
+  hd_width: 1280
+  hd_height: 720
+  capture_width: 1280
+  capture_height: 720
+  fps: 30
+  read_fps: 1
+  frame_id: phone_camera_optical_frame
+  reconnect_seconds: 5.0
+  startup_timeout_sec: 15.0
+  frame_timeout_sec: 5.0
+phone_navigation:
+  enabled: true
+  serial: ''
+  poll_seconds: 1.0
+  max_snapshot_age_seconds: 5.0
+  max_location_age_seconds: 5.0
+  max_accuracy_m: 50.0
+phone_gps:
+  serial: ''
+  source: gps
+  max_age_seconds: 5.0
+  continuous: true
+  timeout_seconds: 60
+  accuracy_m: 10.0
+  poll_seconds: 2.0
+  frame_id: phone_gps
+realsense:
+  source: pihai_zmq
+  shared_endpoint: tcp://127.0.0.1:5557
+  shared_rcv_hwm: 2
+  shared_stale_after_sec: 2.0
+  shared_max_capture_age_sec: 2.0
+  shared_future_tolerance_sec: 0.25
+  serial: ''
+  depth_width: 640
+  depth_height: 480
+  depth_fps: 60
+  color_width: 640
+  color_height: 480
+  color_fps: 30
+  allow_partial_streams: true
+  frame_id: realsense_depth_optical_frame
+  color_frame_id: realsense_color_optical_frame
+  reconnect_seconds: 5.0
+  shared_color_endpoint: tcp://127.0.0.1:5558
+  shared_imu_endpoint: tcp://127.0.0.1:5560
+topics:
+  g1_lowstate: /lowstate
+  g1_imu: /secondary_imu
+  odometry: /Odometry_to_base_link
+  livox_points: /utlidar/cloud_livox_mid360
+  livox_imu: /utlidar/imu_livox_mid360
+g1:
+  family: hg
+  lowstate_type: unitree_hg/msg/LowState
+  imu_type: unitree_hg/msg/IMUState
+  stale_after_sec: 2.0
+  joint_names: []
+livox:
+  stale_after_sec: 2.0
+odometry:
+  stale_after_sec: 2.0
+  source_qos:
+    reliability: best_effort
+    depth: 20
+streams:
+  phone_image:
+    enabled: true
+    driver: phone
+    input_topic: /sensors/phone/image_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: receive
+    required: true
+    stale_after_sec: 5.0
+    buffer:
+      enabled: false
+      capacity: 8
+      sample_hz: 10.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: reliable
+      depth: 2
+  phone_gps:
+    enabled: true
+    driver: phone
+    input_topic: /sensors/phone/gps/fix
+    message_type: sensor_msgs/msg/NavSatFix
+    required: false
+    stale_after_sec: 5.0
+    buffer:
+      capacity: 120
+      sample_hz: 1.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: reliable
+      depth: 10
+  g1_imu:
+    driver: unitree
+    input_topic: /sensors/g1/imu
+    message_type: sensor_msgs/msg/Imu
+    timestamp_source: receive
+    required: true
+    buffer:
+      capacity: 1000
+      sample_hz: 200.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: reliable
+      depth: 20
+    enabled: false
+  g1_joint_states:
+    driver: unitree
+    input_topic: /sensors/g1/joint_states
+    message_type: sensor_msgs/msg/JointState
+    timestamp_source: receive
+    required: true
+    buffer:
+      capacity: 500
+      sample_hz: 100.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: reliable
+      depth: 10
+    enabled: false
+  livox_points:
+    driver: livox
+    input_topic: /sensors/livox/points
+    message_type: sensor_msgs/msg/PointCloud2
+    required: true
+    buffer:
+      capacity: 20
+      sample_hz: 10.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: reliable
+      depth: 2
+    enabled: false
+  livox_imu:
+    driver: livox
+    input_topic: /sensors/livox/imu
+    message_type: sensor_msgs/msg/Imu
+    required: true
+    buffer:
+      capacity: 1000
+      sample_hz: 200.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: reliable
+      depth: 20
+    enabled: false
+  depth_image:
+    driver: realsense
+    input_topic: /sensors/depth/image_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: header
+    required: true
+    buffer:
+      capacity: 8
+      sample_hz: 15.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: best_effort
+      depth: 2
+  realsense_color:
+    driver: realsense
+    input_topic: /sensors/realsense/color/image_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: receive
+    required: false
+    buffer:
+      capacity: 8
+      sample_hz: 15.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: best_effort
+      depth: 2
+  realsense_imu:
+    driver: realsense
+    input_topic: /sensors/realsense/imu
+    message_type: sensor_msgs/msg/Imu
+    timestamp_source: receive
+    required: false
+    buffer:
+      capacity: 1000
+      sample_hz: 200.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: reliable
+      depth: 20
+  odometry:
+    driver: odometry
+    input_topic: /sensors/odometry/filtered
+    message_type: nav_msgs/msg/Odometry
+    required: true
+    buffer:
+      capacity: 1000
+      sample_hz: 100.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: reliable
+      depth: 20
+  phone_image_hd:
+    enabled: true
+    driver: phone
+    input_topic: /sensors/phone/image_hd_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: receive
+    required: true
+    stale_after_sec: 5.0
+    buffer:
+      enabled: false
+      capacity: 1
+      sample_hz: 1.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: reliable
+      depth: 2
+supervisor:
+  startup_timeout_sec: 60.0
+  stale_after_sec: 2.0
+  recovery_timeout_sec: 8.0
+recording:
+  enabled: false
+  output_dir: ./data
+  split_size_mb: 1024
+  min_free_mb: 1024
+  topics:
+  - /sensors/phone/image_raw
+  - /sensors/phone/image_hd_raw
+  - /sensors/phone/gps/fix
+  - /sensors/g1/imu
+  - /sensors/g1/joint_states
+  - /sensors/livox/points
+  - /sensors/livox/imu
+  - /sensors/depth/image_raw
+  - /sensors/realsense/color/image_raw
+  - /sensors/realsense/imu
+  - /sensors/odometry/filtered

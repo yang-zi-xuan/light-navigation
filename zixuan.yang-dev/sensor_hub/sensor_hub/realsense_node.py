@@ -14,6 +14,7 @@ import os
 import sys
 import threading
 import time
+from array import array
 from typing import Any, Optional
 
 import numpy as np
@@ -332,7 +333,7 @@ class RealSenseNode(Node):
                             message.header.stamp, message.header.frame_id = stamp, self.color_frame_id
                             message.height, message.width = value.shape[:2]
                             message.encoding, message.is_bigendian = "rgb8", 0
-                            message.step, message.data = message.width * 3, value.tobytes(order="C")
+                            message.step, message.data = message.width * 3, array("B", value.tobytes(order="C"))
                             validate_depth_capture(header, now_ns=time.time_ns(), **validation)
                             self.color_pub.publish(message)
                             if all(k in header for k in ("fx", "fy", "ppx", "ppy")):
@@ -409,7 +410,7 @@ class RealSenseNode(Node):
         message.encoding = "16UC1"
         message.is_bigendian = 0
         message.step = int(message.width * np.dtype(np.uint16).itemsize)
-        message.data = data.tobytes(order="C")
+        message.data = array("B", data.tobytes(order="C"))
         # Conversion may take long enough to expire an otherwise fresh packet.
         validate_depth_capture(metadata, now_ns=time.time_ns(), **validation)
         if self._stop.is_set():
@@ -536,7 +537,7 @@ class RealSenseNode(Node):
         message.encoding = "16UC1"
         message.is_bigendian = 0
         message.step = int(contiguous.strides[0])
-        message.data = contiguous.tobytes()
+        message.data = array("B", contiguous.tobytes())
         self.depth_pub.publish(message)
         if intrinsics is not None:
             self.depth_info_pub.publish(self._camera_info(message, intrinsics, _import_realsense()))
@@ -550,7 +551,7 @@ class RealSenseNode(Node):
         message.encoding = "rgb8"
         message.is_bigendian = 0
         message.step = int(contiguous.strides[0])
-        message.data = contiguous.tobytes()
+        message.data = array("B", contiguous.tobytes())
         self.color_pub.publish(message)
         if intrinsics is not None:
             self.color_info_pub.publish(self._camera_info(message, intrinsics, _import_realsense()))

@@ -75,6 +75,8 @@ def memory_node(monkeypatch):
         _stop=threading.Event(), _shared_lock=threading.Lock(), source="pihai_zmq",
         _shared_pending=LatestFrame(), _shared_reconnect=threading.Event(),
         shared_endpoint="mock", shared_stale_after=2.0, shared_max_capture_age=2.0,
+        shared_color_endpoint="", shared_imu_endpoint="", _auxiliary_threads=[],
+        _auxiliary_state={}, _auxiliary_fresh=lambda _: False,
         shared_future_tolerance=0.25, depth_frame_id="depth",
         depth_pub=SimpleNamespace(publish=images.append),
         depth_info_pub=SimpleNamespace(publish=lambda message: None),

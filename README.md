@@ -1,5 +1,7 @@
 # Astra Navigation
 
+新机器整套启动与检查优先见 [G1_15_STACK.md](G1_15_STACK.md)。
+
 手机接入、采集启动与日志见 [PHONE_SETUP.md](PHONE_SETUP.md)。
 
 新机器人独立工作区，开发分支 `dev`。部署与版本说明见 [ASTRA_NAVIGATION.md](ASTRA_NAVIGATION.md)。15号硬件启动优先参考 [G1_15_DEPLOYMENT.md](G1_15_DEPLOYMENT.md)；实际目录为 `/home/unitree/astra-navigation`；旧目录名仅保留兼容链接，供现有构建产物和运行进程使用。
@@ -33,7 +35,7 @@ MCP配置见 [codex.toml.example](vln_demo/config/codex.toml.example)。多轮CL
 
 ```bash
 cd /home/unitree/astra-navigation/lidar_navigation
-bash scripts/fusion_control.sh start --actuate
+G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh start --actuate
 ```
 
 底层运控需已运行；同工作区已有雷达实例时，先在原启动终端退出。`lidar` 与 `direct` 不并行输出，手柄、急停和暂停优先。

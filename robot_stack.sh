@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# New G1 #15 sensing/localization stack. Does not start motor output.
+set -euo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ACT="${1:-status}"
+UNITS=(astra-mid360s astra-lidar-observe astra-sensors)
+start_unit() {
+  local unit="$1"; shift
+  if systemctl --user is-active --quiet "$unit"; then
+    echo "$unit 已运行，保持现有进程。"
+    return
+  fi
+  # A live shared-camera owner can keep a stopped transient unit loaded.
+  if [[ "$(systemctl --user show "$unit" -p LoadState --value)" == loaded ]]; then
+    systemctl --user start "$unit"
+    return
+  fi
+  local properties=(--property=Restart=no --property=KillSignal=SIGINT --property=TimeoutStopSec=30)
+  # ROS launch forwards SIGINT to its own nodes; the shared camera manager
+  # releases this owner and preserves a separate controller/recorder owner.
+  if [[ "$unit" == astra-sensors ]]; then
+    properties+=(--property=KillMode=process)
+    properties+=(--setenv="G1_SENSOR_CONFIG=$ROOT/zixuan.yang-dev/sensor_hub/config/sensors_g1_15_navigation.yaml")
+  fi
+  systemd-run --user --unit="$unit" "${properties[@]}" \
+    /bin/bash "$@"
+}
+case "$ACT" in
+ start)
+  serial="$(tr -d '\0' </sys/firmware/devicetree/base/serial-number)"
+  [[ "$serial" == 1421426022480 ]] || { echo "仅适用于已配置的新 G1 #15。" >&2; exit 2; }
+  # The phone-only profile and the combined profile share the collection lock.
+  if systemctl --user is-active --quiet astra-phone-sensors; then
+    systemctl --user stop astra-phone-sensors
+  fi
+  start_unit astra-mid360s "$ROOT/lidar_navigation/scripts/start_g1_15_mid360s.sh"
+  start_unit astra-lidar-observe "$ROOT/lidar_navigation/scripts/start_g1_15_observe.sh"
+  start_unit astra-sensors "$ROOT/run_g1_15_sensors.sh"
+  # Existing MCP sensor service: read-only until an explicit tool command.
+  systemctl --user start longan-codex-bridge.service
+  echo "已启动采集与雷达定位（actuate=false）。正在初始化；用 status / logs 查看。"
+  ;;
+ stop)
+  # Only these owned units; never pkill unrelated controllers or cameras.
+  for unit in astra-sensors astra-lidar-observe astra-mid360s; do
+    if systemctl --user is-active --quiet "$unit"; then systemctl --user stop "$unit"; fi
+  done
+  echo "本脚本的采集/定位已停止。独立运控与 Codex 常驻桥未被重启或停止。"
+  ;;
+ status)
+  for unit in "${UNITS[@]}" longan-codex-bridge; do
+    echo "--- $unit ---"
+    systemctl --user show "$unit" -p ActiveState -p SubState -p MainPID -p ExecMainStatus
+  done
+  ;;
+ logs)
+  exec journalctl --user-unit=astra-mid360s --user-unit=astra-lidar-observe \
+    --user-unit=astra-sensors --user-unit=longan-codex-bridge -n 80 -f
+  ;;
+ *) echo "用法：bash $0 {start|status|logs|stop}" >&2; exit 2 ;;
+esac

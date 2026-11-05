@@ -1,0 +1,908 @@
+{
+  "checked_at": "2026-11-05T13:36:57.821088+08:00",
+  "robot_serial": "1421426022480",
+  "branch": "dev",
+  "mode": "observation_only_no_motor_output",
+  "default_profile": "sensors_g1_15_navigation.yaml",
+  "full_profile": "sensors_g1_15.yaml",
+  "service_pids": {
+    "astra-mid360s": "3901",
+    "astra-lidar-observe": "3915",
+    "astra-sensors": "11711",
+    "longan-codex-bridge": "2503"
+  },
+  "idempotent_start_preserves_pids": true,
+  "final_navigation_profile_ros_probe": {
+    "seconds": 30.0,
+    "topics": {
+      "/sensors/phone/navigation": {
+        "count": 31,
+        "text": {
+          "status": "idle",
+          "state": "idle",
+          "ok": false
+        },
+        "publishers": 1,
+        "receive_hz": 1.0,
+        "last_receive_age_s": 0.085
+      },
+      "/secondary_imu": {
+        "count": 7222,
+        "publishers": 1,
+        "receive_hz": 240.71,
+        "last_receive_age_s": 0.0
+      },
+      "/utlidar/cloud_livox_mid360": {
+        "count": 301,
+        "frame_id": "livox_frame",
+        "size": [
+          19968,
+          1
+        ],
+        "publishers": 1,
+        "receive_hz": 10.01,
+        "last_receive_age_s": 0.03,
+        "source_age_s": 0.133
+      },
+      "/utlidar/imu_livox_mid360": {
+        "count": 3571,
+        "frame_id": "livox_frame",
+        "publishers": 1,
+        "receive_hz": 119.03,
+        "last_receive_age_s": 0.003,
+        "source_age_s": 0.004
+      },
+      "/sensors/depth/image_raw": {
+        "count": 1349,
+        "frame_id": "realsense_depth_optical_frame",
+        "size": [
+          640,
+          480
+        ],
+        "encoding": "16UC1",
+        "publishers": 1,
+        "receive_hz": 44.95,
+        "last_receive_age_s": 0.006,
+        "source_age_s": 0.024
+      },
+      "/sensors/realsense/color/image_raw": {
+        "count": 821,
+        "frame_id": "realsense_color_optical_frame",
+        "size": [
+          848,
+          480
+        ],
+        "encoding": "rgb8",
+        "publishers": 1,
+        "receive_hz": 27.36,
+        "last_receive_age_s": 0.026,
+        "source_age_s": 0.077
+      },
+      "/sensors/realsense/imu": {
+        "count": 2084,
+        "frame_id": "realsense_imu_link",
+        "publishers": 1,
+        "receive_hz": 69.46,
+        "last_receive_age_s": 0.006,
+        "source_age_s": 0.012
+      },
+      "/sensors/odometry/filtered": {
+        "count": 177,
+        "frame_id": "map",
+        "publishers": 1,
+        "receive_hz": 5.88,
+        "last_receive_age_s": 0.062,
+        "source_age_s": 0.234
+      },
+      "/Odometry_to_base_link": {
+        "count": 177,
+        "frame_id": "map",
+        "publishers": 1,
+        "receive_hz": 5.88,
+        "last_receive_age_s": 0.063,
+        "source_age_s": 0.234
+      },
+      "/g1/navigation/state": {
+        "count": 569,
+        "text": {
+          "status": "idle",
+          "reason": "startup",
+          "health": {
+            "bridge": false,
+            "odometry": true,
+            "map": true,
+            "lio": true
+          },
+          "ok": true
+        },
+        "publishers": 1,
+        "receive_hz": 18.96,
+        "last_receive_age_s": 0.029
+      },
+      "/point_lio_enhance/lio_info": {
+        "count": 177,
+        "frame_id": "map",
+        "lio": {
+          "tracking_valid": true,
+          "lidar_valid_points": 2613,
+          "ivox_map_size": 161924
+        },
+        "publishers": 1,
+        "receive_hz": 5.88,
+        "last_receive_age_s": 0.019,
+        "source_age_s": 0.234
+      },
+      "/sensors/phone/gps/fix": {
+        "count": 15,
+        "frame_id": "phone_gps",
+        "gps_status": -1,
+        "finite_fix": false,
+        "publishers": 1,
+        "receive_hz": 0.5,
+        "last_receive_age_s": 1.923,
+        "source_age_s": null,
+        "timestamp_note": "No GPS fix; zero source timestamp is unavailable."
+      },
+      "/sensors/system/status": {
+        "count": 60,
+        "frame_id": "",
+        "diagnostics": [
+          {
+            "name": "sensor_hub/system",
+            "level": 0,
+            "message": "all required streams healthy"
+          }
+        ],
+        "publishers": 1,
+        "receive_hz": 2.0,
+        "last_receive_age_s": 0.082,
+        "source_age_s": 0.084
+      },
+      "/g1/navigation/map/overview/compressed": {
+        "count": 30,
+        "frame_id": "map",
+        "format": "png",
+        "bytes": 26760,
+        "publishers": 1,
+        "receive_hz": 1.0,
+        "last_receive_age_s": 0.163,
+        "source_age_s": 0.291
+      },
+      "/g1/navigation/map/local/compressed": {
+        "count": 30,
+        "frame_id": "map",
+        "format": "png",
+        "bytes": 32985,
+        "publishers": 1,
+        "receive_hz": 1.0,
+        "last_receive_age_s": 0.163,
+        "source_age_s": 0.291
+      },
+      "/sensors/phone/image_raw": {
+        "count": 29,
+        "frame_id": "phone_camera_optical_frame",
+        "size": [
+          640,
+          360
+        ],
+        "encoding": "bgr8",
+        "publishers": 1,
+        "receive_hz": 1.02,
+        "last_receive_age_s": 1.456,
+        "source_age_s": 1.461
+      },
+      "/sensors/phone/image_hd_raw": {
+        "count": 29,
+        "frame_id": "phone_camera_optical_frame",
+        "size": [
+          1280,
+          720
+        ],
+        "encoding": "bgr8",
+        "publishers": 1,
+        "receive_hz": 1.02,
+        "last_receive_age_s": 1.414,
+        "source_age_s": 1.461
+      }
+    }
+  },
+  "full_profile_ros_probe": {
+    "seconds": 30.0,
+    "topics": {
+      "/sensors/g1/imu": {
+        "count": 1967,
+        "frame_id": "g1_imu_link",
+        "publishers": 1,
+        "receive_hz": 65.62,
+        "last_receive_age_s": 0.041,
+        "source_age_s": 0.046
+      },
+      "/sensors/g1/joint_states": {
+        "count": 1895,
+        "frame_id": "g1_base",
+        "publishers": 1,
+        "receive_hz": 63.22,
+        "last_receive_age_s": 0.041,
+        "source_age_s": 0.042
+      },
+      "/sensors/livox/points": {
+        "count": 294,
+        "frame_id": "livox_frame",
+        "size": [
+          19968,
+          1
+        ],
+        "publishers": 1,
+        "receive_hz": 9.8,
+        "last_receive_age_s": 0.091,
+        "source_age_s": 0.25
+      },
+      "/sensors/livox/imu": {
+        "count": 1941,
+        "frame_id": "livox_frame",
+        "publishers": 1,
+        "receive_hz": 64.75,
+        "last_receive_age_s": 0.036,
+        "source_age_s": 0.145
+      },
+      "/sensors/depth/image_raw": {
+        "count": 999,
+        "frame_id": "realsense_depth_optical_frame",
+        "size": [
+          640,
+          480
+        ],
+        "encoding": "16UC1",
+        "publishers": 1,
+        "receive_hz": 33.34,
+        "last_receive_age_s": 0.06,
+        "source_age_s": 0.088
+      },
+      "/sensors/realsense/color/image_raw": {
+        "count": 683,
+        "frame_id": "realsense_color_optical_frame",
+        "size": [
+          848,
+          480
+        ],
+        "encoding": "rgb8",
+        "publishers": 1,
+        "receive_hz": 22.78,
+        "last_receive_age_s": 0.056,
+        "source_age_s": 0.168
+      },
+      "/sensors/realsense/imu": {
+        "count": 1235,
+        "frame_id": "realsense_imu_link",
+        "publishers": 1,
+        "receive_hz": 41.21,
+        "last_receive_age_s": 0.051,
+        "source_age_s": 0.088
+      },
+      "/g1/navigation/state": {
+        "count": 502,
+        "text": {
+          "status": "idle",
+          "reason": "startup",
+          "health": {
+            "bridge": false,
+            "odometry": false,
+            "map": true,
+            "lio": true
+          },
+          "ok": true
+        },
+        "publishers": 1,
+        "receive_hz": 16.75,
+        "last_receive_age_s": 0.08
+      },
+      "/sensors/phone/gps/fix": {
+        "count": 15,
+        "frame_id": "phone_gps",
+        "gps_status": -1,
+        "finite_fix": false,
+        "publishers": 1,
+        "receive_hz": 0.5,
+        "last_receive_age_s": 1.981,
+        "source_age_s": null,
+        "timestamp_note": "No GPS fix; zero source timestamp is unavailable."
+      },
+      "/g1/navigation/map/overview/compressed": {
+        "count": 30,
+        "frame_id": "map",
+        "format": "png",
+        "bytes": 26412,
+        "publishers": 1,
+        "receive_hz": 0.99,
+        "last_receive_age_s": 0.685,
+        "source_age_s": 1.336
+      },
+      "/g1/navigation/map/local/compressed": {
+        "count": 30,
+        "frame_id": "map",
+        "format": "png",
+        "bytes": 32139,
+        "publishers": 1,
+        "receive_hz": 1.0,
+        "last_receive_age_s": 0.686,
+        "source_age_s": 1.336
+      },
+      "/sensors/odometry/filtered": {
+        "count": 147,
+        "frame_id": "map",
+        "publishers": 1,
+        "receive_hz": 4.9,
+        "last_receive_age_s": 0.03,
+        "source_age_s": 0.451
+      },
+      "/Odometry_to_base_link": {
+        "count": 147,
+        "frame_id": "map",
+        "publishers": 1,
+        "receive_hz": 4.9,
+        "last_receive_age_s": 0.001,
+        "source_age_s": 0.451
+      },
+      "/sensors/system/status": {
+        "count": 60,
+        "frame_id": "",
+        "diagnostics": [
+          {
+            "name": "sensor_hub/system",
+            "level": 0,
+            "message": "all required streams healthy"
+          }
+        ],
+        "publishers": 1,
+        "receive_hz": 2.0,
+        "last_receive_age_s": 0.275,
+        "source_age_s": 0.332
+      },
+      "/point_lio_enhance/lio_info": {
+        "count": 145,
+        "frame_id": "map",
+        "lio": {
+          "tracking_valid": true,
+          "lidar_valid_points": 2635,
+          "ivox_map_size": 144972
+        },
+        "publishers": 1,
+        "receive_hz": 4.9,
+        "last_receive_age_s": 0.346,
+        "source_age_s": 0.75
+      },
+      "/sensors/phone/image_raw": {
+        "count": 30,
+        "frame_id": "phone_camera_optical_frame",
+        "size": [
+          640,
+          360
+        ],
+        "encoding": "bgr8",
+        "publishers": 1,
+        "receive_hz": 1.0,
+        "last_receive_age_s": 0.367,
+        "source_age_s": 0.41
+      },
+      "/sensors/phone/image_hd_raw": {
+        "count": 30,
+        "frame_id": "phone_camera_optical_frame",
+        "size": [
+          1280,
+          720
+        ],
+        "encoding": "bgr8",
+        "publishers": 1,
+        "receive_hz": 0.99,
+        "last_receive_age_s": 0.296,
+        "source_age_s": 0.41
+      },
+      "/sensors/phone/navigation": {
+        "count": 30,
+        "text": {
+          "status": "idle",
+          "state": "idle",
+          "ok": false
+        },
+        "publishers": 1,
+        "receive_hz": 1.0,
+        "last_receive_age_s": 0.236
+      }
+    }
+  },
+  "camera_owner_handoff": {
+    "shared_capture_pid": 8138,
+    "capture_survived_collection_stop": true,
+    "new_owner_registered": true
+  },
+  "real_sensor_input_offline_replay": {
+    "recorded_at_utc": "2026-11-05T05:28:13.441862Z",
+    "machine_serial": "1421426022480",
+    "exit_code": 0,
+    "capture": {
+      "capture": "passed",
+      "consecutive_depth_frames": 65,
+      "first_frame_id": 5568,
+      "last_frame_id": 5632,
+      "raw_size": [
+        640,
+        480
+      ],
+      "fixture_size": [
+        85,
+        48
+      ],
+      "depth_receive_hz": 60.09,
+      "depth_age_median_ms": 16.75,
+      "depth_age_max_ms": 53.21,
+      "state_age_ms": 8.53,
+      "torso_age_ms": 6.99,
+      "counts": {
+        "lowstate": 131,
+        "torso": 123
+      },
+      "frame_gaps_before_complete_window": 0,
+      "depth_window_under_200ms": true
+    },
+    "replay": {
+      "real_input_offline_replay": "passed",
+      "policies": [
+        "d435_student",
+        "d435_unitree"
+      ],
+      "steps": 10,
+      "engine_count": 9,
+      "all_outputs_finite": true,
+      "motor_values_per_step": 29,
+      "plan_warning_count": 6,
+      "DDS_motor_publisher_created": false,
+      "camera_started": false,
+      "last_line": "Replay complete: 10 steps"
+    },
+    "scope": "Real LowState/torso IMU and 65 consecutive depth frames captured read-only; two D435 policies inferred offline with zero command. This does not test physical motor actuation or closed-loop gait.",
+    "script": "/home/unitree/.cache/astra-quality-20261105/audit_real_inputs.py",
+    "script_sha256": "718cf5050cd3c2eacf81e85a4348a6ba6127a2abfd190d6f69e88217868da57d",
+    "binary": "/home/unitree/astra-navigation/hiking_deploy_g1/instinct_onboard/cpp/build-new-machine-verify/g1_four_policies",
+    "binary_sha256": "621802bff80fd32f342a859899208d09bfa694ddf93feb1fdc4baa65d9ce4148",
+    "source_sensor_service": "astra-sensors-check (temporary phone-disabled profile managed by parent)",
+    "input_handling": "Raw payloads kept in memory; nearest-neighbor resize to 85x48 after capture; fixture and results transferred via memfd; no source recordings persisted."
+  },
+  "pre_commit": {
+    "recorded_at_utc": "2026-11-05T05:26:25.130928Z",
+    "exit_code": 1,
+    "completed": true,
+    "passed": false,
+    "scope": "All 143 tracked hiking_deploy_g1 files in isolated snapshot, including camera zombie handling patch",
+    "command": "pre-commit run --all-files --config /home/unitree/.cache/astra-quality-20261105/precommit-local-config.yaml",
+    "precommit_version": "3.5.0",
+    "python_version": "3.11.18",
+    "transport_note": "Original repository tags and hook options preserved; repository URLs redirected only in temporary check config to local mirrors of official codeload tag archives. Archive hashes are in remotes/SOURCE.json.",
+    "snapshot": "/home/unitree/.cache/astra-quality-20261105/hiking-snapshot",
+    "log": "/home/unitree/.cache/astra-quality-20261105/precommit-all.log",
+    "hooks": [
+      {
+        "name": "black",
+        "result": "Failed"
+      },
+      {
+        "name": "trim trailing whitespace",
+        "result": "Passed"
+      },
+      {
+        "name": "check for broken symlinks",
+        "result": "(no files to check)Skipped"
+      },
+      {
+        "name": "detect destroyed symlinks",
+        "result": "Passed"
+      },
+      {
+        "name": "check yaml",
+        "result": "Failed"
+      },
+      {
+        "name": "check for merge conflicts",
+        "result": "Passed"
+      },
+      {
+        "name": "check for case conflicts",
+        "result": "Passed"
+      },
+      {
+        "name": "check that executables have shebangs",
+        "result": "Passed"
+      },
+      {
+        "name": "check toml",
+        "result": "(no files to check)Skipped"
+      },
+      {
+        "name": "fix end of files",
+        "result": "Failed"
+      },
+      {
+        "name": "check that scripts with shebangs are executable",
+        "result": "Passed"
+      },
+      {
+        "name": "detect private key",
+        "result": "Passed"
+      },
+      {
+        "name": "debug statements (python)",
+        "result": "Passed"
+      },
+      {
+        "name": "isort (python)",
+        "result": "Failed"
+      },
+      {
+        "name": "pyupgrade",
+        "result": "Failed"
+      },
+      {
+        "name": "codespell",
+        "result": "Failed"
+      },
+      {
+        "name": "rst ``code`` is two backticks",
+        "result": "(no files to check)Skipped"
+      },
+      {
+        "name": "rst directives end with two colons",
+        "result": "(no files to check)Skipped"
+      },
+      {
+        "name": "rst ``inline code`` next to normal text",
+        "result": "(no files to check)Skipped"
+      }
+    ],
+    "baseline_failures": {
+      "black": "21 files reformatted in isolated copy",
+      "isort": "26 files reformatted in isolated copy",
+      "pyupgrade": "3 files rewritten in isolated copy",
+      "check-yaml": "Existing model env.yaml files use !!python/tuple, unsupported by safe YAML checker",
+      "end-of-file-fixer": "Three existing model README/YAML files lack expected EOF formatting",
+      "codespell": "Existing actual dependency name empy is flagged as empty in README and requirements.txt"
+    },
+    "modified_snapshot_file_count": 38,
+    "modified_snapshot_files": [
+      "hiking_deploy_g1/build_tensorrt_int8.py",
+      "hiking_deploy_g1/hiking-in-the-wild_Data&Model/data&model/README.md",
+      "hiking_deploy_g1/hiking-in-the-wild_Data&Model/data&model/checkpoints/parkour_onboard_preview_stair/params/env.yaml",
+      "hiking_deploy_g1/hiking-in-the-wild_Data&Model/data&model/checkpoints/stand_onboard/params/env.yaml",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/Tools/real_time_img.py",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/agents/action_term.py",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/agents/base.py",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/agents/leggedlab_agent.py",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/agents/shadowing_agent.py",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/agents/tracking_agent.py",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/agents/walk_agent.py",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/crouch.py",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/joystick/unitree.py",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/ros_nodes/base.py",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/ros_nodes/camera_base.py",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/ros_nodes/depth_history.py",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/ros_nodes/realsense.py",
+      "hiking_deploy_g1/instinct_onboard/instinct_onboard/utils.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/crc_module.pyi",
+      "hiking_deploy_g1/instinct_onboard/scripts/example_run.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/g1_multi_policy.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/g1_parkour.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/g1_parkour_laptop.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/g1_perceptive_track.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/g1_track.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/package_cpp_recording.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/read_cpp_recording.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/stream_depth_history.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/test_cpp_replay.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/test_crouch_replay.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/test_d435_capture_recovery.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/test_d435_latency.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/test_d435_service_startup.py",
+      "hiking_deploy_g1/instinct_onboard/scripts/visualize_cpp_recording.py",
+      "hiking_deploy_g1/instinct_onboard/tests/test_crouch.py",
+      "hiking_deploy_g1/instinct_onboard/tests/test_leggedlab_integration.py",
+      "hiking_deploy_g1/instinct_onboard/tests/test_rev1_alignment.py",
+      "hiking_deploy_g1/instinct_onboard/tests/test_sim2sim_terrain.py"
+    ],
+    "shared_workspace_modified_by_checks": false,
+    "format_patch_applied": false,
+    "camera_format_patch": "/home/unitree/.cache/astra-quality-20261105/camera-format-only.patch",
+    "decision": "Do not merge broad existing formatting changes into this functional fix. Parent will remove only newly added extra blank line and run existing camera tests."
+  },
+  "limitations": [
+    "No physical standing, walking, goal submission, emergency-stop or remote takeover test was performed.",
+    "No valid satellite GPS fix indoors; phone navigation idle because no destination was set.",
+    "All-files style/schema checks are not clean; see pre_commit details.",
+    "Full normalized G1/Livox collection has substantial extra CPU cost; navigation default avoids duplicate publishers/buffers.",
+    "LIO remains tracking_valid, but observer odometry freshness can fluctuate under CPU load; actual moving navigation is not validated."
+  ],
+  "model_tool_bridge_read_checks": [
+    {
+      "sources": [
+        "phone",
+        "phone_hd"
+      ],
+      "exit": 0,
+      "ok": true,
+      "image_count": 2,
+      "observations": [
+        {
+          "width": 640,
+          "height": 360,
+          "ok": true,
+          "source": "phone"
+        },
+        {
+          "width": 1280,
+          "height": 720,
+          "ok": true,
+          "source": "phone_hd"
+        }
+      ]
+    },
+    {
+      "sources": [
+        "depth",
+        "color"
+      ],
+      "exit": 0,
+      "ok": true,
+      "image_count": 2,
+      "observations": [
+        {
+          "ok": true,
+          "source": "depth",
+          "width": 640,
+          "height": 480,
+          "fresh": null
+        },
+        {
+          "width": 848,
+          "height": 480,
+          "source": "color",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "sources": [
+        "map_local",
+        "map_overview"
+      ],
+      "exit": 0,
+      "ok": true,
+      "image_count": 2,
+      "observations": [
+        {
+          "ok": true,
+          "status": "idle",
+          "reason": "startup",
+          "fresh": true,
+          "health": {
+            "bridge": false,
+            "odometry": false,
+            "map": true,
+            "lio": true
+          },
+          "source": "map_local"
+        },
+        {
+          "ok": true,
+          "status": "idle",
+          "reason": "startup",
+          "fresh": true,
+          "health": {
+            "bridge": false,
+            "odometry": false,
+            "map": true,
+            "lio": true
+          },
+          "source": "map_overview"
+        }
+      ]
+    },
+    {
+      "sources": [
+        "route_map"
+      ],
+      "exit": 0,
+      "ok": true,
+      "image_count": 1,
+      "observations": [
+        {
+          "ok": true,
+          "fresh": true,
+          "source": "route_map",
+          "navigable": false,
+          "navigation_ok": false,
+          "status": "ok",
+          "width": 555,
+          "height": 960
+        }
+      ]
+    }
+  ],
+  "realsense_after_queue_check": {
+    "observed_local_time": "2026-11-05T13:27:04.925171+08:00",
+    "start_epoch_ns": 1793856412710082571,
+    "end_epoch_ns": 1793856424925277760,
+    "measurement_valid": true,
+    "service": "astra-sensors-check",
+    "profile": "temporary profile derived from full sensors_g1_15 with phone disabled, base.yaml QoS preserved",
+    "comparison_limit": "Phone is not connected and omitted in this temporary derived profile. Default full profile unchanged. Robot rebooted; load is not identical to before, so CPU changes cannot be attributed only to typed-array fix.",
+    "method": "Fresh read-only ZMQ SUB sockets with HWM2, 12s, no ROS node or publication, no camera opening; payloads discarded without image output.",
+    "upstream": {
+      "color": {
+        "samples": 359,
+        "first": [
+          {
+            "frame_id": 3227,
+            "age_ms": 49.787008,
+            "capture_ns": 1793856412759379712,
+            "clock": "unix_time",
+            "dimensions": [
+              848,
+              480
+            ],
+            "payload_bytes": 1221120
+          }
+        ],
+        "last": [
+          {
+            "frame_id": 3585,
+            "age_ms": 45.335565,
+            "capture_ns": 1793856424701093376,
+            "clock": "unix_time",
+            "dimensions": [
+              848,
+              480
+            ],
+            "payload_bytes": 1221120
+          }
+        ],
+        "age_min_ms": 37.228726,
+        "age_median_ms": 41.35933,
+        "age_p95_ms": 52.257441,
+        "age_max_ms": 83.4464,
+        "stale_over_2s": 0,
+        "nonadvancing_stamps": 0
+      },
+      "depth": {
+        "samples": 718,
+        "first": [
+          {
+            "frame_id": 6277,
+            "age_ms": 13.835807,
+            "capture_ns": 1793856412756207360,
+            "clock": "unix_time",
+            "dimensions": [
+              640,
+              480
+            ],
+            "payload_bytes": 614400
+          }
+        ],
+        "last": [
+          {
+            "frame_id": 6994,
+            "age_ms": 12.726328,
+            "capture_ns": 1793856424743767040,
+            "clock": "unix_time",
+            "dimensions": [
+              640,
+              480
+            ],
+            "payload_bytes": 614400
+          }
+        ],
+        "age_min_ms": 9.57451,
+        "age_median_ms": 11.33774,
+        "age_p95_ms": 19.77241,
+        "age_max_ms": 67.608815,
+        "stale_over_2s": 0,
+        "nonadvancing_stamps": 0
+      }
+    },
+    "tcp_queue_snapshots": [
+      {
+        "time_ns": 1793856412745351477,
+        "lines": [
+          "ESTAB   922      0                127.0.0.1:49810             127.0.0.1:5560     users:((\"realsense_node\",pid=8219,fd=29))                                      ",
+          "ESTAB   0        0                127.0.0.1:5558              127.0.0.1:59764    users:((\"python\",pid=8138,fd=19))                                              ",
+          "ESTAB   0        0                127.0.0.1:5557              127.0.0.1:51594    users:((\"python\",pid=8138,fd=82))                                              ",
+          "ESTAB   0        0                127.0.0.1:59810             127.0.0.1:5558     users:((\"realsense_node\",pid=8219,fd=30))                                      ",
+          "ESTAB   0        0                127.0.0.1:51594             127.0.0.1:5557     users:((\"realsense_node\",pid=8219,fd=31))                                      ",
+          "ESTAB   0        386              127.0.0.1:5560              127.0.0.1:49810    users:((\"python\",pid=8138,fd=80))                                              ",
+          "ESTAB   0        0                127.0.0.1:5558              127.0.0.1:59810    users:((\"python\",pid=8138,fd=81))                                              ",
+          "ESTAB   0        0                127.0.0.1:59764             127.0.0.1:5558     users:((\"python\",pid=2503,fd=19))                                              "
+        ]
+      },
+      {
+        "time_ns": 1793856418812309906,
+        "lines": [
+          "ESTAB   0        0                127.0.0.1:49810             127.0.0.1:5560     users:((\"realsense_node\",pid=8219,fd=29))                                      ",
+          "ESTAB   0        0                127.0.0.1:5558              127.0.0.1:59764    users:((\"python\",pid=8138,fd=19))                                              ",
+          "ESTAB   0        0                127.0.0.1:5558              127.0.0.1:59818    users:((\"python\",pid=8138,fd=83))                                              ",
+          "ESTAB   0        0                127.0.0.1:5557              127.0.0.1:51594    users:((\"python\",pid=8138,fd=82))                                              ",
+          "ESTAB   0        0                127.0.0.1:51602             127.0.0.1:5557     users:((\"python\",pid=8782,fd=12))                                              ",
+          "ESTAB   0        0                127.0.0.1:59810             127.0.0.1:5558     users:((\"realsense_node\",pid=8219,fd=30))                                      ",
+          "ESTAB   0        0                127.0.0.1:51594             127.0.0.1:5557     users:((\"realsense_node\",pid=8219,fd=31))                                      ",
+          "ESTAB   0        0                127.0.0.1:5560              127.0.0.1:49810    users:((\"python\",pid=8138,fd=80))                                              ",
+          "ESTAB   0        0                127.0.0.1:59818             127.0.0.1:5558     users:((\"python\",pid=8782,fd=11))                                              ",
+          "ESTAB   0        0                127.0.0.1:5558              127.0.0.1:59810    users:((\"python\",pid=8138,fd=81))                                              ",
+          "ESTAB   0        0                127.0.0.1:5557              127.0.0.1:51602    users:((\"python\",pid=8138,fd=84))                                              ",
+          "ESTAB   0        0                127.0.0.1:59764             127.0.0.1:5558     users:((\"python\",pid=2503,fd=19))                                              "
+        ]
+      },
+      {
+        "time_ns": 1793856424811423942,
+        "lines": [
+          "ESTAB   0        0                127.0.0.1:49810             127.0.0.1:5560     users:((\"realsense_node\",pid=8219,fd=29))                                      ",
+          "ESTAB   0        0                127.0.0.1:5558              127.0.0.1:59764    users:((\"python\",pid=8138,fd=19))                                              ",
+          "ESTAB   0        0                127.0.0.1:5557              127.0.0.1:51594    users:((\"python\",pid=8138,fd=82))                                              ",
+          "ESTAB   0        0                127.0.0.1:59810             127.0.0.1:5558     users:((\"realsense_node\",pid=8219,fd=30))                                      ",
+          "ESTAB   0        0                127.0.0.1:51594             127.0.0.1:5557     users:((\"realsense_node\",pid=8219,fd=31))                                      ",
+          "ESTAB   0        0                127.0.0.1:5560              127.0.0.1:49810    users:((\"python\",pid=8138,fd=80))                                              ",
+          "ESTAB   0        0                127.0.0.1:5558              127.0.0.1:59810    users:((\"python\",pid=8138,fd=81))                                              ",
+          "ESTAB   0        0                127.0.0.1:59764             127.0.0.1:5558     users:((\"python\",pid=2503,fd=19))                                              "
+        ]
+      }
+    ],
+    "vmstat": "procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----\n r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st\n26  0      0 7725056 141912 1566320    0    0   134    31 2673  319 36 12 52  0  0\n16  0      0 7698480 141912 1566500    0    0     0     0 28028 98861 75 24  2  0  0\n21  0      0 7747044 141920 1566500    0    0     0    64 28673 73982 76 21  4  0  0\n 8  0      0 7806756 141920 1566528    0    0     0     0 32754 100428 73 24  3  0  0\n",
+    "process_snapshot": [
+      "    PID    PPID %CPU %MEM NLWP     ELAPSED COMMAND",
+      "   4159    3915  266 10.7   28       11:21 /opt/ros/foxy/lib/rclcpp_components/component_container_mt --ros-args -r __node:=g1_map_components -r __ns:=/",
+      "   4157    3915 96.2  0.6   12       11:21 /home/unitree/astra-navigation/lidar_navigation/install/point_lio_enhance/lib/point_lio_enhance/point_lio_enhance_node --ros-args -r __node:=point_lio_enhance --params-file /home/unitree/astra-navigation/lidar_navigation/install/point_lio_enhance/share/point_lio_enhance/config/g1_lio.yaml",
+      "   8215    8083 71.6  0.3   15       01:56 /usr/bin/python3 /home/unitree/astra-navigation/zixuan.yang-dev/install/sensor_hub/lib/sensor_hub/g1_node --config /home/unitree/.cache/astra-sensors-without-phone.yaml --ros-args -r __node:=g1_node",
+      "   8223    8083 67.4  0.6   15       01:56 /usr/bin/python3 /home/unitree/astra-navigation/zixuan.yang-dev/install/sensor_hub/lib/sensor_hub/buffer_manager --config /home/unitree/.cache/astra-sensors-without-phone.yaml --ros-args -r __node:=buffer_manager",
+      "   8219    8083 55.1  0.4   25       01:56 /usr/bin/python3 /home/unitree/astra-navigation/zixuan.yang-dev/install/sensor_hub/lib/sensor_hub/realsense_node --config /home/unitree/.cache/astra-sensors-without-phone.yaml --ros-args -r __node:=realsense_node",
+      "   8138    1250 54.5  0.6   25       02:01 /home/unitree/astra-navigation/hiking_deploy_g1/.venv/bin/python -u /home/unitree/astra-navigation/hiking_deploy_g1/instinct_onboard/scripts/stream_depth_history.py --config /home/unitree/astra-navigation/hiking_deploy_g1/instinct_onboard/configs/g1_four_policies.yaml --raw-bind tcp://127.0.0.1:5556 --history-bind tcp://127.0.0.1:5557 --color-bind tcp://127.0.0.1:5558",
+      "   8217    8083 44.6  0.3   15       01:56 /usr/bin/python3 /home/unitree/astra-navigation/zixuan.yang-dev/install/sensor_hub/lib/sensor_hub/livox_node --config /home/unitree/.cache/astra-sensors-without-phone.yaml --ros-args -r __node:=livox_node",
+      "   2503    1250 36.1  1.1   35       20:33 /home/unitree/astra-navigation/hiking_deploy_g1/.venv/bin/python -m agent_harness.ros_sensor_bridge",
+      "   8693    8644 35.4  1.1    1       00:25 python -",
+      "   4192    3915 27.0  0.6   11       11:21 /usr/bin/python3 /home/unitree/astra-navigation/lidar_navigation/install/lidar_fusion/lib/lidar_fusion/navigation_manager --ros-args",
+      "   4163    3915 19.1  1.2   20       11:21 /home/unitree/astra-navigation/lidar_navigation/install/gcopter/lib/gcopter/global_planning --ros-args -r __node:=g1_gcopter --params-file /home/unitree/astra-navigation/lidar_navigation/install/g1_navigation_bringup/share/g1_navigation_bringup/config/gcopter_param.yaml --params-file /tmp/launch_params_z7rp2lsz",
+      "   4174    3915 16.5  0.7   10       11:21 /home/unitree/astra-navigation/lidar_navigation/install/fusion_map_renderer/lib/fusion_map_renderer/fusion_map_renderer --ros-args",
+      "   4082    3901 16.3  0.2   16       11:22 /home/unitree/astra-navigation/lidar_navigation/dependencies/livox_ws/install/livox_ros_driver2/lib/livox_ros_driver2/livox_ros_driver2_node --ros-args -p xfer_format:=0 -p multi_topic:=0 -p data_src:=0 -p publish_freq:=10.0 -p output_data_type:=0 -p frame_id:=livox_frame -p user_config_path:=/home/unitree/astra-navigation/lidar_navigation/config/g1_15_mid360s.json -r /livox/lidar:=/utlidar/cloud_livox_mid360 -r /livox/imu:=/utlidar/imu_livox_mid360",
+      "   4155    3915 12.9  0.3   22       11:21 python3 /home/unitree/astra-navigation/lidar_navigation/install/g1_navigation_bringup/lib/g1_navigation_bringup/navigation_diagnostics.py --ros-args -r __node:=navigation_diagnostics --params-file /home/unitree/astra-navigation/lidar_navigation/install/g1_navigation_bringup/share/g1_navigation_bringup/config/diagnostic_logging.yaml",
+      "   8782    8781  8.3  0.1    1       00:12 /home/unitree/astra-navigation/hiking_deploy_g1/.venv/bin/python -",
+      "   4166    3915  5.9  0.1    9       11:21 /home/unitree/astra-navigation/lidar_navigation/install/mpc_tracking/lib/mpc_tracking/forward_path_tracking --ros-args -r __node:=g1_forward_path_tracking --params-file /home/unitree/astra-navigation/lidar_navigation/install/g1_navigation_bringup/share/g1_navigation_bringup/config/gcopter_param.yaml --params-file /home/unitree/astra-navigation/lidar_navigation/install/mpc_tracking/share/mpc_tracking/config/g1_mpc.yaml --params-file /home/unitree/astra-navigation/lidar_navigation/install/mpc_tracking/share/mpc_tracking/config/mpc_param.yaml --params-file /home/unitree/astra-navigation/lidar_navigation/install/navigation_bridge/share/navigation_bridge/config/navigation_bridge.yaml --params-file /home/unitree/astra-navigation/lidar_navigation/install/mpc_tracking/share/mpc_tracking/config/forward_tracking.yaml --params-file /tmp/launch_params_ycr78rbp",
+      "   8221    8083  5.5  0.3   15       01:56 /usr/bin/python3 /home/unitree/astra-navigation/zixuan.yang-dev/install/sensor_hub/lib/sensor_hub/odometry_node --config /home/unitree/.cache/astra-sensors-without-phone.yaml --ros-args -r __node:=odometry_node"
+    ],
+    "service_status": "● astra-sensors-check.service - /bin/bash /home/unitree/astra-navigation/run_g1_15_sensors.sh\n     Loaded: loaded (/run/user/1000/systemd/transient/astra-sensors-check.service; transient)\n  Transient: yes\n     Active: active (running) since Thu 2026-11-05 13:25:02 CST; 2min 2s ago\n   Main PID: 8083 (ros2)\n     CGroup: /user.slice/user-1000.slice/user@1000.service/astra-sensors-check.service\n             ├─8083 /usr/bin/python3 /opt/ros/foxy/bin/ros2 launch sensor_hub sensor_hub.launch.py config:=/home/unitree/.cache/astra-sensors-without-phone.yaml\n             ├─8138 /home/unitree/astra-navigation/hiking_deploy_g1/.venv/bin/python -u /home/unitree/astra-navigation/hiking_deploy_g1/instinct_onboard/scripts/stream_depth_history.py --config /home/unitree/astra-navigation/hiking_deploy_g1/instinct_onboard/configs/g1_four_policies.yaml --raw-bind tcp://127.0.0.1:5556 --history-bind tcp://127.0.0.1:5557 --color-bind tcp://127.0.0.1:5558\n             ├─8215 /usr/bin/python3 /home/unitree/astra-navigation/zixuan.yang-dev/install/sensor_hub/lib/sensor_hub/g1_node --config /home/unitree/.cache/astra-sensors-without-phone.yaml --ros-args -r __node:=g1_node\n             ├─8217 /usr/bin/python3 /home/unitree/astra-navigation/zixuan.yang-dev/install/sensor_hub/lib/sensor_hub/livox_node --config /home/unitree/.cache/astra-sensors-without-phone.yaml --ros-args -r __node:=livox_node\n             ├─8219 /usr/bin/python3 /home/unitree/astra-navigation/zixuan.yang-dev/install/sensor_hub/lib/sensor_hub/realsense_node --config /home/unitree/.cache/astra-sensors-without-phone.yaml --ros-args -r __node:=realsense_node\n             ├─8221 /usr/bin/python3 /home/unitree/astra-navigation/zixuan.yang-dev/install/sensor_hub/lib/sensor_hub/odometry_node --config /home/unitree/.cache/astra-sensors-without-phone.yaml --ros-args -r __node:=odometry_node\n             ├─8223 /usr/bin/python3 /home/unitree/astra-navigation/zixuan.yang-dev/install/sensor_hub/lib/sensor_hub/buffer_manager --config /home/unitree/.cache/astra-sensors-without-phone.yaml --ros-args -r __node:=buffer_manager\n             ├─8225 /usr/bin/python3 /home/unitree/astra-navigation/zixuan.yang-dev/install/sensor_hub/lib/sensor_hub/lifecycle_node --config /home/unitree/.cache/astra-sensors-without-phone.yaml --ros-args -r __node:=lifecycle_node\n             └─8227 /usr/bin/python3 /home/unitree/astra-navigation/zixuan.yang-dev/install/sensor_hub/lib/sensor_hub/supervisor_node --config /home/unitree/.cache/astra-sensors-without-phone.yaml --ros-args -r __node:=supervisor_node\n\nNov 05 13:25:08 ubuntu bash[8083]: [INFO] [launch.user]: Driver odometry uses an externally managed process\nNov 05 13:25:08 ubuntu bash[8083]: [INFO] [launch.user]: Skipping disabled sensor group: phone\nNov 05 13:25:08 ubuntu bash[8083]: [INFO] [launch.user]: Skipping disabled sensor group: phone\nNov 05 13:25:08 ubuntu bash[8083]: [INFO] [launch.user]: Skipping disabled sensor group: pocket3\nNov 05 13:25:08 ubuntu bash[8083]: [INFO] [g1_node-1]: process started with pid [8215]\nNov 05 13:25:08 ubuntu bash[8083]: [INFO] [livox_node-2]: process started with pid [8217]\nNov 05 13:25:08 ubuntu bash[8083]: [INFO] [realsense_node-3]: process started with pid [8219]\nNov 05 13:25:08 ubuntu bash[8083]: [INFO] [odometry_node-4]: process started with pid [8221]\nNov 05 13:25:08 ubuntu bash[8083]: [INFO] [buffer_manager-5]: process started with pid [8223]\nNov 05 13:25:08 ubuntu bash[8083]: [INFO] [lifecycle_node-6]: process started with pid [8225]\nNov 05 13:25:08 ubuntu bash[8083]: [INFO] [supervisor_node-7]: process started with pid [8227]\nNov 05 13:25:11 ubuntu bash[8083]: [buffer_manager-5] [INFO] [1793856311.895935130] [buffer_manager]: Buffer g1_imu <- /sensors/g1/imu [sensor_msgs/msg/Imu]\nNov 05 13:25:11 ubuntu bash[8083]: [buffer_manager-5] [INFO] [1793856311.915427958] [buffer_manager]: Buffer g1_joint_states <- /sensors/g1/joint_states [sensor_msgs/msg/JointState]\nNov 05 13:25:11 ubuntu bash[8083]: [buffer_manager-5] [INFO] [1793856311.945756410] [buffer_manager]: Buffer livox_points <- /sensors/livox/points [sensor_msgs/msg/PointCloud2]\nNov 05 13:25:11 ubuntu bash[8083]: [buffer_manager-5] [INFO] [1793856311.963995652] [buffer_manager]: Buffer livox_imu <- /sensors/livox/imu [sensor_msgs/msg/Imu]\nNov 05 13:25:11 ubuntu bash[8083]: [buffer_manager-5] [INFO] [1793856311.980667473] [buffer_manager]: Buffer depth_image <- /sensors/depth/image_raw [sensor_msgs/msg/Image]\nNov 05 13:25:11 ubuntu bash[8083]: [buffer_manager-5] [INFO] [1793856311.988272699] [buffer_manager]: Buffer realsense_color <- /sensors/realsense/color/image_raw [sensor_msgs/msg/Image]\nNov 05 13:25:12 ubuntu bash[8083]: [buffer_manager-5] [INFO] [1793856312.010311706] [buffer_manager]: Buffer realsense_imu <- /sensors/realsense/imu [sensor_msgs/msg/Imu]\nNov 05 13:25:12 ubuntu bash[8083]: [buffer_manager-5] [INFO] [1793856312.057550133] [buffer_manager]: Buffer odometry <- /sensors/odometry/filtered [nav_msgs/msg/Odometry]\nNov 05 13:25:12 ubuntu bash[8083]: [buffer_manager-5] [INFO] [1793856312.067009672] [buffer_manager]: buffer collection enabled\n",
+    "summary": {
+      "upstream_color_hz_approx": 29.92,
+      "upstream_depth_hz_approx": 59.83,
+      "existing_sensor_hub_rgb_tcp_recv_queue_bytes_all_3_snapshots": [
+        0,
+        0,
+        0
+      ],
+      "existing_sensor_hub_rgb_tcp_send_queue_bytes_all_3_snapshots": [
+        0,
+        0,
+        0
+      ],
+      "cpu_idle_percent_3_intervals": [
+        2,
+        4,
+        3
+      ],
+      "conclusion": "During this 12s after window, original global-time captures remained fresh and existing sensor_hub RGB/depth TCP queues were empty in all three snapshots. The earlier megabyte-scale RGB backlog was not present. CPU remains saturated; no CPU improvement claim is made. This temporary phone-disabled load is not a complete full-profile comparison."
+    }
+  },
+  "odometry_freshness_observation": {
+    "threshold_s": 0.5,
+    "observed_source_age_s": 0.504755248,
+    "received_age_s": 0.2881,
+    "tracking_valid_last_150_rows": true,
+    "lio_process_median_ms": 155.5,
+    "lio_process_p95_ms": 318.7,
+    "power_mode": "MAXN",
+    "cpu_frequency_khz": 1984000,
+    "cpu_temperature_c": 65.9,
+    "no_threshold_or_power_changes": true
+  }
+}

@@ -506,6 +506,27 @@ def capture(args):
         context.term()
 
 
+def video_hub_running(proc_root=Path("/proc")):
+    """Ignore exited video service children that their supervisor has not reaped."""
+    for process in proc_root.iterdir():
+        if not process.name.isdigit():
+            continue
+        try:
+            stat = (process / "stat").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            # The process may exit between enumeration and the stat read.
+            continue
+        command, separator, fields = stat.rpartition(")")
+        if command.partition("(")[2] != "videohub_pc4":
+            continue
+        fields = fields.split()
+        if not separator or not fields:
+            raise RuntimeError("Malformed video_hub_pc4 process state")
+        if fields[0] not in {"Z", "X", "x"}:
+            return True
+    return False
+
+
 def main():
     args = parse_args()
     restore_video = False
@@ -523,7 +544,7 @@ def main():
             if result.returncode not in (0, 1):
                 raise RuntimeError("Failed to stop video_hub_pc4")
             deadline = time.monotonic() + 5
-            while subprocess.run(["pgrep", "-x", "videohub_pc4"], stdout=subprocess.DEVNULL).returncode == 0:
+            while video_hub_running():
                 if time.monotonic() >= deadline:
                     raise RuntimeError("video_hub_pc4 did not release the camera within 5 seconds")
                 time.sleep(0.1)
@@ -534,7 +555,7 @@ def main():
             if result.returncode not in (0, 1):
                 raise RuntimeError("Failed to restore video_hub_pc4")
             deadline = time.monotonic() + 5
-            while subprocess.run(["pgrep", "-x", "videohub_pc4"], stdout=subprocess.DEVNULL).returncode != 0:
+            while not video_hub_running():
                 if time.monotonic() >= deadline:
                     raise RuntimeError("video_hub_pc4 did not restart within 5 seconds")
                 time.sleep(0.1)
