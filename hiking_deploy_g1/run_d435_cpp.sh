@@ -9,6 +9,8 @@ while [[ $# -gt 0 ]]; do
     *) CONTROL_ARGS+=("$1"); shift ;;
   esac
 done
+source "$ROOT/../cpu_scheduler/enroll.sh"
+astra_cpu_enroll control
 source "$ROOT/setup_g1_foxy.sh"
 export HIKING_DEPLOY_ROOT="$ROOT"
 test -x "$ROOT/instinct_onboard/cpp/build/g1_four_policies" || {

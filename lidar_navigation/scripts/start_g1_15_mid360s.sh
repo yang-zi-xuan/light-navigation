@@ -4,6 +4,8 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 serial="$(tr -d '\000' < /proc/device-tree/serial-number)"
 [[ "$serial" == 1421426022480 ]] || { echo 'G1 15 board identity mismatch' >&2; exit 1; }
+source "$ROOT/../cpu_scheduler/enroll.sh"
+astra_cpu_enroll critical-sensors
 exec 9>/tmp/g1-15-mid360s.lock
 flock -n 9 || { echo 'G1 15 Mid360s driver already running' >&2; exit 1; }
 set +u

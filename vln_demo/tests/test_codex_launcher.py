@@ -52,6 +52,11 @@ class CodexLauncherTests(unittest.TestCase):
         self.launcher = self.vln / "run_codex.sh"
         source = Path(__file__).resolve().parents[1] / "run_codex.sh"
         shutil.copyfile(source, self.launcher)
+        scheduler = self.root / "cpu_scheduler"
+        scheduler.mkdir()
+        (scheduler / "enroll.sh").write_text(
+            'astra_cpu_enroll() { [[ "$1" == background ]] || return 99; '
+            'return "${TEST_SCHEDULER_RESULT:-0}"; }\n')
         # A launch must never source any API-related files.
         (self.vln / ".env").write_text("echo SECRET_FILE_WAS_READ; exit 99\n")
         (self.vln / ".api_profiles").mkdir()
@@ -180,6 +185,15 @@ class CodexLauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([e["kind"] for e in self.events()], ["check", "codex_bridge_service"])
         self.assertEqual(self.events()[-1]["args"][-1], "install")
+
+    def test_scheduler_failure_prevents_bridge_socket_creation(self):
+        self.local_setups()
+        self.env["TEST_SCHEDULER_RESULT"] = "71"
+        self.env["VLN_SENSOR_BRIDGE_ENDPOINT"] = "ipc://" + str(self.root / "persistent.sock")
+        result = self.run_script("--bridge-only")
+        self.assertEqual(result.returncode, 71, result.stderr)
+        self.assertFalse((self.root / "persistent.sock").exists())
+        self.assertFalse(self.log.exists())
 
     def test_managed_service_cannot_acquire_direct_output(self):
         result = self.run_script("--backend", "direct", "--bridge-service", "install")

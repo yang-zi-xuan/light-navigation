@@ -25,6 +25,9 @@ ADDRESS = 'tcp://127.0.0.1:5559'
 # Includes native-video shutdown, device-release/open retries, and depth warm-up.
 STARTUP_TIMEOUT = 45
 STARTUP_CANCEL_TIMEOUT = 15
+CPU_SCHEDULER_CONFIG = Path('/etc/astra-cpu-scheduler.json')
+INSTALLED_CPU_SCHEDULER = Path('/usr/local/lib/astra-cpu-scheduler/scheduler.py')
+WORKSPACE_CPU_SCHEDULER = Path(__file__).resolve().parent.parent / 'cpu_scheduler/scheduler.py'
 
 
 def _request(payload, timeout=5):
@@ -154,6 +157,11 @@ def _capture_launch(capture_config):
         command.extend(['--color-bind', color_bind])
     environment = os.environ.copy()
     environment['PYTHONPATH'] = str(deploy / 'instinct_onboard') + os.pathsep + environment.get('PYTHONPATH', '')
+    # The shared stream must not inherit the first phone/controller owner's
+    # priority. The scheduler execs in place, preserving the tracked child PID.
+    installed = CPU_SCHEDULER_CONFIG.exists() or CPU_SCHEDULER_CONFIG.is_symlink()
+    scheduler = INSTALLED_CPU_SCHEDULER if installed else WORKSPACE_CPU_SCHEDULER
+    command = ['/usr/bin/python3', str(scheduler), 'run', 'critical-sensors', '--'] + command
     return deploy, command, environment
 
 

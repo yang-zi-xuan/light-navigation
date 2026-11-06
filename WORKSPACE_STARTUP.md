@@ -2,6 +2,22 @@
 
 工作区：`/home/unitree/astra-navigation`。除标明 Windows 的命令外，以下命令均在机器人上执行。手机、雷达、相机和运控各保留一套运行实例。
 
+## 动态 CPU 调度（一次性安装）
+
+使用动态 CPU 权重时，先由操作员安装系统调度服务：
+
+```bash
+sudo /usr/bin/python3 /home/unitree/astra-navigation/cpu_scheduler/install.py --user unitree
+```
+
+安装后仍使用下文的启动命令，新启动的运控、关键传感器、雷达、手机和工具桥自动归组。调度器不自动重启或接管已有进程；共享相机也要等现有使用者正常退出、下次创建采集进程才生效。查看实际状态：
+
+```bash
+python3 /home/unitree/astra-navigation/cpu_scheduler/scheduler.py status --json
+```
+
+只有 `enrollment_ready`、`daemon_fresh` 为真且各组含有实际业务进程，才表示对应业务已受调度。没有安装时入口会提示未启用，沿用原启动方式。权重、日志、停用和回退见 [动态 CPU 调度](cpu_scheduler/README.md)。
+
 ## 连接电脑
 
 电脑与机器人连接同一个手机热点后，在 Windows PowerShell 中使用已配置的免密 SSH：

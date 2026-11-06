@@ -29,6 +29,9 @@ case "$ACT" in
  start)
   serial="$(tr -d '\0' </sys/firmware/devicetree/base/serial-number)"
   [[ "$serial" == 1421426022480 ]] || { echo "仅适用于已配置的新 G1 #15。" >&2; exit 2; }
+  # Check scheduling before replacing the phone-only collection profile.
+  source "$ROOT/cpu_scheduler/enroll.sh"
+  astra_cpu_enroll background
   # The phone-only profile and the combined profile share the collection lock.
   if systemctl --user is-active --quiet astra-phone-sensors; then
     systemctl --user stop astra-phone-sensors

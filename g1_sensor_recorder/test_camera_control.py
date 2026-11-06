@@ -147,5 +147,35 @@ class CameraLogTests(unittest.TestCase):
         cancel.assert_not_called()
 
 
+class CameraCpuSchedulingTests(unittest.TestCase):
+    def test_capture_runs_in_critical_sensors_independent_of_owner_role(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / 'instinct_onboard/configs/camera.yaml'
+            config.parent.mkdir(parents=True)
+            config.write_text('color_zmq_addr: tcp://127.0.0.1:5598\n')
+            script = root / 'instinct_onboard/scripts/stream_depth_history.py'
+            script.parent.mkdir()
+            script.write_text('# supports --color-bind\n')
+            python = root / '.venv/bin/python'
+            python.parent.mkdir(parents=True)
+            python.touch()
+            marker = root / 'scheduler.json'
+            for installed in (False, True):
+                with self.subTest(installed=installed):
+                    if installed:
+                        marker.write_text('{}')
+                    with patch.object(camera_control, 'CPU_SCHEDULER_CONFIG', marker):
+                        deploy, command, environment = camera_control._capture_launch(config)
+                    scheduler = (camera_control.INSTALLED_CPU_SCHEDULER if installed
+                                 else camera_control.WORKSPACE_CPU_SCHEDULER)
+                    self.assertEqual(command[:5], ['/usr/bin/python3', str(scheduler),
+                                                   'run', 'critical-sensors', '--'])
+                    self.assertEqual(command[5:8], [str(python), '-u', str(script)])
+                    self.assertEqual(command[-2:], ['--color-bind', 'tcp://127.0.0.1:5598'])
+                    self.assertEqual(deploy, root)
+                    self.assertTrue(environment['PYTHONPATH'].startswith(str(root / 'instinct_onboard')))
+
+
 if __name__ == "__main__":
     unittest.main()

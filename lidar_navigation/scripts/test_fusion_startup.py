@@ -15,7 +15,13 @@ import unittest
 class FusionStartupTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='radar_startup_test_')
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name) / 'lidar_navigation'
+        self.root.mkdir()
+        scheduler = self.root.parent/'cpu_scheduler'
+        scheduler.mkdir()
+        (scheduler/'enroll.sh').write_text(
+            'astra_cpu_enroll() { [[ "$1" == radar ]] || return 99; '
+            'return "${TEST_SCHEDULER_RESULT:-0}"; }\n')
         scripts = self.root/'scripts'
         scripts.mkdir()
         (self.root/'install').mkdir()
@@ -220,7 +226,8 @@ if sys.argv[1] == 'launch':
     def test_failed_restart_preflight_keeps_existing_instance(self):
         first_pid = self.launch()
         first_events = self.events.read_text()
-        for environment in ({'TEST_INSTALL_RESULT':'1'}, {'TEST_CONSOLE_RESULT':'1'}):
+        for environment in ({'TEST_INSTALL_RESULT':'1'}, {'TEST_CONSOLE_RESULT':'1'},
+                            {'TEST_SCHEDULER_RESULT':'71'}):
             with self.subTest(environment=environment):
                 result = self.run_entry('restart', **environment)
                 self.assertNotEqual(result.returncode, 0)

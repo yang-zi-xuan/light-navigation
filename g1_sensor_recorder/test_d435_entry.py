@@ -11,11 +11,20 @@ ENTRY = Path(__file__).resolve().parents[1] / "hiking_deploy_g1/run_d435_cpp.sh"
 
 
 class D435EntryTests(unittest.TestCase):
-    def run_entry(self, acquire_status=0, release_status=0):
+    def run_entry(self, acquire_status=0, release_status=0, scheduler_status=0):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory) / "hiking_deploy_g1"
+            root.mkdir()
             entry = root / "run_d435_cpp.sh"
             shutil.copyfile(ENTRY, entry)
+            scheduler = root.parent / "cpu_scheduler"
+            scheduler.mkdir()
+            (scheduler / "enroll.sh").write_text(
+                "astra_cpu_enroll() {\n"
+                '  printf "cpu:%s\\n" "$1" >> "$D435_TEST_LOG"\n'
+                '  return "$D435_TEST_SCHEDULER"\n'
+                "}\n"
+            )
             (root / "setup_g1_foxy.sh").write_text(
                 "python() {\n"
                 '  printf "%s\\n" "$2" >> "$D435_TEST_LOG"\n'
@@ -33,6 +42,7 @@ class D435EntryTests(unittest.TestCase):
                 D435_TEST_LOG=str(log),
                 D435_TEST_ACQUIRE=str(acquire_status),
                 D435_TEST_RELEASE=str(release_status),
+                D435_TEST_SCHEDULER=str(scheduler_status),
             )
             result = subprocess.run(
                 ["bash", str(entry)],
@@ -46,23 +56,28 @@ class D435EntryTests(unittest.TestCase):
     def test_controller_only_runs_after_camera_acquisition(self):
         result, events = self.run_entry()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(events, ["acquire", "control", "release"])
+        self.assertEqual(events, ["cpu:control", "acquire", "control", "release"])
+
+    def test_scheduler_failure_prevents_camera_and_controller_side_effects(self):
+        result, events = self.run_entry(scheduler_status=71)
+        self.assertEqual(result.returncode, 71)
+        self.assertEqual(events, ["cpu:control"])
 
     def test_camera_failure_prevents_controller_start(self):
         result, events = self.run_entry(acquire_status=42)
         self.assertEqual(result.returncode, 42)
-        self.assertEqual(events, ["acquire", "release"])
+        self.assertEqual(events, ["cpu:control", "acquire", "release"])
 
     def test_cleanup_failure_does_not_replace_the_original_startup_error(self):
         result, events = self.run_entry(acquire_status=42, release_status=13)
         self.assertEqual(result.returncode, 42)
-        self.assertEqual(events, ["acquire", "release"])
+        self.assertEqual(events, ["cpu:control", "acquire", "release"])
         self.assertIn("shared_camera.log", result.stderr)
 
     def test_cleanup_failure_after_normal_exit_is_reported(self):
         result, events = self.run_entry(release_status=13)
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(events, ["acquire", "control", "release"])
+        self.assertEqual(events, ["cpu:control", "acquire", "control", "release"])
 
 
 if __name__ == "__main__":

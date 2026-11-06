@@ -54,6 +54,10 @@ case "$action" in
     # Validate files/configuration before touching an existing navigation stack.
     # Its console may still own the port; probe that only after shutdown.
     bash "$G1_CONSOLE_LAUNCHER" --check-config
+    # Enroll the lifecycle owner before taking over a healthy old instance.
+    # All launch children and later recovery attempts inherit this CPU group.
+    source "$ROOT/../cpu_scheduler/enroll.sh"
+    astra_cpu_enroll radar
     shared_locks="$HOME/.cache/g1-debug-locks"
     mkdir -p "$shared_locks"
     # A short-lived lock serializes detection, shutdown and installation of the

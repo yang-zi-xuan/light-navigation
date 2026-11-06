@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -eo pipefail
 G1_WS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "$G1_WS/cpu_scheduler/enroll.sh"
+astra_cpu_enroll phone
 source "$G1_WS/hiking_deploy_g1/setup_g1_foxy.sh"
 G1_CAMERA_OWNER="g1-15-sensors-$$"
 python "$G1_WS/g1_sensor_recorder/camera_control.py" acquire --owner "$G1_CAMERA_OWNER" --pid "$$" --config "$G1_WS/hiking_deploy_g1/instinct_onboard/configs/g1_four_policies.yaml"

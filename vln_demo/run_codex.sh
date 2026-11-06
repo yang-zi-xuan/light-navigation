@@ -124,6 +124,8 @@ if [[ -f "$CODEX_GOMP" && ":${CODEX_BRIDGE_PRELOAD}:" != *":${CODEX_GOMP}:"* ]];
   CODEX_BRIDGE_PRELOAD="${CODEX_GOMP}${CODEX_BRIDGE_PRELOAD:+:$CODEX_BRIDGE_PRELOAD}"
 fi
 if [[ "$mode" == "bridge" ]]; then
+  source "$CODEX_WORKSPACE/cpu_scheduler/enroll.sh"
+  astra_cpu_enroll background
   export VLN_SENSOR_BRIDGE_ENDPOINT="${VLN_SENSOR_BRIDGE_ENDPOINT:-ipc:///tmp/longan_codex_bridge.sock}"
   # A second launch must not unlink/rebind the running bridge's IPC endpoint.
   CODEX_ENDPOINT_HASH="$(printf '%s' "$VLN_SENSOR_BRIDGE_ENDPOINT" | sha256sum)"
