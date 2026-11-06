@@ -156,8 +156,8 @@ async def list_tools(ctx, params) -> ListToolsResult:
         tools.append(Tool(
             name="observe_lidar",
             description=("Read map pose, goal and progress without stopping. include_image=true adds /esdf_map "
-                         "distance field with /dynamic_obstacles in orange-red, plus the same-snapshot blue ROBOT "
-                         "position and valid yaw arrow. Uniform borders are cropped without resampling; geometry "
+                         "distance field with /dynamic_obstacles in orange-red, plus a small hollow blue ROBOT "
+                         "position ring and thin valid-yaw arrow, without opaque map labels. Uniform borders are cropped without resampling; geometry "
                          "describes this frame's native picture. Pixel tools use its native u/v and token within "
                          "plot_rect, never client display pixels, old geometry or secondary scaling. Map x/y are "
                          "absolute metres, not GPS; justified goals may lie outside the picture. "
@@ -173,7 +173,7 @@ async def list_tools(ctx, params) -> ListToolsResult:
                 "include_image": {"type": "boolean", "default": False,
                                   "description": "true 返回自适应ESDF与障碍融合图及当前图片geometry；false 仅读取状态。"},
                 "view": {"type": "string", "enum": ["fused"], "default": "fused",
-                         "description": "fused：ESDF灰度底图叠加橙红障碍、蓝色ROBOT和有效朝向箭头；仅裁纯色边缘，不缩放。geometry为本帧原生图，像素点用图内u/v+token，地图外点用可靠map x/y。完整全图另存；图例、标记和时间以返回值为准。"}},
+                         "description": "fused：ESDF灰度底图叠加橙红障碍、蓝色小空心圈（ROBOT）和细朝向箭头，无黑底文字块；仅裁纯色边缘，不缩放。geometry为本帧原生图，像素点用图内u/v+token，地图外点用可靠map x/y。完整全图另存；图例、标记和时间以返回值为准。"}},
                 "additionalProperties": False}))
     for tool in tools:
         if tool.name.startswith("observe_pocket3_") or tool.name == "set_pocket3_control":

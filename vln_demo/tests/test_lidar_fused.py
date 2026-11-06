@@ -181,8 +181,8 @@ class RobotMarkerTests(unittest.TestCase):
                 self.assertAlmostEqual(marker["pixel"][0], 80.0)
                 self.assertAlmostEqual(marker["pixel"][1], 80.0)
                 image = self.decode(encoded)
-                # Inspect only the center axis beyond the body dot. The
-                # ROBOT text sits beside it and cannot satisfy the up check.
+                # Inspect the center axis beyond the position ring, so only
+                # an arrow with the correct map orientation can satisfy it.
                 locations = ([(x, 80) for x in range(91, 125)] if axis == 'right'
                              else [(80, y) for y in range(36, 70)])
                 self.assertTrue(any(image.getpixel(point) == self.COLOR for point in locations))
@@ -242,6 +242,22 @@ class RobotMarkerTests(unittest.TestCase):
         self.assertEqual(self.grid, grid)
         self.assertEqual(self.obstacles, obstacles)
         self.assertEqual(pose, original_pose)
+
+    def test_small_hollow_marker_keeps_nearby_obstacles_visible(self):
+        # Obstacles inside the position ring, beside the heading line, and
+        # where the former opaque ROBOT label covered the map must survive.
+        obstacles = read_obstacles(obstacles_message([(.1, -.1), (.7, -.2), (1.5, -1.7)]))
+        original, _ = fused_picture(self.grid, obstacles)
+        encoded, _ = fused_picture(self.grid, obstacles, pose={"x": 0., "y": 0., "yaw": 0.})
+        image, raw = self.decode(encoded), self.decode(original)
+        for point in ((81, 81), (87, 82), (95, 97)):
+            with self.subTest(point=point):
+                self.assertEqual(raw.getpixel(point), OBSTACLE_RGB)
+                self.assertEqual(image.getpixel(point), raw.getpixel(point))
+        # Count actual occlusion instead of accepting another large glyph.
+        changed = sum(a != b for a, b in zip(image.getdata(), raw.getdata()))
+        self.assertLess(changed, 60)
+        self.assertEqual(image.getpixel((80, 80)), self.COLOR)
 
 
 class ObstacleDecodingTests(unittest.TestCase):

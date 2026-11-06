@@ -47,7 +47,7 @@ TOOLS = {
         {"detail": {"type": "boolean", "default": False}}, read_only=True),
     "robot_observe": spec(
         "读取1–3个必要来源及新鲜度，同次返回文字和原生图片；include_state=true附状态。"
-        "phone/phone_hd看细节，map_fused看广域和远距离空间关系；蓝色ROBOT为机器人、箭头为朝向。"
+        "phone/phone_hd看细节，map_fused看广域和远距离空间关系；蓝色小空心圈（ROBOT）标机器人，细箭头标朝向。"
         "融合各来源规划终点和必要中间点，依据充分时尽量长距离规划。地图外点用可靠map x/y；像素点须在本帧geometry.plot_rect内，用原生u/v和observation_token，不用界面显示像素。"
         "route为文字导航，route_map/route_screen为手机地图/界面，不能当雷达目标图。"
         "按ok/fresh及导航navigable判断可用性。map_grid和Pocket 3暂不可用。",

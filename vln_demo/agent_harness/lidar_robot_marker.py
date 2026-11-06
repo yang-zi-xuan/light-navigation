@@ -6,7 +6,7 @@ observations are untouched. Compatible with ROS Foxy's Python 3.8/Pillow 7.
 import math
 import numbers
 
-from PIL import ImageDraw, ImageFont
+from PIL import ImageDraw
 
 from .lidar_grid import robot_pixel
 
@@ -42,24 +42,15 @@ def draw_robot_marker(image, pose, geometry, pose_stamp_ns=None):
     if _finite(yaw):
         yaw = float(yaw)
         ux, uy = math.cos(yaw), -math.sin(yaw)
-        tip = (u + ux*27, v + uy*27)
-        tail = (tip[0] - ux*9, tip[1] - uy*9)
-        draw.line((u, v, tip[0], tip[1]), fill=(9, 12, 18), width=7)
-        draw.line((u, v, tip[0], tip[1]), fill=ROBOT_RGB, width=3)
-        draw.polygon([tip, (tail[0] - uy*6, tail[1] + ux*6),
-                      (tail[0] + uy*6, tail[1] - ux*6)], fill=ROBOT_RGB)
+        tip = (u + ux*13, v + uy*13)
+        tail = (tip[0] - ux*4, tip[1] - uy*4)
+        draw.line((u+ux*4, v+uy*4, tip[0], tip[1]), fill=ROBOT_RGB, width=1)
+        draw.line([(tail[0] - uy*2.5, tail[1] + ux*2.5), tip,
+                   (tail[0] + uy*2.5, tail[1] - ux*2.5)], fill=ROBOT_RGB, width=1)
         info.update(yaw_rad=yaw, heading_drawn=True, heading_tip_pixel=list(tip))
-    draw.ellipse((u-10, v-10, u+10, v+10), fill=(9, 12, 18), outline=(255, 255, 255), width=2)
-    draw.ellipse((u-6, v-6, u+6, v+6), fill=ROBOT_RGB)
-    font = ImageFont.load_default()
-    if hasattr(draw, "textbbox"):
-        bounds = draw.textbbox((0, 0), "ROBOT", font=font)
-        label_width, label_height = bounds[2], bounds[3]
-    else:
-        label_width, label_height = draw.textsize("ROBOT", font=font)
-    x = min(max(3, u+14), max(3, width-label_width-4))
-    y = max(3, min(v+14, height-label_height-4))
-    draw.rectangle((x-3, y-2, x+label_width+3, y+label_height+2), fill=(9, 12, 18))
-    draw.text((x, y), "ROBOT", fill=ROBOT_RGB, font=font)
+    # A hollow ring and single centre pixel leave nearby map cells visible.
+    # Its identity stays in metadata/the legend instead of an opaque map label.
+    draw.ellipse((u-3, v-3, u+3, v+3), outline=ROBOT_RGB, width=1)
+    draw.point((u, v), fill=ROBOT_RGB)
     info["drawn"] = True
     return info

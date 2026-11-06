@@ -90,7 +90,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     await client.initialize()
                     listed = await client.list_tools()
                     observe = next(tool for tool in listed.tools if tool.name == 'robot_observe')
-                    self.assertIn('蓝色ROBOT', observe.description)
+                    self.assertIn('蓝色小空心圈', observe.description)
+                    self.assertIn('ROBOT', observe.description)
                     self.assertIn('observation_token', observe.description)
                     result = await client.call_tool('robot_observe', {'sources': ['map_fused']})
                     model = payload(result)['observations'][0]

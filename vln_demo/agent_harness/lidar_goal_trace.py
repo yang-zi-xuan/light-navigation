@@ -244,7 +244,14 @@ def _clip(start, end, rect):
     return (x0+a*dx, y0+a*dy), (x0+b*dx, y0+b*dy)
 
 
-def _dashed(draw, start, end, color, rect, circle=None):
+def _dashed(draw, start, end, color, rect, circle=None, start_gap=5):
+    # Leave the pose/target markers legible without a thick contrasting halo.
+    distance = math.hypot(end[0]-start[0], end[1]-start[1])
+    if distance <= start_gap+5:
+        return False
+    ux, uy = (end[0]-start[0])/distance, (end[1]-start[1])/distance
+    start = (start[0]+ux*start_gap, start[1]+uy*start_gap)
+    end = (end[0]-ux*5, end[1]-uy*5)
     clipped = _clip(start, end, rect)
     if clipped is not None:
         clipped = _clip_circle(*clipped, circle)
@@ -254,44 +261,30 @@ def _dashed(draw, start, end, color, rect, circle=None):
     distance = math.hypot(end[0]-start[0], end[1]-start[1])
     if distance < 1e-8:
         return False
-    for index in range(0, int(distance)+1, 17):
-        a, b = index/distance, min(index+10, distance)/distance
+    for index in range(0, int(distance)+1, 12):
+        a, b = index/distance, min(index+6, distance)/distance
         points = [(start[0]+(end[0]-start[0])*t, start[1]+(end[1]-start[1])*t) for t in (a, b)]
-        draw.line(points, fill=(9, 12, 18), width=7)
-        draw.line(points, fill=color, width=3)
+        draw.line(points, fill=color, width=1)
     return True
 
 
-def _marker(draw, point, color, label, font, image_width, below=False, image_height=None, radius=13):
+def _marker(draw, point, color, radius=4):
+    """A hollow ring and a one-pixel centre leave the basemap visible."""
     x, y = point
-    inner, tick_start, tick_end = radius*8/13, radius*14/13, radius*20/13
-    draw.ellipse((x-radius, y-radius, x+radius, y+radius), fill=(10, 13, 18), outline=TEXT, width=2)
-    draw.ellipse((x-inner, y-inner, x+inner, y+inner), fill=color)
-    draw.line((x-tick_end, y, x-tick_start, y), fill=color, width=3)
-    draw.line((x+tick_start, y, x+tick_end, y), fill=color, width=3)
-    draw.line((x, y-tick_end, x, y-tick_start), fill=color, width=3)
-    draw.line((x, y+tick_start, x, y+tick_end), fill=color, width=3)
-    if not label:
-        return
-    text_width = _textbbox(draw, (0, 0), label, font)[2]
-    tx = min(max(8, x+17), max(8, image_width-text_width-12))
-    text_height = _textbbox(draw, (0, 0), label, font)[3]
-    ty = max(3, min(y+22, image_height-text_height-6)) if below and image_height else max(3, y-30)
-    box = _textbbox(draw, (tx, ty), label, font)
-    draw.rectangle((box[0]-4, box[1]-3, box[2]+4, box[3]+3), fill=(9, 12, 18))
-    draw.text((tx, ty), label, fill=color, font=font)
+    draw.ellipse((x-radius, y-radius, x+radius, y+radius), outline=color, width=1)
+    draw.point((round(x), round(y)), fill=color)
 
 
 def _edge_arrow(draw, start, target, geometry, color):
     left, top, right, bottom = geometry["plot_rect"]
-    inset = [left+18, top+18, right-18, bottom-18]
+    inset = [left+8, top+8, right-8, bottom-8]
     if inset[0] >= inset[2] or inset[1] >= inset[3]:
         inset = [left, top, right, bottom]
     if not _inside(start, inset):
         start = ((left+right)/2, (top+bottom)/2)
     circle = geometry.get("circle")
     if circle:
-        circle = dict(circle, radius_px=max(1, circle["radius_px"]-18))
+        circle = dict(circle, radius_px=max(1, circle["radius_px"]-8))
         if math.hypot(start[0]-circle["center_pixel"][0], start[1]-circle["center_pixel"][1]) > circle["radius_px"]:
             start = circle["center_pixel"]
     clipped = _clip(start, target, inset)
@@ -302,10 +295,10 @@ def _edge_arrow(draw, start, target, geometry, color):
     point = clipped[1]
     angle = math.atan2(target[1]-start[1], target[0]-start[0])
     ux, uy, vx, vy = math.cos(angle), math.sin(angle), -math.sin(angle), math.cos(angle)
-    triangle = [(point[0]+ux*11, point[1]+uy*11),
-                (point[0]-ux*12+vx*10, point[1]-uy*12+vy*10),
-                (point[0]-ux*12-vx*10, point[1]-uy*12-vy*10)]
-    draw.polygon(triangle, fill=color, outline=TEXT)
+    tip = (point[0]+ux*5, point[1]+uy*5)
+    wings = [(point[0]-ux*4+vx*3, point[1]-uy*4+vy*3),
+             (point[0]-ux*4-vx*3, point[1]-uy*4-vy*3)]
+    draw.line((wings[0], tip, wings[1]), fill=color, width=1)
     return point
 
 
@@ -369,16 +362,23 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
     start_info["marker_label"] = "ROBOT" if has_robot_marker else "START"
     # Close goals in a large full-resolution map still need two legible points;
     # shrink only the overlay markers, never zoom or resample the basemap.
-    marker_radius = min(13, max(3, math.hypot(target_pixel[0]-robot_pixel[0],
-                                           target_pixel[1]-robot_pixel[1])/4)) if robot_pixel else 13
+    marker_radius = min(4, max(2, math.hypot(target_pixel[0]-robot_pixel[0],
+                                          target_pixel[1]-robot_pixel[1])/4)) if robot_pixel else 4
     line_drawn = False
     if robot_pixel:
         start_info.update(pixel=list(robot_pixel), visible=_in_plot(robot_pixel, geometry))
+        start_gap = 5
+        heading_tip = source_marker.get("heading_tip_pixel") if has_robot_marker else None
+        if (isinstance(heading_tip, list) and len(heading_tip) == 2
+                and all(_finite(value) for value in heading_tip)):
+            # Preserve an existing source heading arrow instead of painting
+            # the intention line over it. Coordinates in the record stay exact.
+            start_gap = max(start_gap, math.hypot(heading_tip[0]-robot_pixel[0],
+                                                heading_tip[1]-robot_pixel[1])+1)
         line_drawn = _dashed(draw, robot_pixel, target_pixel, MODEL_TARGET,
-                            geometry["plot_rect"], geometry.get("circle"))
-        if start_info["visible"]:
-            _marker(draw, robot_pixel, SNAPSHOT_START, "" if has_robot_marker else "START", font, width,
-                    below=True, image_height=height, radius=marker_radius)
+                            geometry["plot_rect"], geometry.get("circle"), start_gap=start_gap)
+        if start_info["visible"] and not has_robot_marker:
+            _marker(draw, robot_pixel, SNAPSHOT_START, radius=marker_radius)
     warnings = []
     if not start_info["available"]:
         warnings.append("取图快照缺少有效机器人位姿，未绘制 START 或起终点连线。")
@@ -394,7 +394,7 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
             if active_point:
                 active_pixel = _pixel(active_point, geometry)
                 if _in_plot(active_pixel, geometry):
-                    _marker(draw, active_pixel, SNAPSHOT_ACTIVE, "ACTIVE (snapshot)", font, width)
+                    _marker(draw, active_pixel, SNAPSHOT_ACTIVE)
                 active_info = {"goal_id": active.get("goal_id"), "x": active_point[0], "y": active_point[1],
                                "status": active.get("status"), "visible": _in_plot(active_pixel, geometry)}
         else:
@@ -406,17 +406,17 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
     if adjusted and math.hypot(adjusted[0]-requested[0], adjusted[1]-requested[1]) > 1e-7:
         endpoint_pixel = _pixel(adjusted, geometry)
         if _in_plot(endpoint_pixel, geometry):
-            _marker(draw, endpoint_pixel, ADJUSTED_ENDPOINT, "PLANNED END", font, width)
+            _marker(draw, endpoint_pixel, ADJUSTED_ENDPOINT)
         adjusted_info = {"x": adjusted[0], "y": adjusted[1]}
     if visible:
         marker_pixel = target_pixel
-        _marker(draw, target_pixel, MODEL_TARGET, point_label, font, width, radius=marker_radius)
+        _marker(draw, target_pixel, MODEL_TARGET, radius=marker_radius)
     else:
         left, top, right, bottom = geometry["plot_rect"]
         marker_pixel = _edge_arrow(draw, robot_pixel or ((left+right)/2, (top+bottom)/2),
                                    target_pixel, geometry, MODEL_TARGET)
-        _marker(draw, marker_pixel, MODEL_TARGET, "TARGET OUTSIDE VIEW", font, width)
-        # The marker's filled centre remains legible; redraw its directional tip.
+        _marker(draw, marker_pixel, MODEL_TARGET)
+        # The hollow marker's centre remains legible; redraw its directional tip.
         _edge_arrow(draw, robot_pixel or ((left+right)/2, (top+bottom)/2), target_pixel, geometry, MODEL_TARGET)
     status_text = {"accepted": "已接受；尚不代表已规划完成或已到达",
                    "rejected": "未接受；该点不是已执行目标",
@@ -425,6 +425,7 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
              "接收状态："+status_text,
              "紫红色 {} 为本次提交点；虚线仅表示意图方向，不是避障规划路径。".format(point_label),
              "底图为本次决策实际读取的栅格；本轮下发目标以紫红标记和目标编号为准。"]
+    lines.append("图内采用小空心圈、细箭头和细虚线，文字标签移至本说明区，减少遮挡；标记覆盖处仍须结合原图判断。")
     lines.append("结合视觉细节、雷达广域远距信息和手机导航规划终点及必要中间点，依据充分时做长距离规划。雷达受环境与硬件影响，近处可能有较大噪声；遵守底层避障和停止约束。")
     if start_info["available"]:
         lines.append("蓝色 {} 为该决策快照的机器人起点：({:.2f}, {:.2f}) m；连线为起点到本次目标的方向示意。".format(
@@ -462,7 +463,7 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
     result = Image.new("RGB", (width, height+26+len(wrapped)*line_height), FOOTER)
     result.paste(canvas, (0, 0))
     result_draw = ImageDraw.Draw(result)
-    result_draw.line((0, height, width, height), fill=MODEL_TARGET, width=3)
+    result_draw.line((0, height, width, height), fill=MODEL_TARGET, width=1)
     for index, line in enumerate(wrapped):
         result_draw.text((16, height+12+index*line_height), line, font=font,
                          fill=TEXT if index < 2 else MUTED)

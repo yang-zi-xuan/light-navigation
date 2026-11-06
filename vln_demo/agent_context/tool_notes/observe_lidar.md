@@ -4,7 +4,7 @@ observe_lidar只读map位姿、目标和进度；include_image=true返回view=fu
 
 图片只收紧外围纯色边缘，不插值缩放，保留非背景细节。geometry对应本帧图片；用原生u/v及observation_token交工具换算，不二次缩放或用旧帧、客户端显示像素。map +X向右、+Y向上；有依据的map x/y可选图外终点或中间点，像素必须在图内，执行以实际回执为准。
 
-蓝色ROBOT标同快照pose，有效yaw箭头表示朝向，不固定在图中心。pose、robot_pixel、robot_marker分别提供位置、像素和标记状态。标记不是障碍，覆盖格不当空闲；无效位姿不猜点，图外位置不挪回图内。pose_stamp_ns独立于地图层时间，不表示同步。
+蓝色小空心圈（ROBOT）标同快照pose，细箭头表示有效yaw朝向，不固定在图中心，不绘黑底文字块。pose、robot_pixel、robot_marker分别提供位置、像素和标记状态。标记不是障碍，覆盖格不当空闲；无效位姿不猜点，图外位置不挪回图内。pose_stamp_ns独立于地图层时间，不表示同步。
 
 两层须属同一地图会话；ESDF可复用，但保留真实年龄，障碍层须新鲜。fresh不代表同步；分别看source_ages_s，合成时间不代替源时间，source_age_s可能因旧底图而超过新鲜阈值。map_grid（/g1/navigation/local_grid）暂不可用，不回退旧图源或token。
 

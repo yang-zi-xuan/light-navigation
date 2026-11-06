@@ -31,7 +31,7 @@ LIDAR_HIERARCHY_CONTEXT = """lidar高层规划任务终点和必要道路/语义
 set_lidar_goal(x,y,yaw_deg?,reason)是兼容单目标替换，会清空旧队列。x/y为map绝对米制，+X向右、+Y向上；yaw从+X逆时针，省略不要求终点对向。终点和中间点可在地图外，但须有可靠map x/y依据，不直接用机身坐标或经纬度；图幅不等于规划覆盖，可执行性以底层回执为准。米制点无需token或健康预检。
 observe_lidar(include_image=false)读状态，true返回view=fused自适应融合图：/esdf_map亮色距障碍较远，暗色较近，未知灰色，/dynamic_obstacles当前障碍为橙红。map_grid暂不可用，不回退旧图源或token。
 图片仅收紧外围纯色边缘，不插值缩放，保留非背景细节。geometry描述本帧原生图片；像素工具用本帧原生u/v与observation_token，由工具换算，不二次缩放、不用客户端显示像素、旧帧参数或图外像素。map重置后重新建立坐标依据。
-蓝色ROBOT标同快照pose，箭头为有效yaw朝向，不固定在图中心；pose/robot_pixel/robot_marker记录位置和标记状态。标记不是障碍，覆盖格不当空闲；无效位姿不猜点，图外位置不挪到中心。
+蓝色小空心圈（ROBOT）标同快照pose，细箭头为有效yaw朝向，不固定在图中心，不绘黑底文字块；pose/robot_pixel/robot_marker记录位置和标记状态。标记不是障碍，覆盖格不当空闲；无效位姿不猜点，图外位置不挪到中心。
 两层须在同一地图会话；ESDF可复用但保留真实年龄，障碍层须新鲜。fresh不代表同步；分别查看源年龄，合成时间不能代替源时间。pose_stamp_ns独立于地图层时间，source_age_s可能因旧底图而超过新鲜阈值。
 模型图与归档PNG字节一致，完整全图及变换另存；决策图连接同帧起点与目标，历史图无ROBOT时用START。虚线仅为意图方向，不是规划或已行走轨迹。图外目标保留真实坐标，以边缘箭头示意方向。
 兼容接口无队列。Codex队列工具最多4个中间点；robot_set_final的clear_intermediates=true清空，false保留未完成点及顺序；robot_append_final原子追加新终点，未完成旧终点转为最后中间点，保留当前执行。无终点时中间点暂存，追加终点或保留式设终点后执行。仅调用当前工具表已有接口。

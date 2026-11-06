@@ -201,7 +201,8 @@ def _mark_robot(image, geometry, pose, pose_stamp_ns):
     geometry["robot_pixel"] = robot_pixel(pose, geometry)
     geometry["robot_marker"] = draw_robot_marker(image, pose, geometry, pose_stamp_ns)
     geometry["legend"]["robot"] = (
-        "blue ROBOT dot=observed robot position; arrow=map yaw; display overlay, not an obstacle; "
+        "small hollow blue ring (ROBOT)=observed robot position; thin arrow=map yaw; "
+        "no map text label; display overlay, not an obstacle; "
         "pose_stamp_ns is independent of map-layer timestamps"
     )
     return image, geometry

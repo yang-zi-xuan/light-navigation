@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from PIL import Image
+from PIL import Image, ImageDraw
 from agent_harness.lidar_goal_trace import (
     MODEL_TARGET, SNAPSHOT_ACTIVE, SNAPSHOT_START, GoalOverlayUnavailable,
     render_goal_overlay, snapshot_start, _textbbox,
@@ -124,7 +124,10 @@ class LidarGoalTraceTests(unittest.TestCase):
                 self.assertAlmostEqual(25-(py-65)/10,point["y"])
                 if not visible:
                     mx,my=d["marker_pixel"]
-                    self.assertAlmostEqual(((mx-310)**2+(my-315)**2)**.5,232.)
+                    # A small direction marker stays just inside the unchanged
+                    # circular view rather than using a large inset/triangle.
+                    self.assertGreater(((mx-310)**2+(my-315)**2)**.5,240.)
+                    self.assertLess(((mx-310)**2+(my-315)**2)**.5,250.)
 
     def test_out_of_frame_target_is_an_edge_marker_not_a_rescaled_map(self):
         output, details = self.render(arguments={"x": 100.0, "y": 0.0})
@@ -378,6 +381,51 @@ class LidarGoalTraceTests(unittest.TestCase):
         with Image.open(io.BytesIO(original)) as before, Image.open(io.BytesIO(output)) as after:
             for rectangle in ((0, 0, 960, 50), (100, 500, 350, 600), (930, 100, 960, 600)):
                 self.assertEqual(after.crop(rectangle).tobytes(), before.crop(rectangle).tobytes())
+
+    def test_thin_markers_and_line_preserve_nearby_obstacles_and_have_no_black_labels(self):
+        before = Image.new("RGB", (960, 720), (45, 51, 59))
+        obstacle = (230, 81, 0)
+        # Inside the small hollow start/target rings, beside the intention
+        # segment, and under the old large target-label rectangle.
+        preserved = [(492, 337), (588, 333), (520, 334), (520, 336), (615, 311)]
+        for point in preserved:
+            before.putpixel(point, obstacle)
+        source = io.BytesIO()
+        before.save(source, format="PNG")
+        output, details = self.render(image=source.getvalue(), arguments={"x": 2., "y": 0.})
+        self.assertTrue(details["intent_line_drawn"])
+        with Image.open(io.BytesIO(output)) as after:
+            for point in preserved:
+                self.assertEqual(after.getpixel(point), obstacle, point)
+            self.assertEqual(after.getpixel((490, 335)), SNAPSHOT_START)
+            self.assertEqual(after.getpixel((590, 335)), MODEL_TARGET)
+            self.assertEqual(after.getpixel((520, 335)), MODEL_TARGET)
+            # All map changes are thin colored strokes; no opaque label box
+            # or contrasting halo was painted over the source scene.
+            changed = {new for old, new in zip(before.getdata(), after.crop((0, 0, 960, 720)).getdata())
+                       if old != new}
+            self.assertEqual(changed, {SNAPSHOT_START, MODEL_TARGET})
+
+    def test_existing_robot_marker_and_heading_are_reused_without_repainting(self):
+        before = Image.new("RGB", (960, 720), (45, 51, 59))
+        draw = ImageDraw.Draw(before)
+        draw.point((490, 335), fill=SNAPSHOT_START)
+        draw.line(((494, 335), (503, 335)), fill=SNAPSHOT_START, width=1)
+        draw.line(((499, 333), (503, 335), (499, 337)), fill=SNAPSHOT_START, width=1)
+        source = io.BytesIO()
+        before.save(source, format="PNG")
+        metadata = copy.deepcopy(self.metadata)
+        metadata["views"]["overview"]["robot_marker"] = {
+            "drawn": True, "pixel": [490., 335.], "heading_drawn": True,
+            "heading_tip_pixel": [503., 335.]}
+        output, details = self.render(image=source.getvalue(), metadata=metadata,
+                                      arguments={"x": 2., "y": 0.})
+        self.assertEqual(details["decision_start"]["marker_label"], "ROBOT")
+        self.assertEqual(details["decision_start"]["pixel"], [490., 335.])
+        self.assertTrue(details["intent_line_drawn"])
+        with Image.open(io.BytesIO(output)) as after:
+            region = (485, 330, 504, 341)
+            self.assertEqual(after.crop(region).tobytes(), before.crop(region).tobytes())
 
 
 if __name__ == '__main__':
