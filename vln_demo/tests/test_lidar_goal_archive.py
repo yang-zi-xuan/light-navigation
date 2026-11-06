@@ -51,6 +51,24 @@ def payload(command="wire-one", request="target_01", task="library_walk", operat
     return value
 
 
+def cropped_snapshot(stamp=110, session="map-one"):
+    """Frozen same-frame crop/full pair with a simple exact pixel transform."""
+    value = snapshot(stamp=stamp, session=session)
+    value["images"]["fused_full"] = value["images"]["fused"]
+    value["views"]["fused_full"] = copy.deepcopy(value["views"]["fused"])
+    with Image.open(io.BytesIO(base64.b64decode(value["images"]["fused"]))) as image:
+        output = io.BytesIO()
+        image.crop((150, 150, 355, 355)).save(output, format="PNG")
+    value["images"]["fused"] = base64.b64encode(output.getvalue()).decode("ascii")
+    value["views"]["fused"].update(xmin=-10.2, xmax=10.2, ymin=-10.2, ymax=10.2,
+                                  width=205, height=205, plot_rect=[0, 0, 204, 204],
+                                  view_transform={"mode": "uniform_margin_crop", "source_size_px": [505, 505],
+                                                  "crop_rect_px": [150, 150, 355, 355],
+                                                  "scale_x": 1.0, "scale_y": 1.0,
+                                                  "background_rgb": [45, 51, 59]})
+    return value
+
+
 class LidarGoalArchiveTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -88,7 +106,7 @@ class LidarGoalArchiveTests(unittest.TestCase):
         self.assertEqual(record["source_snapshot_id"], source["snapshot_id"])
         self.assertLess(record["snapshot"]["rendered_stamp_ns"], record["submitted_ns"])
         self.assertEqual(record["snapshot"]["view"], "fused")
-        self.assertEqual(record["version"], 3)
+        self.assertEqual(record["version"], 4)
         self.assertEqual(record["decision_start"]["source_snapshot_id"], source["snapshot_id"])
         self.assertEqual(record["decision_start"]["pose_stamp_ns"], 105)
         self.assertEqual(record["decision_start"]["pixel"], [252, 252])
@@ -118,6 +136,64 @@ class LidarGoalArchiveTests(unittest.TestCase):
         self.assertEqual(self.record(result)["snapshot"]["snapshot_id"], source["snapshot_id"])
         start = self.record(result)["decision_start"]
         self.assertEqual((start["x"], start["y"], start["pose_stamp_ns"]), (-4, 1, 105))
+
+    def test_cropped_model_image_and_full_source_are_both_exact_and_target_uses_crop(self):
+        source = cropped_snapshot()
+        self.archive.update_snapshot(source)
+        self.enqueue()
+        result = self.completed()
+        self.assertEqual(result["status"], "saved")
+        self.assertEqual(Path(result["source_image_path"]).read_bytes(), base64.b64decode(source["images"]["fused"]))
+        self.assertEqual(Path(result["full_source_image_path"]).read_bytes(), base64.b64decode(source["images"]["fused_full"]))
+        record = self.record(result)
+        self.assertEqual(record["snapshot"]["views"], source["views"])
+        self.assertEqual(record["full_source_image"]["geometry"], source["views"]["fused_full"])
+        self.assertEqual(record["full_source_image"]["status"], "saved")
+        self.assertAlmostEqual(record["overlay"]["target_pixel"][0], 122)
+        self.assertAlmostEqual(record["overlay"]["target_pixel"][1], 72)
+        self.assertAlmostEqual(record["decision_start"]["pixel"][0], 102)
+        with Image.open(result["image_path"]) as image:
+            self.assertEqual(image.getpixel((122, 72)), MODEL_TARGET)
+
+    def test_new_crop_missing_full_is_partial_but_keeps_model_image_and_overlay(self):
+        source = cropped_snapshot()
+        source["images"].pop("fused_full")
+        self.archive.update_snapshot(source)
+        self.enqueue()
+        result = self.completed()
+        self.assertEqual((result["status"], result["error"]), ("partial", "full_source_image_unavailable"))
+        self.assertTrue(Path(result["source_image_path"]).is_file())
+        self.assertTrue(Path(result["image_path"]).is_file())
+        self.assertFalse(Path(result["full_source_image_path"]).exists())
+        self.assertEqual(self.record(result)["full_source_image"]["status"], "error")
+
+    def test_full_source_lookup_verifies_identity_bytes_and_compact_geometry_without_mutation(self):
+        source = cropped_snapshot()
+        self.archive.update_snapshot(source)
+        compact = {"xmin": -10.2, "view_transform": {"scale_x": 1.0, "crop_rect_px": [150, 150, 355, 355]}}
+        full = self.archive.snapshot_full_image(source["snapshot_id"], "map-one",
+                                                model_image=source["images"]["fused"], model_geometry=compact)
+        self.assertEqual(full["status"], "available")
+        full["geometry"]["xmin"] = 999
+        full["view_geometry"]["view_transform"]["background_rgb"][0] = 0
+        self.assertEqual(source["views"]["fused_full"]["xmin"], -25.2)
+        self.assertEqual(source["views"]["fused"]["view_transform"]["background_rgb"], [45, 51, 59])
+        for arguments, expected in [
+                ({"map_session_id": "other"}, "full_source_map_session_mismatch"),
+                ({"model_image": "wrong"}, "full_source_model_image_mismatch"),
+                ({"model_geometry": {"xmin": 123}}, "full_source_geometry_mismatch")]:
+            kwargs = {"map_session_id": "map-one", **arguments}
+            result = self.archive.snapshot_full_image(source["snapshot_id"], **kwargs)
+            self.assertEqual(result["error"], expected)
+
+    def test_full_source_cache_expiry_never_substitutes_a_newer_frame(self):
+        source = cropped_snapshot()
+        self.archive.update_snapshot(source)
+        for stamp in range(1000, 1129):
+            self.archive.update_snapshot(cropped_snapshot(stamp=stamp))
+        result = self.archive.snapshot_full_image(source["snapshot_id"], "map-one")
+        self.assertEqual((result["status"], result["error"]), ("error", "full_source_snapshot_unavailable"))
+        self.assertNotIn("data", result)
 
     def test_missing_identity_or_evicted_frame_never_falls_back(self):
         self.archive.update_snapshot(snapshot(stamp=900))

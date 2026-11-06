@@ -48,6 +48,45 @@ def _atomic_write(path, content):
             os.unlink(temporary)
 
 
+def requires_full_source(geometry):
+    """New adaptive views carry an explicit source-image retention contract."""
+    return isinstance(geometry, dict) and isinstance(geometry.get("view_transform"), dict)
+
+
+def _metadata_subset(expected, original):
+    """Client geometry omits archival details but must agree on every field."""
+    if isinstance(expected, dict):
+        return isinstance(original, dict) and all(
+            key in original and _metadata_subset(value, original[key]) for key, value in expected.items())
+    return expected == original
+
+
+def _snapshot_full_image(snapshot, snapshot_id, map_session_id, model_image=None, model_geometry=None):
+    """Resolve a full PNG only from the requested immutable observed snapshot."""
+    result = {"source_snapshot_id": snapshot_id, "map_session_id": map_session_id}
+    if (not isinstance(snapshot_id, str) or not snapshot_id
+            or not isinstance(map_session_id, str) or not map_session_id):
+        return dict(result, status="error", error="full_source_missing_identity")
+    if snapshot is None:
+        return dict(result, status="error", error="full_source_snapshot_unavailable")
+    if snapshot.get("snapshot_id") != snapshot_id or snapshot.get("map_session_id") != map_session_id:
+        return dict(result, status="error", error="full_source_map_session_mismatch")
+    images, views = snapshot.get("images", {}), snapshot.get("views", {})
+    if not isinstance(images, dict) or not isinstance(views, dict):
+        return dict(result, status="error", error="full_source_snapshot_invalid")
+    if model_image is not None and images.get("fused") != model_image:
+        return dict(result, status="error", error="full_source_model_image_mismatch")
+    if model_geometry is not None and not _metadata_subset(model_geometry, views.get("fused")):
+        return dict(result, status="error", error="full_source_geometry_mismatch")
+    encoded, geometry = images.get("fused_full"), views.get("fused_full")
+    if not isinstance(encoded, str) or not encoded or not isinstance(geometry, dict):
+        if requires_full_source(views.get("fused")):
+            return dict(result, status="error", error="full_source_image_unavailable")
+        return dict(result, status="not_required", reason="legacy_snapshot_without_full_source")
+    return dict(result, status="available", data=encoded, mime_type="image/png",
+                geometry=copy.deepcopy(geometry), view_geometry=copy.deepcopy(views.get("fused")))
+
+
 class LidarGoalArchive:
     def __init__(self, root=None):
         self.root = Path(root if root is not None else default_archive_dir()).expanduser().absolute()
@@ -92,9 +131,10 @@ class LidarGoalArchive:
             description = {"status": "queued", "command_id": command_id, "task_id": str(task_id),
                            "directory": str(directory), "record_path": str(directory / (basename + ".json")),
                            "source_image_path": str(directory / (basename + "_radar.png")),
+                           "full_source_image_path": str(directory / (basename + "_full.png")),
                            "image_path": str(directory / (basename + "_target.png"))}
             source_snapshot_id = context.get("source_snapshot_id")
-            record = {"version": 3, "command_id": command_id, "task_id": str(task_id),
+            record = {"version": 4, "command_id": command_id, "task_id": str(task_id),
                       "request_id": str(request_id), "tool": context.get("tool"), "kind": kind,
                       "source_snapshot_id": source_snapshot_id,
                       "submitted_ns": submitted_ns, "enqueued_ns": time.time_ns(),
@@ -151,6 +191,16 @@ class LidarGoalArchive:
             job = self._jobs.get(command_id)
             return dict(job["description"]) if job is not None else None
 
+    def snapshot_full_image(self, snapshot_id, map_session_id, *, model_image=None, model_geometry=None):
+        """Read cached source pixels for archival only, without a new sensor read.
+
+        Cache expiry is explicit. Never substitute the most recent snapshot.
+        Returned metadata is copied; the base64 PNG is an immutable string.
+        """
+        with self._condition:
+            snapshot = self._snapshots.get(snapshot_id) if isinstance(snapshot_id, str) else None
+        return _snapshot_full_image(snapshot, snapshot_id, map_session_id, model_image, model_geometry)
+
     def close(self):
         """Wake pending waits and bound shutdown even if filesystem I/O stalls."""
         with self._condition:
@@ -203,6 +253,27 @@ class LidarGoalArchive:
                 # Preserve the valid, unmodified radar picture even if the
                 # optional annotation cannot be rendered from its geometry.
                 _atomic_write(Path(description["source_image_path"]), source_png)
+                full_source = _snapshot_full_image(snapshot, metadata.get("snapshot_id"),
+                                                   metadata.get("map_session_id"))
+                full_status = {key: value for key, value in full_source.items() if key not in {"data", "view_geometry"}}
+                record["full_source_image"] = full_status
+                if full_source["status"] == "available":
+                    try:
+                        full_png = base64.b64decode(full_source["data"], validate=True)
+                        with Image.open(io.BytesIO(full_png)) as source:
+                            if source.format != "PNG":
+                                raise ValueError("full radar source must be PNG")
+                            full_status.update(width=source.width, height=source.height)
+                            source.verify()
+                        _atomic_write(Path(description["full_source_image_path"]), full_png)
+                        full_status.update(status="saved", path=description["full_source_image_path"],
+                                           byte_count=len(full_png), sha256=hashlib.sha256(full_png).hexdigest())
+                    except Exception as exc:
+                        full_status.update(status="error", error="full_source_image_write_failed",
+                                           exception=type(exc).__name__)
+                if full_status["status"] == "error":
+                    status, error = "partial", full_status["error"]
+                description["full_source_image_status"] = full_status["status"]
                 overlay_receipt = dict(record["receipt"])
                 if not overlay_receipt.get("map_session_id"):
                     overlay_receipt["map_session_id"] = record["map_session_id"]

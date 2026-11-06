@@ -83,7 +83,10 @@ class InformationArchive:
                 return {"status": "skipped", "reason": "retired_map_not_archived",
                         "observation_id": observation_id}
             payload = {**payload, "images": frames}
-            metadata = {key: value for key, value in payload.items() if key != "images"}
+            full_sources = payload.get("full_source_images", [])
+            if not isinstance(full_sources, list) or len(full_sources) > 8:
+                return self._error("invalid_full_source_images", observation_id)
+            metadata = {key: value for key, value in payload.items() if key not in {"images", "full_source_images"}}
             metadata_size = len(json.dumps(metadata, ensure_ascii=False, allow_nan=False).encode("utf-8"))
             if metadata_size > 1024 * 1024:
                 return self._error("archive_metadata_too_large", observation_id, "dropped")
@@ -98,6 +101,25 @@ class InformationArchive:
                     return self._error("invalid_information_image_index", observation_id)
                 indices.add(index)
                 size += len(frame["data"])  # Base64 strings are immutable; no decoded copy on this lane.
+            map_indices = {frame["image_index"] for frame in frames if frame["source"] == "map_fused"}
+            full_indices = set()
+            for full in full_sources:
+                if (not isinstance(full, dict) or full.get("source") != "map_fused"
+                        or isinstance(full.get("image_index"), bool)
+                        or full.get("image_index") not in map_indices
+                        or full.get("image_index") in full_indices
+                        or full.get("status") not in {"available", "error"}):
+                    return self._error("invalid_full_source_image", observation_id)
+                full_indices.add(full["image_index"])
+                if full["status"] == "available":
+                    if (not isinstance(full.get("data"), str) or full.get("mime_type") != "image/png"
+                            or not isinstance(full.get("geometry"), dict)
+                            or not isinstance(full.get("source_snapshot_id"), str)
+                            or not isinstance(full.get("map_session_id"), str)):
+                        return self._error("invalid_full_source_image", observation_id)
+                    size += len(full["data"])
+                size += len(json.dumps({key: item for key, item in full.items() if key != "data"},
+                                       ensure_ascii=False, allow_nan=False).encode("utf-8"))
             stamp = payload["returned_ns"]
             date = datetime.fromtimestamp(stamp // 1000000000, timezone.utc).strftime("%Y%m%dT%H%M%S")
             basename = "{}.{:09d}Z_{}".format(date, stamp % 1000000000, _safe_name(observation_id))
@@ -110,6 +132,12 @@ class InformationArchive:
             description = {"status": "queued", "observation_id": observation_id, "task_id": task_id,
                            "directory": str(directory), "record_path": str(directory / (basename + ".json")),
                            "images": descriptions}
+            if full_sources:
+                description["full_source_images"] = [
+                    {**{key: item for key, item in full.items() if key not in {"data", "status", "geometry", "view_geometry"}},
+                     "status": "queued" if full["status"] == "available" else "error",
+                     "path": str(directory / (basename + "_{:02d}_map_fused_full.png".format(full["image_index"])))}
+                    for full in full_sources]
             # Snapshot small metadata and containers. Base64 str values remain shared immutable data.
             job = {"payload": copy.deepcopy(payload), "description": description, "size": size,
                    "enqueued_ns": time.time_ns()}
@@ -179,7 +207,7 @@ class InformationArchive:
         except Exception as exc:
             description.update(status="error", error="archive_record_write_failed", exception=type(exc).__name__)
             return description
-        record = {"version": 1, "kind": "information", "observation_id": payload["observation_id"],
+        record = {"version": 2, "kind": "information", "observation_id": payload["observation_id"],
                   "task_id": payload["task_id"], "owner_id": payload.get("owner_id"),
                   "tool": payload["tool"], "arguments": payload["arguments"], "result": payload["result"],
                   "requested_ns": payload["requested_ns"], "returned_ns": payload["returned_ns"],
@@ -200,9 +228,33 @@ class InformationArchive:
             except Exception as exc:
                 failed = True
                 details.update(status="error", error="archive_image_write_failed", exception=type(exc).__name__)
-        description["status"] = "error" if failed else "saved"
+        full_failed = False
+        full_descriptions = description.get("full_source_images", [])
+        for frame, details in zip(payload.get("full_source_images", []), full_descriptions):
+            if frame["status"] == "error":
+                full_failed = True
+                continue
+            try:
+                raw = base64.b64decode(frame["data"], validate=True)
+                with Image.open(io.BytesIO(raw)) as image:
+                    if image.format != "PNG":
+                        raise ValueError("full map source must be PNG")
+                    details.update(width=image.width, height=image.height)
+                    image.verify()
+                _atomic_write(Path(details["path"]), raw)
+                details.update(status="saved", byte_count=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+            except Exception as exc:
+                full_failed = True
+                details.update(status="error", error="full_source_image_write_failed", exception=type(exc).__name__)
+        if full_descriptions:
+            record["full_source_images"] = [
+                {**details, **{key: frame[key] for key in ("geometry", "view_geometry") if key in frame}}
+                for frame, details in zip(payload["full_source_images"], full_descriptions)]
+        description["status"] = "error" if failed else "partial" if full_failed else "saved"
         if failed:
             description["error"] = "one_or_more_images_failed"
+        elif full_failed:
+            description["error"] = "one_or_more_full_sources_failed"
         record.update(archive=description, completed_ns=time.time_ns())
         try:
             _atomic_write(Path(description["record_path"]), json.dumps(

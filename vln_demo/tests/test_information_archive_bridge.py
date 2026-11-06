@@ -1,14 +1,22 @@
 """Internal archival RPCs stay observational and off the serial motion lane."""
 from concurrent.futures import ThreadPoolExecutor
+import base64
+import copy
 import json
+from pathlib import Path
 import sys
+import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from agent_harness import ros_sensor_bridge as server
+from agent_harness.codex_runtime import RobotRuntime
+from agent_harness.information_archive import InformationArchive
+from agent_harness.lidar_goal_archive import LidarGoalArchive
 from test_codex_bridge_resilience import bridge
+from test_lidar_goal_archive import cropped_snapshot
 
 
 class InformationBridgeTests(unittest.TestCase):
@@ -108,6 +116,81 @@ class InformationBridgeTests(unittest.TestCase):
                     archive.close.assert_called_once_with()
                 node.shutdown_gate.assert_called_once_with()
                 node.destroy_node.assert_called_once_with()
+
+
+class FullSourceInformationBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def observe_and_archive(self, *, evict=False, mismatched_session=False):
+        with tempfile.TemporaryDirectory() as directory:
+            information = InformationArchive(directory)
+            cached = LidarGoalArchive(directory)
+            self.addCleanup(information.close)
+            self.addCleanup(cached.close)
+            frozen = cropped_snapshot()
+            cached.update_snapshot(frozen)
+            calls = []
+            node = SimpleNamespace(information_archive=information)
+            lidar = SimpleNamespace(archive=cached)
+
+            def request(payload, timeout_ms):
+                calls.append(payload["op"])
+                if payload["op"] == "observe_lidar":
+                    result = copy.deepcopy({key: value for key, value in frozen.items() if key != "images"})
+                    result.update(ok=True, fresh=True, view="fused", image_base64=frozen["images"]["fused"])
+                    if mismatched_session:
+                        result["map_session_id"] = "other-session"
+                    return result
+                self.assertEqual(payload["op"], "archive_information")
+                if evict:
+                    # Reuse immutable source strings; only identity changes.
+                    for index in range(129):
+                        cached.update_snapshot({**frozen, "snapshot_id": "later-" + str(index)})
+                return server.dispatch_request(json.dumps(payload), node, lidar, None,
+                                               SimpleNamespace(motion_backend="lidar"))
+
+            runtime = RobotRuntime(request=request, task_id="read-only-crop")
+            result, frames = await runtime.call("robot_observe", {"sources": ["map_fused"]})
+            await runtime.close(cancel=False)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(frames[0]["data"], frozen["images"]["fused"])
+            self.assertEqual(len(frames), 1)
+            information.close()
+            saved = information.lookup(result["information_archive"]["observation_id"])
+            self.assertEqual(calls, ["observe_lidar", "archive_information"])
+            self.assertEqual(Path(saved["images"][0]["path"]).read_bytes(), base64.b64decode(frames[0]["data"]))
+            full = saved["full_source_images"][0]
+            record = json.loads(Path(saved["record_path"]).read_text())
+            self.assertNotIn("data", full)
+            self.assertNotIn("geometry", full)
+            self.assertNotIn("view_geometry", full)
+            self.assertNotIn("view_geometry", json.dumps(result))
+            self.assertNotIn("background_rgb", result["observations"][0]["geometry"]["view_transform"])
+            self.assertNotIn("background_rgb", json.dumps(result))
+            self.assertNotIn(frozen["images"]["fused_full"], json.dumps(result))
+            if evict or mismatched_session:
+                self.assertEqual(saved["status"], "partial")
+                self.assertEqual(full["status"], "error")
+                self.assertEqual(full["error"], "full_source_snapshot_unavailable" if evict else "full_source_map_session_mismatch")
+                self.assertFalse(Path(full["path"]).exists())
+            else:
+                self.assertEqual(saved["status"], "saved")
+                self.assertEqual(full["status"], "saved")
+                self.assertEqual(Path(full["path"]).read_bytes(), base64.b64decode(frozen["images"]["fused_full"]))
+                self.assertEqual(record["full_source_images"][0]["geometry"], frozen["views"]["fused_full"])
+                self.assertEqual(record["full_source_images"][0]["view_geometry"], frozen["views"]["fused"])
+                self.assertEqual(record["full_source_images"][0]["view_geometry"]["view_transform"]["background_rgb"],
+                                 [45, 51, 59])
+                self.assertEqual(record["full_source_images"][0]["source_snapshot_id"], frozen["snapshot_id"])
+                self.assertEqual(record["full_source_images"][0]["map_session_id"], frozen["map_session_id"])
+            self.assertNotIn('"data":', Path(saved["record_path"]).read_text())
+
+    async def test_read_only_observation_archives_crop_and_full_without_returning_extra_image(self):
+        await self.observe_and_archive()
+
+    async def test_expired_full_snapshot_keeps_model_image_and_reports_partial(self):
+        await self.observe_and_archive(evict=True)
+
+    async def test_mismatched_session_never_attaches_full_source(self):
+        await self.observe_and_archive(mismatched_session=True)
 
 
 if __name__ == "__main__":

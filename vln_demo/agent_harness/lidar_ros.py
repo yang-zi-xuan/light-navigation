@@ -7,7 +7,7 @@ import uuid
 
 from .decision_journal import safe_emit
 from .lidar_fused import (ESDF_TOPIC, OBSTACLES_TOPIC, InvalidFusedMap,
-                          fused_picture, read_esdf, read_obstacles)
+                          fused_observation, read_esdf, read_obstacles)
 
 
 class LidarRosBridge:
@@ -258,11 +258,12 @@ class LidarRosBridge:
         if hasattr(self, "node") and self.node.count_publishers(ESDF_TOPIC) == 0:
             value.update(ok=False, fresh=False, error="esdf_publisher_unavailable")
             return value
-        encoded, geometry = fused_picture(esdf, obstacles, pose=value.get("pose"),
-                                         pose_stamp_ns=value.get("pose_stamp_ns"))
+        encoded, geometry, full_encoded, full_geometry = fused_observation(
+            esdf, obstacles, pose=value.get("pose"), pose_stamp_ns=value.get("pose_stamp_ns"))
         value.pop("error", None)
         value.update(snapshot_id=uuid.uuid4().hex, rendered_stamp_ns=time.time_ns(),
-                     views={"fused": geometry}, images={"fused": encoded}, view="fused",
+                     views={"fused": geometry, "fused_full": full_geometry},
+                     images={"fused": encoded, "fused_full": full_encoded}, view="fused",
                      mime_type="image/png", sensor="lidar_map", frame_id="map", ok=True, fresh=True,
                      source_grid_stamp_ns=esdf["stamp_ns"], grid_bounds_m=dict(esdf["bounds_m"]),
                      layer_legend=geometry.get("legend", {}))

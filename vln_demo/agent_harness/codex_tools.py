@@ -46,7 +46,7 @@ TOOLS = {
         "只读缓存位姿、进度和waypoint_queue，不取图。detail=true附传感器状态；受理不等于到达。",
         {"detail": {"type": "boolean", "default": False}}, read_only=True),
     "robot_observe": spec(
-        "读取1–3个必要来源及年龄，include_state=true附状态。导航模型取图必须直接调用本MCP工具，同次接收TextContent+ImageContent并看图；不走exec/CLI路径再view_image，不打印base64或猜路径代替图片。CLI仅供人工/调试。map_fused将/esdf_map距离场灰度底图与/dynamic_obstacles橙红障碍投影合成完整图片，送给模型前叠加蓝色ROBOT位置及有效yaw朝向箭头；使用同一快照pose和原图几何，不固定在图中心，不改图幅或比例。标记不是障碍，被覆盖格不能当作空闲；位姿无效不猜点，pose_stamp_ns与地图层时间独立。归档源图与模型所见字节相同。雷达扫描图可能受环境与硬件影响，选点以视觉为主要判断依据，雷达亮色或缺少障碍不证明可通行，仍遵守底层避障和停止约束。map_grid暂不可用，不读取/g1/navigation/local_grid；phone为普通图。route为手机文字指引，route_map为地图，route_screen为完整导航界面，均不能用于robot_goal_pixel。图片ok/fresh与导航navigation_ok/navigable分开判断。Pocket 3暂禁：不得请求pocket3、pocket3_hd、camera_state。",
+        "读取1–3个必要来源及年龄，include_state=true附状态。导航模型取图必须直接调用本MCP工具，同次接收TextContent+ImageContent并看图；不走exec/CLI路径再view_image，不打印base64或猜路径代替图片。CLI仅供人工/调试。map_fused融合/esdf_map距离场与/dynamic_obstacles障碍，自动收紧纯色边缘、不插值，图上有蓝色ROBOT及有效朝向箭头。geometry就是本帧图片，像素用原生u/v+token，由工具换算；不二次缩放、不用客户端显示像素、不沿用旧图参数。标记不是障碍，被覆盖格不能当作空闲；位姿无效不猜点，pose_stamp_ns与地图层时间独立。归档模型图片与所见字节相同，完整全图和变换另存。雷达扫描图可能受环境与硬件影响，选点以视觉为主要判断依据，雷达亮色或缺少障碍不证明可通行，仍遵守底层避障和停止约束。map_grid暂不可用，不读取/g1/navigation/local_grid；phone为普通图。route为手机文字指引，route_map为地图，route_screen为完整导航界面，均不能用于robot_goal_pixel。图片ok/fresh与导航navigation_ok/navigable分开判断。Pocket 3暂禁：不得请求pocket3、pocket3_hd、camera_state。",
         {"sources": {"type": "array", "items": {"type": "string", "enum": SOURCES},
                      "minItems": 1, "maxItems": 3, "uniqueItems": True},
          "include_state": {"type": "boolean", "default": False}}, ["sources"], True),
@@ -59,18 +59,18 @@ TOOLS = {
         "仅lidar：提交map绝对x/y米制目标，替换旧目标并清空队列；yaw_deg可选，从+X逆时针。坐标有可靠依据可在图外，不能传经纬度。无需token或预检；返回受理后继续任务观察，不等待到达。",
         {**BINDING, "x": NUMBER, "y": NUMBER, "yaw_deg": NUMBER}, ["request_id", "reason", "x", "y"]),
     "robot_goal_pixel": spec(
-        "仅lidar：先以视觉为主要依据判断目标可通行性，再用对应map_fused合成原图的token及原始u/v定位目标，替换目标并清空队列。雷达扫描图可能受环境与硬件影响，仅作定位与障碍参考。像素必须在绘图区内；手机/相机像素不可直接发送，未知区域不当空闲，仍遵守底层避障和停止约束。图外目标改用有依据的map x/y。",
+        "仅lidar：先以视觉为主要依据判断目标可通行性，再用本帧map_fused模型图片的token及原生u/v定位目标，由工具按当前geometry换算，不自行二次缩放，不用客户端显示像素或旧图参数；替换目标并清空队列。雷达扫描图可能受环境与硬件影响，仅作定位与障碍参考。像素必须在绘图区内；手机/相机像素不可直接发送，未知区域不当空闲，仍遵守底层避障和停止约束。图外目标改用有依据的map x/y。",
         {**BINDING, "u": NUMBER, "v": NUMBER, "yaw_deg": NUMBER}, [*BINDING, "u", "v"]),
     "robot_set_final": spec(
-        "设置终点；clear_intermediates必填：true清空中间点重置路线，false保留未完成点及顺序，正在执行的保留点不中断。模型按路线约束选择。提供唯一waypoint_id和map x/y，或原雷达图u/v+token；无终点时暂存点须用false开始。",
+        "设置终点；clear_intermediates必填：true清空中间点重置路线，false保留未完成点及顺序，正在执行的保留点不中断。模型按路线约束选择。提供唯一waypoint_id和map x/y，或当前雷达模型图原生u/v+本帧token；无终点时暂存点须用false开始。",
         {**BINDING, **POINT, "clear_intermediates": {
             "type": "boolean", "description": "Explicit route choice: true clears prior intermediates; false retains them in order."}},
         ["request_id", "reason", "waypoint_id", "clear_intermediates"]),
     "robot_append_final": spec(
-        "原子追加新终点：保留已有中间点顺序，将未完成旧终点移为最后一个中间点，再设新终点；当前点身份及执行不中断。无旧终点时直接设置，已完成旧终点不重复经过。提供唯一waypoint_id和map x/y，或原雷达图u/v+token；转换后最多4个中间点，超限或ID重复整次拒绝。旧服务不支持时拒绝，不拆成多步。",
+        "原子追加新终点：保留已有中间点顺序，将未完成旧终点移为最后一个中间点，再设新终点；当前点身份及执行不中断。无旧终点时直接设置，已完成旧终点不重复经过。提供唯一waypoint_id和map x/y，或当前雷达模型图原生u/v+本帧token；转换后最多4个中间点，超限或ID重复整次拒绝。旧服务不支持时拒绝，不拆成多步。",
         {**BINDING, **POINT}, ["request_id", "reason", "waypoint_id"]),
     "robot_add_waypoint": spec(
-        "添加必要中间点，最多4个。唯一waypoint_id；map x/y或原雷达图u/v+token。before_id插到指定中间点之前，省略则追加；无终点时暂存不执行。普通局部避障交给雷达。",
+        "添加必要中间点，最多4个。唯一waypoint_id；map x/y或当前雷达模型图原生u/v+本帧token。before_id插到指定中间点之前，省略则追加；无终点时暂存不执行。普通局部避障交给雷达。",
         {**BINDING, **POINT, "before_id": ID}, ["request_id", "reason", "waypoint_id"]),
     "robot_remove_waypoints": spec(
         "按已知ID原子删除未完成中间点，其他顺序保留；删除当前点则切到下一点。不能删除终点。ID/顺序见waypoint_queue，未知回执查原request_id。",

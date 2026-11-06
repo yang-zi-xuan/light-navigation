@@ -72,6 +72,53 @@ def _log_rpc(journal, event, call_id, request, **fields):
         pass
 
 
+def _with_full_map_sources(payload, lidar):
+    """Attach source PNGs on the server; never send their base64 to the model.
+
+    Only the exact observed snapshot, session, model pixels and geometry can
+    supply an attachment. Client-provided source attachments are not trusted.
+    """
+    from .lidar_goal_archive import requires_full_source
+    value = {key: item for key, item in payload.items() if key != "full_source_images"}
+    frames = value.get("images")
+    observations = value.get("result", {}).get("observations", []) if isinstance(value.get("result"), dict) else []
+    if not isinstance(frames, list) or not isinstance(observations, list):
+        return value
+    attachments = []
+    lookup = getattr(getattr(lidar, "archive", None), "snapshot_full_image", None)
+    for frame in frames:
+        if not isinstance(frame, dict) or frame.get("source") != "map_fused":
+            continue
+        index = frame.get("image_index")
+        candidates = [item for item in observations if isinstance(item, dict)
+                      and item.get("source") == "map_fused"
+                      and isinstance(item.get("image_indices"), list) and index in item["image_indices"]]
+        if len(candidates) != 1:
+            # No complete modern observation identity means there is no safe
+            # source to attach. Legacy observations keep their old contract.
+            if any(isinstance(item, dict) and item.get("source") == "map_fused"
+                   and requires_full_source(item.get("geometry")) for item in observations):
+                attachments.append({"source": "map_fused", "image_index": index,
+                                    "status": "error", "error": "full_source_observation_ambiguous"})
+            continue
+        observed = candidates[0]
+        required = requires_full_source(observed.get("geometry"))
+        full = None
+        if callable(lookup):
+            try:
+                full = lookup(observed.get("snapshot_id"), observed.get("map_session_id"),
+                              model_image=frame.get("data"), model_geometry=observed.get("geometry"))
+            except Exception as exc:
+                full = {"status": "error", "error": "full_source_lookup_failed", "exception": type(exc).__name__}
+        if not isinstance(full, dict):
+            full = {"status": "error", "error": "full_source_cache_unavailable"}
+        if full.get("status") == "available" or required:
+            attachments.append({"source": "map_fused", "image_index": index, **full})
+    if attachments:
+        value["full_source_images"] = attachments
+    return value
+
+
 def dispatch_request(request, node, lidar, pocket3, cfg):
     if request == "snapshot":
         response = node.snapshot()
@@ -116,7 +163,7 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                     description["exception"] = node.information_archive_error
             else:
                 try:
-                    description = archive.enqueue(payload)
+                    description = archive.enqueue(_with_full_map_sources(payload, lidar))
                 except Exception as exc:
                     description = {"status": "error", "error": "information_archive_enqueue_failed",
                                    "exception": type(exc).__name__}

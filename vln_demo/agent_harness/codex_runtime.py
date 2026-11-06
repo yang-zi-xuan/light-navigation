@@ -61,6 +61,21 @@ def compact_state(state):
     return result
 
 
+def compact_map_geometry(geometry):
+    """Expose the current image's projection, keeping audit detail server-side."""
+    if not isinstance(geometry, dict):
+        return None
+    keys = ("width", "height", "plot_rect", "xmin", "xmax", "ymin", "ymax",
+            "pixels_per_metre", "resolution_m", "x_right", "y_up", "pixel_reference",
+            "view_shape", "circle", "crop_applied", "resampling_applied", "robot_marker")
+    result = {key: copy.deepcopy(geometry[key]) for key in keys if key in geometry}
+    transform = geometry.get("view_transform")
+    if isinstance(transform, dict):
+        result["view_transform"] = {key: copy.deepcopy(transform[key]) for key in (
+            "mode", "source_size_px", "crop_rect_px", "scale_x", "scale_y") if key in transform}
+    return result
+
+
 class RobotRuntime:
     def __init__(self, backend="lidar", request=None, saved=None, checkpoint=None, clock=time.monotonic,
                  task_id=None, journal=None):
@@ -169,7 +184,7 @@ class RobotRuntime:
             legend["selection_guidance"] = SELECTION_GUIDANCE
             result["layer_legend"] = legend
             result.update(source=source, snapshot_id=data.get("snapshot_id"),
-                          view=view, geometry=data.get("views", {}).get(view),
+                          view=view, geometry=compact_map_geometry(data.get("views", {}).get(view)),
                           source_grid_topic=data.get("source_grid_topic"),
                           robot_pixel=data.get("views", {}).get(view, {}).get("robot_pixel"),
                           pose_stamp_ns=data.get("pose_stamp_ns"),

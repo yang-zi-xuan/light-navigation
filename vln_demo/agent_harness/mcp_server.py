@@ -156,20 +156,21 @@ async def list_tools(ctx, params) -> ListToolsResult:
         tools.append(Tool(
             name="observe_lidar",
             description=("Read map-frame pose, goal and progress while moving. include_image=true adds one "
-                         "complete fused /esdf_map distance-field and /dynamic_obstacles projection picture as a position and obstacle reference. "
+                         "fused /esdf_map distance-field and /dynamic_obstacles projection picture as a position and obstacle reference. "
                          "The model-visible picture already includes a blue ROBOT marker from the same snapshot pose and, when yaw is valid, a map-heading arrow. "
-                         "The marker uses the original geometry, not a fixed image centre; image extent and scale stay unchanged. "
+                         "Uniform borders are automatically cropped without interpolation or resizing. geometry describes the current native model picture. "
+                         "Use this frame's native u/v and token without secondary scaling or client display pixels; read current geometry for every frame. "
                          "It is a display overlay, not an obstacle, and covered cells are not free-space evidence. Missing or invalid poses are not guessed. "
-                         "pose_stamp_ns remains independent of the map-layer timestamps; the archived source PNG preserves the same marked image bytes. "
+                         "pose_stamp_ns remains independent of the map-layer timestamps; the archived model PNG preserves the same marked image bytes, with a separate full frame and transform. "
                          "Environmental and hardware factors can distort lidar scans or cause missed/false detections; "
                          "use vision as the primary basis for goal selection and road/semantic boundaries, while respecting low-level avoidance and stops. "
                          "Lidar owns planning and avoidance; do not audit its path. Coordinates are map metres, "
                          "not GPS. Bright cells or missing obstacles do not prove traversability. The old grid view is temporarily unavailable. This read-only tool never stops the robot."),
             inputSchema={"type": "object", "properties": {
                 "include_image": {"type": "boolean", "default": False,
-                                  "description": "true 返回完整ESDF与障碍融合图；false 仅读取状态。"},
+                                  "description": "true 返回自适应ESDF与障碍融合图及当前图片geometry；false 仅读取状态。"},
                 "view": {"type": "string", "enum": ["fused"], "default": "fused",
-                         "description": "fused：ESDF灰度底图叠加橙红障碍和蓝色ROBOT位置；有效yaw用朝向箭头表示。位置来自同快照pose，不固定在图中心；标记不是障碍，覆盖格不当空闲，位姿无效不猜点。雷达图可能受环境与硬件影响，选点以视觉为主。保留位置与两层源时间戳，原图范围、比例和像素几何不变。"}},
+                         "description": "fused：ESDF灰度底图叠加橙红障碍、蓝色ROBOT及有效yaw朝向箭头。自动收紧纯色边缘，不插值缩放；geometry就是当前图片，用本帧原生u/v与token，不自行二次缩放。标记不是障碍，亮色或覆盖格不证明可通行；选点以视觉为主。位置与两层源时间戳独立保留，完整全图另归档。"}},
                 "additionalProperties": False}))
     for tool in tools:
         if tool.name.startswith("observe_pocket3_") or tool.name == "set_pocket3_control":

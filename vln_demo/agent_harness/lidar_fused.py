@@ -1,4 +1,4 @@
-"""Full-resolution ESDF pictures with the current obstacle projection overlaid.
+"""ESDF pictures and lossless model views with current obstacle projections.
 
 This module only decodes messages and draws a frozen pair of observations. It
 does not subscribe, accumulate obstacles, select a path, or judge freshness.
@@ -15,6 +15,7 @@ from PIL import Image
 
 from .lidar_grid import InvalidGrid, read_grid, robot_pixel
 from .lidar_robot_marker import draw_robot_marker
+from .lidar_viewport import adaptive_view
 
 
 ESDF_TOPIC = "/esdf_map"
@@ -138,8 +139,8 @@ def read_obstacles(message):
         raise InvalidFusedMap("invalid_obstacles_message") from exc
 
 
-def fused_picture(grid, obstacles, *, pose=None, pose_stamp_ns=None):
-    """Freeze map layers and the robot display marker in the same returned PNG."""
+def _fused_layers(grid, obstacles):
+    """Render complete, unmarked source layers before choosing a display crop."""
     width, height, resolution = grid["width"], grid["height"], grid["resolution_m"]
     # read_grid shifts all original values by one. Map -1 to gray, 1 to white
     # (distance >= 1 m), and 91 to black (zero obstacle distance).
@@ -193,12 +194,42 @@ def fused_picture(grid, obstacles, *, pose=None, pose_stamp_ns=None):
         "esdf_encoding": "distance_0_to_1m_as_91_to_1",
         "layers_synchronized": False,
     }
+    return image, geometry
+
+
+def _mark_robot(image, geometry, pose, pose_stamp_ns):
     geometry["robot_pixel"] = robot_pixel(pose, geometry)
     geometry["robot_marker"] = draw_robot_marker(image, pose, geometry, pose_stamp_ns)
     geometry["legend"]["robot"] = (
         "blue ROBOT dot=observed robot position; arrow=map yaw; display overlay, not an obstacle; "
         "pose_stamp_ns is independent of map-layer timestamps"
     )
+    return image, geometry
+
+
+def _encode(image):
     output = io.BytesIO()
     image.save(output, format="PNG")
-    return base64.b64encode(output.getvalue()).decode("ascii"), geometry
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
+def fused_picture(grid, obstacles, *, pose=None, pose_stamp_ns=None):
+    """Return the complete source picture and its unmodified map geometry."""
+    image, geometry = _fused_layers(grid, obstacles)
+    _mark_robot(image, geometry, pose, pose_stamp_ns)
+    return _encode(image), geometry
+
+
+def fused_observation(grid, obstacles, *, pose=None, pose_stamp_ns=None):
+    """Return a compact model PNG and a complete source PNG from one snapshot.
+
+    No interpolation is used. Crop selection sees only the original layers,
+    then both pictures receive their own correctly projected robot marker.
+    """
+    full_image, full_geometry = _fused_layers(grid, obstacles)
+    image, geometry = adaptive_view(full_image, full_geometry, pose)
+    _mark_robot(full_image, full_geometry, pose, pose_stamp_ns)
+    _mark_robot(image, geometry, pose, pose_stamp_ns)
+    full_encoded = _encode(full_image)
+    encoded = _encode(image) if geometry["crop_applied"] else full_encoded
+    return encoded, geometry, full_encoded, full_geometry

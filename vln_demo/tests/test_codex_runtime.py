@@ -237,6 +237,46 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.motions()[0]['y'], 1)
         self.assertEqual(result['snapshot_id'], 'snap-1')
 
+    async def test_adaptive_view_exposes_only_needed_geometry_and_converts_pixels_once(self):
+        runtime, fake = self.runtime()
+        geometry = {'width': 301, 'height': 301, 'plot_rect': [0, 0, 300, 300],
+                    'xmin': 10.05, 'xmax': 40.05, 'ymin': -20.05, 'ymax': 9.95,
+                    'pixels_per_metre': 10, 'resolution_m': .1,
+                    'view_shape': 'rectangle', 'crop_applied': True, 'resampling_applied': False,
+                    'source_geometry': {'width': 1500, 'height': 1500},
+                    'obstacles_input_points': 5000,
+                    'view_transform': {'mode': 'uniform_border_crop', 'source_size_px': [1500, 1500],
+                                       'crop_rect_px': [850, 650, 1151, 951],
+                                       'scale_x': 1.0, 'scale_y': 1.0, 'padding_m': 3,
+                                       'pixel_to_source': 'u_source=u+850; v_source=v+650'}}
+        original = copy.deepcopy(geometry)
+        def request(payload, timeout_ms):
+            result = fake.request(payload, timeout_ms)
+            if isinstance(payload, dict) and payload.get('op') == 'observe_lidar':
+                result['views'] = {'fused': copy.deepcopy(geometry)}
+            return result
+        runtime.request = request
+        observed, images = await runtime.call('robot_observe', {'sources': ['map_fused']})
+        current = observed['observations'][0]
+        projected = current['geometry']
+        self.assertEqual(images[0]['data'], fake.image)
+        self.assertNotIn('source_geometry', projected)
+        self.assertNotIn('obstacles_input_points', projected)
+        self.assertNotIn('padding_m', projected['view_transform'])
+        self.assertNotIn('pixel_to_source', projected['view_transform'])
+        self.assertEqual(projected['view_transform']['crop_rect_px'], [850, 650, 1151, 951])
+        token = current['observation_token']
+        self.assertEqual(runtime.tokens[token]['geometry'], original)
+        # A later viewport must not alter the old image's coordinate binding.
+        geometry['xmin'] = -50
+        geometry['ymax'] = 70
+        accepted, _ = await runtime.call('robot_goal_pixel', {
+            'request_id': 'cropped-view', 'observation_token': token,
+            'reason': 'offline test', 'u': 80, 'v': 100})
+        self.assertTrue(accepted['accepted'])
+        self.assertAlmostEqual(fake.motions()[0]['x'], 18.05)
+        self.assertAlmostEqual(fake.motions()[0]['y'], -.05)
+
     async def test_map_margin_and_status_tokens_rejected(self):
         for u, v in [(0, 0), (19, 30), (121, 80), (60, 131)]:
             runtime, fake = self.runtime()

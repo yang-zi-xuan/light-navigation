@@ -197,6 +197,32 @@ class InformationArchiveTests(unittest.TestCase):
         self.assertEqual(saved["status"], "error")
         self.assertFalse(Path(saved["images"][0]["path"]).exists())
 
+    def test_invalid_full_source_is_partial_and_preserves_model_pixels(self):
+        value = payload(sources=("map_fused",))
+        value["full_source_images"] = [{"source": "map_fused", "image_index": 1,
+            "status": "available", "data": "not base64", "mime_type": "image/png",
+            "source_snapshot_id": "map-one:110", "map_session_id": "map-one", "geometry": {"xmin": -10}}]
+        self.archive.enqueue(value)
+        saved = self.completed()
+        self.assertEqual(saved["status"], "partial")
+        self.assertEqual(saved["images"][0]["status"], "saved")
+        self.assertEqual(Path(saved["images"][0]["path"]).read_bytes(), base64.b64decode(value["images"][0]["data"]))
+        self.assertEqual(saved["full_source_images"][0]["error"], "full_source_image_write_failed")
+        self.assertNotIn("geometry", saved["full_source_images"][0])
+        self.assertEqual(self.record(saved)["full_source_images"][0]["geometry"], {"xmin": -10})
+
+    def test_full_source_bytes_participate_in_queue_budget(self):
+        value = payload(sources=("map_fused",))
+        value["full_source_images"] = [{"source": "map_fused", "image_index": 1,
+            "status": "available", "data": "A" * 100000, "mime_type": "image/png",
+            "source_snapshot_id": "map-one:110", "map_session_id": "map-one", "geometry": {}}]
+        archive = InformationArchive(Path(self.temp.name) / "source-budget", max_bytes=10000)
+        self.addCleanup(archive.close)
+        result = archive.enqueue(value)
+        self.assertEqual((result["status"], result["error"]), ("dropped", "archive_queue_full"))
+        self.assertIsNone(archive.lookup("observation-one"))
+        self.assertFalse((Path(self.temp.name) / "source-budget").exists())
+
     def test_disk_failure_cannot_kill_worker_or_escape_to_observation(self):
         with patch.object(module, "_atomic_write", side_effect=OSError("disk full")):
             self.archive.enqueue(payload())
