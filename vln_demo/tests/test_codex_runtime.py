@@ -237,6 +237,31 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.motions()[0]['y'], 1)
         self.assertEqual(result['snapshot_id'], 'snap-1')
 
+    async def test_metric_goals_outside_picture_keep_coordinates_and_archive_binding(self):
+        # The picture's extent governs pixel conversion, not metric route
+        # selection. Each point tool must preserve the same off-image target.
+        target = {'x': 123.5, 'y': -87.25}
+        for tool in ('robot_goal', 'robot_set_final', 'robot_append_final', 'robot_add_waypoint'):
+            with self.subTest(tool=tool):
+                runtime, fake = self.runtime()
+                observed, _ = await runtime.call('robot_observe', {'sources': ['map_fused']})
+                source = observed['observations'][0]
+                args = {'request_id': 'outside-picture', 'reason': 'offline test', **target}
+                if tool != 'robot_goal':
+                    args['waypoint_id'] = 'outside-picture'
+                if tool == 'robot_set_final':
+                    args['clear_intermediates'] = False
+                reply, _ = await runtime.call(tool, args)
+                self.assertTrue(reply['accepted'], reply)
+                self.assertEqual(reply['target'], target)
+                sent = fake.motions()
+                self.assertEqual(len(sent), 1)
+                self.assertEqual({key: sent[0][key] for key in ('x', 'y')}, target)
+                self.assertEqual(sent[0]['archive_context']['source_snapshot_id'], source['snapshot_id'])
+                self.assertEqual(sent[0]['archive_context']['tool'], tool)
+                self.assertEqual([call['op'] for call in fake.calls], [
+                    'observe_lidar', 'archive_information', sent[0]['op']])
+
     async def test_adaptive_view_exposes_only_needed_geometry_and_converts_pixels_once(self):
         runtime, fake = self.runtime()
         geometry = {'width': 301, 'height': 301, 'plot_rect': [0, 0, 300, 300],

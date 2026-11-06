@@ -59,7 +59,7 @@ class LidarGoalTraceTests(unittest.TestCase):
         self.assertEqual(details["status"], "accepted")
         self.assertTrue(details["accepted_is_not_arrival"])
         self.assertTrue(any("不是避障规划路径" in line for line in details["legend_lines"]))
-        self.assertTrue(any("环境与硬件" in line and "选点以视觉判断为主" in line
+        self.assertTrue(any("环境与硬件" in line and "结合视觉细节" in line
                             for line in details["legend_lines"]))
 
     def test_negative_world_coordinates_keep_the_same_orientation(self):
@@ -145,6 +145,41 @@ class LidarGoalTraceTests(unittest.TestCase):
                 self.assertFalse(details["target_visible"])
                 px, py = details["marker_pixel"]
                 self.assertTrue(60 <= px <= 920 and 65 <= py <= 605)
+
+    def test_extreme_finite_offscreen_targets_keep_true_projection_and_bounded_drawing(self):
+        for x, y in [(1e9, 0), (-1e9, 0), (0, 1e9), (0, -1e9), (1e9, -1e9)]:
+            with self.subTest(x=x, y=y):
+                _, details = self.render(arguments={"x": x, "y": y})
+                self.assertEqual(details["requested"], {"x": x, "y": y})
+                self.assertTrue(details["target_outside_view"])
+                self.assertTrue(details["marker_is_direction_only"])
+                u, v = details["target_pixel"]
+                self.assertAlmostEqual(-8.6+(u-60)/50, x)
+                self.assertAlmostEqual(5.4-(v-65)/50, y)
+                mx, my = details["marker_pixel"]
+                self.assertTrue(60 <= mx <= 920 and 65 <= my <= 605)
+                self.assertTrue(details["intent_line_drawn"])
+
+    def test_outside_target_without_pose_does_not_invent_an_intention_start(self):
+        metadata = copy.deepcopy(self.metadata)
+        metadata.pop("pose")
+        _, details = self.render(metadata=metadata, arguments={"x": 100, "y": 100})
+        self.assertFalse(details["decision_start"]["available"])
+        self.assertFalse(details["intent_line_drawn"])
+        self.assertEqual(details["intention_line"]["points_map"], [])
+        self.assertEqual(details["requested"], {"x": 100, "y": 100})
+        self.assertTrue(details["marker_is_direction_only"])
+        self.assertIsNone(details["target_in_full_source"])
+        self.assertIsNone(details["target_full_source_pixel"])
+
+    def test_overflowing_projection_is_an_explicit_render_error(self):
+        metadata = copy.deepcopy(self.metadata)
+        metadata["views"]["overview"].update(xmin=0., xmax=1e-302, ymin=0., ymax=1e-302,
+                                                  plot_rect=[0, 0, 100, 100],
+                                                  pixels_per_metre=1e304)
+        with self.assertRaises(GoalOverlayUnavailable) as caught:
+            self.render(metadata=metadata, arguments={"x": 1e9, "y": 0})
+        self.assertEqual(caught.exception.code, "invalid_goal_projection")
 
     def test_source_image_and_metadata_are_not_mutated(self):
         source = bytes(self.image)

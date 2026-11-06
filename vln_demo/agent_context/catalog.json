@@ -53,11 +53,11 @@
       "document": "phone_navigation"
     },
     "observe_lidar": {
-      "brief": "只读map位姿/目标/进度；include_image=true附完整ESDF距离场与当前障碍融合图（view=fused）；旧grid暂不可用。",
+      "brief": "只读map位姿/目标/进度；include_image=true附自适应融合图（view=fused）。可以用有依据的map x/y选地图外终点和中间点，不提交图外像素；旧grid暂不可用。",
       "document": "lidar_navigation"
     },
     "set_lidar_goal": {
-      "brief": "提交map绝对x/y米制目标，yaw_deg从+X逆时针、省略不强制对向；单目标替换并清空旧队列。",
+      "brief": "提交map绝对x/y米制目标，有可靠依据可选地图外点；yaw_deg从+X逆时针、省略不强制对向；单目标替换并清空旧队列。",
       "document": "lidar_navigation"
     },
     "step": {

@@ -167,6 +167,41 @@ def _in_plot(point, geometry):
         math.hypot(point[0]-circle["center_pixel"][0], point[1]-circle["center_pixel"][1]) <= circle["radius_px"])
 
 
+def _full_source_target(point, metadata, view):
+    """Project against recorded full-source geometry without guessing its extent.
+
+    This is archive context, never a statement about observed-free space,
+    planner coverage or reachability. Old snapshots may not have a full view.
+    """
+    views = metadata.get("views", {})
+    source = views.get("fused_full")
+    basis = "views.fused_full"
+    if not isinstance(source, dict):
+        source = views.get(view, {}).get("source_geometry")
+        basis = "views.{}.source_geometry".format(view)
+    if not isinstance(source, dict):
+        return None, None, None
+    rect = source.get("plot_rect")
+    if isinstance(rect, dict):
+        rect = [rect.get(key) for key in ("left", "top", "right", "bottom")]
+    if not isinstance(rect, (list, tuple)) or len(rect) != 4 or not all(_finite(v) for v in rect):
+        return None, None, None
+    # Older complete-view metadata has a plot rectangle but no image width.
+    # Its enclosing size is enough to validate the same recorded projection.
+    width, height = source.get("width", rect[2]+1), source.get("height", rect[3]+1)
+    if not all(_finite(value) and 1 < value <= 4000000 for value in (width, height)):
+        return None, None, None
+    try:
+        geometry = _geometry({"frame_id": metadata.get("frame_id", "map"),
+                              "view": "fused", "views": {"fused": source}}, width, height)
+        pixel = _pixel(point, geometry)
+        if not all(_finite(value) for value in pixel):
+            return None, None, None
+        return _in_plot(pixel, geometry), list(pixel), basis
+    except GoalOverlayUnavailable:
+        return None, None, None
+
+
 def _clip_circle(start, end, circle):
     if not circle:
         return start, end
@@ -318,7 +353,10 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
     point_label = {"intermediate": "WAYPOINT", "final": "FINAL TARGET"}.get(kind, "MODEL TARGET")
     status = "accepted" if accepted is True else "rejected" if accepted is False else "unknown"
     target_pixel = _pixel(requested, geometry)
+    if not all(_finite(value) for value in target_pixel):
+        raise GoalOverlayUnavailable("invalid_goal_projection", "目标的图像投影超出有限数值范围，不能安全绘制；原始 map 坐标不作改写。")
     visible = _in_plot(target_pixel, geometry)
+    full_visible, full_pixel, full_basis = _full_source_target(requested, metadata, geometry["view"])
     start_info = snapshot_start(metadata)
     robot = _point(start_info) if start_info["available"] else None
     robot_pixel = _pixel(robot, geometry) if robot else None
@@ -377,7 +415,7 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
         left, top, right, bottom = geometry["plot_rect"]
         marker_pixel = _edge_arrow(draw, robot_pixel or ((left+right)/2, (top+bottom)/2),
                                    target_pixel, geometry, MODEL_TARGET)
-        _marker(draw, marker_pixel, MODEL_TARGET, "TARGET OUTSIDE MAP", font, width)
+        _marker(draw, marker_pixel, MODEL_TARGET, "TARGET OUTSIDE VIEW", font, width)
         # The marker's filled centre remains legible; redraw its directional tip.
         _edge_arrow(draw, robot_pixel or ((left+right)/2, (top+bottom)/2), target_pixel, geometry, MODEL_TARGET)
     status_text = {"accepted": "已接受；尚不代表已规划完成或已到达",
@@ -387,7 +425,7 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
              "接收状态："+status_text,
              "紫红色 {} 为本次提交点；虚线仅表示意图方向，不是避障规划路径。".format(point_label),
              "底图为本次决策实际读取的栅格；本轮下发目标以紫红标记和目标编号为准。"]
-    lines.append("雷达扫描图可能受环境与硬件影响；选点以视觉判断为主，雷达图辅助定位和障碍参考，仍遵守底层避障和停止约束。")
+    lines.append("结合视觉细节、雷达广视角和远距离信息、手机导航规划终点与中间点，尽量做有依据的长距离规划。雷达可能受环境与硬件影响，近处可能有较大噪声；仍遵守底层避障和停止约束。")
     if start_info["available"]:
         lines.append("蓝色 {} 为该决策快照的机器人起点：({:.2f}, {:.2f}) m；连线为起点到本次目标的方向示意。".format(
             start_info["marker_label"], *robot))
@@ -401,7 +439,13 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
             {"intermediate": "中间点", "final": "终点", "goal": "单目标"}[kind],
             arguments.get("waypoint_id") or "无"))
     if not visible:
-        lines.append("目标位于原图范围外，边缘箭头表示方向；原图范围和比例尺保持不变。")
+        lines.append("目标位于本次模型图片范围外，边缘箭头只表示方向，不是目标真实位置；真实 map 坐标保持不变，底图范围和比例尺保持不变。")
+        if full_visible is True:
+            lines.append("目标在完整原图范围内；是否可规划和执行仍以底层实际回执为准。")
+        elif full_visible is False:
+            lines.append("目标也在完整原图范围外；边缘箭头不表示已完成图外规划或已确认可通行。")
+        else:
+            lines.append("快照未提供有效完整原图范围，不推断目标是否位于完整原图内。")
     yaw = arguments.get("yaw_deg")
     if _finite(yaw):
         lines.append("模型请求到点朝向：{:.1f}°（map +Z 逆时针为正）".format(yaw))
@@ -430,6 +474,10 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
                "observation_stamp_ns": metadata.get("observation_stamp_ns", metadata.get("stamp_ns")),
                "requested": {"x": requested[0], "y": requested[1]}, "accepted": accepted,
                "status": status, "accepted_is_not_arrival": True, "target_visible": visible,
+               "target_outside_view": not visible,
+               "target_in_full_source": full_visible, "target_full_source_pixel": full_pixel,
+               "full_source_geometry_basis": full_basis,
+               "marker_is_direction_only": not visible,
                "target_pixel": list(target_pixel), "marker_pixel": list(marker_pixel),
                "decision_start": start_info,
                "intent_line_drawn": line_drawn,

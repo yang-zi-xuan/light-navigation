@@ -163,14 +163,16 @@ async def list_tools(ctx, params) -> ListToolsResult:
                          "It is a display overlay, not an obstacle, and covered cells are not free-space evidence. Missing or invalid poses are not guessed. "
                          "pose_stamp_ns remains independent of the map-layer timestamps; the archived model PNG preserves the same marked image bytes, with a separate full frame and transform. "
                          "Environmental and hardware factors can distort lidar scans or cause missed/false detections; "
-                         "use vision as the primary basis for goal selection and road/semantic boundaries, while respecting low-level avoidance and stops. "
-                         "Lidar owns planning and avoidance; do not audit its path. Coordinates are map metres, "
+                         "combine visual detail, lidar wide-field and long-range spatial information, and phone navigation to plan goals and intermediate points; prefer justified long-distance plans while respecting low-level avoidance and stops. "
+                         "Phone images offer rich detail but a limited field of view; lidar covers wider and farther areas but may have substantial nearby noise under environmental or hardware constraints. "
+                         "Goals may lie outside this picture: use justified absolute map x/y, never out-of-image pixels; image bounds are not goal bounds. "
+                         "Lidar owns low-level path planning and avoidance; do not audit its path. Coordinates are map metres, "
                          "not GPS. Bright cells or missing obstacles do not prove traversability. The old grid view is temporarily unavailable. This read-only tool never stops the robot."),
             inputSchema={"type": "object", "properties": {
                 "include_image": {"type": "boolean", "default": False,
                                   "description": "true 返回自适应ESDF与障碍融合图及当前图片geometry；false 仅读取状态。"},
                 "view": {"type": "string", "enum": ["fused"], "default": "fused",
-                         "description": "fused：ESDF灰度底图叠加橙红障碍、蓝色ROBOT及有效yaw朝向箭头。自动收紧纯色边缘，不插值缩放；geometry就是当前图片，用本帧原生u/v与token，不自行二次缩放。标记不是障碍，亮色或覆盖格不证明可通行；选点以视觉为主。位置与两层源时间戳独立保留，完整全图另归档。"}},
+                         "description": "fused：ESDF灰度底图叠加橙红障碍、蓝色ROBOT及有效yaw朝向箭头。自动收紧纯色边缘，不插值缩放；geometry就是当前图片，用本帧原生u/v与token，不自行二次缩放。标记不是障碍，亮色或覆盖格不证明可通行；结合视觉细节、雷达远广信息和手机导航规划终点和中间点，依据充分尽量长距离规划。可以选点选在地图外，使用有依据的map x/y，不提交图外像素。位置与两层源时间戳独立保留，完整全图另归档。"}},
                 "additionalProperties": False}))
     for tool in tools:
         if tool.name.startswith("observe_pocket3_") or tool.name == "set_pocket3_control":

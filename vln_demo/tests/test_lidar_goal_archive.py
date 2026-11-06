@@ -286,6 +286,97 @@ class LidarGoalArchiveTests(unittest.TestCase):
         self.assertLessEqual(overlay["marker_pixel"][0], 504)
         self.assertGreater(overlay["target_pixel"][0], 504)
 
+    def test_outside_crop_and_outside_full_source_keep_coordinates_and_exact_source_images(self):
+        source = cropped_snapshot()
+        original = copy.deepcopy(source)
+        self.archive.update_snapshot(source)
+        for index, (x, y, in_full) in enumerate([
+                (20., 0., True), (40., 0., False), (25.2, 25.2, True),
+                (-25.2, -25.2, True), (-40., 40., False), (1e9, -1e9, False)]):
+            with self.subTest(x=x, y=y):
+                wire = "outside-" + str(index)
+                command = payload(command=wire, operation=1 if index % 2 else 5)
+                command.update(x=x, y=y)
+                self.enqueue(command)
+                result = self.completed(wire)
+                self.assertEqual(result["status"], "saved", result)
+                record = self.record(result)
+                overlay = record["overlay"]
+                self.assertEqual(record["target"]["x"], x)
+                self.assertEqual(record["target"]["y"], y)
+                self.assertEqual(overlay["requested"], {"x": x, "y": y})
+                self.assertTrue(overlay["target_outside_view"])
+                self.assertEqual(overlay["target_in_full_source"], in_full)
+                self.assertEqual(overlay["full_source_geometry_basis"], "views.fused_full")
+                self.assertTrue(overlay["marker_is_direction_only"])
+                self.assertTrue(overlay["accepted_is_not_arrival"])
+                self.assertFalse(overlay["intention_line"]["is_planned_path"])
+                self.assertEqual(overlay["intention_line"]["points_map"], [[0., 0.], [x, y]])
+                self.assertEqual(overlay["source_image_size"], [205, 205])
+                self.assertEqual(overlay["bounds"], {"xmin": -10.2, "xmax": 10.2,
+                                                    "ymin": -10.2, "ymax": 10.2})
+                self.assertAlmostEqual(overlay["target_pixel"][0], (x+10.2)*10, delta=1e-5)
+                self.assertAlmostEqual(overlay["target_pixel"][1], (10.2-y)*10, delta=1e-5)
+                self.assertAlmostEqual(overlay["target_full_source_pixel"][0], (x+25.2)*10, delta=1e-5)
+                self.assertAlmostEqual(overlay["target_full_source_pixel"][1], (25.2-y)*10, delta=1e-5)
+                self.assertTrue(all(0 <= value <= 204 for value in overlay["marker_pixel"]))
+                self.assertEqual(Path(result["source_image_path"]).read_bytes(),
+                                 base64.b64decode(source["images"]["fused"]))
+                self.assertEqual(Path(result["full_source_image_path"]).read_bytes(),
+                                 base64.b64decode(source["images"]["fused_full"]))
+                self.assertEqual(record["snapshot"]["views"], source["views"])
+                with Image.open(result["image_path"]) as image:
+                    self.assertEqual(image.width, 205)
+                    self.assertGreater(image.height, 205)
+        self.assertEqual(source, original)
+
+    def test_full_source_classification_can_use_embedded_geometry_without_a_full_view(self):
+        source = cropped_snapshot()
+        source["views"]["fused"]["source_geometry"] = source["views"].pop("fused_full")
+        self.archive.update_snapshot(source)
+        command = payload()
+        command.update(x=20., y=0.)
+        self.enqueue(command)
+        result = self.completed()
+        # The full image is missing its separate view contract, so archival
+        # status is partial; the known source projection can still be stated.
+        self.assertEqual(result["status"], "partial")
+        overlay = self.record(result)["overlay"]
+        self.assertTrue(overlay["target_outside_view"])
+        self.assertTrue(overlay["target_in_full_source"])
+        self.assertEqual(overlay["full_source_geometry_basis"], "views.fused.source_geometry")
+
+    def test_target_on_model_view_boundary_uses_its_actual_pixel(self):
+        source = cropped_snapshot()
+        self.archive.update_snapshot(source)
+        command = payload()
+        command.update(x=10.2, y=-10.2)
+        self.enqueue(command)
+        result = self.completed()
+        self.assertEqual(result["status"], "saved")
+        overlay = self.record(result)["overlay"]
+        self.assertTrue(overlay["target_visible"])
+        self.assertFalse(overlay["target_outside_view"])
+        self.assertFalse(overlay["marker_is_direction_only"])
+        self.assertTrue(overlay["target_in_full_source"])
+        self.assertEqual(overlay["target_pixel"], [204., 204.])
+        self.assertEqual(overlay["marker_pixel"], overlay["target_pixel"])
+
+    def test_malformed_full_projection_is_unknown_without_losing_outside_target(self):
+        source = cropped_snapshot()
+        source["views"]["fused_full"]["y_up"] = False
+        self.archive.update_snapshot(source)
+        command = payload()
+        command.update(x=20., y=0.)
+        self.enqueue(command)
+        result = self.completed()
+        self.assertEqual(result["status"], "saved")
+        overlay = self.record(result)["overlay"]
+        self.assertIsNone(overlay["target_in_full_source"])
+        self.assertIsNone(overlay["target_full_source_pixel"])
+        self.assertEqual(overlay["requested"], {"x": 20., "y": 0.})
+        self.assertTrue(overlay["marker_is_direction_only"])
+
     def test_missing_or_corrupt_image_never_falls_back_to_disabled_grid(self):
         for index, images in enumerate(({}, {"overview": snapshot()["images"]["fused"]},
                                         {"grid": snapshot()["images"]["fused"]}, {"fused": "not base64"})):

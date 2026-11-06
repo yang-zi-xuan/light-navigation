@@ -10,7 +10,7 @@ from agent_harness.model_projection import compact_codex_result
 
 def observation():
     legend = {"esdf": "distance field", "obstacles": "orange projection",
-              "selection_guidance": "视觉优先，亮色不证明可通行"}
+              "selection_guidance": "融合视觉细节、雷达空间信息和手机导航，亮色不证明可通行"}
     robot = {"u": 169.5, "v": 219.5, "yaw": .25}
     geometry = {
         "xmin": -14.95, "xmax": 29.95, "ymin": -24.95, "ymax": 24.95,

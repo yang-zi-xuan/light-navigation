@@ -175,7 +175,7 @@ journalctl --user -u robot-navigation-bridge.service -n 80 -f
 | 路径 | 内容 |
 | --- | --- |
 | `.runtime/navigation_maps/<任务时间>/提取信息/` | 实际调用返回的手机图片、导航截图、模型所见的含蓝色 ROBOT 与朝向标记的自适应雷达图、另存的完整全分辨率原图及调用记录 |
-| `.runtime/navigation_maps/<任务时间>/决策/` | 同一帧含机器人标记的模型图原字节、另存的完整全分辨率原图与裁剪变换，以及起点到目标的意图连线、目标标注与回执；JSON 的 decision_start 保存快照起点和时间；图外目标用边缘箭头表示，无对应原帧时记录缺失 |
+| `.runtime/navigation_maps/<任务时间>/决策/` | 同一帧含机器人标记的模型图原字节、另存的完整全分辨率原图与裁剪变换，以及起点到目标的意图连线、目标标注与回执；JSON 的 decision_start 保存快照起点和时间。支持图外目标，JSON 保留真实 map 坐标和图外投影，派生图用边缘箭头表示方向、底图范围不变；边缘标记不是目标实际位置，无对应原帧时记录缺失 |
 | `shared_knowledge/images/` | 用户参考图片 |
 | `shared_knowledge/documents/索引.md` | 参考资料索引 |
 
