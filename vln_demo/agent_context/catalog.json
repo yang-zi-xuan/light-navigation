@@ -53,7 +53,7 @@
       "document": "phone_navigation"
     },
     "observe_lidar": {
-      "brief": "只读map位姿/目标/进度；include_image=true附自适应融合图（view=fused）。可以用有依据的map x/y选地图外终点和中间点，不提交图外像素；旧grid暂不可用。",
+      "brief": "只读map位姿/目标/进度；include_image=true附自适应融合图（view=fused）。有依据的map x/y可选图外点，像素须在图内；旧grid暂不可用。",
       "document": "lidar_navigation"
     },
     "set_lidar_goal": {

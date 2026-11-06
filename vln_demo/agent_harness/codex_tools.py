@@ -29,14 +29,14 @@ def spec(description, properties, required=(), read_only=False):
 
 TOOLS = {
     "set_phone_navigation_view": spec(
-        "调整手机地图并返回匹配截图，不改目标或移动机器人。zoom=1为基准；东/北偏移相对本次有效GCJ02位置，不累计，优先GPS其次粗定位。无位置返回失败。结果未知读route_map/route_screen核对map_viewport.request_id，勿重发；图片可用不代表导航可用。",
+        "调整手机地图并返回匹配截图，不改目标、不移动机器人。zoom=1为基准；东/北偏移相对本次有效GCJ02位置，不累计，优先GPS其次粗定位，无位置则失败。结果未知读同来源route_map/route_screen核对map_viewport.request_id，勿重发；图片可用不代表导航可用。",
         {"request_id": ID, "zoom": {"type": "number", "minimum": .125, "maximum": 8, "default": 1},
          "offset_east_m": {"type": "number", "minimum": -50000, "maximum": 50000, "default": 0},
          "offset_north_m": {"type": "number", "minimum": -50000, "maximum": 50000, "default": 0},
          "source": {"type": "string", "enum": ["route_map", "route_screen"], "default": "route_map"}},
         ["request_id"]),
     "set_phone_navigation_target": spec(
-        "设置已核验GCJ02终点及最多8个有序途经点，不移动机器人。start_navigation=true请求步行导航，默认false仅设目标。读route核对target_request_id、目标及ok/fresh/navigable；受理不等于已定位或到达。未知结果读手机状态，勿换ID重发。",
+        "设置已核验GCJ02终点及最多8个有序途经点，不移动机器人。start_navigation=true请求步行导航，默认false仅设目标。读route核对target_request_id、目标及ok/fresh/navigable；受理不等于已定位、规划成功或到达。结果未知读手机状态，勿换ID重发。",
         {"request_id": ID, "coordinate_system": {"type": "string", "enum": ["gcj02"]},
          "destination": PHONE_POINT,
          "waypoints": {"type": "array", "items": PHONE_POINT, "maxItems": 8},
@@ -46,9 +46,9 @@ TOOLS = {
         "只读缓存位姿、进度和waypoint_queue，不取图。detail=true附传感器状态；受理不等于到达。",
         {"detail": {"type": "boolean", "default": False}}, read_only=True),
     "robot_observe": spec(
-        "读取1–3个必要来源及新鲜度，同次返回文字和原生图片；include_state=true附机器人状态。"
-        "phone/phone_hd看局部细节；map_fused看广域及远距离空间关系，蓝色ROBOT为机器人、箭头为朝向。"
-        "结合视觉细节、雷达广视角和远距离信息、手机导航规划终点和中间点，依据充分尽量长距离规划。可以选点选在地图外，使用有依据的map x/y；像素目标须在本帧geometry内，用原生u/v和observation_token，不用界面显示像素。"
+        "读取1–3个必要来源及新鲜度，同次返回文字和原生图片；include_state=true附状态。"
+        "phone/phone_hd看细节，map_fused看广域和远距离空间关系；蓝色ROBOT为机器人、箭头为朝向。"
+        "融合各来源规划终点和必要中间点，依据充分时尽量长距离规划。地图外点用可靠map x/y；像素点须在本帧geometry.plot_rect内，用原生u/v和observation_token，不用界面显示像素。"
         "route为文字导航，route_map/route_screen为手机地图/界面，不能当雷达目标图。"
         "按ok/fresh及导航navigable判断可用性。map_grid和Pocket 3暂不可用。",
         {"sources": {"type": "array", "items": {"type": "string", "enum": SOURCES},
@@ -63,18 +63,18 @@ TOOLS = {
         "仅lidar：提交map绝对x/y米制目标，替换旧目标并清空队列；yaw_deg可选，从+X逆时针。坐标有可靠依据可在图外，不能传经纬度。无需token或预检；返回受理后继续任务观察，不等待到达。",
         {**BINDING, "x": NUMBER, "y": NUMBER, "yaw_deg": NUMBER}, ["request_id", "reason", "x", "y"]),
     "robot_goal_pixel": spec(
-        "仅lidar：结合视觉细节、雷达广视角与远距离信息、手机导航判断目标，再用本帧map_fused图片的原生u/v+token定位，由工具按当前geometry换算；替换目标并清空队列。像素须在绘图区内，不二次缩放、不用客户端显示像素或旧帧参数。可以选点选在地图外，但须改用有依据的map x/y；手机/相机像素和经纬度不能直接作目标。未知区域不当空闲，仍遵守底层避障和停止约束。",
+        "仅lidar：以本帧map_fused原生u/v+observation_token选点，由工具按geometry换算；替换目标并清空队列。像素须在geometry.plot_rect内，不二次缩放、不用客户端显示像素或旧帧参数。图外点改用有依据的map x/y；手机/相机像素和经纬度不能直接作目标。融合视觉、雷达和导航依据，未知不当空闲，遵守底层避障和停止约束。",
         {**BINDING, "u": NUMBER, "v": NUMBER, "yaw_deg": NUMBER}, [*BINDING, "u", "v"]),
     "robot_set_final": spec(
-        "设置终点；clear_intermediates必填：true清空中间点重置路线，false保留未完成点及顺序，正在执行的保留点不中断。模型按路线约束选择。提供唯一waypoint_id和map x/y，或当前雷达模型图原生u/v+本帧token；无终点时暂存点须用false开始。",
+        "设置终点；clear_intermediates必填：true清空中间点重置路线，false保留未完成点及顺序，保留点的当前执行不中断。提供唯一waypoint_id和map x/y，或当前map_fused原生u/v+本帧token；启动暂存中间点须用false。",
         {**BINDING, **POINT, "clear_intermediates": {
             "type": "boolean", "description": "Explicit route choice: true clears prior intermediates; false retains them in order."}},
         ["request_id", "reason", "waypoint_id", "clear_intermediates"]),
     "robot_append_final": spec(
-        "原子追加新终点：保留已有中间点顺序，将未完成旧终点移为最后一个中间点，再设新终点；当前点身份及执行不中断。无旧终点时直接设置，已完成旧终点不重复经过。提供唯一waypoint_id和map x/y，或当前雷达模型图原生u/v+本帧token；转换后最多4个中间点，超限或ID重复整次拒绝。旧服务不支持时拒绝，不拆成多步。",
+        "原子追加新终点：保留中间点顺序，将未完成旧终点移为最后中间点，再设新终点，当前点及执行不中断。无旧终点则直接设置，已完成旧终点不重复经过。提供唯一waypoint_id和map x/y，或当前map_fused原生u/v+本帧token；转换后最多4个中间点。超限、ID重复或服务不支持时整次拒绝，不拆成多步。",
         {**BINDING, **POINT}, ["request_id", "reason", "waypoint_id"]),
     "robot_add_waypoint": spec(
-        "添加必要中间点，最多4个。唯一waypoint_id；map x/y或当前雷达模型图原生u/v+本帧token。before_id插到指定中间点之前，省略则追加；无终点时暂存不执行。普通局部避障交给雷达。",
+        "添加必要中间点，最多4个。提供唯一waypoint_id及map x/y或当前map_fused原生u/v+本帧token。before_id插到指定中间点之前，省略则追加；无终点时暂存不执行。普通局部避障交给雷达。",
         {**BINDING, **POINT, "before_id": ID}, ["request_id", "reason", "waypoint_id"]),
     "robot_remove_waypoints": spec(
         "按已知ID原子删除未完成中间点，其他顺序保留；删除当前点则切到下一点。不能删除终点。ID/顺序见waypoint_queue，未知回执查原request_id。",

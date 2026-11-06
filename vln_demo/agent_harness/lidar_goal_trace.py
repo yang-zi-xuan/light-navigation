@@ -425,7 +425,7 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
              "接收状态："+status_text,
              "紫红色 {} 为本次提交点；虚线仅表示意图方向，不是避障规划路径。".format(point_label),
              "底图为本次决策实际读取的栅格；本轮下发目标以紫红标记和目标编号为准。"]
-    lines.append("结合视觉细节、雷达广视角和远距离信息、手机导航规划终点与中间点，尽量做有依据的长距离规划。雷达可能受环境与硬件影响，近处可能有较大噪声；仍遵守底层避障和停止约束。")
+    lines.append("结合视觉细节、雷达广域远距信息和手机导航规划终点及必要中间点，依据充分时做长距离规划。雷达受环境与硬件影响，近处可能有较大噪声；遵守底层避障和停止约束。")
     if start_info["available"]:
         lines.append("蓝色 {} 为该决策快照的机器人起点：({:.2f}, {:.2f}) m；连线为起点到本次目标的方向示意。".format(
             start_info["marker_label"], *robot))

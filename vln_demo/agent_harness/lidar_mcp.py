@@ -10,36 +10,29 @@ async def list_tools(ctx, params):
     existing = await common_tools(ctx, params)
     tools = [tool for tool in existing.tools if tool.name != "step"]
     tools.insert(0, Tool(name="set_lidar_goal", description=(
-        "Submit a task-level map-frame destination in metres. Combine detailed visual information, "
-        "wide-field and long-range lidar information, phone navigation and reference routes to plan goals "
-        "and necessary intermediate points. Prefer justified long-distance plans. Phone images provide "
-        "rich detail but a limited view; phone routes depend on localization precision and freshness. "
-        "Lidar covers wider and farther areas, but environmental or hardware conditions may introduce "
-        "substantial nearby noise, distortion, missed or false detections. Bright cells or absent obstacles "
-        "do not prove traversability. Respect low-level obstacle avoidance, emergency stops and stop constraints. "
-        "Goals may be outside the displayed map: use justified absolute map x/y, never out-of-image pixels "
-        "or geographic coordinates directly. Image bounds are not goal bounds; planning and execution "
-        "remain subject to the actual low-level receipt. "
-        "Lidar handles low-level path planning, obstacle avoidance and tracking; do not recompute or audit its path. "
-        "Do not turn ordinary obstacles into short probing goals or detailed walking instructions. "
-        "Update the destination when reliable information supports a next-stage goal, task/semantic constraints "
-        "change, or feedback shows the route is impassable. This compatibility tool only replaces a single goal; "
-        "ordered intermediate-point editing requires the Codex queue tools. Optional yaw_deg is a terminal "
-        "heading, counter-clockwise about map +Z; omit it to follow the path without terminal alignment. "
-        "Acceptance ends only this decision round: keep the high-level task loop running while the robot executes. "
-        "Actively read relevant current status, images, road/environment semantics and execution feedback; "
-        "do not exit or merely wait for arrival after handing off a goal. Do not resend unchanged goals or poll rapidly. "
-        "The newest goal replaces the previous goal. Acceptance is not arrival. Call alone, never with information tools. "
-        "Use only for requested physical navigation; use answer_user for questions. Handheld control always preempts."),
+        "Replace the single goal and clear the queue using absolute map x/y in metres. Optional yaw_deg is "
+        "counter-clockwise from map +X; omit it for no terminal alignment. Goals may lie outside the displayed "
+        "map when coordinates are justified; never send out-of-image pixels or geographic coordinates directly. "
+        "Combine visual detail, wide-field/long-range lidar, phone navigation and reference routes; prefer "
+        "justified long-distance goals and necessary intermediate constraints. Phone images have limited view; "
+        "routes depend on localization and freshness. Environmental or hardware conditions may cause nearby "
+        "lidar noise, distortion or missed/false detections; bright cells or absent obstacles do not prove "
+        "traversability. Lidar handles low-level path planning, avoidance and tracking; do not audit its path "
+        "or turn ordinary obstacles into short probing goals. Respect avoidance, emergency stops, explicit pauses and handheld control. "
+        "Change the goal only for a justified next stage, changed route constraints or an impassable route. "
+        "This compatibility tool has no ordered intermediate-point editing; use available Codex queue tools for that. "
+        "Call alone, never with information tools. Acceptance ends this round, not the task: continue observing "
+        "and deciding while moving. Do not resend unchanged goals, poll rapidly, exit or merely wait for arrival. "
+        "Acceptance is not arrival; actual planning and execution determine feasibility. For ordinary questions use answer_user."),
         inputSchema={"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"},
             "yaw_deg": {"type": "number"}, "reason": {"type": "string"}},
             "required": ["x", "y", "reason"], "additionalProperties": False}))
     for tool in tools:
         tool.description = tool.description.replace("step", "set_lidar_goal")
         if tool.name == "finish_navigation":
-            tool.description = "End Astra planning only after verified task completion, a user stop request, or a concrete blocker that prevents continuation. Do not finish merely because a goal was accepted or while normal navigation continues. Accepted goals remain under lidar execution: this is exit behavior, not a handoff-and-exit strategy, and this tool does not stop the robot. Call alone."
+            tool.description = "End planning only after verified task completion, user stop, handheld takeover, emergency stop or explicit pause. Missing information, tool errors or goal acceptance alone do not end the task. This tool does not cancel accepted lidar goals or stop the robot. Call alone."
         elif tool.name == "answer_user":
-            tool.description = "Answer or clarify an independent ordinary question without requesting movement. Do not use this terminating tool for an interim navigation update before task completion is verified; keep the high-level observation/decision loop running. Accepted goals remain under lidar execution if this tool exits, and it does not stop the robot. Call alone."
+            tool.description = "Answer an independent ordinary question without movement. Do not use this terminating tool for interim navigation updates; continue the task loop. It does not cancel accepted lidar goals or stop the robot. Call alone."
     return ListToolsResult(tools=tools)
 
 

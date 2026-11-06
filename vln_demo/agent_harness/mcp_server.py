@@ -123,7 +123,7 @@ def _fresh(record, threshold_ms: float) -> bool:
 async def list_tools(ctx, params) -> ListToolsResult:
     tools = [
         Tool(name="observe_d435", description="Read the latest D435 depth observation from the existing shared stream. Returns metric depth statistics in meters and a compact grayscale depth image (normally 85x48), not an RGB photograph. Preview: brighter is nearer, black is invalid, and valid distances at or beyond 5 meters are darkest. Missing or stale depth returns a status without an image.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        Tool(name="observe_phone_navigation", description="Read optional live AMap walking-route guidance from the phone: route state, destination, next instruction/turn, next geographic waypoint, remaining route distance and estimated walking time, off-route distance and location quality. Check ok, fresh and navigable; missing key, missing/poor/stale GPS or unavailable route yields no usable guidance from this source. Continue using existing task information; do not diagnose errors or end the task for this alone. Raw phone location is WGS84; map location, destination and route waypoints are GCJ02 and must not be mixed. Walking ETA is an estimate for the map route, not a robot motion duration. Geographic bearing or a turn instruction is not robot heading. Use for outdoor global route context alongside local camera observations. This tool only reads information and never starts navigation or sends movement commands.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
+        Tool(name="observe_phone_navigation", description="Read existing phone walking guidance: route state, destination, next instruction/waypoint, remaining distance/ETA, route deviation and location quality. Use guidance only when ok/fresh/navigable and the target matches. To use walking navigation, first request start_navigation=true with set_phone_navigation_target; matching active navigation and unknown requests can be read directly. Unavailable guidance alone does not end the task or call for diagnosis. Raw phone GPS is WGS84; map locations, destinations and route waypoints are GCJ02. Geographic bearing is not robot heading, and walking ETA is not motion duration. Read-only: this tool never starts navigation or moves the robot.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
         Tool(name="observe_phone_gps", description="Read the latest phone GPS NavSatFix from the ROS sensor bridge. Returns WGS84 latitude/longitude in degrees, altitude in meters when available, original header and timestamps, fix status, GNSS service mask/names, 3x3 position covariance and its type, and receive/fix ages. Check ok, has_fix and fresh: no fix, stale or invalid data returns null coordinates with an explicit status. Covariance type 0 means uncertainty is unknown, not zero. This message does not encode Android provider, satellite count, or robot heading. Use as an optional geographic reference; GPS absence does not prevent visual navigation.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
         Tool(name="observe_realsense_color", description="Read the latest RealSense RGB photograph. It shows nearby appearance, not a wide or far view, and it is a color image, not a depth map.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
         Tool(name="observe_phone_image", description="Read the latest phone color photograph. It is a wide-angle view that sees wider and farther than the RealSense. Use it for scene appearance, objects, and indoor/outdoor cues. This is a color image, not a depth map.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
@@ -146,7 +146,7 @@ async def list_tools(ctx, params) -> ListToolsResult:
             "latitude": {"type": "number", "minimum": -90, "maximum": 90},
             "name": {"type": "string", "maxLength": 256}},
             "required": ["longitude", "latitude"], "additionalProperties": False}
-        tools.append(Tool(name="set_phone_navigation_target", description="Submit a final destination and up to eight ordered waypoints to the phone navigation app. Coordinates must already be verified GCJ02 longitude/latitude; do not invent coordinates or pass WGS84 as GCJ02. By default start_navigation=false: replace the phone target in idle mode for visual/coarse context. Set true only to request phone GPS/walking navigation; acceptance does not mean GPS, route planning or arrival succeeded. Check accepted, receipt_received, confirmed and current_target_matches, then read observe_phone_navigation. Optional request_id enables bounded phone-side deduplication: reuse it only for exactly the same request. Timeout has an unknown outcome: inspect current target before retrying, never blindly resubmit with a new ID. This sets a phone navigation task and sends no robot motion command.", inputSchema={
+        tools.append(Tool(name="set_phone_navigation_target", description="Set a phone destination and up to eight ordered waypoints using verified GCJ02 longitude/latitude. Never invent coordinates or pass WGS84 as GCJ02. start_navigation=false (default) only sets the target; true requests GPS/walking navigation. Acceptance does not confirm localization, route planning or arrival. Check accepted/receipt_received/confirmed/current_target_matches, then read observe_phone_navigation. Optional request_id deduplicates identical requests within the phone's retention window. On timeout inspect the current target before retrying; do not blindly use a new ID. No robot motion command is sent.", inputSchema={
             "type": "object", "properties": {"coordinate_system": {"type": "string", "enum": ["gcj02"]},
                 "destination": point_schema, "waypoints": {"type": "array", "maxItems": 8, "items": point_schema},
                 "start_navigation": {"type": "boolean", "default": False},
@@ -155,24 +155,25 @@ async def list_tools(ctx, params) -> ListToolsResult:
     if getattr(cfg, "motion_backend", "lidar") == "lidar":
         tools.append(Tool(
             name="observe_lidar",
-            description=("Read map-frame pose, goal and progress while moving. include_image=true adds one "
-                         "fused /esdf_map distance-field and /dynamic_obstacles projection picture as a position and obstacle reference. "
-                         "The model-visible picture already includes a blue ROBOT marker from the same snapshot pose and, when yaw is valid, a map-heading arrow. "
-                         "Uniform borders are automatically cropped without interpolation or resizing. geometry describes the current native model picture. "
-                         "Use this frame's native u/v and token without secondary scaling or client display pixels; read current geometry for every frame. "
-                         "It is a display overlay, not an obstacle, and covered cells are not free-space evidence. Missing or invalid poses are not guessed. "
-                         "pose_stamp_ns remains independent of the map-layer timestamps; the archived model PNG preserves the same marked image bytes, with a separate full frame and transform. "
-                         "Environmental and hardware factors can distort lidar scans or cause missed/false detections; "
-                         "combine visual detail, lidar wide-field and long-range spatial information, and phone navigation to plan goals and intermediate points; prefer justified long-distance plans while respecting low-level avoidance and stops. "
-                         "Phone images offer rich detail but a limited field of view; lidar covers wider and farther areas but may have substantial nearby noise under environmental or hardware constraints. "
-                         "Goals may lie outside this picture: use justified absolute map x/y, never out-of-image pixels; image bounds are not goal bounds. "
-                         "Lidar owns low-level path planning and avoidance; do not audit its path. Coordinates are map metres, "
-                         "not GPS. Bright cells or missing obstacles do not prove traversability. The old grid view is temporarily unavailable. This read-only tool never stops the robot."),
+            description=("Read map pose, goal and progress without stopping. include_image=true adds /esdf_map "
+                         "distance field with /dynamic_obstacles in orange-red, plus the same-snapshot blue ROBOT "
+                         "position and valid yaw arrow. Uniform borders are cropped without resampling; geometry "
+                         "describes this frame's native picture. Pixel tools use its native u/v and token within "
+                         "plot_rect, never client display pixels, old geometry or secondary scaling. Map x/y are "
+                         "absolute metres, not GPS; justified goals may lie outside the picture. "
+                         "Combine visual detail, wide-field/long-range lidar and phone navigation for justified "
+                         "long-distance goals and necessary intermediate points. Phone views are limited; lidar "
+                         "may have nearby noise, distortion or missed/false detections from environmental or "
+                         "hardware factors. Bright, unmarked or marker-covered cells do not prove traversability. "
+                         "Lidar owns low-level path planning and avoidance; do not audit its path or bypass stops. "
+                         "Invalid poses are not guessed. pose_stamp_ns is independent of map timestamps; fresh "
+                         "does not imply synchronized layers. Archive keeps identical model PNG bytes plus the "
+                         "full frame and transform. The old grid view is temporarily unavailable. Read-only."),
             inputSchema={"type": "object", "properties": {
                 "include_image": {"type": "boolean", "default": False,
                                   "description": "true 返回自适应ESDF与障碍融合图及当前图片geometry；false 仅读取状态。"},
                 "view": {"type": "string", "enum": ["fused"], "default": "fused",
-                         "description": "fused：ESDF灰度底图叠加橙红障碍、蓝色ROBOT及有效yaw朝向箭头。自动收紧纯色边缘，不插值缩放；geometry就是当前图片，用本帧原生u/v与token，不自行二次缩放。标记不是障碍，亮色或覆盖格不证明可通行；结合视觉细节、雷达远广信息和手机导航规划终点和中间点，依据充分尽量长距离规划。可以选点选在地图外，使用有依据的map x/y，不提交图外像素。位置与两层源时间戳独立保留，完整全图另归档。"}},
+                         "description": "fused：ESDF灰度底图叠加橙红障碍、蓝色ROBOT和有效朝向箭头；仅裁纯色边缘，不缩放。geometry为本帧原生图，像素点用图内u/v+token，地图外点用可靠map x/y。完整全图另存；图例、标记和时间以返回值为准。"}},
                 "additionalProperties": False}))
     for tool in tools:
         if tool.name.startswith("observe_pocket3_") or tool.name == "set_pocket3_control":
