@@ -47,7 +47,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_exact_known_nodes_and_interpreted_manager(self):
         for name in ('point_lio_enhance_node', 'global_planning', 'forward_path_tracking',
-                     'navigation_bridge_sdk_node', 'relative_goal_bridge', 'mpc_tracking'):
+                     'navigation_bridge_sdk_node', 'relative_goal_bridge', 'mpc_tracking', 'waypoint_queue'):
             with self.subTest(name=name):
                 self.assertEqual(guard.classify(process(1, ['/other/install/'+name])), 'radar_node')
         self.assertEqual(guard.classify(process(2, ['python3', '/other/install/navigation_manager'])), 'radar_node')
@@ -59,6 +59,16 @@ class SelectionTests(unittest.TestCase):
                      ['/robot/camera', '/logs/navigation_manager']):
             with self.subTest(argv=argv):
                 self.assertIsNone(guard.classify(process(1, argv)))
+
+    def test_starting_contender_without_navigation_children_is_not_selected(self):
+        contender = process(31, ['bash', '/work/scripts/fusion_control.sh', 'start'])
+        self.assertEqual(self.selected(contender), {})
+        active = lidar(32, ppid=31)
+        self.assertEqual(set(self.selected(contender, active)), {31, 32})
+
+    def test_raw_lidar_driver_is_not_navigation(self):
+        raw = process(30, ['/work/install/livox_ros_driver2/lib/livox_ros_driver2/livox_ros_driver2_node'])
+        self.assertEqual(self.selected(raw), {})
 
     def test_only_radar_component_container_is_selected(self):
         generic = process(1, ['/opt/ros/foxy/lib/rclcpp_components/component_container_mt'])
@@ -245,6 +255,9 @@ class ServiceTests(unittest.TestCase):
         self.account = patch.object(guard, 'account_name', return_value='unitree')
         self.uid.start()
         self.account.start()
+        user_service = patch.object(guard, 'user_service_properties', return_value={'LoadState':'not-found'})
+        user_service.start()
+        self.addCleanup(user_service.stop)
         self.addCleanup(self.uid.stop)
         self.addCleanup(self.account.stop)
 
@@ -254,6 +267,29 @@ class ServiceTests(unittest.TestCase):
             ExecStart='{ path=/bin/bash ; argv[]=/bin/bash /other/scripts/run_g1_debug.sh service ; }')
         result.update(changes)
         return result
+
+    def test_user_observation_service_is_stopped_before_process_cleanup(self):
+        props = self.service(User='', ExecStart='{ path=/bin/bash ; argv[]=/bin/bash /work/scripts/start_g1_15_observe.sh ; }')
+        with patch.object(guard, 'service_properties', return_value={'LoadState':'not-found'}), \
+                patch.object(guard, 'user_service_properties', side_effect=[props, dict(props, ActiveState='inactive')]), \
+                patch.object(guard.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as run:
+            guard.stop_managed_services({})
+        self.assertEqual(run.call_args.args[0], ['systemctl', '--user', '--no-ask-password', 'stop', guard.USER_RADAR_SERVICE])
+
+    def test_new_observation_service_does_not_stop_itself(self):
+        props = self.service(User='', MainPID='50', ExecStart='/work/scripts/start_g1_15_observe.sh')
+        with patch.object(guard, 'service_properties', return_value={'LoadState':'not-found'}), \
+                patch.object(guard, 'user_service_properties', return_value=props), \
+                patch.object(guard.subprocess, 'run') as run:
+            guard.stop_managed_services({}, protected={50})
+        run.assert_not_called()
+
+    def test_ssh_daemon_is_not_stopped_with_foreground_navigation(self):
+        item = lidar(service='ssh.service')
+        with patch.object(guard, 'service_properties', return_value={'LoadState':'not-found'}), \
+                patch.object(guard.subprocess, 'run') as run:
+            guard.stop_managed_services({item.pid:item})
+        run.assert_not_called()
 
     def test_delayed_auto_restart_without_pid_is_stopped(self):
         with patch.object(guard, 'service_properties', side_effect=[self.service(), self.service(ActiveState='inactive')]), \
@@ -299,7 +335,9 @@ class ServiceTests(unittest.TestCase):
                 guard.stop_managed_services({})
 
     def test_service_foreign_owner_or_replaced_exec_is_rejected(self):
-        for item in (self.service(User='root'), self.service(ExecStart='/robot/camera-supervisor')):
+        for item in (self.service(User='root'), self.service(ExecStart='/robot/camera-supervisor'),
+                     self.service(ExecStart='/bin/echo /other/scripts/run_g1_debug.sh'),
+                     self.service(ExecStart='/bin/bash -c /other/scripts/run_g1_debug.sh')):
             with self.subTest(item=item), patch.object(guard, 'service_properties', return_value=item), \
                     patch.object(guard.subprocess, 'run') as run:
                 with self.assertRaises(RuntimeError):

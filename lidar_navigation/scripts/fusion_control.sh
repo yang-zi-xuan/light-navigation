@@ -25,7 +25,6 @@ case "$action" in
     exec /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --shutdown-owned "$ROOT"
     ;;
   restart)
-    /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --shutdown-owned "$ROOT"
     action=start
     ;;
 esac
@@ -49,41 +48,18 @@ case "$action" in
   start)
     # Fail incomplete installations once, before an owner can enter its restart loop.
     /usr/bin/python3 "$ROOT/scripts/check_navigation_install.py" --actuate "$actuate"
-    # Shared with jiarun g1_control, including its backoff periods when no ROS
-    # child exists. Acquire before any conflict cleanup; a scan alone races starts.
-    shared_locks="$HOME/.cache/g1-debug-locks"
-    mkdir -p "$shared_locks"
-    exec 8>"$shared_locks/control.lock"
-    if ! flock -n 8; then
-      echo "已有 G1 托管入口运行，请先在所属工作区 shutdown；本次没有启动或关闭任何组件。" >&2
-      exit 1
-    fi
-    # Legacy direct run_g1_debug entries hold these component locks even without
-    # g1_control. Keep them for this entire owned lifetime, including recovery.
-    exec 14>"$shared_locks/localization.lock"
-    exec 15>"$shared_locks/navigation.lock"
-    if ! flock -n 14 || ! flock -n 15; then
-      echo "已有定位或导航入口运行，请先退出原入口。" >&2
-      exit 1
-    fi
-    # Keep the console reservation during whole-stack backoff as well.
-    exec 16>"$shared_locks/web.lock"
-    flock -n 16 || { echo "已有 console 入口运行，请先在所属工作区关闭。" >&2; exit 1; }
     export G1_CONSOLE_LAUNCHER="$ROOT/scripts/run_jiarun_console.sh"
     export G1_CONSOLE_WORKSPACE="${G1_CONSOLE_WORKSPACE:-$HOME/jiarun/G1_of_Astra_ws}"
     export G1_CONSOLE_ENABLE_GOALS="$actuate"
-    bash "$G1_CONSOLE_LAUNCHER" --check-only
-    if [[ "$actuate" == true ]]; then
-      exec 17>"$shared_locks/bridge.lock"
-      flock -n 17 || { echo "已有 SDK 桥入口运行，请先退出原入口。" >&2; exit 1; }
-    fi
-    # Hold the existing startup lock before touching any other radar. A second
-    # invocation must never tear down the first invocation's live map.
-    exec 9>"/tmp/longan-lidar-fusion-${UID}.lock"
-    if ! flock -n 9; then
-      echo "本工作区雷达已启动，保留现有地图；请在原终端退出后再启动。" >&2
-      exit 1
-    fi
+    # Validate files/configuration before touching an existing navigation stack.
+    # Its console may still own the port; probe that only after shutdown.
+    bash "$G1_CONSOLE_LAUNCHER" --check-config
+    shared_locks="$HOME/.cache/g1-debug-locks"
+    mkdir -p "$shared_locks"
+    # A short-lived lock serializes detection, shutdown and installation of the
+    # next owner. The lifecycle owner releases it only after publishing its PID.
+    exec 7>"$shared_locks/takeover.lock"
+    flock -n 7 || { echo "另一雷达启动正在接替旧实例，请稍后再试。" >&2; exit 73; }
     python3 - <<'PY'
 from pathlib import Path
 import os
@@ -105,9 +81,36 @@ if conflicts:
     raise SystemExit('直控 Astra 仍在运行，请先停止直控任务。PID: '+','.join(conflicts))
 PY
     python3 "$ROOT/scripts/radar_process_guard.py"
+    exec 8>"$shared_locks/control.lock"
+    if ! flock -n 8; then
+      echo "仍有未能接替的 G1 托管入口占用锁，取消本次启动。" >&2
+      exit 1
+    fi
+    # Legacy direct run_g1_debug entries hold these component locks even without
+    # g1_control. Keep them for this entire owned lifetime, including recovery.
+    exec 14>"$shared_locks/localization.lock"
+    exec 15>"$shared_locks/navigation.lock"
+    if ! flock -n 14 || ! flock -n 15; then
+      echo "已有定位或导航入口运行，请先退出原入口。" >&2
+      exit 1
+    fi
+    # Keep the console reservation during whole-stack backoff as well.
+    exec 16>"$shared_locks/web.lock"
+    flock -n 16 || { echo "已有 console 入口运行，请先在所属工作区关闭。" >&2; exit 1; }
+    bash "$G1_CONSOLE_LAUNCHER" --check-only
+    if [[ "$actuate" == true ]]; then
+      exec 17>"$shared_locks/bridge.lock"
+      flock -n 17 || { echo "已有 SDK 桥入口运行，请先退出原入口。" >&2; exit 1; }
+    fi
+    # The previous owner has exited. Unknown lock holders are never killed.
+    exec 9>"/tmp/longan-lidar-fusion-${UID}.lock"
+    if ! flock -n 9; then
+      echo "雷达运行锁仍被占用，取消本次启动。" >&2
+      exit 1
+    fi
     # The owner alone retains FD 9; children close it, so an orphan cannot keep
     # the startup lock forever. Explicit signals cancel automatic recovery.
-    exec /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --run-owned "$ROOT" \
+    exec /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --startup-lock-fd 7 --run-owned "$ROOT" \
       -- ros2 launch g1_navigation_bringup fusion.launch.py "actuate:=$actuate" console:=true
     ;;
   pause|stop) exec ros2 service call /g1/navigation/pause std_srvs/srv/Trigger '{}' ;;

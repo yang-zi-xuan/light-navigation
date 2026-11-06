@@ -161,7 +161,7 @@ def shutdown_owned(root):
     print('本工作区雷达实例已停止。', flush=True)
 
 
-def run_owned(root, command):
+def run_owned(root, command, startup_lock_fd=None):
     if command and command[0] == '--':
         command = command[1:]
     if not command:
@@ -202,6 +202,9 @@ def run_owned(root, command):
                                      close_fds=True, start_new_session=True)
             state['launch_pid'] = child.pid
             write_owned_state(root, state)
+            if startup_lock_fd is not None:
+                os.close(startup_lock_fd)
+                startup_lock_fd = None
             print('G1 stack launch PID {}, attempt {}'.format(child.pid, state['attempt']), flush=True)
             while not stopping and child.poll() is None:
                 time.sleep(.05)
@@ -260,6 +263,7 @@ def status_owned(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--startup-lock-fd', type=int, help='Inherited startup transaction lock; released after owner registration')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--run-owned', metavar='WORKSPACE')
     mode.add_argument('--shutdown-owned', metavar='WORKSPACE')
@@ -267,8 +271,10 @@ def main():
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
+        if args.startup_lock_fd is not None and (args.startup_lock_fd < 3 or not args.run_owned):
+            raise ValueError('startup lock descriptor requires --run-owned and fd >= 3')
         if args.run_owned:
-            return run_owned(args.run_owned, args.command)
+            return run_owned(args.run_owned, args.command, args.startup_lock_fd)
         if args.shutdown_owned:
             shutdown_owned(args.shutdown_owned)
         else:

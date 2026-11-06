@@ -50,6 +50,15 @@ class JiarunConsoleEntryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '')
 
+    def test_check_config_allows_old_console_port_without_starting_a_second_server(self):
+        with socket.socket() as existing:
+            existing.bind(('127.0.0.1', self.port))
+            existing.listen()
+            result = self.run_entry('--check-config')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, '')
+            self.assertNotEqual(self.run_entry('--check-only').returncode, 0)
+
     def test_console_reuses_package_without_replacing_longan_overlay(self):
         result = self.run_entry()
         self.assertEqual(result.returncode, 0, result.stderr)

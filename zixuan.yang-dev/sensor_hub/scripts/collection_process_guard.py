@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Replace verified sensor_hub collectors without touching shared camera owners."""
+import argparse
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import time
+
+
+NODES = frozenset({
+    'phone_camera_node', 'phone_gps_node', 'phone_navigation_node', 'g1_node',
+    'livox_node', 'realsense_node', 'odometry_node', 'pocket3_node',
+    'buffer_manager', 'lifecycle_node', 'supervisor_node',
+})
+PHONE_NODES = frozenset({'phone_camera_node', 'phone_gps_node', 'phone_navigation_node'})
+SERVICES = ('astra-sensors.service', 'astra-phone-sensors.service')
+ACTIVE = {'active', 'activating', 'reloading', 'deactivating'}
+
+
+@dataclass(frozen=True)
+class Process:
+    pid: int
+    ppid: int
+    start_time: int
+    uid: int
+    argv: tuple
+    state: str = 'S'
+    domain: str = '0'
+    user_service: str = None
+
+
+def normalized_domain(value):
+    if not re.fullmatch(r'[0-9]{1,3}', str(value)) or int(value) > 232:
+        raise ValueError('ROS domain must be between 0 and 232')
+    return str(int(value))
+
+
+def entrypoint(argv):
+    if not argv:
+        return '', ()
+    program = Path(argv[0]).name
+    interpreted = program in {'python', 'python3', 'bash', 'sh'} or program.startswith('python3.')
+    if interpreted:
+        return (argv[1], argv[2:]) if len(argv) > 1 else ('', ())
+    return argv[0], argv[1:]
+
+
+def classify(process):
+    if process.state in {'Z', 'X'}:
+        return None
+    entry, args = entrypoint(process.argv)
+    name = Path(entry).name
+    if name == 'ros2' and args[:3] == ('launch', 'sensor_hub', 'sensor_hub.launch.py'):
+        return 'launch'
+    # Require the installed package path, not just a common process basename.
+    if name in NODES and Path(entry).parts[-3:-1] == ('lib', 'sensor_hub'):
+        return 'phone' if name in PHONE_NODES else 'node'
+    if entry == '-m' and args and args[0].startswith('sensor_hub.'):
+        name = args[0].split('.', 1)[1]
+        if name in NODES:
+            return 'phone' if name in PHONE_NODES else 'node'
+    # Do not select waiting startup shells, independent recorders, or cameras.
+    return None
+
+
+def is_phone_driver(process):
+    name = Path(entrypoint(process.argv)[0]).name
+    return (name in {'scrcpy', 'gst-launch-1.0'} or
+            (name == 'adb' and 'shell' in process.argv))
+
+
+def user_service_from_cgroup(text):
+    for line in text.splitlines():
+        components = line.split(':', 2)[-1].split('/')
+        for index, component in enumerate(components):
+            if re.fullmatch(r'user@[0-9]+\.service', component):
+                units = [part for part in components[index + 1:] if part.endswith('.service')]
+                if units:
+                    return units[-1]
+    return None
+
+
+def read_process(pid):
+    directory = Path('/proc') / str(pid)
+    try:
+        fields = (directory / 'stat').read_text().rpartition(')')[2].split()
+        argv = tuple(part.decode(errors='replace') for part in
+                     (directory / 'cmdline').read_bytes().split(b'\0') if part)
+        try:
+            environment = dict(part.split(b'=', 1) for part in
+                               (directory / 'environ').read_bytes().split(b'\0') if b'=' in part)
+            domain = normalized_domain(environment.get(b'ROS_DOMAIN_ID', b'0').decode())
+        except (PermissionError, ValueError, UnicodeError):
+            domain = None
+        return Process(int(pid), int(fields[1]), int(fields[19]), directory.stat().st_uid,
+                       argv, fields[0], domain,
+                       user_service_from_cgroup((directory / 'cgroup').read_text()))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def scan_processes():
+    processes = {}
+    for entry in Path('/proc').iterdir():
+        if entry.name.isdigit():
+            process = read_process(int(entry.name))
+            if process is not None:
+                processes[process.pid] = process
+    return processes
+
+
+def select_targets(processes, uid, protected, domain):
+    domain = normalized_domain(domain)
+    selected = {}
+    children = {}
+    for process in processes.values():
+        children.setdefault(process.ppid, []).append(process)
+    for pid, process in processes.items():
+        role = classify(process)
+        if not role or pid in protected:
+            continue
+        source_domain = process.domain
+        if role == 'launch':
+            pending, seen, domains = list(children.get(pid, [])), set(), set()
+            while pending:
+                child = pending.pop()
+                if child.pid in seen:
+                    continue
+                seen.add(child.pid)
+                if classify(child):
+                    domains.add(child.domain)
+                pending.extend(children.get(child.pid, []))
+            if domains:
+                if None in domains or (domain in domains and len(domains) > 1):
+                    raise RuntimeError('采集启动器包含不明或多个 ROS domain，取消本次启动。')
+                if domain not in domains:
+                    continue
+                source_domain = domain
+        if source_domain is None:
+            raise RuntimeError('无法确认采集进程的 ROS domain，PID: ' + str(pid))
+        if source_domain != domain:
+            continue
+        if process.uid != uid:
+            raise RuntimeError('同一 ROS domain 的采集属于其他用户，PID: ' + str(pid))
+        if process.user_service and process.user_service not in SERVICES:
+            raise RuntimeError('采集由未识别的用户服务监管，需先停止该服务: ' + process.user_service)
+        selected[pid] = process
+    # Only the phone capture subprocesses are descendants we may terminate.
+    # A shared D435 daemon may remain in the old service's cgroup and must live.
+    pending = [item for item in selected.values() if classify(item) == 'phone']
+    while pending:
+        parent = pending.pop()
+        for child in children.get(parent.pid, []):
+            if (child.pid not in selected and child.pid not in protected and
+                    child.uid == uid and child.state not in {'Z', 'X'} and is_phone_driver(child)):
+                selected[child.pid] = child
+                pending.append(child)
+    return selected
+
+
+def send_signal(process, number):
+    current = read_process(process.pid)
+    if current and current.start_time == process.start_time and current.uid == process.uid:
+        try:
+            os.kill(process.pid, number)
+        except ProcessLookupError:
+            pass
+
+
+def stop_conflicts(scan, send, clock, sleep, uid, protected, domain,
+                   grace=(8, 3, 1), announce=print, initial_targets=()):
+    tracked = {(item.pid, item.start_time): item for item in initial_targets}
+
+    def refresh():
+        processes = scan()
+        targets = select_targets(processes, uid, protected, domain)
+        for old in tracked.values():
+            current = processes.get(old.pid)
+            if (current and current.start_time == old.start_time and current.uid == uid
+                    and current.state not in {'Z', 'X'}):
+                targets[current.pid] = current
+        tracked.update({(item.pid, item.start_time): item for item in targets.values()})
+        return targets
+
+    pending = refresh()
+    if not pending:
+        announce('手机采集启动检查：没有同域旧采集进程。')
+        return
+    announce('正在关闭同域旧采集，PID: ' + ','.join(map(str, sorted(pending))))
+    for number, timeout in zip((signal.SIGINT, signal.SIGTERM, signal.SIGKILL), grace):
+        deadline, sent = clock() + timeout, set()
+        while True:
+            pending = refresh()
+            if not pending:
+                sleep(.2)
+                if not refresh():
+                    announce('旧采集已退出。')
+                    return
+                pending = refresh()
+            for process in pending.values():
+                if number == signal.SIGINT and process.ppid in pending:
+                    continue
+                identity = (process.pid, process.start_time)
+                if identity not in sent:
+                    send(process, number)
+                    if process.state in {'T', 't'}:
+                        send(process, signal.SIGCONT)
+                    sent.add(identity)
+            if clock() >= deadline:
+                break
+            sleep(.1)
+    remaining = refresh()
+    if remaining:
+        raise RuntimeError('旧采集尚未退出，取消启动。PID: ' + ','.join(map(str, sorted(remaining))))
+
+
+def service_properties(name):
+    result = subprocess.run(['systemctl', '--user', 'show', name, '--no-pager',
+                             '--property=LoadState,ActiveState,MainPID,ExecStart,Environment,KillMode'],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+    properties = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    if result.returncode and properties.get('LoadState') != 'not-found':
+        raise RuntimeError('无法检查采集服务 ' + name + '，取消本次启动。')
+    return properties
+
+
+def validate_service(name, properties, processes, protected, domain):
+    if properties.get('ActiveState') not in ACTIVE:
+        return False
+    main_pid = int(properties.get('MainPID') or '0')
+    if main_pid in protected:
+        return False
+    process = processes.get(main_pid)
+    environment = dict(part.split('=', 1) for part in
+                       shlex.split(properties.get('Environment', '')) if '=' in part)
+    source_domain = normalized_domain(environment.get('ROS_DOMAIN_ID', '0'))
+    if process is not None:
+        if process.domain is None:
+            raise RuntimeError('无法确认采集服务的 ROS domain: ' + name)
+        source_domain = process.domain
+    if source_domain != domain:
+        return False
+    command = re.search(r'argv\[\]=(.*?)\s*;', properties.get('ExecStart', ''))
+    argv = tuple(shlex.split(command.group(1))) if command else ()
+    entry = Path(entrypoint(argv)[0]).name
+    if entry not in {'run_phone_sensors.sh', 'run_g1_15_sensors.sh', 'start_sensor_hub.sh'}:
+        raise RuntimeError('同名服务并非已识别的采集入口: ' + name)
+    if entry != 'run_phone_sensors.sh' and properties.get('KillMode') != 'process':
+        raise RuntimeError('采集服务未隔离共享相机进程，取消自动关闭: ' + name)
+    return True
+
+
+def stop_services(processes, protected, domain):
+    # Check every service before the first stop, including auto-restart backoff.
+    names = [name for name in SERVICES if validate_service(
+        name, service_properties(name), processes, protected, domain)]
+    for name in names:
+        if not validate_service(name, service_properties(name), scan_processes(), protected, domain):
+            continue
+        subprocess.run(['systemctl', '--user', '--no-ask-password', 'stop', name],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=35)
+        if service_properties(name).get('ActiveState') not in {'inactive', 'failed'}:
+            raise RuntimeError('采集服务尚未停止: ' + name)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--domain', required=True, type=normalized_domain)
+    args = parser.parse_args()
+    try:
+        processes = scan_processes()
+        protected = {os.getpid()}
+        process = processes.get(os.getpid())
+        while process is not None and process.ppid not in protected:
+            protected.add(process.ppid)
+            process = processes.get(process.ppid)
+        targets = select_targets(processes, os.getuid(), protected, args.domain)
+        stop_services(processes, protected, args.domain)
+        stop_conflicts(scan_processes, send_signal, time.monotonic, time.sleep,
+                       os.getuid(), protected, args.domain, initial_targets=targets.values())
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, str(error) + '\n')
+
+
+if __name__ == '__main__':
+    main()

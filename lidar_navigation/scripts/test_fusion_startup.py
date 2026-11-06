@@ -31,14 +31,15 @@ class FusionStartupTests(unittest.TestCase):
         (scripts/'check_navigation_install.py').write_text('import os, sys\nsys.exit(int(os.environ.get("TEST_INSTALL_RESULT", "0")))\n')
         # Console preflight has separate tests; never start a server in lifecycle fixtures.
         (scripts/'run_jiarun_console.sh').write_text(
-            '#!/usr/bin/env bash\n[[ $# == 1 && \"$1\" == --check-only ]]\n')
+            '#!/usr/bin/env bash\n[[ $# == 1 && ( "$1" == --check-only || "$1" == --check-config ) ]]\nexit "${TEST_CONSOLE_RESULT:-0}"\n')
         (self.root/'dds.bash').write_text('true\n')
         (self.root/'install/setup.bash').write_text('export PATH="$TEST_BIN:$PATH"\n')
         (scripts/'build_g1_workspace.sh').write_text('echo build >> "$TEST_EVENTS"\n')
         (binaries/'python3').write_text('''#!/usr/bin/env bash
 if [[ "$1" == - ]]; then cat >/dev/null; exit 0; fi
 echo guard >> "$TEST_EVENTS"
-exit "${TEST_GUARD_RESULT:-0}"
+[[ "${TEST_GUARD_RESULT:-0}" == 0 ]] || exit "$TEST_GUARD_RESULT"
+/usr/bin/python3 "$TEST_ROOT/scripts/g1_process_lifecycle.py" --shutdown-owned "$TEST_ROOT"
 ''')
         (binaries/'ros2').write_text('''#!/usr/bin/python3
 import os, signal, sys, time
@@ -65,7 +66,7 @@ if sys.argv[1] == 'launch':
         self.events = self.root/'events'
         self.release = self.root/'release'
         self.launched = self.root/'launched'
-        self.env = dict(os.environ, HOME=str(self.root), TEST_BIN=str(binaries), TEST_EVENTS=str(self.events),
+        self.env = dict(os.environ, HOME=str(self.root), TEST_ROOT=str(self.root), TEST_BIN=str(binaries), TEST_EVENTS=str(self.events),
                         TEST_LAUNCHED=str(self.launched), TEST_RELEASE=str(self.release),
                         G1_DDS_SETUP=str(self.root/'dds.bash'), G1_ROS_DOMAIN_ID='185')
         self.child = None
@@ -85,6 +86,7 @@ if sys.argv[1] == 'launch':
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=12)
 
     def launch(self, *args, **environment):
+        self.launched.unlink(missing_ok=True)
         self.child = subprocess.Popen(['bash', str(self.entry), 'start', *args],
                                      env=dict(self.env, **environment), stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True)
@@ -96,15 +98,29 @@ if sys.argv[1] == 'launch':
         self.assertTrue(self.launched.exists())
         return int(self.launched.read_text())
 
-    def test_duplicate_start_does_not_run_cleanup_again(self):
-        self.launch('--actuate')
-        result = self.run_entry('start')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.events.read_text().splitlines(), [
-            'guard', 'ros2 launch g1_navigation_bringup fusion.launch.py actuate:=true console:=true'])
+    def test_duplicate_start_replaces_old_instance_and_releases_transaction_lock(self):
+        first_pid = self.launch('--no-actuate')
+        first = self.child
+        second_pid = self.launch('--actuate')
+        self.assertNotEqual(first_pid, second_pid)
+        self.assertEqual(first.communicate(timeout=2)[1], '')
+        self.assertEqual(first.returncode, 0)
         self.assertIsNone(self.child.poll())
+        self.assertEqual(self.events.read_text().splitlines().count('guard'), 2)
+        self.assertIn('actuate:=true', self.events.read_text())
         self.assertEqual(self.run_entry('shutdown').returncode, 0)
         self.assertEqual(self.child.wait(timeout=5), 0)
+
+    def test_parallel_start_transaction_is_not_allowed_to_cleanup(self):
+        import fcntl
+        locks = self.root/'.cache/g1-debug-locks'
+        locks.mkdir(parents=True)
+        with (locks/'takeover.lock').open('w') as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_entry('start')
+            self.assertEqual(result.returncode, 73)
+            self.assertFalse(self.events.exists())
+            self.assertFalse(self.launched.exists())
 
     def test_crash_restarts_whole_launch_and_explicit_stop_cancels_retry(self):
         first = self.launch()
@@ -189,7 +205,7 @@ if sys.argv[1] == 'launch':
                 self.assertIsNone(self.child.poll())
                 self.assertEqual(int(self.launched.read_text()), first)
 
-    def test_shared_owner_or_legacy_component_lock_rejects_before_guard(self):
+    def test_unknown_component_lock_still_rejects_after_safe_cleanup(self):
         import fcntl
         locks = self.root/'.cache/g1-debug-locks'
         locks.mkdir(parents=True)
@@ -198,8 +214,19 @@ if sys.argv[1] == 'launch':
                 fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 result = self.run_entry('start', '--actuate')
                 self.assertNotEqual(result.returncode, 0)
-                self.assertFalse(self.events.exists(), 'guard must not run while another owner holds a lock')
+                self.assertEqual(self.events.read_text().splitlines()[-1], 'guard')
                 self.assertFalse(self.launched.exists())
+
+    def test_failed_restart_preflight_keeps_existing_instance(self):
+        first_pid = self.launch()
+        first_events = self.events.read_text()
+        for environment in ({'TEST_INSTALL_RESULT':'1'}, {'TEST_CONSOLE_RESULT':'1'}):
+            with self.subTest(environment=environment):
+                result = self.run_entry('restart', **environment)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIsNone(self.child.poll())
+                self.assertEqual(self.launched.read_text(), str(first_pid))
+                self.assertEqual(self.events.read_text(), first_events)
 
     def test_non_start_actions_do_not_cleanup(self):
         for action in ('build', 'pause', 'resume', 'status'):

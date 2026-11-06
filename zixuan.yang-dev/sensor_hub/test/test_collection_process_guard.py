@@ -1,0 +1,252 @@
+"""Fake process/service inventories only: no signals, ROS, USB or systemd access."""
+from dataclasses import replace
+import importlib.util
+from pathlib import Path
+import signal
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+spec = importlib.util.spec_from_file_location('collection_process_guard',
+    Path(__file__).resolve().parents[1] / 'scripts/collection_process_guard.py')
+guard = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = guard
+spec.loader.exec_module(guard)
+UID = 1000
+
+
+def process(pid, argv, ppid=1, uid=UID, domain='0', state='S', start=None, service=None):
+    return guard.Process(pid, ppid, pid * 100 if start is None else start,
+                         uid, tuple(argv), state, domain, service)
+
+
+def launch(pid=10, **kwargs):
+    return process(pid, ['python3', '/opt/ros/foxy/bin/ros2', 'launch',
+                         'sensor_hub', 'sensor_hub.launch.py'], **kwargs)
+
+
+def node(pid=11, name='phone_camera_node', **kwargs):
+    return process(pid, ['python3', '/other/install/sensor_hub/lib/sensor_hub/' + name], **kwargs)
+
+
+class SelectionTests(unittest.TestCase):
+    def selected(self, *items, domain='0', protected=()):
+        return guard.select_targets({item.pid: item for item in items}, UID, set(protected), domain)
+
+    def test_matches_launch_and_installed_or_module_nodes(self):
+        items = [launch(), node(), process(12, ['python3', '-m', 'sensor_hub.phone_gps_node'])]
+        self.assertEqual(set(self.selected(*items)), {10, 11, 12})
+
+    def test_matching_names_in_other_programs_are_not_targets(self):
+        for argv in (['grep', 'phone_camera_node'], ['bash', '-c', 'ros2 launch sensor_hub sensor_hub.launch.py'],
+                     ['python3', '-c', 'sensor_hub.phone_camera_node'], ['/unrelated/phone_camera_node'],
+                     ['python3', '/other/install/sensor_hub/lib/sensor_hub/record_phone_image'],
+                     ['ros2', 'launch', 'other', 'sensor_hub.launch.py']):
+            with self.subTest(argv=argv):
+                self.assertFalse(self.selected(process(10, argv)))
+
+    def test_waiting_startup_shells_are_not_terminated(self):
+        for name in ('run_phone_sensors.sh', 'run_g1_15_sensors.sh', 'start_sensor_hub.sh'):
+            with self.subTest(name=name):
+                self.assertFalse(self.selected(process(10, ['bash', '/other/' + name])))
+
+    def test_only_phone_subprocesses_and_explicit_nodes_are_selected(self):
+        items = [launch(), node(ppid=10), node(12, 'realsense_node', ppid=10),
+                 process(13, ['/other/phone_camera/bin/scrcpy', '--video-source=camera'], ppid=11),
+                 process(14, ['gst-launch-1.0', '-q', 'filesrc'], ppid=11),
+                 process(15, ['adb', '-s', 'phone', 'shell', 'scrcpy'], ppid=13),
+                 process(16, ['adb', '-L', 'tcp:5037', 'fork-server', 'server'], ppid=13),
+                 process(17, ['python3', '/other/stream_depth_history.py'], ppid=10),
+                 process(18, ['/other/g1_four_policies'], ppid=1),
+                 process(19, ['python3', '-m', 'agent_harness.ros_sensor_bridge'], ppid=1)]
+        self.assertEqual(set(self.selected(*items)), {10, 11, 12, 13, 14, 15})
+
+    def test_other_domains_protected_ancestors_and_dead_nodes_survive(self):
+        self.assertEqual(set(self.selected(launch(), node(domain='185'), node(12, state='Z'),
+                                          node(13), protected={10})), {13})
+
+    def test_child_domain_controls_launch_domain(self):
+        self.assertFalse(self.selected(launch(domain='0'), node(ppid=10, domain='185')))
+        self.assertEqual(set(self.selected(launch(domain='0'), node(ppid=10, domain='185'), domain='185')), {10, 11})
+
+    def test_mixed_domain_launch_is_not_stopped(self):
+        with self.assertRaises(RuntimeError):
+            self.selected(launch(), node(ppid=10), node(12, ppid=10, domain='185'))
+
+    def test_foreign_user_or_unreadable_domain_blocks(self):
+        for item in (node(uid=UID + 1), node(domain=None)):
+            with self.subTest(item=item), self.assertRaises(RuntimeError):
+                self.selected(item)
+        self.assertFalse(self.selected(node(uid=UID + 1, domain='185')))
+
+    def test_unknown_user_service_blocks_but_known_collectors_are_selected(self):
+        with self.assertRaisesRegex(RuntimeError, 'custom-collector.service'):
+            self.selected(node(service='custom-collector.service'))
+        self.assertEqual(set(self.selected(node(service='astra-sensors.service'))), {11})
+        self.assertFalse(self.selected(node(domain='185', service='custom-collector.service')))
+
+    def test_cgroup_does_not_mistake_ssh_or_user_manager_for_a_collection_service(self):
+        self.assertIsNone(guard.user_service_from_cgroup('0::/system.slice/sshd.service'))
+        self.assertIsNone(guard.user_service_from_cgroup('0::/user.slice/user-1000.slice/session-1.scope'))
+        self.assertIsNone(guard.user_service_from_cgroup('0::/user.slice/user-1000.slice/user@1000.service/app.slice/vscode.scope'))
+        self.assertEqual(guard.user_service_from_cgroup(
+            '0::/user.slice/user-1000.slice/user@1000.service/app.slice/custom-collector.service'),
+            'custom-collector.service')
+
+    def test_canonical_domains_and_invalid_domains(self):
+        self.assertEqual(guard.normalized_domain('007'), '7')
+        for value in ('-1', '233', 'nonsense', '', '0000'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                guard.normalized_domain(value)
+
+
+class World:
+    def __init__(self, *items):
+        self.items = {item.pid: item for item in items}
+        self.now, self.signals = 0., []
+        self.after_send = lambda *_: None
+        self.after_sleep = lambda: None
+
+    def scan(self):
+        return dict(self.items)
+
+    def send(self, item, number):
+        self.signals.append((item.pid, item.start_time, number))
+        self.after_send(item, number)
+
+    def sleep(self, seconds):
+        self.now += seconds
+        self.after_sleep()
+
+    def stop(self, **kwargs):
+        guard.stop_conflicts(self.scan, self.send, lambda: self.now, self.sleep,
+                             UID, set(), '0', grace=(.2, .2, .2), announce=lambda *_: None, **kwargs)
+
+
+class ShutdownTests(unittest.TestCase):
+    def test_launch_gets_first_interrupt_and_shared_camera_survives(self):
+        camera = process(13, ['python3', '/other/stream_depth_history.py'], ppid=10)
+        world = World(launch(), node(ppid=10), camera)
+        def stop_tree(item, number):
+            if item.pid == 10:
+                world.items = {13: camera}
+        world.after_send = stop_tree
+        world.stop()
+        self.assertEqual(world.signals, [(10, 1000, signal.SIGINT)])
+        self.assertEqual(world.items, {13: camera})
+
+    def test_orphaned_phone_driver_remains_tracked(self):
+        child = process(12, ['scrcpy', '--video-source=camera'], ppid=11)
+        world = World(node(), child)
+        def orphan(item, number):
+            world.items.pop(item.pid, None)
+            if item.pid == 11:
+                world.items[12] = replace(child, ppid=1)
+        world.after_send = orphan
+        world.stop()
+        self.assertEqual({pid for pid, _, _ in world.signals}, {11, 12})
+
+    def test_initial_phone_driver_remains_tracked_after_systemd_parent_exit(self):
+        old = process(12, ['scrcpy', '--video-source=camera'], ppid=11)
+        world = World(replace(old, ppid=1))
+        world.after_send = lambda item, _: world.items.pop(item.pid, None)
+        world.stop(initial_targets=[old])
+        self.assertEqual(world.signals[0][0], 12)
+
+    def test_reused_pid_is_not_stopped(self):
+        old = process(12, ['scrcpy'], ppid=11)
+        replacement = process(12, ['/unrelated/process'], start=999)
+        world = World(replacement)
+        world.stop(initial_targets=[old])
+        self.assertFalse(world.signals)
+
+    def test_escalates_and_checks_quiet_interval(self):
+        world = World(node())
+        spawned = []
+        world.after_send = lambda item, number: world.items.pop(item.pid, None) if number == signal.SIGTERM else None
+        def once():
+            if not world.items and not spawned:
+                world.items[12] = node(12)
+                spawned.append(True)
+        world.after_sleep = once
+        world.stop()
+        self.assertEqual({pid for pid, _, _ in world.signals}, {11, 12})
+        self.assertIn(signal.SIGTERM, [number for _, _, number in world.signals])
+
+    def test_unresponsive_collector_fails_start(self):
+        world = World(node())
+        with self.assertRaises(RuntimeError):
+            world.stop()
+        self.assertEqual([number for _, _, number in world.signals],
+                         [signal.SIGINT, signal.SIGTERM, signal.SIGKILL])
+
+    def test_stopped_collector_is_resumed_to_handle_interrupt(self):
+        world = World(node(state='T'))
+        world.after_send = lambda item, number: world.items.pop(item.pid, None) if number == signal.SIGCONT else None
+        world.stop()
+        self.assertEqual([number for _, _, number in world.signals], [signal.SIGINT, signal.SIGCONT])
+
+    def test_send_verifies_pid_start_time_and_uid(self):
+        old = node()
+        for current in (None, replace(old, start_time=99), replace(old, uid=UID + 1)):
+            with self.subTest(current=current), patch.object(guard, 'read_process', return_value=current), \
+                    patch.object(guard.os, 'kill') as kill:
+                guard.send_signal(old, signal.SIGINT)
+                kill.assert_not_called()
+
+
+def properties(entry='run_g1_15_sensors.sh', **updates):
+    result = {'LoadState': 'loaded', 'ActiveState': 'active', 'MainPID': '10',
+              'ExecStart': '{ path=/bin/bash ; argv[]=/bin/bash /other/' + entry + ' ; ignore_errors=no ; }',
+              'Environment': 'ROS_DOMAIN_ID=0', 'KillMode': 'process'}
+    result.update(updates)
+    return result
+
+
+class ServiceTests(unittest.TestCase):
+    def test_known_collection_service_including_restart_backoff(self):
+        for info in (properties(), properties(MainPID='0', ActiveState='activating')):
+            self.assertTrue(guard.validate_service('astra-sensors.service', info, {}, set(), '0'))
+
+    def test_foreign_domain_and_current_launcher_service_are_preserved(self):
+        self.assertFalse(guard.validate_service('astra-sensors.service', properties(),
+                                               {10: launch(domain='185')}, set(), '0'))
+        self.assertFalse(guard.validate_service('astra-sensors.service', properties(), {}, {10}, '0'))
+
+    def test_unknown_exec_or_shared_camera_group_kill_blocks(self):
+        for info in (properties(entry='unrelated.sh'), properties(KillMode='control-group'),
+                     properties(ExecStart='{ argv[]=/bin/bash -c run_phone_sensors.sh ; }')):
+            with self.subTest(info=info), self.assertRaises(RuntimeError):
+                guard.validate_service('astra-sensors.service', info, {}, set(), '0')
+        self.assertTrue(guard.validate_service('astra-phone-sensors.service',
+                        properties(entry='run_phone_sensors.sh', KillMode='control-group'), {}, set(), '0'))
+
+    def test_checks_all_services_before_stopping_any(self):
+        def props(name):
+            return properties() if name == guard.SERVICES[0] else properties(entry='unrelated.sh')
+        with patch.object(guard, 'service_properties', side_effect=props), \
+                patch.object(guard.subprocess, 'run') as run:
+            with self.assertRaises(RuntimeError):
+                guard.stop_services({}, set(), '0')
+            run.assert_not_called()
+
+    def test_only_known_services_are_stopped_and_inactive_is_verified(self):
+        stopped = []
+        def props(name):
+            return properties(ActiveState='inactive' if name in stopped else 'active')
+        def run(argv, **kwargs):
+            self.assertEqual(argv[:4], ['systemctl', '--user', '--no-ask-password', 'stop'])
+            self.assertIn(argv[4], guard.SERVICES)
+            stopped.append(argv[4])
+            return SimpleNamespace(returncode=0)
+        with patch.object(guard, 'service_properties', side_effect=props), \
+                patch.object(guard, 'scan_processes', return_value={}), \
+                patch.object(guard.subprocess, 'run', side_effect=run):
+            guard.stop_services({}, set(), '0')
+        self.assertEqual(stopped, list(guard.SERVICES))
+
+
+if __name__ == '__main__':
+    unittest.main()

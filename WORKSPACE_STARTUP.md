@@ -43,11 +43,10 @@ bash robot_stack.sh logs
 
 默认提供手机普通图 640×360、高清图 1280×720（均约 1 Hz）、GPS、导航信息及已配置的 D435/里程计观测。Pocket 3 和自动录制关闭。重复 `start` 会保留已有服务；前台单独采集仍需先在原终端退出。Mid360s 原始点云和 IMU 采集已通过 `astra-mid360s.service` 设置开机自启，进程退出后每 3 秒重启。定位、规划及其他传感器采集沿用手动启动。雷达服务管理详见 [G1 #15 联合运行](G1_15_STACK.md#mid360s-开机采集与故障恢复)。
 
-只用手机时，先退出其他前台手机采集，再运行：
+只用手机时运行以下命令；入口会先检测并关闭同一 ROS 域中当前用户的已有 sensor_hub 采集实例（包括后台采集服务），再启动手机采集：
 
 ```bash
 cd /home/unitree/astra-navigation
-systemctl --user stop astra-sensors astra-phone-sensors
 bash run_phone_sensors.sh
 ```
 
@@ -64,10 +63,9 @@ cd /home/unitree/astra-navigation/hiking_deploy_g1
 
 `--nodryrun` 会启用真实电机输出，按终端提示操作手柄并选择策略。手柄接管与急停始终保留。
 
-终端二将只观察的雷达组切换为运动输出模式，保留已启动的雷达驱动与传感器采集：
+终端二启动雷达运动模式；入口先检测并关闭同一 ROS 域中当前用户的旧雷达导航实例，再启动新实例，保留原始雷达驱动和传感器采集：
 
 ```bash
-systemctl --user stop astra-lidar-observe
 cd /home/unitree/astra-navigation/lidar_navigation
 G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh start --actuate
 ```

@@ -14,7 +14,7 @@ setup(
         ("share/" + package_name + "/docs", ["README.md", "RECORDING.md"]),
         ("share/" + package_name + "/config", glob("config/*.yaml")),
         ("share/" + package_name + "/launch", glob("launch/*.py")),
-        ("share/" + package_name + "/scripts", glob("scripts/*.sh")),
+        ("share/" + package_name + "/scripts", glob("scripts/*.sh") + glob("scripts/*.py")),
         ("share/" + package_name + "/drivers/pocket3_roll", glob("drivers/pocket3_roll/*")),
     ],
     install_requires=["setuptools"],

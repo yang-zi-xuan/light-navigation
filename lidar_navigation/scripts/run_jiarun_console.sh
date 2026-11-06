@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compatibility filename; use this workspace's local console package only.
 set -eo pipefail
-[[ $# == 0 || ( $# == 1 && "$1" == --check-only ) ]] || { echo "Usage: $0 [--check-only]" >&2; exit 2; }
+[[ $# == 0 || ( $# == 1 && ( "$1" == --check-only || "$1" == --check-config ) ) ]] || { echo "Usage: $0 [--check-only|--check-config]" >&2; exit 2; }
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 workspace=${G1_CONSOLE_WORKSPACE:-$HOME/jiarun/G1_of_Astra_ws}
 workspace=$(cd -- "$workspace" && pwd -P)
@@ -22,7 +22,7 @@ export COLCON_CURRENT_PREFIX="$prefix"
 source "$share/package.bash"
 unset COLCON_CURRENT_PREFIX
 export G1_CONSOLE_PYTHON="$console_python"
-"$console_python" - "$workspace" "$prefix" "$share" "$port" <<'PYCODE'
+"$console_python" - "$workspace" "$prefix" "$share" "$port" "${1:-}" <<'PYCODE'
 from pathlib import Path
 import importlib.util
 import socket
@@ -40,6 +40,8 @@ origin = Path(module.origin).resolve()
 expected_source = (share / 'package.xml').resolve().parent / 'g1_console/server.py'
 if origin != expected_source.resolve() and not any(parent == base for base in (workspace, prefix) for parent in origin.parents):
     raise SystemExit('The selected console module is outside the selected local installation')
+if sys.argv[5] == '--check-config':
+    raise SystemExit(0)
 with socket.socket() as probe:
     probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
@@ -47,7 +49,7 @@ with socket.socket() as probe:
     except OSError as error:
         raise SystemExit('Console port is already occupied; existing server unchanged: ' + str(error))
 PYCODE
-[[ "${1:-}" != --check-only ]] || exit 0
+[[ $# == 0 ]] || exit 0
 web_index=$(readlink -f -- "$share/web/dist/index.html")
 goal_flag=--disable-goals
 [[ "$goals" != true ]] || goal_flag=--enable-goals

@@ -14,7 +14,7 @@ RADAR_NODES = {
     'point_lio_enhance_node', 'global_planning', 'forward_path_tracking',
     'mpc_tracking', 'se2_mpc_tracking', 'navigation_bridge_node',
     'navigation_bridge_sdk_node', 'relative_goal_bridge', 'navigation_manager',
-    'rog_map_node',
+    'rog_map_node', 'waypoint_queue',
 }
 RADAR_LAUNCHES = {
     'g1_navigation_bringup': {'fusion.launch.py', 'bringup.launch.py',
@@ -24,6 +24,9 @@ RADAR_LAUNCHES = {
     'mpc_tracking': {'mpc_tracking_launch.py'},
 }
 RADAR_SERVICE = 'g1-navigation-stack.service'
+USER_RADAR_SERVICE = 'astra-lidar-observe.service'
+# An SSH session may inherit the daemon cgroup; never stop the SSH service.
+SESSION_SERVICES = {'ssh.service', 'sshd.service'}
 
 
 @dataclass(frozen=True)
@@ -47,7 +50,7 @@ def classify(process):
     # as a shell -c string, grep query or log filename.
     interpreted = program in {'python', 'python3', 'bash', 'sh'} or program.startswith('python3.')
     entry = Path(argv[1]).name if interpreted and len(argv) > 1 else program
-    if program in RADAR_NODES or entry == 'navigation_manager':
+    if program in RADAR_NODES or entry in {'navigation_manager', 'waypoint_queue'}:
         return 'radar_node'
     if program in {'component_container', 'component_container_mt'}:
         return 'radar_container' if '__node:=g1_map_components' in argv else None
@@ -59,10 +62,12 @@ def classify(process):
         mode = argv[2] if entry != program and len(argv) > 2 else (
             argv[1] if entry == program and len(argv) > 1 else 'all')
         return 'radar_wrapper' if mode in {'all', 'passive', 'service', 'localization', 'navigation', 'bridge'} else None
+    if entry == 'start_g1_15_observe.sh':
+        return 'radar_wrapper'
     if entry == 'fusion_control.sh':
         mode = argv[2] if entry != program and len(argv) > 2 else (
             argv[1] if entry == program and len(argv) > 1 else 'start')
-        return 'radar_wrapper' if mode == 'start' else None
+        return 'radar_wrapper' if mode in {'start', 'restart'} else None
     if entry == 'ros2':
         offset = 2 if entry != program else 1
         if len(argv) > offset+2 and argv[offset] == 'launch':
@@ -119,6 +124,20 @@ def select_targets(processes, current_uid, protected, domain='0'):
         if pid in protected or not role:
             continue
         source_domain = process.domain
+        if role == 'radar_wrapper' and any(Path(arg).name in {'fusion_control.sh', 'start_g1_15_observe.sh'}
+                                           for arg in process.argv[:2]):
+            descendants, seen, has_radar = list(children.get(pid, [])), set(), False
+            while descendants:
+                child = descendants.pop()
+                if child.pid in seen:
+                    continue
+                seen.add(child.pid)
+                child_role = classify(child)
+                if child_role in {'radar_node', 'radar_container', 'radar_launch', 'radar_supervisor'}:
+                    has_radar = True
+                descendants.extend(children.get(child.pid, []))
+            if not has_radar:
+                continue
         if role in {'radar_wrapper', 'radar_supervisor'}:
             descendants, seen, domains = list(children.get(pid, [])), set(), set()
             while descendants:
@@ -239,41 +258,81 @@ def account_name():
     return pwd.getpwuid(os.getuid()).pw_name
 
 
-def stop_managed_services(targets, domain='0'):
-    services = {p.service for p in targets.values() if p.service}
-    properties = service_properties()
-    if (properties.get('LoadState') == 'loaded' and
-            properties.get('ActiveState') in {'active', 'activating', 'reloading', 'deactivating'}):
+def user_service_properties():
+    result = subprocess.run(['systemctl', '--user', 'show', USER_RADAR_SERVICE, '--no-pager',
+        '--property=LoadState,ActiveState,SubState,User,Environment,ExecStart,MainPID'],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, text=True)
+    properties = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    if result.returncode and properties.get('LoadState') != 'not-found':
+        raise RuntimeError('无法检查雷达观察服务，取消本次启动。')
+    return properties
+
+
+def service_entry_matches(properties, entries):
+    # Inspect the executable/script slot, never a shell command string or an
+    # unrelated argument that happens to mention a navigation script.
+    raw = properties.get('ExecStart', '')
+    if 'argv[]=' in raw:
+        raw = raw.split('argv[]=', 1)[1].split(' ;', 1)[0]
+    try:
+        argv = shlex.split(raw)
+    except ValueError:
+        return False
+    if not argv:
+        return False
+    program = Path(argv[0]).name
+    interpreted = program in {'python', 'python3', 'bash', 'sh'} or program.startswith('python3.')
+    entry = argv[1] if interpreted and len(argv) > 1 else argv[0]
+    return any(entry.endswith(suffix) for suffix in entries)
+
+
+def stop_managed_services(targets, domain='0', protected=()):
+    services = {p.service for p in targets.values() if p.service} - SESSION_SERVICES
+    unknown = services - {RADAR_SERVICE, USER_RADAR_SERVICE}
+    if unknown:
+        raise RuntimeError('雷达属于未识别的服务 '+','.join(sorted(unknown))+'，取消启动以保留其他程序。')
+    plans = []
+    for service, user, read_properties, entries in (
+            (RADAR_SERVICE, False, service_properties,
+             ('/scripts/run_g1_debug.sh', '/scripts/g1_stack_supervisor.py')),
+            (USER_RADAR_SERVICE, True, user_service_properties,
+             ('/scripts/start_g1_15_observe.sh', '/scripts/fusion_control.sh', '/scripts/g1_process_lifecycle.py'))):
+        properties = read_properties()
+        active = (properties.get('LoadState') == 'loaded' and properties.get('ActiveState') in
+                  {'active', 'activating', 'reloading', 'deactivating'})
+        if not active:
+            continue
+        main_pid = int(properties.get('MainPID') or '0')
+        if main_pid in protected:
+            continue  # This service is starting the new instance itself.
         environment = dict(value.split('=', 1) for value in shlex.split(properties.get('Environment', '')) if '=' in value)
         service_domain = environment.get('G1_ROS_DOMAIN_ID', environment.get('ROS_DOMAIN_ID', '0'))
-        main_pid = int(properties.get('MainPID') or '0')
         main_process = read_process(main_pid) if main_pid else None
         if main_process and main_process.domain is not None:
             service_domain = main_process.domain
-        if service_domain == domain:
-            # Even auto-restart with MainPID=0 must be stopped: its next
-            # generation would otherwise appear after our process scan.
-            owner = properties.get('User', '')
-            if owner not in {account_name(), str(os.getuid())}:
-                raise RuntimeError('雷达自启服务属于其他账户，取消本次启动。')
-            if not any(name in properties.get('ExecStart', '')
-                       for name in ('/scripts/run_g1_debug.sh', '/scripts/g1_stack_supervisor.py')):
-                raise RuntimeError('同名服务并非已识别的雷达服务，取消本次启动。')
-            services.add(RADAR_SERVICE)
-    for service in services:
-        # Never stop an arbitrary mixed robot service just because one radar
-        # process is its child. The known radar unit has Restart=always.
-        if service != RADAR_SERVICE:
-            raise RuntimeError('雷达属于未识别的服务 '+service+'，取消启动以保留其他程序。')
-        command = ['systemctl', '--no-ask-password', 'stop', service]
+        if service_domain != domain:
+            if service in services:
+                raise RuntimeError('雷达服务的 ROS 域与子进程不一致，取消本次启动。')
+            continue
+        owner = properties.get('User', '')
+        allowed_owners = {account_name(), str(os.getuid())} | ({''} if user else set())
+        if owner not in allowed_owners or (main_process and main_process.uid != os.getuid()):
+            raise RuntimeError('雷达自启服务属于其他账户，取消本次启动。')
+        if not service_entry_matches(properties, entries):
+            raise RuntimeError('同名服务并非已识别的雷达服务，取消本次启动。')
+        plans.append((service, user, read_properties))
+    # Validate every service before stopping any of them. Stop the manager first
+    # so a Restart=always policy cannot race the process cleanup below.
+    for service, user, read_properties in plans:
+        command = ['systemctl', *(['--user'] if user else []), '--no-ask-password', 'stop', service]
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
-        if result.returncode:
+        if result.returncode and not user:
             result = subprocess.run(['sudo', '-n', *command], stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, timeout=25)
         if result.returncode:
-            raise RuntimeError('无法停止会自动重启的雷达服务 '+service+'，取消本次启动；需先停止该服务。')
-        if service_properties().get('ActiveState') not in {'inactive', 'failed'}:
-            raise RuntimeError('雷达自启服务尚未停止，取消本次启动。')
+            raise RuntimeError('无法停止雷达服务 '+service+'，取消本次启动。')
+        if read_properties().get('ActiveState') not in {'inactive', 'failed'}:
+            raise RuntimeError('雷达服务尚未停止，取消本次启动。')
 
 
 def main():
@@ -293,7 +352,7 @@ def main():
             for process in targets.values():
                 print('PID=%d domain=%s role=%s' % (process.pid, process.domain, classify(process) or 'radar_child'))
             return
-        stop_managed_services(targets, domain)
+        stop_managed_services(targets, domain, protected)
         stop_conflicts(scan_processes, send_signal, time.monotonic, time.sleep,
                        os.getuid(), protected, domain=domain)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
