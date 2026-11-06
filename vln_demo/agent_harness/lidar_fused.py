@@ -22,6 +22,12 @@ OBSTACLE_RGB = (230, 81, 0)
 MAX_OBSTACLE_POINTS = 500000
 MAX_OBSTACLE_BYTES = 64 * 1024 * 1024
 MAX_POINT_STEP = 1024
+SELECTION_GUIDANCE = (
+    "雷达扫描图可能受环境与硬件因素影响，出现失真、漏检或误检。"
+    "选点以视觉为主要判断依据，通过相机确认道路、入口、语义边界和可通行性；"
+    "雷达图辅助确定 map 位置并提供障碍参考。亮色或缺少障碍不代表可通行；"
+    "视觉优先仍须遵守底层避障、急停和停止约束。"
+)
 
 
 class InvalidFusedMap(ValueError):
@@ -183,7 +189,8 @@ def fused_picture(grid, obstacles):
         "obstacles_outside_grid": outside, "obstacles_drawn_cells": len(occupied_cells),
         "legend": {"esdf": "black=0 m; white>=1 m obstacle distance; gray=unknown (-1)",
                    "obstacles": "orange #e65100=current obstacle projection; one cell per pixel",
-                   "warning": "ESDF brightness is not observed-free evidence; overlay is not motion classification"},
+                   "warning": "ESDF brightness is not observed-free evidence; overlay is not motion classification",
+                   "selection_guidance": SELECTION_GUIDANCE},
         "esdf_encoding": "distance_0_to_1m_as_91_to_1",
         "layers_synchronized": False,
     }

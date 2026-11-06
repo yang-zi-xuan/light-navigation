@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 from .codex_tools import validate
 from .decision_journal import DecisionJournal, safe_emit
+from .lidar_fused import SELECTION_GUIDANCE
 
 
 def failure(error, **extra):
@@ -161,6 +162,12 @@ class RobotRuntime:
             data = await self.rpc({"op": "observe_lidar", "include_image": True, "view": view})
             encoded = data.pop("image_base64", None)
             result = compact_state(data)
+            # Keep the current selection policy visible even when a long-lived
+            # ROS bridge still carries an earlier version of the image legend.
+            previous_legend = result.get("layer_legend")
+            legend = dict(previous_legend) if isinstance(previous_legend, dict) else {}
+            legend["selection_guidance"] = SELECTION_GUIDANCE
+            result["layer_legend"] = legend
             result.update(source=source, snapshot_id=data.get("snapshot_id"),
                           view=view, geometry=data.get("views", {}).get(view),
                           source_grid_topic=data.get("source_grid_topic"),

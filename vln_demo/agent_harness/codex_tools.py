@@ -46,7 +46,7 @@ TOOLS = {
         "只读缓存位姿、进度和waypoint_queue，不取图。detail=true附传感器状态；受理不等于到达。",
         {"detail": {"type": "boolean", "default": False}}, read_only=True),
     "robot_observe": spec(
-        "读取1–3个必要来源及年龄，include_state=true附状态。导航模型取图必须直接调用本MCP工具，同次接收TextContent+ImageContent并看图；不走exec/CLI路径再view_image，不打印base64或猜路径代替图片。CLI仅供人工/调试。map_fused将/esdf_map距离场灰度底图与/dynamic_obstacles橙红障碍投影合成完整图片，用于选点和同帧归档；map_grid暂不可用，不读取/g1/navigation/local_grid；phone为普通图。route为手机文字指引，route_map为地图，route_screen为完整导航界面，均不能用于robot_goal_pixel。图片ok/fresh与导航navigation_ok/navigable分开判断。Pocket 3暂禁：不得请求pocket3、pocket3_hd、camera_state。",
+        "读取1–3个必要来源及年龄，include_state=true附状态。导航模型取图必须直接调用本MCP工具，同次接收TextContent+ImageContent并看图；不走exec/CLI路径再view_image，不打印base64或猜路径代替图片。CLI仅供人工/调试。map_fused将/esdf_map距离场灰度底图与/dynamic_obstacles橙红障碍投影合成完整图片，辅助定位、障碍参考和同帧归档；雷达扫描图可能受环境与硬件影响，选点以视觉为主要判断依据，雷达亮色或缺少障碍不证明可通行，仍遵守底层避障和停止约束。map_grid暂不可用，不读取/g1/navigation/local_grid；phone为普通图。route为手机文字指引，route_map为地图，route_screen为完整导航界面，均不能用于robot_goal_pixel。图片ok/fresh与导航navigation_ok/navigable分开判断。Pocket 3暂禁：不得请求pocket3、pocket3_hd、camera_state。",
         {"sources": {"type": "array", "items": {"type": "string", "enum": SOURCES},
                      "minItems": 1, "maxItems": 3, "uniqueItems": True},
          "include_state": {"type": "boolean", "default": False}}, ["sources"], True),
@@ -59,7 +59,7 @@ TOOLS = {
         "仅lidar：提交map绝对x/y米制目标，替换旧目标并清空队列；yaw_deg可选，从+X逆时针。坐标有可靠依据可在图外，不能传经纬度。无需token或预检；返回受理后继续任务观察，不等待到达。",
         {**BINDING, "x": NUMBER, "y": NUMBER, "yaw_deg": NUMBER}, ["request_id", "reason", "x", "y"]),
     "robot_goal_pixel": spec(
-        "仅lidar：用对应map_fused合成原图的token及原始u/v选点，替换目标并清空队列。像素必须在绘图区内；手机/相机像素不可用，未知区域不当空闲。图外目标改用有依据的map x/y。",
+        "仅lidar：先以视觉为主要依据判断目标可通行性，再用对应map_fused合成原图的token及原始u/v定位目标，替换目标并清空队列。雷达扫描图可能受环境与硬件影响，仅作定位与障碍参考。像素必须在绘图区内；手机/相机像素不可直接发送，未知区域不当空闲，仍遵守底层避障和停止约束。图外目标改用有依据的map x/y。",
         {**BINDING, "u": NUMBER, "v": NUMBER, "yaw_deg": NUMBER}, [*BINDING, "u", "v"]),
     "robot_set_final": spec(
         "设置终点；clear_intermediates必填：true清空中间点重置路线，false保留未完成点及顺序，正在执行的保留点不中断。模型按路线约束选择。提供唯一waypoint_id和map x/y，或原雷达图u/v+token；无终点时暂存点须用false开始。",

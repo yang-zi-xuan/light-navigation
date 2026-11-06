@@ -247,7 +247,9 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             async with stdio_client(parameters) as (read, write):
                 async with ClientSession(read, write) as client:
                     initialized = await client.initialize()
-                    self.assertIn('可以移动就立刻下发移动目标', initialized.instructions)
+                    self.assertIn('以视觉为主要判断依据', initialized.instructions)
+                    self.assertIn('环境与硬件因素', initialized.instructions)
+                    self.assertIn('不绕过底层停止', initialized.instructions)
                     self.assertEqual(initialized.instructions, (ROOT / 'CODEX.md').read_text(encoding='utf-8'))
                     listed = await client.list_tools()
                     self.assertEqual(len(listed.tools), 14)
@@ -264,6 +266,9 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(status['ok'])
                     observed = await client.call_tool('robot_observe', {'sources': ['map_fused']})
                     map_info = payload(observed)['observations'][0]
+                    guidance = map_info['layer_legend']['selection_guidance']
+                    self.assertIn('选点以视觉为主要判断依据', guidance)
+                    self.assertIn('环境与硬件因素', guidance)
                     images = [x for x in observed.model_dump(by_alias=True)['content'] if x['type'] == 'image']
                     self.assertEqual(base64.b64decode(images[0]['data']), robot.png)
                     args = {'request_id': 'walk', 'observation_token': map_info['observation_token'],

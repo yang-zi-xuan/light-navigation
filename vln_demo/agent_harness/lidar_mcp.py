@@ -10,9 +10,13 @@ async def list_tools(ctx, params):
     existing = await common_tools(ctx, params)
     tools = [tool for tool in existing.tools if tool.name != "step"]
     tools.insert(0, Tool(name="set_lidar_goal", description=(
-        "Submit a task-level map-frame destination in metres. Combine available camera observations, "
-        "hand-drawn routes, phone routes and lidar maps to select a clearly located, justified goal "
-        "consistent with road and semantic boundaries, with evidence of traversability. Prefer farther goals "
+        "Submit a task-level map-frame destination in metres. Use camera vision as the primary basis for "
+        "selecting goals and judging roads, entrances, semantic boundaries and traversability. Hand-drawn "
+        "and phone routes provide direction; lidar maps assist map-frame positioning and obstacle reference. "
+        "Environmental and hardware factors can distort lidar scans or cause missed or false detections. "
+        "Bright map cells or an absence of displayed obstacles do not prove traversability. Visual priority "
+        "does not override low-level obstacle avoidance, emergency stops or stop constraints. Select a clearly "
+        "located, justified goal. Prefer farther goals "
         "when the information and spatial relationships are clear; do not choose distant points without evidence. "
         "Lidar handles path planning, obstacle avoidance and tracking; do not recompute or audit its path. "
         "Do not turn ordinary obstacles into short probing goals or detailed walking instructions. "

@@ -156,14 +156,16 @@ async def list_tools(ctx, params) -> ListToolsResult:
         tools.append(Tool(
             name="observe_lidar",
             description=("Read map-frame pose, goal and progress while moving. include_image=true adds one "
-                         "complete fused /esdf_map distance-field and /dynamic_obstacles projection picture for selecting a goal. "
+                         "complete fused /esdf_map distance-field and /dynamic_obstacles projection picture as a position and obstacle reference. "
+                         "Environmental and hardware factors can distort lidar scans or cause missed/false detections; "
+                         "use vision as the primary basis for goal selection and road/semantic boundaries, while respecting low-level avoidance and stops. "
                          "Lidar owns planning and avoidance; do not audit its path. Coordinates are map metres, "
-                         "not GPS. Bright distance-field cells are not observed free space; use camera semantics. The old grid view is temporarily unavailable. This read-only tool never stops the robot."),
+                         "not GPS. Bright cells or missing obstacles do not prove traversability. The old grid view is temporarily unavailable. This read-only tool never stops the robot."),
             inputSchema={"type": "object", "properties": {
                 "include_image": {"type": "boolean", "default": False,
                                   "description": "true 返回完整ESDF与障碍融合图；false 仅读取状态。"},
                 "view": {"type": "string", "enum": ["fused"], "default": "fused",
-                         "description": "fused：ESDF距离场灰度底图叠加橙红当前障碍；亮色仅表示距离较远，不能据此认定可通行。保留两层源时间戳，像素坐标以原图几何为准。"}},
+                         "description": "fused：ESDF距离场灰度底图叠加橙红当前障碍；雷达图可能受环境与硬件影响，选点以视觉为主，图仅辅助定位和障碍参考，亮色或缺少障碍不证明可通行。保留两层源时间戳，像素坐标以原图几何为准。"}},
                 "additionalProperties": False}))
     for tool in tools:
         if tool.name.startswith("observe_pocket3_") or tool.name == "set_pocket3_control":

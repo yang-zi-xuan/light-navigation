@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import AsyncMock
 
 from agent_harness.codex_runtime import RobotRuntime
+from agent_harness.lidar_fused import SELECTION_GUIDANCE
 
 
 GEOMETRY = {'xmin': -5, 'xmax': 5, 'ymin': -5, 'ymax': 5,
@@ -226,6 +227,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         observed, images = await runtime.call('robot_observe', {'sources': ['map_fused']})
         token = observed['observations'][0]['observation_token']
         self.assertEqual(images[0]['data'], fake.image)
+        self.assertEqual(observed['observations'][0]['layer_legend']['selection_guidance'], SELECTION_GUIDANCE)
         self.assertEqual([p['op'] for p in fake.calls], ['observe_lidar', 'archive_information'])
         fake.state['pose'] = {'x': 100, 'y': 100}
         result, _ = await runtime.call('robot_goal_pixel', {'request_id': 'pixel', 'observation_token': token,
@@ -312,7 +314,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         result, images = await runtime.call('robot_observe', {'sources': ['map_fused']})
         self.assertTrue(result['ok'])
         self.assertEqual(images[0]['data'], fake.image)
-        for key, expected in metadata.items():
+        expected_metadata = copy.deepcopy(metadata)
+        expected_metadata['layer_legend']['selection_guidance'] = SELECTION_GUIDANCE
+        for key, expected in expected_metadata.items():
             self.assertEqual(result['observations'][0][key], expected)
         self.assertEqual(fake.calls[0], {'op': 'observe_lidar', 'include_image': True, 'view': 'fused'})
 

@@ -327,6 +327,7 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
              "接收状态："+status_text,
              "紫红色 {} 为本次提交点；虚线仅表示意图方向，不是避障规划路径。".format(point_label),
              "底图为本次决策实际读取的栅格；本轮下发目标以紫红标记和目标编号为准。"]
+    lines.append("雷达扫描图可能受环境与硬件影响；选点以视觉判断为主，雷达图辅助定位和障碍参考，仍遵守底层避障和停止约束。")
     if kind in ("intermediate", "final", "goal"):
         lines.insert(1, "本次点类型：{}；路点编号：{}".format(
             {"intermediate": "中间点", "final": "终点", "goal": "单目标"}[kind],
