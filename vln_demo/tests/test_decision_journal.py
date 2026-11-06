@@ -1,0 +1,241 @@
+"""The public event journal must never couple disk availability to navigation."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from agent_harness.decision_journal import DecisionJournal, MAX_EVENT_BYTES, safe_emit
+
+
+def records(root):
+    return [json.loads(line) for path in sorted(Path(root).glob("*.jsonl"))
+            for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def wait_until(predicate, timeout=2):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(.005)
+    return bool(predicate())
+
+
+class JournalTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="decision-journal-")
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+
+    def journal(self, **kwargs):
+        journal = DecisionJournal("test", root=self.root, **kwargs)
+        self.addCleanup(journal.close)
+        return journal
+
+    def test_concurrent_events_keep_unique_monotonic_sequences_and_correlation(self):
+        journal = self.journal()
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            accepted = list(workers.map(lambda index: journal.emit("tool.completed",
+                call_id="call-" + str(index), task_id="导航", result={"ok": True}), range(200)))
+        self.assertTrue(all(accepted))
+        self.assertTrue(journal.close())
+        rows = records(self.root)
+        self.assertEqual(len(rows), 200)
+        self.assertEqual([row["seq"] for row in rows], list(range(1, 201)))
+        self.assertEqual({row["call_id"] for row in rows}, {"call-" + str(i) for i in range(200)})
+        self.assertEqual({row["stream_id"] for row in rows}, {journal.stream_id})
+        self.assertEqual({row["task_id"] for row in rows}, {"导航"})
+        self.assertTrue(all(row["timestamp"].endswith("Z") for row in rows))
+        self.assertEqual(journal.status()["pending"], 0)
+
+    def test_emit_snapshots_metadata_without_disk_work_on_caller(self):
+        journal = self.journal()
+        entered, release = threading.Event(), threading.Event()
+        append = journal._append_line
+
+        def blocked_append(line):
+            entered.set()
+            release.wait(2)
+            append(line)
+
+        self.addCleanup(release.set)
+        with patch.object(journal, "_append_line", side_effect=blocked_append):
+            result = {"goal_id": "one", "progress": [0, 1]}
+            self.assertTrue(journal.emit("state", result=result))
+            self.assertTrue(entered.wait(1))
+            result["goal_id"] = "changed"
+            result["progress"].append(2)
+            self.assertFalse(any(self.root.glob("*.jsonl")))
+            release.set()
+            self.assertTrue(journal.close())
+        self.assertEqual(records(self.root)[0]["result"], {"goal_id": "one", "progress": [0, 1]})
+
+    def test_queue_full_is_nonblocking_and_gap_is_persisted_after_recovery(self):
+        journal = self.journal(max_queue=1)
+        entered, release = threading.Event(), threading.Event()
+        append = journal._append_line
+
+        def blocked_append(line):
+            entered.set()
+            release.wait(2)
+            append(line)
+
+        self.addCleanup(release.set)
+        with patch.object(journal, "_append_line", side_effect=blocked_append):
+            self.assertTrue(journal.emit("one"))
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(journal.emit("two"))
+            start = time.monotonic()
+            self.assertFalse(journal.emit("lost", command_id="not-a-command"))
+            self.assertLess(time.monotonic() - start, .2)
+            self.assertEqual(journal.status()["dropped"], 1)
+            self.assertFalse(journal.close(timeout=.01))
+            release.set()
+            self.assertTrue(journal.close())
+        rows = records(self.root)
+        self.assertEqual([row["event"] for row in rows if row["event"] != "journal_health"], ["one", "two"])
+        reports = [row["journal_health"] for row in rows if "journal_health" in row]
+        self.assertTrue(any(report["gap"] and report["dropped"] == 1 for report in reports))
+
+    def test_disk_failure_drops_only_events_and_recovers_health_without_new_event(self):
+        journal = self.journal()
+        fail, entered = threading.Event(), threading.Event()
+        fail.set()
+        append = journal._append_line
+
+        def flaky_append(line):
+            if fail.is_set():
+                entered.set()
+                raise OSError("disk unavailable")
+            append(line)
+
+        with patch.object(journal, "_append_line", side_effect=flaky_append):
+            self.assertTrue(journal.emit("lost"))
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(wait_until(lambda: journal.status()["write_errors"] > 0))
+            fail.clear()
+            self.assertTrue(wait_until(lambda: any(self.root.glob("*.jsonl"))))
+            self.assertTrue(journal.close())
+        health = [row["journal_health"] for row in records(self.root) if "journal_health" in row]
+        self.assertTrue(health)
+        self.assertEqual(health[-1]["dropped"], 1)
+        self.assertGreaterEqual(health[-1]["write_errors"], 1)
+        self.assertEqual(health[-1]["last_error"], "OSError")
+
+    def test_partial_write_is_removed_before_next_complete_line(self):
+        journal = self.journal()
+        original = journal._append_line
+        damaged = threading.Event()
+
+        def partial_append(line):
+            if not damaged.is_set():
+                damaged.set()
+                journal._path.write_bytes(line[:15])
+                journal._repair_position = 0
+                raise OSError("short write")
+            original(line)
+
+        with patch.object(journal, "_append_line", side_effect=partial_append):
+            self.assertTrue(journal.emit("lost"))
+            self.assertTrue(damaged.wait(1))
+            self.assertTrue(journal.emit("kept", command_id="one"))
+            self.assertTrue(journal.close())
+        rows = records(self.root)
+        self.assertEqual(rows[0]["event"], "kept")
+        self.assertEqual(rows[0]["journal_health"]["dropped"], 1)
+
+    def test_rotation_retains_only_configured_number_of_this_stream_files(self):
+        journal = self.journal(max_bytes=900, max_files=3)
+        for index in range(20):
+            self.assertTrue(journal.emit("event", number=index, details="x" * 400))
+        self.assertTrue(journal.close())
+        files = sorted(self.root.glob("*.jsonl"))
+        self.assertEqual(len(files), 3)
+        self.assertTrue(all(path.stat().st_size <= 900 for path in files))
+        self.assertEqual(records(self.root)[-1]["number"], 19)
+        self.assertEqual(str(files[-1]), journal.status()["path"])
+        self.assertEqual(files[-1].stat().st_mode & 0o777, 0o600)
+
+    def test_streams_do_not_rotate_or_mix_each_others_files(self):
+        first = self.journal(max_bytes=400, max_files=1)
+        second = self.journal(max_bytes=400, max_files=1)
+        for journal in (first, second):
+            journal.emit("first")
+            journal.emit("last")
+            self.assertTrue(journal.close())
+        self.assertEqual(len(list(self.root.glob("*.jsonl"))), 2)
+        self.assertEqual({row["stream_id"] for row in records(self.root)}, {first.stream_id, second.stream_id})
+
+    def test_redaction_image_omission_bounds_and_references(self):
+        journal = self.journal()
+        self.assertTrue(journal.emit("tool.completed", call_id="one",
+            arguments={"reason": "向南门前进", "authorization": "Bearer confidential", "api_key": "SECRET",
+                       "observation_token": "public-view-binding", "access_token": "ACCESS-CREDENTIAL",
+                       "refresh_token": "REFRESH-CREDENTIAL", "id_token": "ID-CREDENTIAL", "token": "GENERIC-CREDENTIAL"},
+            result={"snapshot_id": "picture-1", "image_base64": "PIXELS" * 10000,
+                    "images": [{"mime_type": "image/png", "data": "ENCODED-IMAGE"}],
+                    "information_archive": {"record_path": "/test/image.json"}},
+            reasoning="PRIVATE", extra="long" * 10000))
+        self.assertTrue(journal.close())
+        row = records(self.root)[0]
+        text = json.dumps(row, ensure_ascii=False)
+        for secret in ("confidential", "SECRET", "PRIVATE", "PIXELS", "ENCODED-IMAGE", "CREDENTIAL"):
+            self.assertNotIn(secret, text)
+        self.assertEqual(row["result"]["snapshot_id"], "picture-1")
+        self.assertEqual(row["result"]["information_archive"]["record_path"], "/test/image.json")
+        self.assertEqual(row["arguments"]["reason"], "向南门前进")
+        self.assertEqual(row["arguments"]["observation_token"], "public-view-binding")
+        self.assertTrue(row["truncated"])
+        self.assertTrue(row["sanitization"]["omitted_fields"])
+        self.assertLessEqual(next(self.root.glob("*.jsonl")).stat().st_size, MAX_EVENT_BYTES)
+
+    def test_adversarial_values_are_bounded_and_do_not_call_repr(self):
+        class Unprintable:
+            def __str__(self):
+                raise AssertionError("str must not run")
+            def __repr__(self):
+                raise AssertionError("repr must not run")
+
+        journal = self.journal()
+        cycle = {}
+        cycle["self"] = cycle
+        self.assertTrue(journal.emit("event", value={"type": Unprintable(), "object": Unprintable()},
+            nonfinite=float("nan"), circular=cycle, large=1 << 10000,
+            many=["字" * 4000 for _ in range(1000)], event_data=b"binary"))
+        self.assertTrue(journal.close())
+        rows = records(self.root)
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["truncated"])
+        self.assertLessEqual(next(self.root.glob("*.jsonl")).stat().st_size, MAX_EVENT_BYTES)
+
+    def test_close_is_idempotent_rejects_late_events_and_safe_emit_is_harmless(self):
+        journal = self.journal()
+        journal.emit("last")
+        self.assertTrue(journal.close())
+        self.assertTrue(journal.close())
+        self.assertFalse(journal.emit("late"))
+        self.assertEqual(journal.status()["dropped"], 1)
+        self.assertEqual([row["event"] for row in records(self.root)], ["last"])
+        self.assertFalse(safe_emit(None, "event"))
+
+        class Broken:
+            def emit(self, *args, **kwargs):
+                raise RuntimeError("unavailable")
+
+        self.assertFalse(safe_emit(Broken(), "event"))
+
+    def test_process_control_exceptions_are_not_swallowed(self):
+        for error in (KeyboardInterrupt, SystemExit):
+            class Interrupted:
+                def emit(self, *args, **kwargs):
+                    raise error()
+            with self.assertRaises(error):
+                safe_emit(Interrupted(), "event")
+
+
+if __name__ == "__main__":
+    unittest.main()

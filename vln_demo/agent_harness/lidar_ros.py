@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 
+from .decision_journal import safe_emit
 from .lidar_grid import robot_pixel
 from .lidar_fused import (ESDF_TOPIC, OBSTACLES_TOPIC, InvalidFusedMap,
                           fused_picture, read_esdf, read_obstacles)
@@ -79,6 +80,62 @@ class LidarRosBridge:
                     layer["map_session_id"] = value.get("map_session_id")
             self.state_cache = value
             self.received["state"] = time.monotonic()
+        self._record_state(value)
+
+    def _record_state(self, value):
+        """Observe transitions and 1 Hz progress outside the navigation lock."""
+        try:
+            journal = getattr(getattr(self, "node", None), "decision_journal", None)
+            if journal is None:
+                return
+            stable = {key: value[key] for key in (
+                "map_session_id", "control_epoch", "generation", "owner_id", "execution_owner",
+                "active_id", "ready", "status", "reason",
+                "manual_latched", "remote_active", "remote_fresh", "operator_paused", "sdk_paused",
+                "sdk_status_fresh", "bridge_reason")
+                if key in value}
+            goal_keys = ("id", "goal_id", "request_id", "command_id", "owner_id", "waypoint_id", "status", "reason", "generation",
+                         "kind", "x", "y", "yaw", "has_yaw", "controller_reason")
+            controller = value.get("controller")
+            if isinstance(controller, dict):
+                stable["controller"] = {key: controller[key] for key in (
+                    "session_id", "generation", "has_goal", "has_path", "mode", "reason")
+                    if key in controller}
+            queue = value.get("waypoint_queue")
+            if isinstance(queue, dict):
+                stable["waypoint_queue"] = {key: queue[key] for key in (
+                    "revision", "active_id", "active_goal_id", "has_final", "completed") if key in queue}
+                for key in ("intermediates", "final_goal"):
+                    items = queue.get(key)
+                    if isinstance(items, list):
+                        stable["waypoint_queue"][key] = [
+                            {name: item[name] for name in goal_keys if name in item}
+                            for item in items if isinstance(item, dict)]
+                    elif isinstance(items, dict):
+                        stable["waypoint_queue"][key] = {name: items[name] for name in goal_keys if name in items}
+                    else:
+                        stable["waypoint_queue"][key] = None
+            for key in ("active_goal", "pending_goal", "last_goal"):
+                goal = value.get(key)
+                stable[key] = {name: goal[name] for name in goal_keys if name in goal} if isinstance(goal, dict) else None
+            changed = stable != getattr(self, "_journal_state", None)
+            now = time.monotonic()
+            if not changed and now - getattr(self, "_journal_sample_at", float("-inf")) < 1.0:
+                return
+            state = {**stable, **{key: value[key] for key in (
+                "pose", "pose_stamp_ns", "observation_stamp_ns", "distances", "health", "controller")
+                if key in value}}
+            for key in ("active_goal", "pending_goal", "last_goal"):
+                if isinstance(value.get(key), dict) and "progress" in value[key]:
+                    state[key] = {**stable[key], "progress": value[key]["progress"]}
+            self._journal_state = copy.deepcopy(stable)
+            self._journal_sample_at = now
+            safe_emit(journal, "navigation.state_changed" if changed else "navigation.state_sample",
+                      source_topic="/g1/navigation/state", map_session_id=value.get("map_session_id"),
+                      state=state)
+        except Exception:
+            # State caching is authoritative even when recording is unavailable.
+            pass
 
     def _update_layer(self, key, msg, reader):
         with self.lock:

@@ -17,6 +17,7 @@ import uuid
 from types import SimpleNamespace
 
 from .codex_tools import validate
+from .decision_journal import DecisionJournal, safe_emit
 
 
 def failure(error, **extra):
@@ -61,7 +62,7 @@ def compact_state(state):
 
 class RobotRuntime:
     def __init__(self, backend="lidar", request=None, saved=None, checkpoint=None, clock=time.monotonic,
-                 task_id=None):
+                 task_id=None, journal=None):
         if backend not in ("lidar", "direct"):
             raise ValueError("backend must be lidar or direct")
         self.backend, self.request, self.clock = backend, request or transport, clock
@@ -84,6 +85,17 @@ class RobotRuntime:
         self.route_map = None
         self.route_screen = None
         self.phone_target = None
+        # A supplied transport is also used by embedded callers and tests; they
+        # can inject their own journal. Production MCP/CLI share this default.
+        self.journal = journal
+        self.journal_error = None
+        if self.journal is None and request is None:
+            try:
+                self.journal = DecisionJournal("codex_tools")
+            except Exception as exc:
+                self.journal_error = type(exc).__name__
+        safe_emit(self.journal, "runtime.started", task_id=self.task_id,
+                  owner_id=self.owner, backend=self.backend, restored=bool(saved))
 
     def export(self):
         return {"version": 1, "backend": self.backend, "owner": self.owner, "task_id": self.task_id,
@@ -482,6 +494,33 @@ class RobotRuntime:
                     "exception": type(exc).__name__, "observation_id": observation_id}
 
     async def call(self, name, args):
+        """Record public tool activity without waiting for disk or another RPC.
+
+        A call ID identifies an invocation, even when its request ID replays an
+        existing receipt. Start/end retain the original owner across stop().
+        """
+        context = {"call_id": uuid.uuid4().hex, "task_id": self.task_id,
+                   "owner_id": self.owner, "backend": self.backend, "tool": name}
+        start = time.monotonic()
+        safe_emit(self.journal, "tool.started", **context, arguments=args)
+        try:
+            data, images = await self._call(name, args)
+        except BaseException as exc:
+            safe_emit(self.journal,
+                      "tool.cancelled" if isinstance(exc, asyncio.CancelledError) else "tool.failed",
+                      **context, exception=type(exc).__name__,
+                      elapsed_ms=round((time.monotonic() - start) * 1000, 2))
+            raise
+        # Images remain in their existing archives; the result contains exact
+        # record/PNG paths, snapshot IDs and execution receipts when available.
+        safe_emit(self.journal, "tool.completed", **context, result=data,
+                  image_count=len(images),
+                  images=[{"source": frame.get("source"), "mime_type": frame.get("mime_type")}
+                          for frame in images if isinstance(frame, dict)],
+                  elapsed_ms=round((time.monotonic() - start) * 1000, 2))
+        return data, images
+
+    async def _call(self, name, args):
         start = self.clock()
         requested_ns = time.time_ns()
         archive_args = None
@@ -520,7 +559,20 @@ class RobotRuntime:
         return data, images
 
     async def close(self, cancel=True):
-        if cancel:
-            await self.stop("codex_connection_closed")
-        if self.depth is not None:
-            self.depth.close()
+        safe_emit(self.journal, "runtime.closing", task_id=self.task_id,
+                  owner_id=self.owner, cancel=cancel)
+        try:
+            if cancel:
+                receipt = await self.stop("codex_connection_closed")
+                safe_emit(self.journal, "runtime.shutdown_stop", task_id=self.task_id,
+                          result=receipt)
+            if self.depth is not None:
+                self.depth.close()
+        finally:
+            safe_emit(self.journal, "runtime.closed", task_id=self.task_id,
+                      owner_id=self.owner)
+            if self.journal is not None:
+                try:
+                    await asyncio.to_thread(self.journal.close, timeout=2)
+                except Exception:
+                    pass  # Log failures must not replace shutdown or cancellation.

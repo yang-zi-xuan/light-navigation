@@ -3,8 +3,11 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import threading
+import time
+import uuid
 import zmq
 from .config import Settings
+from .decision_journal import safe_emit
 from .pocket3_control import Pocket3Controller
 from .ros_subscribers import RosSensorNode, ROS_AVAILABLE, SingleThreadedExecutor, rclpy
 
@@ -19,6 +22,54 @@ CACHE_READS = frozenset({
     "pocket3_image_hd", "pocket3_state", "phone_gps", "phone_navigation",
 })
 CACHE_READ_OPS = frozenset({"capabilities", "lidar_state", "observe_lidar", "status", "archive_information"})
+
+
+def journal_status(node):
+    """Logging availability is diagnostic metadata, never a bridge failure."""
+    try:
+        journal = getattr(node, "decision_journal", None)
+        if journal is not None:
+            return {"available": True, **journal.status()}
+        return {"available": False, "error": getattr(node, "decision_journal_error", None)}
+    except Exception as exc:
+        return {"available": False, "error": type(exc).__name__}
+
+
+def _without_images(value):
+    """Keep image references and metadata, without copying encoded pixels."""
+    if not isinstance(value, dict):
+        return value
+    result = {key: item for key, item in value.items()
+              if key not in {"image_base64", "jpeg_base64", "png_base64", "images"}}
+    if any(key in value for key in ("image_base64", "jpeg_base64", "png_base64")):
+        result["image_data_omitted"] = True
+    if isinstance(value.get("images"), list):
+        result["images"] = [
+            {key: frame[key] for key in ("source", "image_index", "mime_type", "path", "status")
+             if key in frame}
+            for frame in value["images"][:8] if isinstance(frame, dict)]
+    return result
+
+
+def _log_rpc(journal, event, call_id, request, **fields):
+    # The logger and all metadata preparation are outside the dispatch failure
+    # boundary: even a broken recorder must not change or repeat an operation.
+    if journal is None:
+        return
+    try:
+        if isinstance(request, bytes):
+            request = request.decode("utf-8", errors="replace")
+        try:
+            arguments = json.loads(request)
+        except (ValueError, TypeError):
+            arguments = request
+        operation = arguments.get("op") if isinstance(arguments, dict) else request
+        if "result" in fields:
+            fields["result"] = _without_images(fields["result"])
+        safe_emit(journal, event, call_id=call_id, operation=operation,
+                  arguments=_without_images(arguments), **fields)
+    except Exception:
+        pass
 
 
 def dispatch_request(request, node, lidar, pocket3, cfg):
@@ -53,6 +104,7 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                     "motion_backend": cfg.motion_backend,
                     "lidar_goal_archive": getattr(lidar, "archive", None) is not None,
                     "information_archive": getattr(node, "information_archive", None) is not None,
+                    "decision_journal": journal_status(node),
                     "direct_protocol": 1 if lidar is None else None,
                     "direct_duration_min_s": 0.1,
                     "direct_duration_max_s": 5.0}
@@ -85,13 +137,20 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
     return {"ok": False, "error": "unknown request"}
 
 
-def encode_response(request, node, lidar, pocket3, cfg):
+def encode_response(request, node, lidar, pocket3, cfg, received_ns=None):
     """Dispatch once; a bad sample or handler must not break the RPC exchange."""
+    journal = getattr(node, "decision_journal", None)
+    call_id = uuid.uuid4().hex
+    started_ns = time.monotonic_ns()
+    queue_wait_ms = (round((started_ns - received_ns) / 1000000, 3)
+                     if received_ns is not None else None)
+    _log_rpc(journal, "rpc.started", call_id, request, queue_wait_ms=queue_wait_ms)
+    handler_started_ns = time.monotonic_ns()
     try:
         if isinstance(request, bytes):
             request = request.decode("utf-8")
         response = dispatch_request(request, node, lidar, pocket3, cfg)
-        return json.dumps(response, separators=(",", ":"), allow_nan=False)
+        encoded = json.dumps(response, separators=(",", ":"), allow_nan=False)
     except Exception as exc:
         response = {"ok": False, "error": "bridge_request_failed",
                     "exception": type(exc).__name__}
@@ -104,7 +163,13 @@ def encode_response(request, node, lidar, pocket3, cfg):
             # The handler may have dispatched before failing, or only its
             # reply encoding failed. Never report rejection or retry motion.
             response["command_outcome_unknown"] = True
-        return json.dumps(response, separators=(",", ":"), allow_nan=False)
+        encoded = json.dumps(response, separators=(",", ":"), allow_nan=False)
+    completed_ns = time.monotonic_ns()
+    _log_rpc(journal, "rpc.completed", call_id, request, result=response,
+             queue_wait_ms=queue_wait_ms,
+             handler_ms=round((completed_ns - handler_started_ns) / 1000000, 3),
+             elapsed_ms=round((completed_ns - (received_ns if received_ns is not None else started_ns)) / 1000000, 3))
+    return encoded
 
 
 def is_cache_read(request):
@@ -144,9 +209,10 @@ def serve_requests(socket, executor_thread, node, lidar, pocket3, cfg, ros_ok):
                         pass
             if socket.poll(20 if pending else 250, zmq.POLLIN):
                 frames = socket.recv_multipart()
+                received_ns = time.monotonic_ns()
                 request = frames[-1]
                 pool = readers if is_cache_read(request) else commands
-                future = pool.submit(encode_response, request, node, lidar, pocket3, cfg)
+                future = pool.submit(encode_response, request, node, lidar, pocket3, cfg, received_ns)
                 # Preserve the REQ identity/delimiter (and optional request ID).
                 # Only this thread touches the ZeroMQ socket.
                 pending[future] = frames[:-1]
@@ -194,6 +260,14 @@ def main():
         node.information_archive = InformationArchive()
     except Exception as exc:
         node.information_archive_error = type(exc).__name__
+    node.decision_journal = None
+    node.decision_journal_error = None
+    try:
+        from .decision_journal import DecisionJournal
+        node.decision_journal = DecisionJournal("ros_bridge")
+    except Exception as exc:
+        node.decision_journal_error = type(exc).__name__
+    safe_emit(node.decision_journal, "bridge.started", motion_backend=cfg.motion_backend)
     lidar = None
     if cfg.motion_backend == "lidar":
         from .lidar_ros import LidarRosBridge
@@ -222,6 +296,12 @@ def main():
         executor.shutdown(timeout_sec=2.0)
         node.destroy_node()
         rclpy.shutdown()
+        safe_emit(node.decision_journal, "bridge.stopped")
+        if node.decision_journal is not None:
+            try:
+                node.decision_journal.close()
+            except Exception:
+                pass
 
 if __name__ == "__main__":
     main()
