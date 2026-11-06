@@ -46,7 +46,7 @@ TOOLS = {
         "只读缓存位姿、进度和waypoint_queue，不取图。detail=true附传感器状态；受理不等于到达。",
         {"detail": {"type": "boolean", "default": False}}, read_only=True),
     "robot_observe": spec(
-        "读取1–3个必要来源及年龄，include_state=true附状态。导航模型取图必须直接调用本MCP工具，同次接收TextContent+ImageContent并看图；不走exec/CLI路径再view_image，不打印base64或猜路径代替图片。CLI仅供人工/调试。map_fused将/esdf_map距离场灰度底图与/dynamic_obstacles橙红障碍投影合成完整图片，辅助定位、障碍参考和同帧归档；雷达扫描图可能受环境与硬件影响，选点以视觉为主要判断依据，雷达亮色或缺少障碍不证明可通行，仍遵守底层避障和停止约束。map_grid暂不可用，不读取/g1/navigation/local_grid；phone为普通图。route为手机文字指引，route_map为地图，route_screen为完整导航界面，均不能用于robot_goal_pixel。图片ok/fresh与导航navigation_ok/navigable分开判断。Pocket 3暂禁：不得请求pocket3、pocket3_hd、camera_state。",
+        "读取1–3个必要来源及年龄，include_state=true附状态。导航模型取图必须直接调用本MCP工具，同次接收TextContent+ImageContent并看图；不走exec/CLI路径再view_image，不打印base64或猜路径代替图片。CLI仅供人工/调试。map_fused将/esdf_map距离场灰度底图与/dynamic_obstacles橙红障碍投影合成完整图片，送给模型前叠加蓝色ROBOT位置及有效yaw朝向箭头；使用同一快照pose和原图几何，不固定在图中心，不改图幅或比例。标记不是障碍，被覆盖格不能当作空闲；位姿无效不猜点，pose_stamp_ns与地图层时间独立。归档源图与模型所见字节相同。雷达扫描图可能受环境与硬件影响，选点以视觉为主要判断依据，雷达亮色或缺少障碍不证明可通行，仍遵守底层避障和停止约束。map_grid暂不可用，不读取/g1/navigation/local_grid；phone为普通图。route为手机文字指引，route_map为地图，route_screen为完整导航界面，均不能用于robot_goal_pixel。图片ok/fresh与导航navigation_ok/navigable分开判断。Pocket 3暂禁：不得请求pocket3、pocket3_hd、camera_state。",
         {"sources": {"type": "array", "items": {"type": "string", "enum": SOURCES},
                      "minItems": 1, "maxItems": 3, "uniqueItems": True},
          "include_state": {"type": "boolean", "default": False}}, ["sources"], True),

@@ -21,7 +21,7 @@ import time
 from PIL import Image
 
 from .archive_directories import _safe_name, task_directories
-from .lidar_goal_trace import GoalOverlayUnavailable, render_goal_overlay
+from .lidar_goal_trace import GoalOverlayUnavailable, render_goal_overlay, snapshot_start
 
 
 def default_archive_dir():
@@ -94,7 +94,7 @@ class LidarGoalArchive:
                            "source_image_path": str(directory / (basename + "_radar.png")),
                            "image_path": str(directory / (basename + "_target.png"))}
             source_snapshot_id = context.get("source_snapshot_id")
-            record = {"version": 2, "command_id": command_id, "task_id": str(task_id),
+            record = {"version": 3, "command_id": command_id, "task_id": str(task_id),
                       "request_id": str(request_id), "tool": context.get("tool"), "kind": kind,
                       "source_snapshot_id": source_snapshot_id,
                       "submitted_ns": submitted_ns, "enqueued_ns": time.time_ns(),
@@ -191,6 +191,7 @@ class LidarGoalArchive:
                 metadata = copy.deepcopy({key: value for key, value in snapshot.items() if key != "images"})
                 metadata["view"] = view
                 record["snapshot"] = metadata
+                record["decision_start"] = snapshot_start(metadata)
                 source_png = base64.b64decode(images[view], validate=True)
                 try:
                     with Image.open(io.BytesIO(source_png)) as source:
@@ -212,6 +213,7 @@ class LidarGoalArchive:
                     arguments["yaw_deg"] = math.degrees(arguments["yaw"])
                 annotated_png, details = render_goal_overlay(source_png, metadata, arguments, overlay_receipt)
                 record["overlay"] = details
+                record["decision_start"] = copy.deepcopy(details["decision_start"])
                 _atomic_write(Path(description["image_path"]), annotated_png)
         except Exception as exc:
             status = "error"

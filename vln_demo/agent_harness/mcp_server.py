@@ -157,6 +157,10 @@ async def list_tools(ctx, params) -> ListToolsResult:
             name="observe_lidar",
             description=("Read map-frame pose, goal and progress while moving. include_image=true adds one "
                          "complete fused /esdf_map distance-field and /dynamic_obstacles projection picture as a position and obstacle reference. "
+                         "The model-visible picture already includes a blue ROBOT marker from the same snapshot pose and, when yaw is valid, a map-heading arrow. "
+                         "The marker uses the original geometry, not a fixed image centre; image extent and scale stay unchanged. "
+                         "It is a display overlay, not an obstacle, and covered cells are not free-space evidence. Missing or invalid poses are not guessed. "
+                         "pose_stamp_ns remains independent of the map-layer timestamps; the archived source PNG preserves the same marked image bytes. "
                          "Environmental and hardware factors can distort lidar scans or cause missed/false detections; "
                          "use vision as the primary basis for goal selection and road/semantic boundaries, while respecting low-level avoidance and stops. "
                          "Lidar owns planning and avoidance; do not audit its path. Coordinates are map metres, "
@@ -165,7 +169,7 @@ async def list_tools(ctx, params) -> ListToolsResult:
                 "include_image": {"type": "boolean", "default": False,
                                   "description": "true 返回完整ESDF与障碍融合图；false 仅读取状态。"},
                 "view": {"type": "string", "enum": ["fused"], "default": "fused",
-                         "description": "fused：ESDF距离场灰度底图叠加橙红当前障碍；雷达图可能受环境与硬件影响，选点以视觉为主，图仅辅助定位和障碍参考，亮色或缺少障碍不证明可通行。保留两层源时间戳，像素坐标以原图几何为准。"}},
+                         "description": "fused：ESDF灰度底图叠加橙红障碍和蓝色ROBOT位置；有效yaw用朝向箭头表示。位置来自同快照pose，不固定在图中心；标记不是障碍，覆盖格不当空闲，位姿无效不猜点。雷达图可能受环境与硬件影响，选点以视觉为主。保留位置与两层源时间戳，原图范围、比例和像素几何不变。"}},
                 "additionalProperties": False}))
     for tool in tools:
         if tool.name.startswith("observe_pocket3_") or tool.name == "set_pocket3_control":

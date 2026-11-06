@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 MODEL_TARGET = (255, 57, 190)
+SNAPSHOT_START = (68, 156, 255)
 SNAPSHOT_ACTIVE = (64, 235, 228)
 ADJUSTED_ENDPOINT = (129, 244, 130)
 FOOTER = (24, 28, 36)
@@ -50,6 +51,36 @@ def _point(value):
     if max(abs(value["x"]), abs(value["y"])) > 1e9:
         return None
     return float(value["x"]), float(value["y"])
+
+
+def snapshot_start(metadata):
+    """The observed robot pose, not the map session's historical ``start``.
+
+    Preserve independent pose and map-layer timestamps. A reused ESDF is not
+    evidence that the robot pose was sampled at the same time as that layer.
+    """
+    def timestamp(value):
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+    point = _point(metadata.get("pose"))
+    pose_stamp = timestamp(metadata.get("pose_stamp_ns"))
+    observed = timestamp(metadata.get("observation_stamp_ns", metadata.get("stamp_ns")))
+    stamps = metadata.get("source_stamps_ns")
+    result = {"available": point is not None, "source": "snapshot.pose",
+              "source_snapshot_id": metadata.get("snapshot_id"),
+              "map_session_id": metadata.get("map_session_id"), "frame_id": metadata.get("frame_id", "map"),
+              "pose_stamp_ns": pose_stamp, "observation_stamp_ns": observed,
+              "source_stamps_ns": {key: timestamp(value) for key, value in stamps.items()}
+              if isinstance(stamps, dict) else {},
+              "pose_to_observation_delta_ns": pose_stamp - observed if pose_stamp and observed else None,
+              "pixel": None, "visible": None}
+    if point is None:
+        result["reason"] = "snapshot_pose_missing_or_invalid"
+    else:
+        result.update(x=point[0], y=point[1])
+        yaw = metadata["pose"].get("yaw")
+        result["yaw"] = float(yaw) if _finite(yaw) else None
+    return result
 
 
 @lru_cache(maxsize=4)
@@ -183,29 +214,34 @@ def _dashed(draw, start, end, color, rect, circle=None):
     if clipped is not None:
         clipped = _clip_circle(*clipped, circle)
     if clipped is None:
-        return
+        return False
     start, end = clipped
     distance = math.hypot(end[0]-start[0], end[1]-start[1])
     if distance < 1e-8:
-        return
+        return False
     for index in range(0, int(distance)+1, 17):
         a, b = index/distance, min(index+10, distance)/distance
         points = [(start[0]+(end[0]-start[0])*t, start[1]+(end[1]-start[1])*t) for t in (a, b)]
         draw.line(points, fill=(9, 12, 18), width=7)
         draw.line(points, fill=color, width=3)
+    return True
 
 
-def _marker(draw, point, color, label, font, image_width):
+def _marker(draw, point, color, label, font, image_width, below=False, image_height=None, radius=13):
     x, y = point
-    draw.ellipse((x-13, y-13, x+13, y+13), fill=(10, 13, 18), outline=TEXT, width=2)
-    draw.ellipse((x-8, y-8, x+8, y+8), fill=color)
-    draw.line((x-20, y, x-14, y), fill=color, width=3)
-    draw.line((x+14, y, x+20, y), fill=color, width=3)
-    draw.line((x, y-20, x, y-14), fill=color, width=3)
-    draw.line((x, y+14, x, y+20), fill=color, width=3)
+    inner, tick_start, tick_end = radius*8/13, radius*14/13, radius*20/13
+    draw.ellipse((x-radius, y-radius, x+radius, y+radius), fill=(10, 13, 18), outline=TEXT, width=2)
+    draw.ellipse((x-inner, y-inner, x+inner, y+inner), fill=color)
+    draw.line((x-tick_end, y, x-tick_start, y), fill=color, width=3)
+    draw.line((x+tick_start, y, x+tick_end, y), fill=color, width=3)
+    draw.line((x, y-tick_end, x, y-tick_start), fill=color, width=3)
+    draw.line((x, y+tick_start, x, y+tick_end), fill=color, width=3)
+    if not label:
+        return
     text_width = _textbbox(draw, (0, 0), label, font)[2]
     tx = min(max(8, x+17), max(8, image_width-text_width-12))
-    ty = max(3, y-30)
+    text_height = _textbbox(draw, (0, 0), label, font)[3]
+    ty = max(3, min(y+22, image_height-text_height-6)) if below and image_height else max(3, y-30)
     box = _textbbox(draw, (tx, ty), label, font)
     draw.rectangle((box[0]-4, box[1]-3, box[2]+4, box[3]+3), fill=(9, 12, 18))
     draw.text((tx, ty), label, fill=color, font=font)
@@ -283,11 +319,35 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
     status = "accepted" if accepted is True else "rejected" if accepted is False else "unknown"
     target_pixel = _pixel(requested, geometry)
     visible = _in_plot(target_pixel, geometry)
-    robot = _point(metadata.get("pose"))
+    start_info = snapshot_start(metadata)
+    robot = _point(start_info) if start_info["available"] else None
     robot_pixel = _pixel(robot, geometry) if robot else None
+    source_marker = metadata.get("views", {}).get(geometry["view"], {}).get("robot_marker", {})
+    marker_pixel = source_marker.get("pixel") if isinstance(source_marker, dict) else None
+    has_robot_marker = (isinstance(source_marker, dict) and source_marker.get("drawn") is True and robot_pixel is not None
+                        and isinstance(marker_pixel, list) and len(marker_pixel) == 2
+                        and all(_finite(value) for value in marker_pixel)
+                        and math.hypot(marker_pixel[0]-robot_pixel[0], marker_pixel[1]-robot_pixel[1]) < .1)
+    start_info["marker_label"] = "ROBOT" if has_robot_marker else "START"
+    # Close goals in a large full-resolution map still need two legible points;
+    # shrink only the overlay markers, never zoom or resample the basemap.
+    marker_radius = min(13, max(3, math.hypot(target_pixel[0]-robot_pixel[0],
+                                           target_pixel[1]-robot_pixel[1])/4)) if robot_pixel else 13
+    line_drawn = False
     if robot_pixel:
-        _dashed(draw, robot_pixel, target_pixel, MODEL_TARGET, geometry["plot_rect"], geometry.get("circle"))
+        start_info.update(pixel=list(robot_pixel), visible=_in_plot(robot_pixel, geometry))
+        line_drawn = _dashed(draw, robot_pixel, target_pixel, MODEL_TARGET,
+                            geometry["plot_rect"], geometry.get("circle"))
+        if start_info["visible"]:
+            _marker(draw, robot_pixel, SNAPSHOT_START, "" if has_robot_marker else "START", font, width,
+                    below=True, image_height=height, radius=marker_radius)
     warnings = []
+    if not start_info["available"]:
+        warnings.append("取图快照缺少有效机器人位姿，未绘制 START 或起终点连线。")
+    elif not start_info["visible"]:
+        warnings.append("取图时起点位于原图范围外，起终点连线仅显示图内部分，底图范围不变。")
+    if start_info["available"] and start_info["pose_stamp_ns"] is None:
+        warnings.append("起点位姿时间戳未提供，不以图片时间或保存时间代替。")
     active = snapshot_active if snapshot_active is not None else metadata.get("active_goal")
     active_info = None
     if isinstance(active, dict):
@@ -312,7 +372,7 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
         adjusted_info = {"x": adjusted[0], "y": adjusted[1]}
     if visible:
         marker_pixel = target_pixel
-        _marker(draw, target_pixel, MODEL_TARGET, point_label, font, width)
+        _marker(draw, target_pixel, MODEL_TARGET, point_label, font, width, radius=marker_radius)
     else:
         left, top, right, bottom = geometry["plot_rect"]
         marker_pixel = _edge_arrow(draw, robot_pixel or ((left+right)/2, (top+bottom)/2),
@@ -328,6 +388,14 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
              "紫红色 {} 为本次提交点；虚线仅表示意图方向，不是避障规划路径。".format(point_label),
              "底图为本次决策实际读取的栅格；本轮下发目标以紫红标记和目标编号为准。"]
     lines.append("雷达扫描图可能受环境与硬件影响；选点以视觉判断为主，雷达图辅助定位和障碍参考，仍遵守底层避障和停止约束。")
+    if start_info["available"]:
+        lines.append("蓝色 {} 为该决策快照的机器人起点：({:.2f}, {:.2f}) m；连线为起点到本次目标的方向示意。".format(
+            start_info["marker_label"], *robot))
+        lines.append("起点位姿时间(ns)：{}；与原观测时间差(ns)：{}；各地图层时间分别保留，不代表同步采样。".format(
+            start_info["pose_stamp_ns"] if start_info["pose_stamp_ns"] is not None else "未提供",
+            start_info["pose_to_observation_delta_ns"] if start_info["pose_to_observation_delta_ns"] is not None else "未提供"))
+        if robot == requested:
+            lines.append("起点与目标重合，紫红目标标记覆盖起点中心，无可绘制的方向线段。")
     if kind in ("intermediate", "final", "goal"):
         lines.insert(1, "本次点类型：{}；路点编号：{}".format(
             {"intermediate": "中间点", "final": "终点", "goal": "单目标"}[kind],
@@ -363,7 +431,13 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
                "requested": {"x": requested[0], "y": requested[1]}, "accepted": accepted,
                "status": status, "accepted_is_not_arrival": True, "target_visible": visible,
                "target_pixel": list(target_pixel), "marker_pixel": list(marker_pixel),
-               "intent_line_drawn": robot is not None, "snapshot_active": active_info,
+               "decision_start": start_info,
+               "intent_line_drawn": line_drawn,
+               "intention_line": {"kind": "start_to_requested_target", "is_planned_path": False,
+                                  "is_executed_path": False, "drawn": line_drawn,
+                                  "points_map": [list(robot), list(requested)] if robot else [],
+                                  "points_pixel": [list(robot_pixel), list(target_pixel)] if robot_pixel else []},
+               "snapshot_active": active_info,
                "adjusted_endpoint": adjusted_info, "source_image_size": [width, height],
                "output_size": list(result.size), "warnings": warnings, "legend_lines": lines,
                **geometry}

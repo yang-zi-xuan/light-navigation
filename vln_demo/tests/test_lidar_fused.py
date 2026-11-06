@@ -1,5 +1,6 @@
 import array
 import base64
+import copy
 import io
 import math
 import struct
@@ -137,6 +138,110 @@ class FusedPictureTests(unittest.TestCase):
             with self.subTest(error=error), self.assertRaises(InvalidFusedMap) as raised:
                 read_esdf(message)
             self.assertEqual(raised.exception.code, error)
+
+
+class RobotMarkerTests(unittest.TestCase):
+    COLOR = (68, 156, 255)
+
+    def setUp(self):
+        # Cell centers span [-8,8] m, giving enough room to inspect the
+        # direction arrow without depending on its exact pixel length.
+        self.grid = read_esdf(esdf_message(161, 161, [1] * (161 * 161),
+                                           x=-8.05, y=-8.05, stamp=1_000_000_001))
+        self.obstacles = read_obstacles(obstacles_message([(-6.05, -5.95)],
+                                                          stamp=2_000_000_002))
+
+    def decode(self, encoded):
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as image:
+            return image.copy()
+
+    def test_model_image_has_robot_at_map_position_and_preserves_pose_time(self):
+        encoded, geometry = fused_picture(self.grid, self.obstacles,
+                                         pose={"x": 2.0, "y": -1.0, "yaw": 0.0},
+                                         pose_stamp_ns=3_000_000_003)
+        marker = geometry["robot_marker"]
+        self.assertTrue(marker["drawn"])
+        self.assertEqual(marker["label"], "ROBOT")
+        self.assertEqual(marker["position"], {"x": 2.0, "y": -1.0})
+        self.assertAlmostEqual(marker["pixel"][0], 100.0)
+        self.assertAlmostEqual(marker["pixel"][1], 90.0)
+        self.assertEqual(marker["yaw_rad"], 0.0)
+        self.assertTrue(marker["heading_drawn"])
+        self.assertEqual(marker["pose_stamp_ns"], 3_000_000_003)
+        self.assertEqual(self.decode(encoded).getpixel((100, 90)), self.COLOR)
+
+    def test_yaw_zero_points_right_and_positive_quarter_turn_points_up(self):
+        for yaw, axis in ((0.0, 'right'), (math.pi / 2, 'up')):
+            with self.subTest(yaw=yaw):
+                encoded, geometry = fused_picture(self.grid, self.obstacles,
+                                                 pose={"x": 0.0, "y": 0.0, "yaw": yaw})
+                marker = geometry["robot_marker"]
+                self.assertTrue(marker["heading_drawn"])
+                self.assertAlmostEqual(marker["yaw_rad"], yaw)
+                self.assertAlmostEqual(marker["pixel"][0], 80.0)
+                self.assertAlmostEqual(marker["pixel"][1], 80.0)
+                image = self.decode(encoded)
+                # Inspect only the center axis beyond the body dot. The
+                # ROBOT text sits beside it and cannot satisfy the up check.
+                locations = ([(x, 80) for x in range(91, 125)] if axis == 'right'
+                             else [(80, y) for y in range(36, 70)])
+                self.assertTrue(any(image.getpixel(point) == self.COLOR for point in locations))
+
+    def test_missing_or_invalid_pose_keeps_basemap_and_never_guesses_center(self):
+        original, _ = fused_picture(self.grid, self.obstacles)
+        for pose in (None, {}, {"x": math.nan, "y": 0}, {"x": 0, "y": math.inf},
+                     {"x": True, "y": 0}):
+            with self.subTest(pose=pose):
+                encoded, geometry = fused_picture(self.grid, self.obstacles, pose=pose)
+                marker = geometry["robot_marker"]
+                self.assertFalse(marker["drawn"])
+                self.assertTrue(marker["reason"])
+                self.assertIsNone(marker["pixel"])
+                self.assertFalse(marker["heading_drawn"])
+                self.assertEqual(encoded, original)
+
+    def test_position_without_yaw_is_marked_without_inventing_heading_or_time(self):
+        encoded, geometry = fused_picture(self.grid, self.obstacles, pose={"x": 0, "y": 0})
+        marker = geometry["robot_marker"]
+        self.assertTrue(marker["drawn"])
+        self.assertFalse(marker["heading_drawn"])
+        self.assertIsNone(marker["yaw_rad"])
+        self.assertIsNone(marker["pose_stamp_ns"])
+        self.assertEqual(self.decode(encoded).getpixel((80, 80)), self.COLOR)
+
+    def test_offscreen_robot_is_reported_without_clamping_or_rescaling(self):
+        original, before = fused_picture(self.grid, self.obstacles)
+        encoded, after = fused_picture(self.grid, self.obstacles,
+                                       pose={"x": 20.0, "y": 0.0, "yaw": 0.0})
+        marker = after["robot_marker"]
+        self.assertFalse(marker["drawn"])
+        self.assertTrue(marker["reason"])
+        self.assertEqual(marker["position"], {"x": 20.0, "y": 0.0})
+        self.assertAlmostEqual(marker["pixel"][0], 280.0)
+        self.assertAlmostEqual(marker["pixel"][1], 80.0)
+        self.assertFalse(marker["heading_drawn"])
+        self.assertEqual(encoded, original)
+        for key in ("grid_bounds_m", "grid_origin", "plot_rect", "resolution_m", "width", "height"):
+            self.assertEqual(after[key], before[key])
+
+    def test_marker_keeps_layer_metadata_and_uncovered_pixels_without_mutation(self):
+        grid, obstacles = copy.deepcopy(self.grid), copy.deepcopy(self.obstacles)
+        pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        original_pose = copy.deepcopy(pose)
+        original, before = fused_picture(self.grid, self.obstacles)
+        encoded, after = fused_picture(self.grid, self.obstacles, pose=pose,
+                                       pose_stamp_ns=3_000_000_003)
+        image, raw = self.decode(encoded), self.decode(original)
+        self.assertEqual(image.size, raw.size)
+        for rectangle in ((0, 0, 40, 40), (0, 120, 161, 161), (0, 0, 40, 161)):
+            self.assertEqual(image.crop(rectangle).tobytes(), raw.crop(rectangle).tobytes())
+        for key in ("xmin", "xmax", "ymin", "ymax", "plot_rect", "grid_bounds_m",
+                    "source_stamps_ns", "source_esdf_stamp_ns", "source_obstacles_stamp_ns"):
+            if key in before:
+                self.assertEqual(after[key], before[key])
+        self.assertEqual(self.grid, grid)
+        self.assertEqual(self.obstacles, obstacles)
+        self.assertEqual(pose, original_pose)
 
 
 class ObstacleDecodingTests(unittest.TestCase):

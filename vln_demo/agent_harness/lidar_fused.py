@@ -13,7 +13,8 @@ import struct
 
 from PIL import Image
 
-from .lidar_grid import InvalidGrid, read_grid
+from .lidar_grid import InvalidGrid, read_grid, robot_pixel
+from .lidar_robot_marker import draw_robot_marker
 
 
 ESDF_TOPIC = "/esdf_map"
@@ -137,8 +138,8 @@ def read_obstacles(message):
         raise InvalidFusedMap("invalid_obstacles_message") from exc
 
 
-def fused_picture(grid, obstacles):
-    """Draw one RGB image and retain both exact source timestamps in metadata."""
+def fused_picture(grid, obstacles, *, pose=None, pose_stamp_ns=None):
+    """Freeze map layers and the robot display marker in the same returned PNG."""
     width, height, resolution = grid["width"], grid["height"], grid["resolution_m"]
     # read_grid shifts all original values by one. Map -1 to gray, 1 to white
     # (distance >= 1 m), and 91 to black (zero obstacle distance).
@@ -167,8 +168,6 @@ def fused_picture(grid, obstacles):
         occupied_cells.add((column, height - 1 - row))
     for cell in occupied_cells:
         pixels[cell] = OBSTACLE_RGB
-    output = io.BytesIO()
-    image.save(output, format="PNG")
     geometry = {
         "xmin": origin_x + .5 * resolution,
         "xmax": origin_x + (width - .5) * resolution,
@@ -194,4 +193,12 @@ def fused_picture(grid, obstacles):
         "esdf_encoding": "distance_0_to_1m_as_91_to_1",
         "layers_synchronized": False,
     }
+    geometry["robot_pixel"] = robot_pixel(pose, geometry)
+    geometry["robot_marker"] = draw_robot_marker(image, pose, geometry, pose_stamp_ns)
+    geometry["legend"]["robot"] = (
+        "blue ROBOT dot=observed robot position; arrow=map yaw; display overlay, not an obstacle; "
+        "pose_stamp_ns is independent of map-layer timestamps"
+    )
+    output = io.BytesIO()
+    image.save(output, format="PNG")
     return base64.b64encode(output.getvalue()).decode("ascii"), geometry

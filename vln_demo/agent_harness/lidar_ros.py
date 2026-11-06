@@ -6,7 +6,6 @@ import time
 import uuid
 
 from .decision_journal import safe_emit
-from .lidar_grid import robot_pixel
 from .lidar_fused import (ESDF_TOPIC, OBSTACLES_TOPIC, InvalidFusedMap,
                           fused_picture, read_esdf, read_obstacles)
 
@@ -259,8 +258,8 @@ class LidarRosBridge:
         if hasattr(self, "node") and self.node.count_publishers(ESDF_TOPIC) == 0:
             value.update(ok=False, fresh=False, error="esdf_publisher_unavailable")
             return value
-        encoded, geometry = fused_picture(esdf, obstacles)
-        geometry["robot_pixel"] = robot_pixel(value.get("pose"), geometry)
+        encoded, geometry = fused_picture(esdf, obstacles, pose=value.get("pose"),
+                                         pose_stamp_ns=value.get("pose_stamp_ns"))
         value.pop("error", None)
         value.update(snapshot_id=uuid.uuid4().hex, rendered_stamp_ns=time.time_ns(),
                      views={"fused": geometry}, images={"fused": encoded}, view="fused",

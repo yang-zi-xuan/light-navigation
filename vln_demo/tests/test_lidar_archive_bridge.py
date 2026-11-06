@@ -137,11 +137,15 @@ class ArchiveAcrossCallsTests(unittest.IsolatedAsyncioTestCase):
                     runtime = RobotRuntime(request=request, task_id="library")
                     value.received["state"] = time.monotonic()
                     value.state_cache["observation_stamp_ns"] = time.time_ns()
-                    value.update_esdf(grid_message())
-                    value.update_obstacles(cloud_message(points=((10.05, -3.85),)))
+                    value.state_cache["pose"] = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+                    value.state_cache["pose_stamp_ns"] = time.time_ns()
+                    value.update_esdf(grid_message(width=101, height=101, cells=[1] * 10201, x=-5.05, y=-5.05))
+                    value.update_obstacles(cloud_message(points=((-5.0, 5.0),)))
                     observed, frames = await runtime.call("robot_observe", {"sources": ["map_fused"]})
                     self.assertTrue(observed["ok"])
                     source_snapshot_id = observed["observations"][0]["snapshot_id"]
+                    geometry = observed["observations"][0]["geometry"]
+                    self.assertTrue(geometry["robot_marker"]["drawn"])
                     result, _ = await runtime.call("robot_add_waypoint", {
                         "request_id": "door", "waypoint_id": "door", "x": 2, "y": 3,
                         "reason": "offline test"})
@@ -160,11 +164,14 @@ class ArchiveAcrossCallsTests(unittest.IsolatedAsyncioTestCase):
                                      base64.b64decode(frames[0]["data"]))
                     with Image.open(io.BytesIO(base64.b64decode(frames[0]["data"]))) as picture:
                         self.assertEqual(picture.getpixel((0, 0)), (230, 81, 0))
+                        self.assertEqual(picture.getpixel((50, 50)), (68, 156, 255))
                     record = json.loads(Path(completed["record_path"]).read_text())
                     self.assertEqual(record["overlay"]["view"], "fused")
                     self.assertEqual(record["snapshot"]["source_stamps_ns"],
                                      observed["observations"][0]["source_stamps_ns"])
                     self.assertEqual(record["source_snapshot_id"], source_snapshot_id)
+                    self.assertEqual(record["decision_start"]["x"], 0.0)
+                    self.assertEqual(record["snapshot"]["views"]["fused"]["robot_marker"], geometry["robot_marker"])
                     restored = RobotRuntime(request=request, saved=saved)
                     replay, _ = await restored.call("robot_add_waypoint", {
                         "request_id": "door", "waypoint_id": "door", "x": 2, "y": 3,

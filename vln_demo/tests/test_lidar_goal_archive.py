@@ -30,6 +30,7 @@ def snapshot(stamp=110, session="map-one", target=None):
              "source_skew_s": 0.00000001,
              "layer_legend": {"esdf": "distance field", "obstacles": "#e65100"},
              "pose": {"x": 0, "y": 0, "yaw": 0},
+             "pose_stamp_ns": 105,
              "images": {"fused": base64.b64encode(output.getvalue()).decode("ascii")},
              "views": {"fused": {"xmin": -25.2, "xmax": 25.2, "ymin": -25.2, "ymax": 25.2,
                                 "pixels_per_metre": 10, "plot_rect": [0, 0, 504, 504]}}}
@@ -87,6 +88,11 @@ class LidarGoalArchiveTests(unittest.TestCase):
         self.assertEqual(record["source_snapshot_id"], source["snapshot_id"])
         self.assertLess(record["snapshot"]["rendered_stamp_ns"], record["submitted_ns"])
         self.assertEqual(record["snapshot"]["view"], "fused")
+        self.assertEqual(record["version"], 3)
+        self.assertEqual(record["decision_start"]["source_snapshot_id"], source["snapshot_id"])
+        self.assertEqual(record["decision_start"]["pose_stamp_ns"], 105)
+        self.assertEqual(record["decision_start"]["pixel"], [252, 252])
+        self.assertEqual(record["decision_start"], record["overlay"]["decision_start"])
         for key in ("source_topics", "source_stamps_ns", "source_ages_s", "source_skew_s", "layer_legend"):
             self.assertEqual(record["snapshot"][key], source[key])
         self.assertEqual(record["overlay"]["source_image_size"], [505, 505])
@@ -100,11 +106,18 @@ class LidarGoalArchiveTests(unittest.TestCase):
 
     def test_newer_grid_cannot_replace_the_observed_frame(self):
         source = snapshot()
+        source["pose"] = {"x": -4, "y": 1, "yaw": 0.3}
+        source["start"] = {"x": 20, "y": -8, "yaw": -2}
         self.archive.update_snapshot(source)
-        self.archive.update_snapshot(snapshot(stamp=900))
+        newer = snapshot(stamp=900)
+        newer["pose"] = {"x": 8, "y": 9, "yaw": 1.2}
+        newer["pose_stamp_ns"] = 895
+        self.archive.update_snapshot(newer)
         self.enqueue()
         result = self.completed()
         self.assertEqual(self.record(result)["snapshot"]["snapshot_id"], source["snapshot_id"])
+        start = self.record(result)["decision_start"]
+        self.assertEqual((start["x"], start["y"], start["pose_stamp_ns"]), (-4, 1, 105))
 
     def test_missing_identity_or_evicted_frame_never_falls_back(self):
         self.archive.update_snapshot(snapshot(stamp=900))
@@ -222,6 +235,8 @@ class LidarGoalArchiveTests(unittest.TestCase):
         self.enqueue()
         result = self.completed()
         self.assertEqual(result["error"], "missing_map_bounds")
+        self.assertTrue(self.record(result)["decision_start"]["available"])
+        self.assertEqual(self.record(result)["decision_start"]["pose_stamp_ns"], 105)
         self.assertEqual(Path(result["source_image_path"]).read_bytes(), base64.b64decode(source["images"]["fused"]))
         self.assertFalse(Path(result["image_path"]).exists())
 

@@ -9,8 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PIL import Image
 from agent_harness.lidar_goal_trace import (
-    MODEL_TARGET, SNAPSHOT_ACTIVE, GoalOverlayUnavailable,
-    render_goal_overlay, _textbbox,
+    MODEL_TARGET, SNAPSHOT_ACTIVE, SNAPSHOT_START, GoalOverlayUnavailable,
+    render_goal_overlay, snapshot_start, _textbbox,
 )
 
 
@@ -236,8 +236,113 @@ class LidarGoalTraceTests(unittest.TestCase):
     def test_pose_missing_omits_intention_line_without_fabricating_origin(self):
         metadata = copy.deepcopy(self.metadata)
         del metadata["pose"]
+        metadata["start"] = {"x": 7.0, "y": 4.0, "yaw": 1.0}
         _, details = self.render(metadata=metadata)
         self.assertFalse(details["intent_line_drawn"])
+        self.assertFalse(details["decision_start"]["available"])
+        self.assertIsNone(details["decision_start"]["pixel"])
+        self.assertEqual(details["intention_line"]["points_map"], [])
+        self.assertTrue(any("缺少有效机器人位姿" in line for line in details["warnings"]))
+
+    def test_start_marker_uses_current_snapshot_pose_not_map_session_origin(self):
+        metadata = copy.deepcopy(self.metadata)
+        metadata["start"] = {"x": 7.0, "y": 4.0, "yaw": 2.0}
+        metadata["pose"] = {"x": -2.0, "y": 1.0, "yaw": -0.7}
+        output, details = self.render(metadata=metadata)
+        start = details["decision_start"]
+        self.assertTrue(start["available"])
+        self.assertTrue(start["visible"])
+        self.assertEqual((start["x"], start["y"], start["yaw"]), (-2.0, 1.0, -0.7))
+        self.assertEqual(start["source"], "snapshot.pose")
+        self.assertEqual(start["source_snapshot_id"], metadata["snapshot_id"])
+        self.assertEqual(start["map_session_id"], metadata["map_session_id"])
+        # map +X projects right; map +Y projects up on the unchanged image.
+        self.assertEqual(start["pixel"], [390.0, 285.0])
+        self.assertEqual(details["intention_line"]["points_map"], [[-2.0, 1.0], [2.0, 3.0]])
+        self.assertEqual(details["intention_line"]["points_pixel"], [[390.0, 285.0], [590.0, 185.0]])
+        self.assertTrue(details["intention_line"]["drawn"])
+        self.assertFalse(details["intention_line"]["is_planned_path"])
+        self.assertFalse(details["intention_line"]["is_executed_path"])
+        with Image.open(io.BytesIO(output)) as image:
+            self.assertEqual(image.getpixel((390, 285)), SNAPSHOT_START)
+            self.assertEqual(image.getpixel((590, 185)), MODEL_TARGET)
+        self.assertTrue(any("蓝色 START" in line for line in details["legend_lines"]))
+
+    def test_start_preserves_independent_pose_and_map_layer_timestamps(self):
+        metadata = copy.deepcopy(self.metadata)
+        observed = metadata["observation_stamp_ns"]
+        metadata["pose_stamp_ns"] = observed + 700_000_000
+        metadata["source_stamps_ns"] = {"/esdf_map": observed, "/dynamic_obstacles": observed + 500_000_000}
+        original = copy.deepcopy(metadata)
+        _, details = self.render(metadata=metadata)
+        start = details["decision_start"]
+        self.assertEqual(start["pose_stamp_ns"], observed + 700_000_000)
+        self.assertEqual(start["observation_stamp_ns"], observed)
+        self.assertEqual(start["source_stamps_ns"], metadata["source_stamps_ns"])
+        self.assertEqual(start["pose_to_observation_delta_ns"], 700_000_000)
+        start["source_stamps_ns"]["/esdf_map"] = 1
+        self.assertEqual(metadata, original)
+        self.assertTrue(any("不代表同步采样" in line for line in details["legend_lines"]))
+
+    def test_unknown_or_invalid_pose_time_is_never_filled_from_image_time(self):
+        for value in (None, 0, -1, True, "1700000000"):
+            metadata = copy.deepcopy(self.metadata)
+            metadata["pose_stamp_ns"] = value
+            with self.subTest(value=value):
+                start = snapshot_start(metadata)
+                self.assertTrue(start["available"])
+                self.assertIsNone(start["pose_stamp_ns"])
+                self.assertIsNone(start["pose_to_observation_delta_ns"])
+                self.assertEqual(start["observation_stamp_ns"], self.metadata["observation_stamp_ns"])
+        _, details = self.render()
+        self.assertTrue(any("时间戳未提供" in line for line in details["warnings"]))
+
+    def test_invalid_snapshot_pose_never_falls_back_to_historical_start(self):
+        metadata = copy.deepcopy(self.metadata)
+        metadata["pose"] = {"x": float("nan"), "y": 0, "yaw": 0}
+        metadata["start"] = {"x": 0, "y": 0, "yaw": 0}
+        output, details = self.render(metadata=metadata)
+        self.assertFalse(details["decision_start"]["available"])
+        self.assertEqual(details["decision_start"]["reason"], "snapshot_pose_missing_or_invalid")
+        self.assertFalse(details["intention_line"]["drawn"])
+        self.assertEqual(details["intention_line"]["points_pixel"], [])
+        with Image.open(io.BytesIO(output)) as image:
+            self.assertEqual(image.getpixel((490, 335)), (45, 51, 59))
+
+    def test_offscreen_start_clips_the_line_without_rescaling_or_moving_origin(self):
+        metadata = copy.deepcopy(self.metadata)
+        metadata["pose"] = {"x": -20, "y": 0, "yaw": 0}
+        output, details = self.render(metadata=metadata)
+        self.assertTrue(details["decision_start"]["available"])
+        self.assertFalse(details["decision_start"]["visible"])
+        self.assertEqual(details["decision_start"]["pixel"], [-510.0, 335.0])
+        self.assertTrue(details["intention_line"]["drawn"])
+        self.assertEqual(details["source_image_size"], [960, 720])
+        self.assertEqual(details["bounds"], {"xmin": -8.6, "xmax": 8.6, "ymin": -5.4, "ymax": 5.4})
+        self.assertEqual((details["scale_x"], details["scale_y"]), (50.0, 50.0))
+        self.assertTrue(any("起点位于原图范围外" in line for line in details["warnings"]))
+        with Image.open(io.BytesIO(output)) as image:
+            self.assertEqual(image.width, 960)
+            self.assertEqual(image.getpixel((10, 335)), (45, 51, 59))
+
+    def test_coincident_start_and_target_records_both_without_claiming_a_drawn_line(self):
+        output, details = self.render(arguments={"x": 0, "y": 0})
+        self.assertEqual(details["decision_start"]["pixel"], details["target_pixel"])
+        self.assertEqual(details["intention_line"]["points_map"], [[0.0, 0.0], [0.0, 0.0]])
+        self.assertFalse(details["intent_line_drawn"])
+        self.assertFalse(details["intention_line"]["drawn"])
+        self.assertTrue(any("起点与目标重合" in line for line in details["legend_lines"]))
+        with Image.open(io.BytesIO(output)) as image:
+            self.assertEqual(image.getpixel((490, 335)), MODEL_TARGET)
+
+    def test_start_and_line_leave_unannotated_basemap_pixels_identical(self):
+        original = bytes(self.image)
+        output, details = self.render()
+        self.assertEqual(self.image, original)
+        self.assertEqual(details["source_image_size"], [960, 720])
+        with Image.open(io.BytesIO(original)) as before, Image.open(io.BytesIO(output)) as after:
+            for rectangle in ((0, 0, 960, 50), (100, 500, 350, 600), (930, 100, 960, 600)):
+                self.assertEqual(after.crop(rectangle).tobytes(), before.crop(rectangle).tobytes())
 
 
 if __name__ == '__main__':
