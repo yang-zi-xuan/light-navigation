@@ -1,0 +1,286 @@
+"""Exercise camera release and retry paths using fake processes and SDK sensors."""
+
+import ast
+import errno
+import os
+import queue
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+SCRIPT = Path(__file__).with_name("stream_depth_history.py")
+HELPERS = {
+    "camera_video_nodes",
+    "camera_device_users",
+    "camera_occupancy_details",
+    "wait_for_camera_release",
+    "close_camera_sensors",
+    "open_camera_sensors",
+}
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def load_api(names=HELPERS, **namespace):
+    tree = ast.parse(SCRIPT.read_text())
+    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    api = {"Path": Path, "os": os, "errno": errno, "time": Clock(), "print": Mock()}
+    api.update(namespace)
+    exec(compile(tree, str(SCRIPT), "exec"), api)
+    return api
+
+
+class DeviceOwnershipTests(unittest.TestCase):
+    def test_serial_mapping_excludes_other_cameras(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, serial in (("video0", "target"), ("video1", "target"), ("video4", "other")):
+                usb = root / "usb" / name
+                interface = usb / "interface"
+                interface.mkdir(parents=True)
+                (usb / "serial").write_text(serial)
+                entry = root / "class" / name
+                entry.mkdir(parents=True)
+                (entry / "device").symlink_to(interface)
+            api = load_api()
+            self.assertEqual(
+                api["camera_video_nodes"]("target", root / "class", root / "dev"),
+                [root / "dev/video0", root / "dev/video1"],
+            )
+            self.assertEqual(api["camera_video_nodes"]("missing", root / "class", root / "dev"), [])
+
+    def test_only_selected_nodes_and_other_processes_are_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "video0"
+            for pid, name, node in (
+                (101, "capture", target),
+                (102, "phone", root / "video9"),
+                (os.getpid(), "self", target),
+            ):
+                process = root / str(pid)
+                (process / "fd").mkdir(parents=True)
+                (process / "comm").write_text(name + "\n")
+                (process / "fd/3").symlink_to(node)
+                (process / "fd/4").symlink_to(node)
+            owners, unreadable = load_api()["camera_device_users"]([target], root)
+            self.assertEqual(owners, [(101, "capture", [str(target)])])
+            self.assertEqual(unreadable, 0)
+
+    def test_unreadable_processes_are_counted_without_claiming_free_device(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "101/fd").mkdir(parents=True)
+            real_iterdir = Path.iterdir
+
+            def iterdir(path):
+                if path == root / "101/fd":
+                    raise PermissionError("root FD table")
+                return real_iterdir(path)
+
+            api = load_api()
+            with patch.object(Path, "iterdir", iterdir):
+                self.assertEqual(api["camera_device_users"]([root / "video0"], root), ([], 1))
+            api["camera_device_users"] = Mock(return_value=([], 1))
+            details = api["camera_occupancy_details"]([root / "video0"])
+            self.assertIn("inaccessible", details)
+            self.assertIn("cannot be ruled out", details)
+            self.assertIn("SDK must still verify", details)
+
+    def test_release_wait_stops_when_visible_owner_exits(self):
+        api = load_api()
+        api["camera_device_users"] = Mock(side_effect=[([(101, "capture", ["/dev/video0"])], 0), ([], 1)])
+        api["camera_occupancy_details"] = Mock(return_value="test diagnostics")
+        api["wait_for_camera_release"]([Path("/dev/video0")])
+        self.assertAlmostEqual(api["time"].now, 0.2)
+
+    def test_persistent_holder_blocks_startup_with_pid_diagnostic(self):
+        api = load_api()
+        api["camera_device_users"] = Mock(return_value=([(101, "capture", ["/dev/video0"])], 0))
+        with self.assertRaisesRegex(RuntimeError, "PID 101.*capture"):
+            api["wait_for_camera_release"]([Path("/dev/video0")], timeout=0.5)
+        self.assertLess(api["time"].now, 0.8)
+
+    def test_missing_mapping_is_reported_and_left_to_sdk_validation(self):
+        api = load_api()
+        api["wait_for_camera_release"]([])
+        self.assertIn("ownership is unknown", api["print"].call_args.args[0])
+
+
+class OpenRetryTests(unittest.TestCase):
+    def api(self):
+        api = load_api()
+        api["camera_occupancy_details"] = Mock(return_value="PID 101 (capture): /dev/video0")
+        return api
+
+    def test_busy_second_sensor_releases_first_before_retry(self):
+        api = self.api()
+        depth, color = Mock(), Mock()
+        order = []
+        depth.close.side_effect = lambda: order.append("close-depth")
+        color.open.side_effect = [RuntimeError("Device or resource busy"), None]
+        depth.open.side_effect = lambda profiles: order.append("open-depth")
+        opened = api["open_camera_sensors"]([(depth, ["depth"]), (color, ["color"])], [], lambda: False)
+        self.assertEqual(opened, [depth, color])
+        self.assertEqual(order, ["open-depth", "close-depth", "open-depth"])
+        self.assertEqual(color.open.call_count, 2)
+        color.close.assert_not_called()
+
+    def test_os_errno_busy_is_retried(self):
+        api = self.api()
+        sensor = Mock()
+        sensor.open.side_effect = [OSError(errno.EBUSY, "busy"), None]
+        self.assertEqual(api["open_camera_sensors"]([(sensor, [])], [], lambda: False), [sensor])
+        self.assertEqual(sensor.open.call_count, 2)
+
+    def test_persistent_busy_is_bounded_and_reports_ownership(self):
+        api = self.api()
+        sensor = Mock()
+        sensor.open.side_effect = RuntimeError("xioctl failed, errno=16")
+        with self.assertRaisesRegex(RuntimeError, "remained busy.*PID 101") as raised:
+            api["open_camera_sensors"]([(sensor, [])], [], lambda: False, timeout=0.5)
+        self.assertLessEqual(sensor.open.call_count, 4)
+        self.assertIs(raised.exception.__cause__, sensor.open.side_effect)
+
+    def test_nonbusy_error_does_not_retry_and_releases_partial_open(self):
+        api = self.api()
+        depth, color = Mock(), Mock()
+        error = RuntimeError("Unsupported format")
+        color.open.side_effect = error
+        with self.assertRaisesRegex(RuntimeError, "Unsupported format") as raised:
+            api["open_camera_sensors"]([(depth, []), (color, [])], [], lambda: False)
+        self.assertIs(raised.exception, error)
+        depth.close.assert_called_once()
+        self.assertEqual(color.open.call_count, 1)
+        self.assertEqual(api["time"].now, 0)
+
+    def test_failed_cleanup_prevents_reopen(self):
+        api = self.api()
+        depth, color = Mock(), Mock()
+        depth.close.side_effect = RuntimeError("close failed")
+        color.open.side_effect = RuntimeError("Device or resource busy")
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed.*close failed"):
+            api["open_camera_sensors"]([(depth, []), (color, [])], [], lambda: False)
+        self.assertEqual(depth.open.call_count, 1)
+
+    def test_cancellation_after_open_closes_sensor_without_retry(self):
+        api = self.api()
+        sensor = Mock()
+        cancelled = Mock(side_effect=[False, True, True])
+        with self.assertRaisesRegex(InterruptedError, "cancelled"):
+            api["open_camera_sensors"]([(sensor, [])], [], cancelled)
+        sensor.close.assert_called_once()
+        self.assertEqual(sensor.open.call_count, 1)
+
+    def test_cleanup_attempts_all_stops_and_closes_after_error(self):
+        api = self.api()
+        first, second = Mock(), Mock()
+        second.stop.side_effect = RuntimeError("disconnected")
+        first.close.side_effect = RuntimeError("close failed")
+        errors = api["close_camera_sensors"]([first, second], [first, second])
+        for sensor in (first, second):
+            sensor.stop.assert_called_once()
+            sensor.close.assert_called_once()
+        self.assertEqual(len(errors), 2)
+
+
+class CaptureReadinessTests(unittest.TestCase):
+    def capture_api(self):
+        depth, color = Mock(), Mock()
+        profiles = []
+        for stream in ("depth", "color"):
+            profile = Mock()
+            profile.stream_type.return_value = stream
+            profile.is_video_stream_profile.return_value = True
+            profile.as_video_stream_profile.return_value.get_intrinsics.return_value = SimpleNamespace(
+                width=640, height=480, fx=383.5, fy=383.5, ppx=320, ppy=240, coeffs=[], model="test"
+            )
+            profiles.append(profile)
+        depth.is_depth_sensor.return_value = True
+        color.is_depth_sensor.return_value = False
+        depth.as_depth_sensor.return_value.get_depth_scale.return_value = 0.001
+        frame = Mock()
+        frame.get_frame_timestamp_domain.return_value = "global"
+        frame_queue = Mock()
+        frame_queue.try_wait_for_frame.return_value = (True, frame)
+        device = Mock()
+        rs = SimpleNamespace(
+            option=SimpleNamespace(global_time_enabled="global"),
+            camera_info=SimpleNamespace(serial_number="serial", name="name", firmware_version="fw"),
+            stream=SimpleNamespace(depth="depth", color="color", accel="accel", gyro="gyro"),
+            frame_queue=Mock(return_value=frame_queue),
+            timestamp_domain=SimpleNamespace(global_time="global"),
+        )
+        clock = Mock()
+        clock.monotonic.side_effect = iter(range(100))
+        api = load_api(
+            names={"capture"},
+            rs=rs,
+            queue=queue,
+            sys=sys,
+            importlib=SimpleNamespace(metadata=SimpleNamespace(version=Mock(return_value="test"))),
+            time=clock,
+            camera_video_nodes=Mock(return_value=[]),
+            wait_for_camera_release=Mock(),
+            open_camera_sensors=Mock(return_value=[depth, color]),
+            close_camera_sensors=Mock(return_value=[]),
+            zmq=SimpleNamespace(Context=Mock(return_value=Mock()), PUB=1, SNDHWM=2, LINGER=3),
+            threading=SimpleNamespace(Thread=Mock()),
+            signal=SimpleNamespace(SIGINT=2, SIGTERM=15, signal=Mock()),
+            RecordingServer=Mock(),
+        )
+        args = SimpleNamespace(
+            raw_bind="raw",
+            history_bind="history",
+            color_bind="color",
+            imu_bind="imu",
+            frame_id_start=0,
+            width=640,
+            height=480,
+            fps=60,
+        )
+        prepared = (Mock(), device, [], [(depth, [profiles[0]]), (color, [profiles[1]])])
+        return api, args, prepared
+
+    def test_streaming_message_only_after_capture_is_ready(self):
+        api, args, prepared = self.capture_api()
+        events = []
+        api["RecordingServer"].side_effect = lambda *args: events.append("ready") or Mock()
+        api["print"].side_effect = lambda message, **kwargs: events.append(message)
+        api["capture"](args, prepared)
+        self.assertEqual(events[0], "ready")
+        self.assertTrue(events[1].startswith("Streaming"))
+
+    def test_open_error_never_prints_success_and_still_cleans_up(self):
+        api, args, prepared = self.capture_api()
+        api["open_camera_sensors"].side_effect = RuntimeError("busy exhausted")
+        with self.assertRaisesRegex(RuntimeError, "busy exhausted"):
+            api["capture"](args, prepared)
+        api["RecordingServer"].assert_not_called()
+        self.assertFalse(any(call.args[0].startswith("Streaming") for call in api["print"].call_args_list))
+        api["close_camera_sensors"].assert_called_once_with([], [])
+        api["zmq"].Context.return_value.term.assert_called_once()
+
+    def test_cleanup_error_does_not_mask_capture_error(self):
+        api, args, prepared = self.capture_api()
+        api["open_camera_sensors"].side_effect = RuntimeError("busy exhausted")
+        api["close_camera_sensors"].return_value = ["test cleanup failed"]
+        with self.assertRaisesRegex(RuntimeError, "busy exhausted"):
+            api["capture"](args, prepared)
+        self.assertIn("cleanup failed", api["print"].call_args.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,6 @@
 """Exercise the real streamer entry point without opening sensors or controllers."""
 import ast
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -15,6 +16,8 @@ def entry(run, running=None, clock=None, prepare=None):
     tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"]
     capture = Mock()
     namespace = {"subprocess": SimpleNamespace(run=run, PIPE=-1, STDOUT=-2, DEVNULL=-3),
+                 "sys": sys,
+                 "signal": SimpleNamespace(SIGINT=2, SIGTERM=15, SIG_IGN=1, signal=Mock()),
                  "time": SimpleNamespace(monotonic=clock or Mock(return_value=1), sleep=Mock()),
                  "video_hub_running": running or Mock(side_effect=[False, True]),
                  "parse_args": Mock(return_value="test-config"), "capture": capture,
@@ -85,6 +88,37 @@ class ServiceStartupTests(unittest.TestCase):
         prepare.assert_called_once_with("test-config")
         run.assert_not_called()
         capture.assert_not_called()
+
+    def test_term_during_stop_restores_service_and_previous_signal_handlers(self):
+        run = Mock()
+        main, capture = entry(run, running=Mock(return_value=True))
+        signal_api = main.__globals__["signal"]
+
+        def service(command, **kwargs):
+            if command[1] == "getservice":
+                return state(0, 0)
+            if command[1] == "stopservice":
+                handler = signal_api.signal.call_args_list[0].args[1]
+                handler(signal_api.SIGTERM, None)
+            return SimpleNamespace(returncode=0)
+
+        run.side_effect = service
+        with self.assertRaisesRegex(InterruptedError, "cancelled by signal 15"):
+            main()
+        capture.assert_not_called()
+        self.assertEqual(run.call_args_list[-1].args[0][1], "startservice")
+        self.assertEqual(signal_api.signal.call_args_list[-2].args[0], signal_api.SIGINT)
+        self.assertEqual(signal_api.signal.call_args_list[-1].args[0], signal_api.SIGTERM)
+        self.assertTrue(all(call.kwargs["timeout"] == 5 for call in run.call_args_list))
+
+    def test_restore_error_is_reported_without_masking_capture_failure(self):
+        run = Mock(side_effect=[state(0, 0), SimpleNamespace(returncode=0), SimpleNamespace(returncode=9)])
+        main, capture = entry(run)
+        capture.side_effect = RuntimeError("original capture failure")
+        main.__globals__["print"] = Mock()
+        with self.assertRaisesRegex(RuntimeError, "original capture failure"):
+            main()
+        self.assertIn("restoration failed", main.__globals__["print"].call_args.args[0])
 
 
 def process_check():

@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -21,6 +22,9 @@ PID_FILE = ROOT / '.shared_camera.pid'
 LOCK_FILE = ROOT / '.shared_camera.flock'
 LOG_FILE = ROOT / '.d435_validation/shared_camera.log'
 ADDRESS = 'tcp://127.0.0.1:5559'
+# Includes native-video shutdown, device-release/open retries, and depth warm-up.
+STARTUP_TIMEOUT = 45
+STARTUP_CANCEL_TIMEOUT = 15
 
 
 def _request(payload, timeout=5):
@@ -100,6 +104,20 @@ def _log_tail(start_offset=0):
         return source.read().decode('utf-8', errors='replace')
 
 
+def _cancel_start(process):
+    """Only cancel the child we just created; let it restore the native video service."""
+    if process.poll() is None:
+        process.send_signal(signal.SIGTERM)
+        try:
+            process.wait(timeout=STARTUP_CANCEL_TIMEOUT)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(
+                'Shared camera startup PID {} has not finished cleanup; no replacement was started. See {}'.format(
+                    process.pid, LOG_FILE)) from error
+    if _saved_pid() == process.pid:
+        PID_FILE.unlink(missing_ok=True)
+
+
 def _check_config(status, config):
     if config is None:
         return
@@ -149,7 +167,7 @@ def acquire(owner, pid, config=None):
         status = _status()
         saved_pid = _saved_pid()
         if status is None and saved_pid is not None and _alive(saved_pid):
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + STARTUP_TIMEOUT
             while status is None and _alive(saved_pid) and time.monotonic() < deadline:
                 time.sleep(0.1)
                 status = _status()
@@ -165,23 +183,32 @@ def acquire(owner, pid, config=None):
             capture_config = (Path(config).expanduser().resolve() if config is not None
                               else ROOT / 'instinct_onboard/configs/g1_four_policies.yaml')
             deploy, command, environment = _capture_launch(capture_config)
-            with LOG_FILE.open('ab', buffering=0) as log:
-                startup_log_offset = log.tell()
-                process = subprocess.Popen(command, cwd=str(deploy), env=environment,
-                                           stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                           start_new_session=True)
-            _save_pid(process.pid)
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                status = _status()
-                if status is not None:
-                    break
-                if not _alive(process.pid):
-                    _wait_stopped(process.pid)
-                    raise RuntimeError('Shared camera startup failed.\n' + _log_tail(startup_log_offset))
-                time.sleep(0.1)
-            if status is None:
-                raise TimeoutError('Shared camera did not become ready.\n' + _log_tail(startup_log_offset))
+            process = None
+            try:
+                with LOG_FILE.open('ab', buffering=0) as log:
+                    startup_log_offset = log.tell()
+                    process = subprocess.Popen(command, cwd=str(deploy), env=environment,
+                                               stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                               start_new_session=True)
+                _save_pid(process.pid)
+                deadline = time.monotonic() + STARTUP_TIMEOUT
+                while time.monotonic() < deadline:
+                    status = _status()
+                    if status is not None:
+                        break
+                    if process.poll() is not None:
+                        raise RuntimeError('Shared camera startup failed.\n' + _log_tail(startup_log_offset))
+                    time.sleep(0.1)
+                if status is None:
+                    raise TimeoutError('Shared camera did not become ready within {} seconds.\n{}'.format(
+                        STARTUP_TIMEOUT, _log_tail(startup_log_offset)))
+            except BaseException:
+                if process is not None:
+                    try:
+                        _cancel_start(process)
+                    except Exception as error:
+                        print('Shared camera startup cleanup: {}'.format(error), file=sys.stderr)
+                raise
         _check_config(status, config)
         return _request({'op': 'acquire', 'owner': owner, 'pid': int(pid)})
 
@@ -203,6 +230,11 @@ def release(owner):
 
 
 def main():
+    def terminate(signum, _frame):
+        # The streamer has its own session; forward cancellation through acquire's cleanup.
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=('acquire', 'release'))
     parser.add_argument('--owner', required=True)

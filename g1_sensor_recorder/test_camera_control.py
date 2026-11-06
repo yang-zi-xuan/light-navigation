@@ -21,7 +21,8 @@ class CameraLogTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.log = self.root / "camera.log"
-        paths = patch.multiple(camera_control, ROOT=self.root, LOG_FILE=self.log, LOCK_FILE=self.root / "camera.lock")
+        paths = patch.multiple(camera_control, ROOT=self.root, LOG_FILE=self.log, LOCK_FILE=self.root / "camera.lock",
+                               PID_FILE=self.root / "camera.pid")
         paths.start()
         self.addCleanup(paths.stop)
 
@@ -59,9 +60,9 @@ class CameraLogTests(unittest.TestCase):
 
         def launch(*args, **kwargs):
             kwargs["stdout"].write(current)
-            return SimpleNamespace(pid=1234)
+            return SimpleNamespace(pid=1234, poll=Mock(return_value=1))
 
-        for error, clock in ((RuntimeError, [0, 1]), (TimeoutError, [0, 16])):
+        for error, clock in ((RuntimeError, [0, 1]), (TimeoutError, [0, 46])):
             with self.subTest(error=error.__name__):
                 self.log.write_bytes(old)
                 with patch.multiple(
@@ -82,6 +83,68 @@ class CameraLogTests(unittest.TestCase):
                 self.assertIn(current.decode("utf-8"), str(caught.exception))
                 self.assertNotIn(old.decode("utf-8"), str(caught.exception))
                 self.assertEqual(self.log.read_bytes(), old + current)
+
+    def test_slow_startup_can_finish_after_the_previous_fifteen_second_limit(self):
+        process = Mock(pid=1234)
+        process.poll.return_value = None
+        ready = {"ok": True, "owners": {}}
+        with patch.multiple(
+            camera_control,
+            _status=Mock(side_effect=[None, None, ready]),
+            _saved_pid=Mock(return_value=None),
+            _save_pid=Mock(),
+            _capture_launch=Mock(return_value=(self.root, ["unused"], {})),
+            _request=Mock(return_value=ready),
+        ), patch.object(camera_control.os, "kill"), patch.object(
+            camera_control.subprocess, "Popen", return_value=process
+        ), patch.object(camera_control.time, "monotonic", side_effect=[0, 1, 20]), patch.object(
+            camera_control.time, "sleep"
+        ):
+            self.assertEqual(camera_control.acquire("test", 123), ready)
+        process.send_signal.assert_not_called()
+
+    def test_failed_or_interrupted_start_cancels_only_its_new_child(self):
+        for failure in (TimeoutError, KeyboardInterrupt):
+            process = Mock(pid=1234)
+            process.poll.return_value = None
+            status = Mock(return_value=None)
+            clock = [0, 46]
+            if failure is KeyboardInterrupt:
+                status.side_effect = [None, KeyboardInterrupt()]
+                clock = [0, 1]
+            with self.subTest(failure=failure.__name__), patch.multiple(
+                camera_control, _status=status,
+                _capture_launch=Mock(return_value=(self.root, ["unused"], {})),
+            ), patch.object(camera_control.os, "kill"), patch.object(
+                camera_control.subprocess, "Popen", return_value=process
+            ), patch.object(camera_control.time, "monotonic", side_effect=clock):
+                with self.assertRaises(failure):
+                    camera_control.acquire("test", 123)
+                process.send_signal.assert_called_once_with(camera_control.signal.SIGTERM)
+                process.wait.assert_called_once_with(timeout=camera_control.STARTUP_CANCEL_TIMEOUT)
+                self.assertFalse(camera_control.PID_FILE.exists())
+
+    def test_unfinished_cleanup_keeps_pid_to_prevent_a_replacement(self):
+        process = Mock(pid=1234)
+        process.poll.return_value = None
+        process.wait.side_effect = camera_control.subprocess.TimeoutExpired("capture", 15)
+        camera_control._save_pid(process.pid)
+        with self.assertRaisesRegex(RuntimeError, "no replacement was started"):
+            camera_control._cancel_start(process)
+        self.assertEqual(camera_control._saved_pid(), process.pid)
+        process.kill.assert_not_called()
+
+    def test_existing_shared_capture_is_reused_without_spawning_or_cancelling(self):
+        status = {"ok": True, "owners": {"recording": 1234}}
+        with patch.multiple(camera_control, _status=Mock(return_value=status),
+                            _request=Mock(return_value=status)), patch.object(
+            camera_control.os, "kill"
+        ), patch.object(camera_control.subprocess, "Popen") as launch, patch.object(
+            camera_control, "_cancel_start"
+        ) as cancel:
+            self.assertEqual(camera_control.acquire("test", 123), status)
+        launch.assert_not_called()
+        cancel.assert_not_called()
 
 
 if __name__ == "__main__":

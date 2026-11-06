@@ -19,8 +19,14 @@ CAMERA_CONTROL="$ROOT/../g1_sensor_recorder/camera_control.py"
 CAMERA_OWNER="hiking:$$"
 CONTROL_PID=""
 cleanup() {
+  local result=$?
+  trap - EXIT
   if [[ -n "$CONTROL_PID" ]]; then kill -INT "$CONTROL_PID" 2>/dev/null || true; wait "$CONTROL_PID" 2>/dev/null || true; fi
-  python "$CAMERA_CONTROL" release --owner "$CAMERA_OWNER" >/dev/null
+  if ! python "$CAMERA_CONTROL" release --owner "$CAMERA_OWNER" >/dev/null; then
+    echo "共享相机清理未完成，请查看 $ROOT/.d435_validation/shared_camera.log" >&2
+    if [[ "$result" -eq 0 ]]; then result=1; fi
+  fi
+  return "$result"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
