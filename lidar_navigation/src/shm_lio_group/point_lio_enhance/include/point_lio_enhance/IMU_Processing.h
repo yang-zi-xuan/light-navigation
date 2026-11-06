@@ -1,5 +1,5 @@
 // IMU_Processing.h: IMU 静态初始化。
-// ImuProcess 在系统启动阶段累积静止时的 IMU 读数，得到平均加速度与平均角速度，
+// ImuProcess 在系统启动阶段累积一段时间内的 IMU 读数，得到平均加速度与平均角速度，
 // 供 laserMapping.cpp 估计初始重力方向、姿态和零偏。本版本不做 IMU 前向传播与点云去畸变，
 // 去畸变由逐批点的状态更新和 pointBodyToWorld_TimeTransform 完成。
 #pragma once
@@ -20,7 +20,7 @@
 
 /// *************Preconfiguration
 
-// 静态初始化的最少 IMU 样本数，同时还需满足 stationary_duration_s 连续静止时长。
+// 初始化窗口的最少 IMU 样本数，同时还需满足 stationary_duration_s 连续时长。
 #define MAX_INI_COUNT (100)
 // 按 curvature(点相对帧起始时刻的偏移，单位 ms)比较两点，用于点云排序和集合差。
 const bool time_list(PointType &x, PointType &y); // {return (x.curvature < y.curvature);};
@@ -38,8 +38,9 @@ class ImuProcess
 
     // 清空均值与计数，重新进入初始化状态。首次累积和 flg_reset 复位流程会调用。
     void Reset();
-    // 处理一个数据组。初始化未完成时用 meas.imu 累积均值，达到最少样本数和连续静止时长后
-    // 结束初始化；pcl_un_ 在初始化结束的那次调用以及此后每次调用中被设置为 meas.lidar。
+    // 处理一个数据组。初始化未完成时用 meas.imu 累积均值，窗口达到最少样本数和最短时长后
+    // 按平均角速度与平均比力模长判断一次：通过则结束初始化，不通过则丢弃窗口重新累积。
+    // pcl_un_ 在初始化结束的那次调用以及此后每次调用中被设置为 meas.lidar。
     void Process(const MeasureGroup &meas, PointCloudXYZI::Ptr &pcl_un_);
     // 设置 cov_gyr_scale 与 cov_vel_scale，当前源码没有调用方。
     void set_gyr_cov(const V3D &scaler);
@@ -47,14 +48,12 @@ class ImuProcess
     // 由静止比力方向和 gravity_ 计算 IMU 到 map 的初始姿态，yaw 单位为弧度。
     // 先在重力水平参考中施加 yaw，再旋转到配置的 map 重力方向。
     void Set_init(const Eigen::Vector3d &tmp_gravity, Eigen::Matrix3d &rot, double initial_yaw_rad);
-    // 检查初始化窗口的加速度和角速度，出现运动或无效样本时重新积累。
-    bool stationary(const MeasureGroup &meas) const;
-    // Diagnostic only. The existing stationary/time/sample acceptance rules are unchanged.
+    // 最近一次未能完成初始化的原因，仅用于日志和测试，不参与接受判断。
     const char *initializationWaitReason() const { return init_wait_reason_; }
-    double expected_acc_norm = 9.7947;
-    double stationary_duration_s = 1.0;
-    double stationary_gyro_rad_s = 0.08;
-    double stationary_accel_ratio = 0.04;
+    double expected_acc_norm = 9.7947;  // 静止比力模长，m/s^2，由 mapping.acc_norm 赋值
+    double stationary_duration_s = 1.0;  // 窗口最短连续时长，s；与 MAX_INI_COUNT 同时满足
+    double stationary_gyro_rad_s = 0.2;  // 窗口平均角速度向量模长上限，rad/s
+    double stationary_accel_ratio = 0.10;  // 窗口平均比力模长偏离 expected_acc_norm 的比例上限
 
     MD(12, 12) state_cov = MD(12, 12)::Identity();  // 当前源码没有使用
     int lidar_type;  // 由 main 赋值为 preprocess.lidar_type，当前没有读取
@@ -73,7 +72,8 @@ class ImuProcess
     // 用 meas.imu 的读数更新均值，N 为已累积样本数，随处理的样本递增。
     void IMU_init(const MeasureGroup &meas, int &N);
 
-    const char *stationaryRejection(const MeasureGroup &meas) const;
+    // 对已满的窗口平均值做一次判断，返回拒绝原因，通过时返回 nullptr。
+    const char *windowRejection() const;
     const char *init_wait_reason_ = "waiting_for_samples";
     rclcpp::Clock init_status_clock_{RCL_STEADY_TIME};
     int init_iter_num = 0;

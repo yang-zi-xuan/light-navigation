@@ -85,8 +85,8 @@ void readParameters(shared_ptr<rclcpp::Node> &nh)
         nh->declare_parameter<std::string>("common.gravity_reference_frame", "g1_world_base");
     p_pre->max_scan_ms = nh->declare_parameter<double>("preprocess.max_scan_ms", 200.0);
     p_imu->stationary_duration_s = nh->declare_parameter<double>("init.stationary_duration_s", 1.0);
-    p_imu->stationary_gyro_rad_s = nh->declare_parameter<double>("init.stationary_gyro_rad_s", 0.08);
-    p_imu->stationary_accel_ratio = nh->declare_parameter<double>("init.stationary_accel_ratio", 0.04);
+    p_imu->stationary_gyro_rad_s = nh->declare_parameter<double>("init.stationary_gyro_rad_s", 0.2);
+    p_imu->stationary_accel_ratio = nh->declare_parameter<double>("init.stationary_accel_ratio", 0.10);
 
     nh->declare_parameter<int>("system.tbb_max_thread_global", 1);
     nh->declare_parameter<double>("system.imu_wait_timeout_s", 2.0);

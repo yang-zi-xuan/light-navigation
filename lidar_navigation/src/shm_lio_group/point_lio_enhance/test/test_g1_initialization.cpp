@@ -149,34 +149,91 @@ TEST(G1ImuInitialization, AcceptsStationaryStandingLyingAndInverted)
     }
 }
 
-TEST(G1ImuInitialization, RejectsMovingSamples)
+// 以 200 Hz、每组 20 个样本喂入 frames 组 IMU 数据，sample 按时刻 t（秒）填充每个样本。
+template <typename Fill>
+void feedImu(ImuProcess &imu, int frames, Fill fill)
 {
-    ImuProcess imu;
-    MeasureGroup measure;
-    auto sample = std::make_shared<sensor_msgs::msg::Imu>();
-    sample->linear_acceleration.z = 9.7947;
-    sample->angular_velocity.y = 0.4;
-    measure.imu.push_back(sample);
-    EXPECT_FALSE(imu.stationary(measure));
+    for (int frame = 0; frame < frames; ++frame)
+    {
+        MeasureGroup measure;
+        measure.lidar.reset(new PointCloudXYZI());
+        for (int index = 0; index < 20; ++index)
+        {
+            const double stamp_s = 10.0 + (frame * 20 + index) * 0.005;
+            auto sample = std::make_shared<sensor_msgs::msg::Imu>();
+            sample->header.stamp = get_ros_time(stamp_s);
+            fill(*sample, stamp_s - 10.0);
+            measure.imu.push_back(sample);
+        }
+        PointCloudXYZI::Ptr cloud(new PointCloudXYZI());
+        imu.Process(measure, cloud);
+    }
 }
 
-TEST(G1ImuInitialization, RejectsDirectionChangeInFirstLongGroup)
+TEST(G1ImuInitialization, AcceptsGaitJitterThatAveragesOut)
+{
+    // 2 Hz 步态抖动：比力幅值 1.5 m/s^2 约为 0.15 g，角速度幅值 0.6 rad/s，均值接近静止值。
+    // 原逐样本判据（0.04 g 与 0.08 rad/s）会在每个批次内清零窗口。
+    ImuProcess imu;
+    imu.gravity_ = V3D(0, 0, -9.7947);
+    const double two_pi = 2.0 * std::acos(-1.0);
+    feedImu(imu, 12, [&](sensor_msgs::msg::Imu &sample, double t) {
+        sample.linear_acceleration.z = 9.7947 + 1.5 * std::sin(two_pi * 2.0 * t);
+        sample.angular_velocity.x = 0.6 * std::sin(two_pi * 2.0 * t);
+    });
+    EXPECT_FALSE(imu.imu_need_init_);
+    EXPECT_TRUE(imu.after_imu_init_);
+    EXPECT_NEAR(imu.mean_acc.z(), 9.7947, 0.5);
+}
+
+TEST(G1ImuInitialization, RejectsWholeWindowWithSustainedRotation)
 {
     ImuProcess imu;
-    MeasureGroup measure;
-    for (int index = 0; index <= 200; ++index)
-    {
-        const double angle_rad = (10.0 * std::acos(-1.0) / 180.0) * index / 200.0;
-        auto sample = std::make_shared<sensor_msgs::msg::Imu>();
-        sample->header.stamp = get_ros_time(10.0 + index * 0.005);
-        sample->linear_acceleration.x = 9.7947 * std::sin(angle_rad);
-        sample->linear_acceleration.z = 9.7947 * std::cos(angle_rad);
-        measure.imu.push_back(sample);
-    }
-    PointCloudXYZI::Ptr cloud(new PointCloudXYZI());
-    imu.Process(measure, cloud);
+    feedImu(imu, 11, [](sensor_msgs::msg::Imu &sample, double) {
+        sample.linear_acceleration.z = 9.7947;
+        sample.angular_velocity.y = 0.5; // 持续转动，平均值不会抵消。
+    });
     EXPECT_TRUE(imu.imu_need_init_);
     EXPECT_FALSE(imu.after_imu_init_);
+    EXPECT_STREQ("mean_angular_rate", imu.initializationWaitReason());
+}
+
+TEST(G1ImuInitialization, RejectsWholeWindowWithWrongAccelerationMagnitude)
+{
+    ImuProcess imu;
+    feedImu(imu, 11, [](sensor_msgs::msg::Imu &sample, double) {
+        sample.linear_acceleration.z = 5.0; // 偏离重力模长超过 10%。
+    });
+    EXPECT_TRUE(imu.imu_need_init_);
+    EXPECT_STREQ("mean_acceleration_magnitude", imu.initializationWaitReason());
+}
+
+TEST(G1ImuInitialization, RecoversAfterRejectedWindow)
+{
+    ImuProcess imu;
+    imu.gravity_ = V3D(0, 0, -9.7947);
+    feedImu(imu, 11, [](sensor_msgs::msg::Imu &sample, double) {
+        sample.linear_acceleration.z = 9.7947;
+        sample.angular_velocity.y = 0.5;
+    });
+    ASSERT_TRUE(imu.imu_need_init_);
+    // 时间戳接续在被拒窗口之后，下一个窗口只含静止数据，应在同一实例内完成初始化。
+    for (int frame = 11; frame < 23; ++frame)
+    {
+        MeasureGroup measure;
+        measure.lidar.reset(new PointCloudXYZI());
+        for (int index = 0; index < 20; ++index)
+        {
+            auto sample = std::make_shared<sensor_msgs::msg::Imu>();
+            sample->header.stamp = get_ros_time(10.0 + (frame * 20 + index) * 0.005);
+            sample->linear_acceleration.z = 9.7947;
+            measure.imu.push_back(sample);
+        }
+        PointCloudXYZI::Ptr cloud(new PointCloudXYZI());
+        imu.Process(measure, cloud);
+    }
+    EXPECT_FALSE(imu.imu_need_init_);
+    EXPECT_TRUE(imu.after_imu_init_);
 }
 
 TEST(G1ImuInitialization, PreservesWallAndCeilingPointsAfterStationaryInitialization)
@@ -242,22 +299,22 @@ TEST(G1Odometry, KeepsVerticalDisplacementAndVelocityForTiltedReference)
 }
 } // namespace
 
-TEST(G1ImuInitializationDiagnostics, ReportsMotionAndTimeResetWithoutAcceptingThem)
+TEST(G1ImuInitializationDiagnostics, ReportsInvalidDataAndTimeResetWithoutAcceptingThem)
 {
     ImuProcess imu;
     MeasureGroup measure;
     auto sample = std::make_shared<sensor_msgs::msg::Imu>();
     sample->header.stamp = get_ros_time(10.0);
     sample->linear_acceleration.z = 9.7947;
-    sample->angular_velocity.x = 0.4;
+    sample->angular_velocity.x = std::nan("");
     measure.imu.push_back(sample);
     PointCloudXYZI::Ptr cloud(new PointCloudXYZI());
     imu.Process(measure, cloud);
     EXPECT_TRUE(imu.imu_need_init_);
-    EXPECT_STREQ("angular_motion", imu.initializationWaitReason());
+    EXPECT_STREQ("non_finite_imu", imu.initializationWaitReason());
     sample->angular_velocity.x = 0;
     imu.Process(measure, cloud);
-    EXPECT_STREQ("collecting_stationary_window", imu.initializationWaitReason());
+    EXPECT_STREQ("collecting_window", imu.initializationWaitReason());
     imu.Process(measure, cloud);
     EXPECT_TRUE(imu.imu_need_init_);
     EXPECT_STREQ("imu_stamp_not_increasing", imu.initializationWaitReason());
