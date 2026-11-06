@@ -6,6 +6,11 @@
 
 ## 公开事件日志
 
+需要按 Codex / Claude Code 对话查看持续更新的 Markdown 和调用图片时，使用
+[对话自动归档](../conversation_archive/README.md)。每个对话以开始的北京时间建目录，
+默认位于 `.runtime/conversation_logs/`，后台程序自动更新 `对话记录.md`，不调用模型。
+下面的导航事件日志继续作为原始诊断记录保留。
+
 MCP/CLI 与常驻桥接进程启动后自动记录 JSONL，默认目录为仓库的
 `.runtime/decision_logs/`，可用 `LONGAN_DECISION_LOG_DIR` 更改。日志不入 Git。
 每个进程生成独立的 `codex_tools-*.jsonl` 或 `ros_bridge-*.jsonl`，可直接打开查看；

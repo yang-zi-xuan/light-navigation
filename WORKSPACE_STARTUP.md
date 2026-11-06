@@ -157,6 +157,15 @@ bash /home/unitree/astra-navigation/vln_demo/run_codex.sh --bridge-service stop
 
 ## 日志与图片
 
+Codex / Claude Code 的对话归档在 `.runtime/conversation_logs/`。每个对话按开始的北京时间命名目录，其中的 `对话记录.md` 随客户端新记录自动更新，并关联同目录 `images/` 中的调用图片。程序本地运行，不调用模型。首次安装：
+
+```bash
+python3 /home/unitree/astra-navigation/conversation_archive/service.py install
+python3 /home/unitree/astra-navigation/conversation_archive/archive.py status
+```
+
+记录范围、额度快照与停用方法见 [对话自动归档](conversation_archive/README.md)。
+
 联合服务日志使用 `bash robot_stack.sh logs`；前台程序的日志在各自终端。工具桥日志：
 
 ```bash
