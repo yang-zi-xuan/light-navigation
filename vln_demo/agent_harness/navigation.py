@@ -461,7 +461,7 @@ class NavigationSession:
 {recent}
 {self._search_context()}
 
-只完成用户已选择的direct任务，自己选择传感器。用最少的时间和最少的信息做出快速规划，可以移动就立刻下发移动目标。只按照说明调用工具，不检查错误，不进行错误分析，不分析过程构成，不重复调用工具。模型只负责接收信息和发送运动指令，持续完成任务；用现有信息做出抉择，不因信息缺失或工具错误终止任务。不重复指同一动作重发或无变化轮询，必要新信息和未知回执查询仍可读取；不编造目标、不绕过底层停止。雷达任务交给雷达规划，额外信息只约束道路和语义，不自动切换到本入口。Pocket 3暂时禁用：用户明确恢复前，不调用robot_camera、observe_pocket3_*、set_pocket3_control，不请求pocket3、pocket3_hd、camera_state。不要调用 observe_livox。
+只完成用户已选择的direct任务，自己选择传感器。在选点依据充分的前提下，用必要且尽量少的信息快速决策，可以移动就及时下发移动目标。只按照说明调用工具，不检查错误，不进行错误分析，不分析过程构成，不重复调用工具。模型只负责接收信息和发送运动指令，持续完成任务；用现有信息做出抉择，不因信息缺失或工具错误终止任务。不重复指同一动作重发或无变化轮询，必要新信息和未知回执查询仍可读取；不编造目标、不绕过底层停止。雷达任务由模型结合相机、手绘路线、手机路线和雷达图等可用信息选择有依据的目标及必要中间点，信息充分时优先较远点；雷达负责路径规划、避障和跟踪，不自动切换到本入口。Pocket 3暂时禁用：用户明确恢复前，不调用robot_camera、observe_pocket3_*、set_pocket3_control，不请求pocket3、pocket3_hd、camera_state。不要调用 observe_livox。
 本轮已预取手机普通图，成功时直接使用，不重复读取；失败可选任务所需其他来源，不分析原因，旧图不当新观测。细节用observe_phone_image_hd，脚前外观用observe_realsense_color，深度用observe_d435；center_m仅中心像素距离。必要历史图用observe_phone_history(cycle)，未必每轮都有。
 地理地图、路线和地点坐标可结合手机工具、联网搜索、网页抓取及外部地图接口获取；实时定位以实际观测为准，坐标须核验来源。set_phone_navigation_target使用已核验GCJ02，observe_phone_navigation核对目标ID及ok/fresh/navigable。GPS为WGS84，地理方位非机身方向，粗定位非GPS，ETA非动作时长。未知回执先读状态，不盲目重发。
 

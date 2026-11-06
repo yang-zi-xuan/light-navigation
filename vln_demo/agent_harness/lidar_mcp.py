@@ -10,11 +10,14 @@ async def list_tools(ctx, params):
     existing = await common_tools(ctx, params)
     tools = [tool for tool in existing.tools if tool.name != "step"]
     tools.insert(0, Tool(name="set_lidar_goal", description=(
-        "Submit a distant task-level map-frame destination in metres, using global or local map information. "
-        "Astra chooses the high-level route; lidar handles local obstacle recognition, detours and tracking. "
+        "Submit a task-level map-frame destination in metres. Combine available camera observations, "
+        "hand-drawn routes, phone routes and lidar maps to select a clearly located, justified goal "
+        "consistent with road and semantic boundaries, with evidence of traversability. Prefer farther goals "
+        "when the information and spatial relationships are clear; do not choose distant points without evidence. "
+        "Lidar handles path planning, obstacle avoidance and tracking; do not recompute or audit its path. "
         "Do not turn ordinary obstacles into short probing goals or detailed walking instructions. "
-        "Change the destination for task/semantic constraints such as glass, lawns or a specified road, "
-        "or actual feedback that lidar cannot handle the scene. This compatibility tool only replaces a single goal; "
+        "Update the destination when reliable information supports a next-stage goal, task/semantic constraints "
+        "change, or feedback shows the route is impassable. This compatibility tool only replaces a single goal; "
         "ordered intermediate-point editing requires the Codex queue tools. Optional yaw_deg is a terminal "
         "heading, counter-clockwise about map +Z; omit it to follow the path without terminal alignment. "
         "Acceptance ends only this decision round: keep the high-level task loop running while the robot executes. "

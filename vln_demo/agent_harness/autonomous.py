@@ -168,7 +168,7 @@ class RoundContext:
         if self.remaining_model_requests <= 1:
             if self.motion_backend == "lidar":
                 hint = ("本轮最后一次推理，仅可提交set_lidar_goal、answer_user或finish_navigation，不再获取信息。"
-                        "仅在任务或路线确需改变时提交新的高层目标，不能为续轮重发未变目标或安排局部试探。"
+                        "已有信息明确支持后续目标，或任务、路线约束确需改变时，才提交新的高层目标；不能为续轮重发未变目标或安排局部试探。"
                         "任务执行中持续高层观测与判断；受理或移动中不应结束，只在核实完成、用户停止或真实阻塞时退出。"
                         "遵守既有预算和时限，宿主或异常使会话无法继续时如实报告未完成；独立普通问答仍用answer_user。")
             else:
