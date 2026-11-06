@@ -15,11 +15,11 @@ from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent
 
 from .codex_runtime import RobotRuntime
 from .codex_tools import TOOLS
+from .model_projection import compact_codex_result
 
 
 # CODEX.md links to this packaged source; MCP and handoff use identical instructions.
 INSTRUCTIONS = Path(__file__).with_name("navigation_instructions.md").read_text(encoding="utf-8")
-
 
 def create_server(runtime):
     async def list_tools(ctx, params):
@@ -32,7 +32,8 @@ def create_server(runtime):
 
     async def call_tool(ctx, params):
         data, images = await runtime.call(params.name, params.arguments or {})
-        content = [TextContent(type="text", text=json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))]
+        model_data = compact_codex_result(params.name, data)
+        content = [TextContent(type="text", text=json.dumps(model_data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))]
         content.extend(ImageContent(type="image", data=frame["data"], mimeType=frame["mime_type"])
                        for frame in images)
         return CallToolResult(content=content, isError=not bool(data.get("ok")))

@@ -354,3 +354,162 @@ def compact_navigation_state(value):
     if "map_session_id" in source:
         result["map_session_id"] = source["map_session_id"]
     return result
+
+
+# Native Codex MCP already archives the complete runtime result before this
+# projection. Keep this contract separate from the older SDK compactors above.
+_CODEX_OBSERVATION_DIAGNOSTICS = {
+    "source_topics",
+    "source_grid_topic", "source_stamps_ns", "source_received_ages_s", "source_skew_s",
+    "state_bridge_age_s", "state_source_age_s", "bridge_age_s", "observation_ages",
+    "freshness_basis", "rendered_stamp_ns",
+}
+_CODEX_GEOMETRY_DIAGNOSTICS = _GRID_DEBUG | {
+    "source_geometry", "grid_bounds_m", "grid_origin", "source_grid_topic",
+    "source_grid_stamp_ns", "source_topics", "source_esdf_stamp_ns",
+    "source_obstacles_stamp_ns", "obstacles_input_points", "obstacles_nonfinite_points",
+    "obstacles_outside_grid", "obstacles_drawn_cells", "esdf_encoding",
+    "layers_synchronized",
+}
+_CODEX_TRANSFORM_DIAGNOSTICS = {
+    "source_resolution_m", "resolution_m", "background_rgb", "removed_pixels_uniform",
+    "removed_pixel_count", "content_bbox_px", "padding_m", "min_window_m",
+    "robot_context_m", "pixel_to_map", "pixel_to_source",
+}
+_CODEX_FALSE_STATE = {
+    "ok", "fresh", "ready", "valid", "available", "connected", "navigation_state_ok",
+    "navigation_ok", "navigable", "timestamp_valid",
+}
+_CODEX_UNKNOWN_STATE = {
+    "command_outcome_unknown", "outcome_unknown", "transport_unknown", "may_have_applied",
+}
+_CODEX_SOURCE_GEOMETRY_FIELDS = {
+    "xmin", "xmax", "ymin", "ymax", "width", "height", "plot_rect", "pixels_per_metre",
+    "resolution_m", "grid_bounds_m", "grid_origin", "x_right", "y_up", "pixel_reference",
+}
+
+
+def _codex_plain_coordinate_table(value, name):
+    """Known coordinate copies may go; new fields inside them stay visible."""
+    if not isinstance(value, dict):
+        return False
+    if name == "grid_bounds_m":
+        return set(value) <= {"xmin", "xmax", "ymin", "ymax"}
+    if name == "grid_origin":
+        return set(value) <= {"x", "y", "z"}
+    return (set(value) <= _CODEX_SOURCE_GEOMETRY_FIELDS
+            and all(_codex_plain_coordinate_table(child, key)
+                    for key, child in value.items() if key in {"grid_bounds_m", "grid_origin"}))
+
+
+def _codex_drop_coordinate_copies(result, value):
+    for key in ("source_geometry", "grid_bounds_m", "grid_origin"):
+        if key in value and _codex_plain_coordinate_table(value[key], key):
+            result.pop(key, None)
+
+
+def _codex_problem(value, in_health=False):
+    """Do not shorten failed, stale or uncertain state, including nested state."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key in _CODEX_FALSE_STATE and child is False:
+                return True
+            if key in _CODEX_UNKNOWN_STATE and child:
+                return True
+            if (key in {"error", "error_code", "failure_stage", "sensor_error"}
+                    or isinstance(key, str) and key.endswith("_error")) and child:
+                return True
+            if key in {"outcome", "status"} and child in ("unknown", "error", "failed"):
+                return True
+            if _codex_problem(child, in_health or key == "health"):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_codex_problem(child, in_health) for child in value)
+    return in_health and value is False
+
+
+def _codex_geometry(value, observation):
+    if not isinstance(value, dict):
+        return value
+    result = _without(value, _CODEX_GEOMETRY_DIAGNOSTICS)
+    # A diagnostic table may acquire external warnings in a future producer.
+    # Restore the whole table when its shape is no longer the known copy.
+    for key in ("source_geometry", "grid_bounds_m", "grid_origin"):
+        if key in value and not _codex_plain_coordinate_table(value[key], key):
+            result[key] = value[key]
+    # Legends and robot pixels are redundant only if the surviving copy
+    # actually contains the same values. New warnings never disappear here.
+    legend, shown_legend = result.get("legend"), observation.get("layer_legend")
+    if (isinstance(legend, dict) and isinstance(shown_legend, dict)
+            and all(key in shown_legend and shown_legend[key] == child for key, child in legend.items())):
+        result.pop("legend")
+    if ("robot_pixel" in result and "robot_pixel" in observation
+            and result["robot_pixel"] == observation["robot_pixel"]):
+        result.pop("robot_pixel")
+    transform = result.get("view_transform")
+    if isinstance(transform, dict):
+        result["view_transform"] = _without(transform, _CODEX_TRANSFORM_DIAGNOSTICS)
+    marker = result.get("robot_marker")
+    if isinstance(marker, dict) and marker.get("drawn") is True:
+        marker = dict(marker)
+        for key, expected in (("color", "#449cff"), ("position_source", "navigation_state.pose"),
+                              ("is_obstacle", False)):
+            if marker.get(key) == expected:
+                marker.pop(key, None)
+        marker.pop("heading_tip_pixel", None)
+        pose, pixel = observation.get("pose"), observation.get("robot_pixel")
+        if (isinstance(pose, dict) and all(key in pose for key in ("x", "y"))
+                and marker.get("position") == {"x": pose["x"], "y": pose["y"]}):
+            marker.pop("position", None)
+        if (isinstance(pixel, dict) and all(key in pixel for key in ("u", "v"))
+                and marker.get("pixel") == [pixel["u"], pixel["v"]]):
+            marker.pop("pixel", None)
+        if ("pose_stamp_ns" in observation
+                and marker.get("pose_stamp_ns") == observation["pose_stamp_ns"]):
+            marker.pop("pose_stamp_ns", None)
+        if any(isinstance(other, dict) and "yaw" in other and marker.get("yaw_rad") == other["yaw"]
+               for other in (pose, pixel)):
+            marker.pop("yaw_rad", None)
+        result["robot_marker"] = marker
+    return result
+
+
+def _codex_observation(value):
+    result = _without(value, _CODEX_OBSERVATION_DIAGNOSTICS)
+    if isinstance(value.get("source_ages_s"), dict) and value["source_ages_s"]:
+        # The individual source ages are more useful than their maximum.
+        result.pop("source_age_s", None)
+    if isinstance(value.get("geometry"), dict):
+        _codex_drop_coordinate_copies(result, value)
+        views = value.get("views")
+        selected = value.get("view", "fused")
+        if (isinstance(views, dict) and isinstance(selected, str) and set(views) == {selected}
+                and views[selected] == value["geometry"]):
+            result.pop("views", None)
+        result["geometry"] = _codex_geometry(value["geometry"], value)
+    return result
+
+
+def compact_codex_result(tool, data):
+    """Detach native MCP presentation without changing bindings or archives.
+
+    Only healthy fused observations and status state lose known diagnostics.
+    Action receipts, other sources, unknown fields and any uncertain result
+    remain complete. Image blocks are transported separately and untouched.
+    """
+    result = copy.deepcopy(data)
+    if (not isinstance(result, dict) or result.get("ok") is not True
+            or _codex_problem(result)):
+        return result
+    if tool == "robot_observe" and isinstance(result.get("observations"), list):
+        result["observations"] = [
+            _codex_observation(value)
+            if isinstance(value, dict) and value.get("source") == "map_fused"
+            and value.get("ok") is True else value
+            for value in result["observations"]]
+    elif tool == "robot_status":
+        state = result.get("state")
+        if isinstance(state, dict) and state.get("ok") is True:
+            result["state"] = _codex_observation(state)
+    return result

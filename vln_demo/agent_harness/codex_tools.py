@@ -46,7 +46,11 @@ TOOLS = {
         "只读缓存位姿、进度和waypoint_queue，不取图。detail=true附传感器状态；受理不等于到达。",
         {"detail": {"type": "boolean", "default": False}}, read_only=True),
     "robot_observe": spec(
-        "读取1–3个必要来源及年龄，include_state=true附状态。导航模型取图必须直接调用本MCP工具，同次接收TextContent+ImageContent并看图；不走exec/CLI路径再view_image，不打印base64或猜路径代替图片。CLI仅供人工/调试。map_fused融合/esdf_map距离场与/dynamic_obstacles障碍，自动收紧纯色边缘、不插值，图上有蓝色ROBOT及有效朝向箭头。geometry就是本帧图片，像素用原生u/v+token，由工具换算；不二次缩放、不用客户端显示像素、不沿用旧图参数。标记不是障碍，被覆盖格不能当作空闲；位姿无效不猜点，pose_stamp_ns与地图层时间独立。归档模型图片与所见字节相同，完整全图和变换另存。雷达扫描图可能受环境与硬件影响，选点以视觉为主要判断依据，雷达亮色或缺少障碍不证明可通行，仍遵守底层避障和停止约束。map_grid暂不可用，不读取/g1/navigation/local_grid；phone为普通图。route为手机文字指引，route_map为地图，route_screen为完整导航界面，均不能用于robot_goal_pixel。图片ok/fresh与导航navigation_ok/navigable分开判断。Pocket 3暂禁：不得请求pocket3、pocket3_hd、camera_state。",
+        "读取1–3个必要来源及新鲜度，同次返回文字和原生图片；include_state=true附机器人状态。"
+        "phone/phone_hd看环境；map_fused辅助定位和障碍参考，蓝色ROBOT为机器人、箭头为朝向。"
+        "选点以视觉为主。像素目标用本帧geometry、原生u/v和observation_token，勿按界面缩放尺寸取点。"
+        "route为文字导航，route_map/route_screen为手机地图/界面，不能当雷达目标图。"
+        "按ok/fresh及导航navigable判断可用性。map_grid和Pocket 3暂不可用。",
         {"sources": {"type": "array", "items": {"type": "string", "enum": SOURCES},
                      "minItems": 1, "maxItems": 3, "uniqueItems": True},
          "include_state": {"type": "boolean", "default": False}}, ["sources"], True),

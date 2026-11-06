@@ -73,6 +73,43 @@ class FakeRobot:
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_model_observation_is_brief_while_archive_keeps_full_metadata(self):
+        robot = FakeRobot()
+        diagnostics = {'grid_received_s': 0.02, 'odometry_received_s': 0.01}
+        ages = {'/esdf_map': 12.0, '/dynamic_obstacles': 0.1}
+        robot.backend.state.update(
+            observation_ages=diagnostics, source_ages_s=ages,
+            source_stamps_ns={'/esdf_map': 100, '/dynamic_obstacles': 200},
+            synchronized=False, esdf_snapshot_reused=True)
+        try:
+            parameters = StdioServerParameters(command=sys.executable,
+                args=['-m', 'agent_harness.codex_mcp'], env=robot.env(), cwd=str(ROOT))
+            async with stdio_client(parameters) as (read, write):
+                async with ClientSession(read, write) as client:
+                    await client.initialize()
+                    listed = await client.list_tools()
+                    observe = next(tool for tool in listed.tools if tool.name == 'robot_observe')
+                    self.assertIn('蓝色ROBOT', observe.description)
+                    self.assertIn('observation_token', observe.description)
+                    result = await client.call_tool('robot_observe', {'sources': ['map_fused']})
+                    model = payload(result)['observations'][0]
+                    self.assertNotIn('observation_ages', model)
+                    self.assertNotIn('source_stamps_ns', model)
+                    self.assertEqual(model['source_ages_s'], ages)
+                    self.assertFalse(model['synchronized'])
+                    self.assertTrue(model['esdf_snapshot_reused'])
+                    self.assertTrue(model['observation_token'])
+                    archived = next(call for call in robot.backend.calls if call.get('op') == 'archive_information')
+                    original = archived['result']['observations'][0]
+                    self.assertEqual(original['observation_ages'], diagnostics)
+                    self.assertEqual(original['source_stamps_ns'], {'/esdf_map': 100, '/dynamic_obstacles': 200})
+                    image = next(item for item in result.content if item.type == 'image')
+                    self.assertEqual(base64.b64decode(image.data), robot.png)
+                    self.assertEqual(model['geometry'], original['geometry'])
+            self.assertEqual(robot.backend.motions(), [])
+        finally:
+            robot.close()
+
     async def test_append_final_uses_one_native_mcp_write_and_replays_without_resending(self):
         robot = FakeRobot()
         try:
