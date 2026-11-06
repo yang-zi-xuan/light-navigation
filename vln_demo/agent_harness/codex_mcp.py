@@ -23,12 +23,21 @@ INSTRUCTIONS = Path(__file__).with_name("navigation_instructions.md").read_text(
 
 def create_server(runtime):
     async def list_tools(ctx, params):
-        return ListToolsResult(tools=[Tool(
-            name=name, description=definition["description"], inputSchema=definition["inputSchema"],
-            annotations=ToolAnnotations(readOnlyHint=definition["read_only"],
-                                        destructiveHint=not definition["read_only"],
-                                        idempotentHint=definition["read_only"], openWorldHint=False))
-            for name, definition in TOOLS.items()])
+        client = ctx.session.client_params
+        is_claude_code = client is not None and client.client_info.name == "claude-code"
+        tools = []
+        for name, definition in TOOLS.items():
+            schema = definition["inputSchema"]
+            if is_claude_code and "oneOf" in schema:
+                # Claude drops tools with a top-level oneOf. Keep the original
+                # schema for server-side validation, including coordinate pairs.
+                schema = {key: value for key, value in schema.items() if key != "oneOf"}
+            tools.append(Tool(
+                name=name, description=definition["description"], inputSchema=schema,
+                annotations=ToolAnnotations(readOnlyHint=definition["read_only"],
+                                            destructiveHint=not definition["read_only"],
+                                            idempotentHint=definition["read_only"], openWorldHint=False)))
+        return ListToolsResult(tools=tools)
 
     async def call_tool(ctx, params):
         data, images = await runtime.call(params.name, params.arguments or {})

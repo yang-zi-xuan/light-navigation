@@ -15,6 +15,7 @@ import unittest
 import zmq
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.types import Implementation
 from PIL import Image
 
 from test_codex_runtime import Backend
@@ -107,6 +108,35 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(base64.b64decode(image.data), robot.png)
                     self.assertEqual(model['geometry'], original['geometry'])
             self.assertEqual(robot.backend.motions(), [])
+        finally:
+            robot.close()
+
+    async def test_claude_lists_point_tools_without_relaxing_coordinate_validation(self):
+        robot = FakeRobot()
+        try:
+            parameters = StdioServerParameters(command=sys.executable,
+                args=['-m', 'agent_harness.codex_mcp'], env=robot.env(), cwd=str(ROOT))
+            point_tools = ('robot_set_final', 'robot_append_final', 'robot_add_waypoint')
+            for client_name in ('claude-code', 'codex'):
+                async with stdio_client(parameters) as (read, write):
+                    async with ClientSession(read, write, client_info=Implementation(
+                            name=client_name, version='test')) as client:
+                        await client.initialize()
+                        listed = {tool.name: tool for tool in (await client.list_tools()).tools}
+                        for name in point_tools:
+                            with self.subTest(client=client_name, tool=name):
+                                self.assertEqual('oneOf' in listed[name].input_schema, client_name != 'claude-code')
+                                if client_name != 'claude-code':
+                                    continue
+                                args = {'request_id': 'probe', 'reason': 'validate coordinates',
+                                        'waypoint_id': 'test-point'}
+                                if name == 'robot_set_final':
+                                    args['clear_intermediates'] = False
+                                for invalid in ({'x': 1}, {'x': 1, 'y': 2, 'u': 3},
+                                                {'u': 1, 'v': 2}):
+                                    reply = await client.call_tool(name, {**args, **invalid})
+                                    self.assertTrue(reply.is_error, reply)
+            self.assertEqual(robot.backend.calls, [])
         finally:
             robot.close()
 
