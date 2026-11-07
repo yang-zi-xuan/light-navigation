@@ -62,7 +62,7 @@ class CameraLogTests(unittest.TestCase):
             kwargs["stdout"].write(current)
             return SimpleNamespace(pid=1234, poll=Mock(return_value=1))
 
-        for error, clock in ((RuntimeError, [0, 1]), (TimeoutError, [0, 46])):
+        for error, clock in ((RuntimeError, [0, 1]), (TimeoutError, [0, camera_control.STARTUP_TIMEOUT + 1])):
             with self.subTest(error=error.__name__):
                 self.log.write_bytes(old)
                 with patch.multiple(
@@ -84,7 +84,7 @@ class CameraLogTests(unittest.TestCase):
                 self.assertNotIn(old.decode("utf-8"), str(caught.exception))
                 self.assertEqual(self.log.read_bytes(), old + current)
 
-    def test_slow_startup_can_finish_after_the_previous_fifteen_second_limit(self):
+    def test_camera_reset_recovery_can_finish_after_the_previous_startup_limit(self):
         process = Mock(pid=1234)
         process.poll.return_value = None
         ready = {"ok": True, "owners": {}}
@@ -97,7 +97,7 @@ class CameraLogTests(unittest.TestCase):
             _request=Mock(return_value=ready),
         ), patch.object(camera_control.os, "kill"), patch.object(
             camera_control.subprocess, "Popen", return_value=process
-        ), patch.object(camera_control.time, "monotonic", side_effect=[0, 1, 20]), patch.object(
+        ), patch.object(camera_control.time, "monotonic", side_effect=[0, 1, 50]), patch.object(
             camera_control.time, "sleep"
         ):
             self.assertEqual(camera_control.acquire("test", 123), ready)
@@ -108,7 +108,7 @@ class CameraLogTests(unittest.TestCase):
             process = Mock(pid=1234)
             process.poll.return_value = None
             status = Mock(return_value=None)
-            clock = [0, 46]
+            clock = [0, camera_control.STARTUP_TIMEOUT + 1]
             if failure is KeyboardInterrupt:
                 status.side_effect = [None, KeyboardInterrupt()]
                 clock = [0, 1]

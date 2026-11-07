@@ -328,11 +328,29 @@ def prepare_capture(args):
     return rs_context, device, selected, groups
 
 
-def camera_video_nodes(serial, sys_root=Path("/sys/class/video4linux"), dev_root=Path("/dev")):
+def camera_video_nodes(serial, sys_root=Path("/sys/class/video4linux"), dev_root=Path("/dev"), physical_port=None):
     """Map only the selected USB camera's video interfaces; never guess by index."""
+
+    def usb_device(path):
+        path = Path(path).resolve()
+        if not path.exists():
+            return None
+        return next(
+            (parent for parent in (path, *path.parents)
+             if (parent / "idVendor").is_file() and (parent / "idProduct").is_file()),
+            None,
+        )
+
+    # The SDK's optical serial can differ from the USB descriptor serial.
+    # Its physical port still identifies the exact USB device across interfaces.
+    selected_usb = usb_device(physical_port) if physical_port else None
     nodes = []
     for entry in sorted(sys_root.glob("video*")):
         device_path = (entry / "device").resolve()
+        if selected_usb is not None:
+            if usb_device(device_path) == selected_usb:
+                nodes.append(dev_root / entry.name)
+            continue
         for ancestor in (device_path, *device_path.parents):
             try:
                 found = (ancestor / "serial").read_text().strip()
@@ -459,7 +477,9 @@ def open_camera_sensors(groups, nodes, cancelled, timeout=5):
 
 def capture(args, prepared):
     rs_context, device, selected, groups = prepared
-    video_nodes = camera_video_nodes(device.get_info(rs.camera_info.serial_number))
+    physical_port = (device.get_info(rs.camera_info.physical_port)
+                     if device.supports(rs.camera_info.physical_port) else None)
+    video_nodes = camera_video_nodes(device.get_info(rs.camera_info.serial_number), physical_port=physical_port)
     wait_for_camera_release(video_nodes)
     calibration = {"name": device.get_info(rs.camera_info.name),
                    "serial": device.get_info(rs.camera_info.serial_number),
@@ -498,10 +518,20 @@ def capture(args, prepared):
     # SDK callbacks never wait on ZMQ or ROS; retain at most 256 motion samples.
     motion_queue = queue.Queue(maxsize=256)
     recording_server = None
+    frame_counts = {"depth": 0, "color": 0, "accel": 0, "gyro": 0}
+    depth_domains = {}
+    frame_counts_lock = threading.Lock()
 
     def callback(frame):
         host_ns, mono_ns = time.time_ns(), time.monotonic_ns()
         stream = frame.get_profile().stream_type()
+        with frame_counts_lock:
+            name = str(stream).rsplit(".", 1)[-1]
+            if name in frame_counts:
+                frame_counts[name] += 1
+            if stream == rs.stream.depth:
+                domain = str(frame.get_frame_timestamp_domain())
+                depth_domains[domain] = depth_domains.get(domain, 0) + 1
         if stream == rs.stream.depth:
             depth_queue.enqueue(frame)
         elif stream == rs.stream.color:
@@ -543,6 +573,8 @@ def capture(args, prepared):
     color_socket.setsockopt(zmq.LINGER, 0)
     color_socket.bind(args.color_bind)
     running = True
+    stop_requested = False
+    startup_error = None
     color_error_reported = False
 
     def publish_color():
@@ -607,7 +639,10 @@ def capture(args, prepared):
     motion_thread.start()
 
     def stop(_signum, _frame):
-        nonlocal running
+        nonlocal running, stop_requested
+        stop_requested = True
+        if startup_error is not None:
+            startup_error.cancelled = True
         running = False
 
     signal.signal(signal.SIGINT, stop)
@@ -627,10 +662,20 @@ def capture(args, prepared):
         depth_ready = False
         while running and not depth_ready:
             available, first_depth = depth_queue.try_wait_for_frame(timeout_ms=100)
+            if not running:
+                return
             depth_ready = (available and first_depth.get_frame_timestamp_domain() == rs.timestamp_domain.global_time
                            and time.monotonic() - started_at >= 3)
             if not depth_ready and time.monotonic() >= deadline:
-                raise RuntimeError("RealSense did not produce a global-time depth frame within 10 seconds")
+                with frame_counts_lock:
+                    counts, domains = dict(frame_counts), dict(depth_domains)
+                detail = "no depth frames received" if not counts["depth"] else "no usable global-time depth frame"
+                startup_error = DepthStartupError(
+                    "RealSense startup failed after 10 seconds: %s; frame_counts=%s; depth_domains=%s"
+                    % (detail, counts, domains), no_depth_frames=not counts["depth"]
+                )
+                startup_error.cancelled = stop_requested
+                raise startup_error
         first_depth = None
         if not running:
             return
@@ -677,6 +722,7 @@ def capture(args, prepared):
                 raw_socket.send(payload)
             frame_id += 1
     finally:
+        primary_error = sys.exc_info()[1]
         running = False
         color_thread.join(timeout=1.0)
         motion_thread.join(timeout=1.0)
@@ -697,11 +743,70 @@ def capture(args, prepared):
         except Exception as error:
             cleanup_errors.append("ZMQ context: %s" % error)
         if cleanup_errors:
+            if isinstance(primary_error, DepthStartupError):
+                primary_error.cleanup_failed = True
             message = "Camera cleanup failed: " + "; ".join(cleanup_errors)
             if sys.exc_info()[0] is not None:
                 print(message, flush=True)
             else:
                 raise RuntimeError(message)
+
+
+class DepthStartupError(RuntimeError):
+    """A startup failure after opening the sensors, before admitting any owner."""
+
+    def __init__(self, message, *, no_depth_frames=False):
+        super().__init__(message)
+        self.no_depth_frames = no_depth_frames
+        self.cleanup_failed = False
+        self.cancelled = False
+
+
+def reset_camera(device, args, timeout=15):
+    """Reset this camera after cleanup and rebuild all SDK handles on its return."""
+    serial = device.get_info(rs.camera_info.serial_number)
+    print("Resetting selected RealSense camera %s after zero depth frames" % serial, flush=True)
+    device.hardware_reset()
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        context = rs.context()
+        try:
+            present = any(candidate.get_info(rs.camera_info.serial_number) == serial
+                          for candidate in context.query_devices())
+        except RuntimeError as error:
+            last_error = error
+            continue  # USB interfaces can briefly be incomplete during enumeration.
+        if present:
+            previous_serial = args.serial
+            args.serial = serial
+            try:
+                return prepare_capture(args)
+            except RuntimeError as error:
+                # Depth, RGB and HID interfaces need not all reappear together.
+                last_error = error
+            finally:
+                args.serial = previous_serial
+    raise RuntimeError("Selected RealSense camera %s was not ready within %s seconds after reset; last_error=%s"
+                       % (serial, timeout, last_error)) from last_error
+
+
+def capture_with_recovery(args, prepared):
+    """Retry one startup with no depth, without resetting active shared capture."""
+    startup_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        capture(args, prepared)
+    except DepthStartupError as error:
+        for sig, handler in startup_handlers.items():
+            signal.signal(sig, handler)
+        if error.cancelled:
+            raise InterruptedError("Camera startup cancelled") from error
+        if not error.no_depth_frames or error.cleanup_failed:
+            raise
+        print(str(error) + "; attempting one camera reset and retry", flush=True)
+        recovered = reset_camera(prepared[1], args)
+        capture(args, recovered)
 
 
 def video_hub_running(proc_root=Path("/proc")):
@@ -752,7 +857,7 @@ def main():
                 if time.monotonic() >= deadline:
                     raise RuntimeError("video_hub_pc4 did not release the camera within 5 seconds")
                 time.sleep(0.1)
-        capture(args, prepared)
+        capture_with_recovery(args, prepared)
     finally:
         primary_failure = sys.exc_info()[0] is not None
         # Finish restoring the service even if another Ctrl-C arrives during cleanup.

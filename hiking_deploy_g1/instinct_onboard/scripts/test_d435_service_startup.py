@@ -17,10 +17,11 @@ def entry(run, running=None, clock=None, prepare=None):
     capture = Mock()
     namespace = {"subprocess": SimpleNamespace(run=run, PIPE=-1, STDOUT=-2, DEVNULL=-3),
                  "sys": sys,
-                 "signal": SimpleNamespace(SIGINT=2, SIGTERM=15, SIG_IGN=1, signal=Mock()),
+                 "signal": SimpleNamespace(SIGINT=2, SIGTERM=15, SIG_IGN=1, signal=Mock(), getsignal=Mock()),
                  "time": SimpleNamespace(monotonic=clock or Mock(return_value=1), sleep=Mock()),
                  "video_hub_running": running or Mock(side_effect=[False, True]),
                  "parse_args": Mock(return_value="test-config"), "capture": capture,
+                 "capture_with_recovery": capture,
                  "prepare_capture": prepare or Mock(return_value="prepared-camera")}
     exec(compile(tree, str(SCRIPT), "exec"), namespace)
     return namespace["main"], capture
@@ -32,6 +33,47 @@ def state(code, status, enable=1):
 
 
 class ServiceStartupTests(unittest.TestCase):
+    def test_video_is_restored_after_recovery_finishes_not_between_attempts(self):
+        events = []
+
+        def service(command, **kwargs):
+            operation = command[1]
+            if operation == "getservice":
+                return state(0, 0)
+            events.append(operation)
+            return SimpleNamespace(returncode=0)
+
+        main, capture = entry(service)
+        api = main.__globals__
+        tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+        tree.body = [
+            node for node in tree.body
+            if (isinstance(node, ast.ClassDef) and node.name == "DepthStartupError")
+            or (isinstance(node, ast.FunctionDef) and node.name == "capture_with_recovery")
+        ]
+        exec(compile(tree, str(SCRIPT), "exec"), api)
+        args, prepared, fresh = "test-config", (object(), object(), object(), object()), object()
+        api["prepare_capture"].return_value = prepared
+
+        def attempt(actual_args, actual_prepared):
+            self.assertEqual(actual_args, args)
+            events.append("capture")
+            if actual_prepared is prepared:
+                raise api["DepthStartupError"]("No depth frames", no_depth_frames=True)
+            self.assertIs(actual_prepared, fresh)
+
+        def reset(device, actual_args):
+            self.assertIs(device, prepared[1])
+            self.assertEqual(actual_args, args)
+            events.append("reset")
+            return fresh
+
+        capture.side_effect = attempt
+        api["reset_camera"] = Mock(side_effect=reset)
+        api["print"] = Mock()
+        main()
+        self.assertEqual(events, ["stopservice", "capture", "reset", "capture", "startservice"])
+
     def test_stopped_service_with_exit_one_still_starts_capture(self):
         run = Mock(return_value=state(1, 1))
         main, capture = entry(run)

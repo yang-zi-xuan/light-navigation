@@ -22,8 +22,8 @@ PID_FILE = ROOT / '.shared_camera.pid'
 LOCK_FILE = ROOT / '.shared_camera.flock'
 LOG_FILE = ROOT / '.d435_validation/shared_camera.log'
 ADDRESS = 'tcp://127.0.0.1:5559'
-# Includes native-video shutdown, device-release/open retries, and depth warm-up.
-STARTUP_TIMEOUT = 45
+# Includes native-video shutdown, two open/warm-up attempts and one camera reset.
+STARTUP_TIMEOUT = 80
 STARTUP_CANCEL_TIMEOUT = 15
 CPU_SCHEDULER_CONFIG = Path('/etc/astra-cpu-scheduler.json')
 INSTALLED_CPU_SCHEDULER = Path('/usr/local/lib/astra-cpu-scheduler/scheduler.py')
