@@ -1,10 +1,9 @@
 # Native image results are delivered by this MCP server in one robot_observe call.
 # Loaded by Codex clients for this trusted project when they connect/reconnect.
 # Attach only: the operator prepares the persistent bridge and devices beforehand.
-# Pinned to navigation/no-radar-view (a768932) in a detached runtime worktree.
+# Load tools and instructions from this workspace's current checkout.
 [mcp_servers.longan_robot]
 command = "bash"
-args = ["/home/unitree/astra-navigation/.runtime/mcp-no-radar-view/vln_demo/run_codex.sh", "--backend", "lidar", "--attach", "ipc:///tmp/longan_codex_bridge.sock"]
-env = { VLN_CODEX_PYTHON = "/home/unitree/astra-navigation/vln_demo/.venv-codex/bin/python", LONGAN_DECISION_LOG_DIR = "/home/unitree/astra-navigation/.runtime/decision_logs" }
+args = ["/home/unitree/astra-navigation/vln_demo/run_codex.sh", "--backend", "lidar", "--attach", "ipc:///tmp/longan_codex_bridge.sock"]
 startup_timeout_sec = 20
 tool_timeout_sec = 30

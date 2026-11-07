@@ -4,16 +4,12 @@
       "type": "stdio",
       "command": "bash",
       "args": [
-        "/home/unitree/astra-navigation/.runtime/mcp-no-radar-view/vln_demo/run_codex.sh",
+        "/home/unitree/astra-navigation/vln_demo/run_codex.sh",
         "--backend",
         "lidar",
         "--attach",
         "ipc:///tmp/longan_codex_bridge.sock"
-      ],
-      "env": {
-        "VLN_CODEX_PYTHON": "/home/unitree/astra-navigation/vln_demo/.venv-codex/bin/python",
-        "LONGAN_DECISION_LOG_DIR": "/home/unitree/astra-navigation/.runtime/decision_logs"
-      }
+      ]
     }
   }
 }
