@@ -20,7 +20,7 @@ class AutonomousPromptTests(unittest.TestCase):
         devices = section('设备与观测')
         for term in ('1.05', '640×360', '1280×720', 'center_m'):
             self.assertIn(term, devices)
-        for removed in ("Pocket", "pocket3", "camera_state", "robot_camera", "set_pocket3_control", "暂时禁用", "用户明确恢复前", "雷达广视角", "observe_phone_gps", "map_fused"):
+        for removed in ("Pocket", "pocket3", "camera_state", "robot_camera", "set_pocket3_control", "暂时禁用", "用户明确恢复前", "雷达广视角", "observe_phone_gps"):
             self.assertNotIn(removed, NAV_INSTRUCTIONS)
 
 

@@ -16,6 +16,7 @@ from PIL import Image
 from .lidar_grid import InvalidGrid, read_grid, robot_pixel
 from .lidar_robot_marker import draw_robot_marker
 from .lidar_viewport import adaptive_view
+from .navigation_manual import section
 
 
 ESDF_TOPIC = "/esdf_map"
@@ -24,11 +25,7 @@ OBSTACLE_RGB = (230, 81, 0)
 MAX_OBSTACLE_POINTS = 500000
 MAX_OBSTACLE_BYTES = 64 * 1024 * 1024
 MAX_POINT_STEP = 1024
-SELECTION_GUIDANCE = (
-    "结合Pocket相机、手机、导航计算路线等信息规划终点与必要中间点，依据充分时尽量做长距离规划。"
-    "相机可能受遮挡，手机指引须结合定位精度和新鲜度；目标使用有可靠依据的map绝对x/y。"
-    "雷达负责底层规划、避障和跟踪；遵守底层避障、急停和停止约束。"
-)
+SELECTION_GUIDANCE = section("雷达图说明")
 
 
 class InvalidFusedMap(ValueError):

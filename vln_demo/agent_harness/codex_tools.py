@@ -7,7 +7,7 @@ from jsonschema import Draft202012Validator
 from .navigation_manual import tool_description
 
 
-SOURCES = ["phone", "phone_hd", "depth", "color",
+SOURCES = ["map_fused", "phone", "phone_hd", "depth", "color",
            "route", "route_map", "route_screen"]
 ID = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}
 NUMBER = {"type": "number"}

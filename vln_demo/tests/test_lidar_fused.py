@@ -10,6 +10,7 @@ from types import SimpleNamespace as NS
 
 from PIL import Image
 
+from agent_harness.navigation_manual import section
 from agent_harness.lidar_fused import (
     ESDF_TOPIC, OBSTACLES_TOPIC, OBSTACLE_RGB, SELECTION_GUIDANCE, InvalidFusedMap,
     fused_picture, read_esdf, read_obstacles,
@@ -73,6 +74,7 @@ class FusedPictureTests(unittest.TestCase):
         self.assertFalse(geometry["crop_applied"])
         self.assertFalse(geometry["resampling_applied"])
         self.assertEqual(geometry["legend"]["selection_guidance"], SELECTION_GUIDANCE)
+        self.assertEqual(SELECTION_GUIDANCE, section("雷达图说明"))
         # Convert all cell centers to pixels, not cell corners or browser size.
         for row in range(2):
             for column in range(3):

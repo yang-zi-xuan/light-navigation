@@ -273,7 +273,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_disabled_sources_reject_entire_batch_before_any_bridge_read(self):
         for backend in ('lidar', 'direct'):
             runtime, fake = self.runtime(backend)
-            for source in ('map_fused', 'map_grid', 'map_local', 'map_overview', 'gps'):
+            for source in ('map_grid', 'map_local', 'map_overview', 'gps'):
                 for sources in ([source], ['phone', source]):
                     result, images = await runtime.call('robot_observe', {'sources': sources, 'include_state': True})
                     self.assertFalse(result['ok'])
@@ -281,9 +281,67 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fake.calls, [])
             self.assertEqual(runtime.tokens, {})
 
+    async def test_fused_map_returns_same_frame_state_and_original_png_without_extra_state_read(self):
+        runtime, fake = self.runtime()
+        fake.state.update(pose={'x': 4., 'y': -3., 'yaw': .5}, pose_stamp_ns=123,
+                          source_stamps_ns={'/esdf_map': 120, '/dynamic_obstacles': 122},
+                          layer_legend={'obstacles': 'orange', 'selection_guidance': 'old pixel policy'},
+                          full_image_base64='backend-only full image', jpeg_base64='old image payload',
+                          robot_pixel={'u': 999, 'v': 999})
+        robot_pixel = {'u': 60, 'v': 70, 'yaw': .5}
+        original_request = fake.request
+
+        def request(payload, timeout_ms=0):
+            data = original_request(payload, timeout_ms)
+            if isinstance(payload, dict) and payload['op'] == 'observe_lidar':
+                data['views']['fused']['robot_pixel'] = copy.deepcopy(robot_pixel)
+            return data
+
+        runtime.request = request
+        result, images = await runtime.call('robot_observe', {'sources': ['map_fused'], 'include_state': True})
+        self.assertTrue(result['ok'], result)
+        observed = result['observations'][0]
+        self.assertEqual(images, [{'data': fake.image, 'mime_type': 'image/png', 'source': 'map_fused'}])
+        self.assertEqual(observed['image_indices'], [0])
+        self.assertEqual(observed['snapshot_id'], 'snap-1')
+        self.assertEqual(observed['geometry'], GEOMETRY)
+        self.assertEqual(observed['robot_pixel'], robot_pixel)
+        for key in ('image_base64', 'full_image_base64', 'jpeg_base64'):
+            self.assertNotIn(key, observed)
+        self.assertEqual(observed['source_stamps_ns'], fake.state['source_stamps_ns'])
+        self.assertEqual(observed['layer_legend'], {'obstacles': 'orange'})
+        self.assertEqual(result['robot']['state']['pose'], fake.state['pose'])
+        self.assertEqual(result['robot']['observation_token'], observed['observation_token'])
+        binding = runtime.tokens[observed['observation_token']]
+        self.assertEqual(binding['snapshot_id'], 'snap-1')
+        self.assertEqual(binding['geometry'], {**GEOMETRY, 'robot_pixel': robot_pixel})
+        self.assertEqual([p['op'] for p in fake.calls], ['observe_lidar', 'archive_information'])
+        self.assertEqual(fake.calls[0], {'op': 'observe_lidar', 'include_image': True, 'view': 'fused'})
+        archived = fake.calls[1]
+        self.assertEqual(archived['images'][0]['data'], fake.image)
+        self.assertEqual(archived['images'][0]['source'], 'map_fused')
+        self.assertEqual(archived['result']['observations'][0]['snapshot_id'], 'snap-1')
+        self.assertEqual(fake.motions(), [])
+
+    async def test_fused_map_is_lidar_only_and_stale_images_do_not_create_tokens(self):
+        runtime, fake = self.runtime('direct')
+        result, images = await runtime.call('robot_observe', {'sources': ['map_fused']})
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['observations'][0]['error'], 'requires_lidar_backend')
+        self.assertEqual(images, [])
+        self.assertEqual(fake.calls, [])
+        for state in ({'ok': False, 'fresh': False}, {'ok': True, 'fresh': False}):
+            runtime, fake = self.runtime()
+            fake.state.update(state)
+            result, images = await runtime.call('robot_observe', {'sources': ['map_fused']})
+            self.assertEqual(images, [])
+            self.assertIsNone(result['observations'][0]['observation_token'])
+            self.assertEqual(runtime.tokens, {})
+            self.assertEqual([p['op'] for p in fake.calls], ['observe_lidar'])
+
     async def test_disabled_sources_also_reject_direct_observation_calls(self):
         runtime, fake = self.runtime()
-        for source in ('map_fused', 'map_grid', 'map_local', 'map_overview', 'gps'):
+        for source in ('map_grid', 'map_local', 'map_overview', 'gps'):
             result, images = await runtime.observation(source)
             self.assertEqual(result['error'], 'source_temporarily_unavailable')
             self.assertEqual(images, [])

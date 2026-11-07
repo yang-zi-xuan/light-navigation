@@ -12,6 +12,8 @@ from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .lidar_fused import SELECTION_GUIDANCE
+
 
 MODEL_TARGET = (255, 57, 190)
 SNAPSHOT_START = (68, 156, 255)
@@ -426,7 +428,7 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
              "紫红色 {} 为本次提交点；虚线仅表示意图方向，不是避障规划路径。".format(point_label),
              "底图为本次下发关联的雷达快照，仅用于归档；下发目标以紫红标记和目标编号为准。"]
     lines.append("图内采用小空心圈、细箭头和细虚线，文字标签移至本说明区，减少遮挡；标记覆盖处仍须结合原图判断。")
-    lines.append("结合Pocket相机、手机和导航计算路线等信息规划终点及必要中间点，依据充分时做长距离规划。雷达负责底层规划、避障和跟踪；遵守底层避障和停止约束。")
+    lines.append(SELECTION_GUIDANCE)
     if start_info["available"]:
         lines.append("蓝色 {} 为该决策快照的机器人起点：({:.2f}, {:.2f}) m；连线为起点到本次目标的方向示意。".format(
             start_info["marker_label"], *robot))

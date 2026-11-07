@@ -15,7 +15,9 @@ from PIL import Image
 
 from agent_harness.codex_runtime import RobotRuntime
 from agent_harness.information_archive import InformationArchive
+from agent_harness.lidar_goal_archive import LidarGoalArchive
 from agent_harness.ros_sensor_bridge import dispatch_request
+from test_lidar_goal_archive import cropped_snapshot
 
 
 def picture(source, data="aW1hZ2U=", mime="image/png"):
@@ -86,7 +88,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls, [])
 
     async def test_retired_map_sources_are_rejected_before_reading_or_archiving(self):
-        for source in ("map_local", "map_overview", "map_fused", "map_grid", "gps", "pocket3", "pocket3_hd", "camera_state"):
+        for source in ("map_local", "map_overview", "map_grid", "gps", "pocket3", "pocket3_hd", "camera_state"):
             runtime, calls = self.runtime()
             runtime.observe = AsyncMock()
             result, frames = await runtime.call("robot_observe", {"sources": [source]})
@@ -179,6 +181,58 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([p["op"] for p in calls if isinstance(p, dict)], ["lidar_state", "archive_information"])
         self.assertEqual(frames[0]["data"], "cGhvbmU=")
         self.assertEqual(data["observations"][0]["stamp_ns"], 999)
+
+    async def test_actual_fused_read_archives_exact_crop_and_full_source_without_a_second_map_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            information = InformationArchive(directory)
+            cached = LidarGoalArchive(directory)
+            frozen = cropped_snapshot()
+            frozen.update(ok=True, fresh=True, control_epoch=2)
+            cached.update_snapshot(frozen)
+            calls = []
+            node = SimpleNamespace(information_archive=information)
+            lidar = SimpleNamespace(archive=cached)
+            cfg = SimpleNamespace(motion_backend="lidar")
+
+            def request(payload, timeout_ms):
+                calls.append(copy.deepcopy(payload))
+                if payload["op"] == "observe_lidar":
+                    self.assertEqual(payload, {"op": "observe_lidar", "view": "fused", "include_image": True})
+                    result = copy.deepcopy({key: value for key, value in frozen.items() if key != "images"})
+                    result["image_base64"] = frozen["images"]["fused"]
+                    return result
+                self.assertEqual(payload["op"], "archive_information")
+                return dispatch_request(json.dumps(payload), node, lidar, None, cfg)
+
+            try:
+                runtime = RobotRuntime(request=request, task_id="radar-read")
+                result, images = await runtime.call("robot_observe", {
+                    "sources": ["map_fused"], "include_state": True})
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(images, [picture("map_fused", frozen["images"]["fused"])])
+                self.assertEqual([call["op"] for call in calls], ["observe_lidar", "archive_information"])
+                self.assertEqual(result["observations"][0]["snapshot_id"], frozen["snapshot_id"])
+                self.assertEqual(result["robot"]["state"]["pose"], frozen["pose"])
+                await asyncio.to_thread(information.close)
+                saved = information.lookup(result["information_archive"]["observation_id"])
+                self.assertEqual(saved["status"], "saved", saved)
+                self.assertEqual(Path(saved["images"][0]["path"]).read_bytes(),
+                                 base64.b64decode(frozen["images"]["fused"]))
+                full = saved["full_source_images"][0]
+                self.assertEqual(full["status"], "saved", full)
+                self.assertEqual(Path(full["path"]).read_bytes(),
+                                 base64.b64decode(frozen["images"]["fused_full"]))
+                record = json.loads(Path(saved["record_path"]).read_text())
+                full_record = record["full_source_images"][0]
+                self.assertEqual(full_record["geometry"], frozen["views"]["fused_full"])
+                self.assertEqual(full_record["view_geometry"], frozen["views"]["fused"])
+                self.assertEqual(full_record["source_snapshot_id"], frozen["snapshot_id"])
+                self.assertEqual(full_record["map_session_id"], frozen["map_session_id"])
+                self.assertNotIn("full_source_images", result)
+                self.assertEqual(len(images), 1, "the full source is archival, not an extra model picture")
+            finally:
+                await asyncio.to_thread(information.close)
+                await asyncio.to_thread(cached.close)
 
     async def test_pocket_reads_save_exact_camera_images_beside_phone_images(self):
         encoded = {}

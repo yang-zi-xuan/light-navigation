@@ -33,7 +33,8 @@ DISABLED_MODEL_TOOLS = {
     "observe_pocket3_image", "observe_pocket3_image_hd", "observe_pocket3_state",
     "observe_pocket3_at", "set_pocket3_control", "robot_camera",
 }
-DISABLED_MODEL_SOURCES = {"pocket3", "pocket3_hd", "camera_state"}
+DISABLED_MODEL_SOURCES = {"pocket3", "pocket3_hd", "camera_state",
+                          "map_grid", "map_local", "map_overview", "gps"}
 
 
 def exploration_hint(batch_limit: int, backend: str = "direct") -> str:
@@ -356,15 +357,17 @@ class GuardedMCPServer(MCPServerStdio):
                         if schema is None:
                             schema = tool.inputSchema
                         schema["properties"]["sources"]["items"]["enum"] = allowed
-            # Keep radar state-only observation available even when an older
-            # backend still advertises image parameters.
+            # Legacy catalogues may advertise old grid views. Only the fused
+            # observation is supported; retain all unrelated schema constraints.
             elif name == "observe_lidar":
                 tool = tool.model_copy(deep=True)
                 schema = getattr(tool, "input_schema", None)
                 if schema is None:
                     schema = tool.inputSchema
-                schema.clear()
-                schema.update(type="object", properties={}, additionalProperties=False)
+                properties = schema.setdefault("properties", {})
+                properties.setdefault("include_image", {"type": "boolean"})["default"] = False
+                view = properties.setdefault("view", {"type": "string"})
+                view.update(type="string", enum=["fused"], default="fused")
                 tool.description = tool_description("observe_lidar")
             visible_tools.append(tool)
         tools = visible_tools
@@ -424,13 +427,13 @@ class GuardedMCPServer(MCPServerStdio):
                 return error_result("source_temporarily_unavailable", "该模型观测来源暂不可用")
         if name == "observe_lidar":
             sensor_args = business_arguments(arguments or {})
-            if (set(sensor_args) - {"include_image"}
-                    or sensor_args.get("include_image", False) is not False):
-                return error_result("lidar_image_temporarily_unavailable", "仅可读取雷达导航状态")
+            if (not isinstance(sensor_args, dict)
+                    or not isinstance(sensor_args.get("include_image", False), bool)
+                    or sensor_args.get("view", "fused") != "fused"):
+                return error_result("invalid_lidar_observation_arguments", "仅支持融合雷达图或状态观测")
         state = self.round_context
         if state is None:
-            backend_args = {**(arguments or {}), "include_image": False} if name == "observe_lidar" else arguments
-            return await self._backend_call(tool_name, backend_args, meta)
+            return await self._backend_call(tool_name, arguments, meta)
         args = business_arguments(arguments or {})
         permit = state.take_permit(tool_name, args)
         if permit is None:
@@ -466,8 +469,7 @@ class GuardedMCPServer(MCPServerStdio):
                     else:
                         result = await self._backend_call(tool_name, args, meta)
                 else:
-                    backend_args = {**args, "include_image": False} if permit.name == "observe_lidar" else args
-                    result = await self._backend_call(tool_name, backend_args, meta)
+                    result = await self._backend_call(tool_name, args, meta)
             except asyncio.CancelledError:
                 state.store.add_record("tool_cancelled", {"command_outcome_unknown": permit.name == "step"},
                                        cycle=state.cycle, source=permit.name, batch=permit.batch,

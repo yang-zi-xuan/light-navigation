@@ -150,7 +150,10 @@ async def list_tools(ctx, params) -> ListToolsResult:
         tools.append(Tool(
             name="observe_lidar",
             description=tool_description("observe_lidar"),
-            inputSchema={"type": "object", "properties": {}, "additionalProperties": False}))
+            inputSchema={"type": "object", "properties": {
+                "include_image": {"type": "boolean", "default": False},
+                "view": {"type": "string", "enum": ["fused"], "default": "fused"}},
+                "additionalProperties": False}))
     return ListToolsResult(tools=tools)
 
 
@@ -227,18 +230,36 @@ async def _dispatch_tool(ctx, params) -> CallToolResult:
         return CallToolResult(content=[TextContent(type="text", text=json.dumps({
             "ok": False, "error": "tool_disabled", "tool": name}))], isError=True)
     if name == "observe_lidar":
-        # Keep old state-only callers working, but never forward a request for a
-        # model-facing map picture, including calls using a stale tool schema.
-        if (not isinstance(arguments, dict) or set(arguments) - {"include_image"}
-                or arguments.get("include_image", False) is not False):
+        if (not isinstance(arguments, dict) or set(arguments) - {"include_image", "view"}
+                or not isinstance(arguments.get("include_image", False), bool)
+                or arguments.get("view", "fused") != "fused"):
             return CallToolResult(content=[TextContent(type="text", text=json.dumps({
-                "ok": False, "error": "lidar_image_observation_disabled"}))], isError=True)
+                "ok": False, "error": "invalid_lidar_observation_arguments"}))], isError=True)
+        include_image = arguments.get("include_image", False)
         data = await asyncio.to_thread(
-            _bridge_request, json.dumps({"op": "observe_lidar", "include_image": False}), 4000)
+            _bridge_request, json.dumps({"op": "observe_lidar", "include_image": include_image,
+                                         "view": "fused"}), 4000)
+        image = data.pop("image_base64", None)
+        # The full source stays in backend archives. Transport the selected
+        # native PNG once rather than embedding image payloads in model text.
         data = {key: value for key, value in data.items()
-                if key not in {"image_base64", "full_image_base64", "jpeg_base64", "images",
-                               "layer_legend", "views", "view", "geometry", "robot_pixel"}}
+                if key not in {"full_image_base64", "jpeg_base64", "images"}}
+        if not include_image:
+            data = {key: value for key, value in data.items()
+                    if key not in {"layer_legend", "views", "view", "geometry", "robot_pixel"}}
+        # Old bridges duplicate cached selection policy in several legends.
+        # Keep visual metadata and warnings, using the current manual for policy.
+        def current_metadata(value):
+            if isinstance(value, dict):
+                return {key: current_metadata(child) for key, child in value.items()
+                        if key != "selection_guidance"}
+            if isinstance(value, list):
+                return [current_metadata(child) for child in value]
+            return value
+        data = current_metadata(data)
         content = [TextContent(type="text", text=json.dumps(data, ensure_ascii=False, allow_nan=False))]
+        if include_image and data.get("ok") and data.get("fresh", True) and image:
+            content.append(ImageContent(type="image", data=image, mimeType="image/png"))
         return CallToolResult(content=content, isError=not bool(data.get("ok")))
     if name == "observe_pocket3_at":
         try:

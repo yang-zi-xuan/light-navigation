@@ -24,7 +24,8 @@ class PocketPolicyTests(unittest.IsolatedAsyncioTestCase):
 
     def test_catalogue_hides_pocket_and_keeps_metric_goals(self):
         self.assertFalse({'pocket3', 'pocket3_hd', 'camera_state'} & set(SOURCES))
-        self.assertFalse({'map_fused', 'map_grid', 'gps'} & set(SOURCES))
+        self.assertIn('map_fused', SOURCES)
+        self.assertFalse({'map_grid', 'gps'} & set(SOURCES))
         self.assertNotIn('robot_goal_pixel', TOOLS)
         self.assertNotIn('set_pocket3_control', TOOLS)
         self.assertNotIn('robot_camera', TOOLS)

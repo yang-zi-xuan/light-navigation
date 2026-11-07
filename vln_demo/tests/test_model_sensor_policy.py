@@ -1,5 +1,7 @@
 """Model-facing catalogue and dispatch guards, without sensors or motion."""
+import base64
 import copy
+import io
 import json
 import math
 from pathlib import Path
@@ -7,6 +9,8 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
+from PIL import Image
 
 from agent_harness import lidar_mcp, mcp_server
 from agent_harness.navigation_manual import read_manual, section
@@ -28,7 +32,7 @@ class LidarCatalogueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(goal.description, tool_description("set_lidar_goal"))
         instructions = read_manual()
         for required in ("手机", "雷达负责底层规划、避障和跟踪",
-                         "机身相对米制位移", "同一有效时刻", "无需查看雷达图"):
+                         "机身相对米制位移", "同一有效时刻"):
             self.assertIn(required, instructions)
         schema = getattr(goal, "input_schema", None)
         if schema is None:
@@ -84,8 +88,8 @@ class LegacyModelSensorPolicyTests(unittest.IsolatedAsyncioTestCase):
             schema = getattr(lidar, "input_schema", None)
             if schema is None:
                 schema = lidar.inputSchema
-            self.assertNotIn("include_image", schema.get("properties", {}))
-            self.assertNotIn("view", schema.get("properties", {}))
+            self.assertEqual(schema["properties"]["include_image"]["default"], False)
+            self.assertEqual(schema["properties"]["view"]["enum"], ["fused"])
         original = self.server.catalogue[-1]
         schema = getattr(original, "input_schema", None)
         if schema is None:
@@ -98,8 +102,8 @@ class LegacyModelSensorPolicyTests(unittest.IsolatedAsyncioTestCase):
                 self.bind_round()
             for name, args in (("observe_phone_gps", {}), ("robot_goal_pixel", {}),
                                ("set_lidar_goal_pixel", {}),
-                               ("observe_lidar", {"include_image": True}),
-                               ("observe_lidar", {"view": "fused"})):
+                               ("observe_lidar", {"include_image": 1}),
+                               ("observe_lidar", {"view": "grid"})):
                 result = await self.server.call_tool(name, args)
                 self.assertTrue(result.is_error)
                 self.assertFalse(support.autonomous.payload(result)["ok"])
@@ -122,7 +126,7 @@ class LegacyModelSensorPolicyTests(unittest.IsolatedAsyncioTestCase):
         for bound in (False, True):
             state = self.bind_round() if bound else None
             for name in ("robot_observe", "older_backend/robot_observe"):
-                for sources in (["pocket3"], ["pocket3_hd"], ["camera_state"],
+                for sources in (["pocket3"], ["pocket3_hd"], ["camera_state"], ["gps"], ["map_grid"],
                                 ["phone", "pocket3", "depth"]):
                     arguments = {"sources": sources, "include_state": True}
                     if state is not None:
@@ -136,14 +140,14 @@ class LegacyModelSensorPolicyTests(unittest.IsolatedAsyncioTestCase):
     async def test_generic_observation_filters_source_enum_without_mutating_backend_schema(self):
         schema = {"type": "object", "properties": {
             "sources": {"type": "array", "minItems": 1, "maxItems": 4,
-                        "items": {"type": "string", "enum": ["phone", "pocket3", "pocket3_hd", "camera_state", "depth"],
+                        "items": {"type": "string", "enum": ["phone", "pocket3", "pocket3_hd", "camera_state", "depth", "map_fused", "gps", "map_grid"],
                                   "description": "backend item meaning"}},
             "include_state": {"type": "boolean", "default": False},
             "new_backend_field": {"type": "string", "enum": ["a", "b"]}},
             "required": ["sources", "new_backend_field"], "additionalProperties": False,
             "x-backend-constraint": {"retained": True}}
         expected = copy.deepcopy(schema)
-        expected["properties"]["sources"]["items"]["enum"] = ["phone", "depth"]
+        expected["properties"]["sources"]["items"]["enum"] = ["phone", "depth", "map_fused"]
         tool = support.Tool(name="older_backend/robot_observe", description="backend description", inputSchema=schema)
         self.server.catalogue.append(tool)
         original = tool.model_dump(by_alias=True)
@@ -172,16 +176,40 @@ class LegacyModelSensorPolicyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(tool.name, state.tool_schemas)
             self.assertEqual(tool.model_dump(by_alias=True), original)
 
-    async def test_allowed_state_read_explicitly_disables_backend_image(self):
-        result = await self.server.call_tool("observe_lidar", {})
-        self.assertTrue(support.autonomous.payload(result)["ok"])
-        self.assertEqual(self.server.backend_calls, [("observe_lidar", {"include_image": False})])
+    async def test_fused_image_requests_are_forwarded_without_rewriting_with_and_without_binding(self):
+        for bound in (False, True):
+            state = self.bind_round() if bound else None
+            for arguments in ({}, {"include_image": False}, {"include_image": True, "view": "fused"}):
+                if state is not None:
+                    state.authorize([{"type": "function_call", "name": "observe_lidar",
+                                      "call_id": "fused_read", "arguments": json.dumps(arguments)}])
+                result = await self.server.call_tool("observe_lidar", arguments)
+                self.assertTrue(support.autonomous.payload(result)["ok"])
+                self.assertEqual(self.server.backend_calls[-1], ("observe_lidar", arguments))
+
+    async def test_authorized_fused_image_is_returned_and_archived_as_original_bytes(self):
         state = self.bind_round()
+        buffer = io.BytesIO()
+        Image.new("RGB", (19, 13), "orange").save(buffer, format="PNG")
+        image = buffer.getvalue()
+        metadata = {"ok": True, "fresh": True, "view": "fused", "snapshot_id": "map-one:123",
+                    "map_session_id": "map-one", "geometry": {"width": 19, "height": 13}}
+        prepared = support.native_result(metadata, image=image)
+        prepared.content[1].mime_type = "image/png"
+        self.server.responses["observe_lidar"] = prepared
+        arguments = {"include_image": True, "view": "fused"}
         state.authorize([{"type": "function_call", "name": "observe_lidar",
-                          "call_id": "state_read", "arguments": json.dumps({})}])
-        result = await self.server.call_tool("observe_lidar", {})
+                          "call_id": "fused_bytes", "arguments": json.dumps(arguments)}])
+        result = await self.server.call_tool("observe_lidar", arguments)
+        self.assertEqual(self.server.backend_calls[-1], ("observe_lidar", arguments))
+        images = [part for part in result.content if part.type == "image"]
+        self.assertEqual(len(images), 1)
+        self.assertEqual(base64.b64decode(images[0].data), image)
         self.assertTrue(support.autonomous.payload(result)["ok"])
-        self.assertEqual(self.server.backend_calls[-1], ("observe_lidar", {"include_image": False}))
+        records = state.store.list_records(kind="tool_result", source="observe_lidar")["records"]
+        self.assertEqual(len(records), 1)
+        image_id = state.store.get_record(records[0]["record_id"])["image_ids"][0]
+        self.assertEqual(state.store.get_image(image_id)[1], image)
 
 
 class SensorPocketPolicyTests(unittest.IsolatedAsyncioTestCase):

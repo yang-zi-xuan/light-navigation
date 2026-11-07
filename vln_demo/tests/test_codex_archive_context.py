@@ -13,8 +13,8 @@ from test_codex_runtime import Backend, GEOMETRY
 
 
 def seed_historical_map(runtime, backend, snapshot_id='snap-1'):
-    # Old saved sessions may retain picture provenance; seeding this fixture
-    # does not make the disabled observation or pixel tools available again.
+    # Saved sessions may retain picture provenance; this internal fixture
+    # does not enable the retired pixel-goal tools.
     token = runtime.bind({**backend.state, 'snapshot_id': snapshot_id,
                           'views': {'fused': copy.deepcopy(GEOMETRY)}}, 'fused')
     return {'observations': [{'observation_token': token}]}, []
@@ -64,7 +64,9 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_metric_decision_uses_last_read_frame_after_restore_without_another_read(self):
         backend = Backend()
         runtime = RobotRuntime(request=backend.request, task_id='same_picture')
-        seed_historical_map(runtime, backend)
+        observed, images = await runtime.call('robot_observe', {'sources': ['map_fused']})
+        self.assertTrue(observed['ok'], observed)
+        self.assertEqual(images[0]['source'], 'map_fused')
         await runtime.status()  # A later status token must not hide the image token.
         restored = RobotRuntime(request=backend.request, saved=copy.deepcopy(runtime.export()))
         backend.calls.clear()

@@ -130,9 +130,9 @@ class FullSourceInformationBridgeTests(unittest.IsolatedAsyncioTestCase):
             node = SimpleNamespace(information_archive=information)
             lidar = SimpleNamespace(archive=cached)
 
-            # Replay a historical bridge archive payload directly. The model
-            # observation tool no longer offers radar images, but existing
-            # same-frame crop/full archival contracts remain supported.
+            # Replay an exact map_fused crop/full observation directly. Archival
+            # must retain that frame rather than fetch a newer map or expose
+            # an additional full-resolution picture to the model.
             observed = {"source": "map_fused", "ok": True, "fresh": True,
                         "snapshot_id": frozen["snapshot_id"],
                         "map_session_id": "other-session" if mismatched_session else frozen["map_session_id"],

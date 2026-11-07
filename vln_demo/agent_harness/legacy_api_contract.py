@@ -22,7 +22,7 @@ _TOOL_DESCRIPTIONS = {
     'observe_pocket3_at': '对应 `robot_camera`，绝对 pan/tilt 转向取图；low=640×360、hd=1280×720、both=同方向两张，均 1 Hz。',
     'observe_phone_navigation': '对应 `route`，只读现有路线、下一指引和定位质量，不启动导航。',
     'observe_phone_coarse_location': '近似位置及可用目标距离/地理方位；按 `usable_for_visual_context`、精度和年龄使用，仅作语义参考。',
-    'observe_lidar': '只读 map 位姿、目标和进度。',
+    'observe_lidar': '只读 map 位姿、目标和进度；include_image=true 附融合雷达图，默认 false 仅读状态，view 仅 fused。视觉为主，雷达图辅助判断空间关系，可能受环境影响且漏检稀疏障碍；目标经位置换算后用 map x/y 下发，不使用图上像素打点。',
     'set_lidar_goal': '对应 `robot_goal` 的单目标替换，无队列编辑。',
     'step': '仅兼容 direct；`lx,ly,rx` 轴含义同 `robot_move`，`duration_s=1–60` 秒。到时归零；全零仅用于明确等待。',
     'finish_navigation': '`status=arrived/stopped,reason` 结束推理；arrived 表示整个任务已满足，stopped 用于用户停止或接管/急停/暂停。它不撤销雷达目标、不等于停车。',

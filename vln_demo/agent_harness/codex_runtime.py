@@ -166,9 +166,31 @@ class RobotRuntime:
         return result
 
     async def observation(self, source):
-        if source in {"map_fused", "map_grid", "map_local", "map_overview", "gps"}:
+        if source in {"map_grid", "map_local", "map_overview", "gps"}:
             return failure("source_temporarily_unavailable", source=source,
                            observation_token=None), []
+        if source == "map_fused":
+            if self.backend != "lidar":
+                return failure("requires_lidar_backend", source=source), []
+            data = await self.rpc({"op": "observe_lidar", "include_image": True, "view": "fused"})
+            encoded = data.get("image_base64")
+            result = copy.deepcopy({key: value for key, value in data.items()
+                                    if key not in {"image_base64", "full_image_base64", "jpeg_base64",
+                                                   "images", "views"}})
+            # Geometry describes this image, not a second pixel-goal interface.
+            # Do not replay selection policy cached in an older bridge's legend;
+            # the current navigation manual is the model's policy source.
+            legend = result.get("layer_legend")
+            if isinstance(legend, dict):
+                legend.pop("selection_guidance", None)
+            source_geometry = data.get("views", {}).get("fused") or {}
+            geometry = compact_map_geometry(source_geometry)
+            usable = bool(encoded and data.get("ok") and data.get("fresh", True))
+            result.update(source=source, view="fused", geometry=geometry,
+                          robot_pixel=copy.deepcopy(source_geometry.get("robot_pixel", data.get("robot_pixel"))),
+                          observation_token=self.bind(data, "fused") if usable else None)
+            return result, ([{"data": encoded, "mime_type": "image/png", "source": source}]
+                            if usable else [])
         if source == "depth":
             from .codex_depth import CodexDepthReader
             if self.depth is None:
@@ -199,8 +221,9 @@ class RobotRuntime:
                 if encoded and data.get("ok") and data.get("fresh", True) else [])
 
     async def observe(self, sources, include_state=False):
-        need_state = include_state or not any(
-            token.get("owner") == self.owner for token in self.tokens.values())
+        has_map = "map_fused" in sources
+        need_state = not has_map and (include_state or not any(
+            token.get("owner") == self.owner for token in self.tokens.values()))
         tasks = [self.observation(source) for source in sources]
         if need_state:
             tasks.append(self.status())
@@ -214,6 +237,13 @@ class RobotRuntime:
                 "observations": observations}
         if need_state:
             data["robot"] = results[-1]
+        elif has_map and include_state:
+            # Reuse the pose and queue from the image's own snapshot rather than
+            # adding a state read which may already describe a later position.
+            observed_map = observations[sources.index("map_fused")]
+            data["robot"] = {"ok": bool(observed_map.get("ok")), "backend": self.backend,
+                             "state": compact_state(observed_map),
+                             "observation_token": observed_map.get("observation_token")}
         return data, images
 
     async def set_phone_navigation_target(self, args):
@@ -467,14 +497,14 @@ class RobotRuntime:
                                        for stream, frame in frames.items()]
 
     async def archive_information(self, name, args, data, images, requested_ns, returned_ns):
-        """Hand returned camera and phone map pictures to the persistent bridge worker.
+        """Hand returned camera and map pictures to the persistent bridge worker.
 
         Only an enqueue acknowledgement is awaited. No second sensor read,
         image conversion or local disk write happens in the model client.
         """
         selected = [{**frame, "image_index": index} for index, frame in enumerate(images)
                     if isinstance(frame, dict) and frame.get("source") in {
-                        "phone", "phone_hd", "pocket3", "pocket3_hd", "route_map", "route_screen"}
+                        "map_fused", "phone", "phone_hd", "pocket3", "pocket3_hd", "route_map", "route_screen"}
                     and frame.get("data")]
         if not selected:
             return None
