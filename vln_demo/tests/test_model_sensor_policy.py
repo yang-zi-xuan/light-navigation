@@ -6,7 +6,8 @@ import tempfile
 import unittest
 
 from agent_harness import lidar_mcp
-from agent_harness.navigation_manual import read_manual, section, tool_description
+from agent_harness.navigation_manual import read_manual, section
+from agent_harness.legacy_api_contract import tool_description
 from agent_harness.memory_store import MemoryStore
 import test_autonomous_runtime as support
 

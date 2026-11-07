@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 from agent_harness.autonomous import remaining_wait
 from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS
-from agent_harness.navigation_manual import read_manual, tool_description
+from agent_harness.navigation_manual import read_manual
+from agent_harness.legacy_api_contract import tool_description
 from agent_harness.navigation import NavigationSession, step_report_from_outputs
 from agent_harness.ros_subscribers import RosSensorNode
 from agent_harness.step_server import call_tool, list_tools

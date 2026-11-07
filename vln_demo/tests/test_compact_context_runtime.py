@@ -106,11 +106,12 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
                                          call_model_input_filter=image_context.filter_model_input))
         return model
 
-    async def test_shared_image_protocol_is_documented_but_schema_requires_visible_images(self):
+    async def test_legacy_image_protocol_is_absent_from_base_and_schema_requires_visible_images(self):
         self.assertEqual(set(image_context.IMAGE_CONTEXT_SCHEMA['properties']),
                          {'summaries', 'reuse_image_ids'})
         base = self.manuals.library.base_instructions('direct')
         self.assertEqual(base, read_manual())
+        self.assertNotIn(image_context.IMAGE_CONTEXT_INSTRUCTIONS, base)
         original = {tool.name:copy.deepcopy(tool_schema(tool)) for tool in self.server.catalogue}
         tools = await self.server.list_tools()
         for tool in tools:
@@ -135,6 +136,7 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
             if number == 1:
                 self.assertFalse(image_bytes(request['input']))
                 self.assertEqual(request['system_prompt'].count(read_manual()), 1)
+                self.assertNotIn(image_context.IMAGE_CONTEXT_INSTRUCTIONS, request['system_prompt'])
                 return [support.function_call('observe_pocket3_image_hd', {}, 1)]
             self.assertEqual(number, 2)
             self.assertIn('image_context={summaries:', request['system_prompt'])

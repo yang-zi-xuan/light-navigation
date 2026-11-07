@@ -5,22 +5,23 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS
-from agent_harness.navigation_manual import read_manual, section, tool_description
+from agent_harness.navigation_manual import read_manual, section
+from agent_harness.legacy_api_contract import tool_description
 
 
 class UnifiedPromptTests(unittest.TestCase):
     def test_unified_model_can_answer_observe_or_execute_without_a_classifier(self):
         self.assertEqual(NAV_INSTRUCTIONS, read_manual())
         self.assertIn('普通问答直接回答', NAV_INSTRUCTIONS)
-        self.assertIn('answer_user', NAV_INSTRUCTIONS)
+        self.assertNotIn('answer_user', NAV_INSTRUCTIONS)
         self.assertIn('不启动运动', NAV_INSTRUCTIONS)
         self.assertIn('导航未完成', tool_description('answer_user'))
 
     def test_shared_observation_and_motion_manual_are_preserved(self):
-        for term in ('640×360', '1280×720', 'Pocket 3', '1.55', 'memory_read_image'):
+        for term in ('640×360', '1280×720', 'Pocket 3', '1.55'):
             self.assertIn(term, NAV_INSTRUCTIONS)
         for title in ('行为准则', '设备与观测', '坐标与选点', '原生工具', '手机导航',
-                      '兼容入口', '兼容图片上下文', '记忆与归档'):
+                      '参考与归档'):
             self.assertIn(section(title), NAV_INSTRUCTIONS)
 
 

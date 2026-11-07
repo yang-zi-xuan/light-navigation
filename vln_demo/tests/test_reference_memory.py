@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_harness.memory_store import MemoryStore
-from agent_harness.navigation_manual import section
+from agent_harness.legacy_api_contract import REFERENCE_INSTRUCTIONS as LEGACY_REFERENCE_INSTRUCTIONS
 from agent_harness.task_references import REFERENCE_INSTRUCTIONS
 
 try:
@@ -30,8 +30,8 @@ def reference(store, reference_id="reference_1", request="request_1", payload=b"
 
 
 class ReferenceMemoryTests(unittest.TestCase):
-    def test_reference_understanding_instructions_come_from_navigation_manual(self):
-        self.assertEqual(REFERENCE_INSTRUCTIONS, section("参考图预理解"))
+    def test_reference_understanding_contract_is_kept_in_legacy_api_only(self):
+        self.assertEqual(REFERENCE_INSTRUCTIONS, LEGACY_REFERENCE_INSTRUCTIONS)
         for field in ("reference_id", "name", "label", "summary", "description"):
             self.assertIn(field, REFERENCE_INSTRUCTIONS)
 

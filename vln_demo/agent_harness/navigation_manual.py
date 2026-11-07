@@ -1,7 +1,7 @@
 """Read the single model-facing navigation manual and its tool table.
 
 Tool schemas and live task data remain code-owned. Static descriptions are
-selected from this document so MCP, compatibility clients and handoffs agree.
+selected from this document so native MCP and handoffs agree.
 """
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import re
 
 
 MANUAL_PATH = Path(__file__).with_name("navigation_instructions.md")
-_TOOL_SECTIONS = {"原生工具", "兼容入口", "记忆与归档"}
+_TOOL_SECTIONS = {"原生工具"}
 
 
 def read_manual() -> str:
@@ -32,7 +32,7 @@ def _sections(text: str) -> dict[str, str]:
 
 
 def section(title: str) -> str:
-    """Select a static protocol or compatibility reference without another file."""
+    """Select a section of the current MCP navigation manual."""
     return _sections(read_manual())[title]
 
 

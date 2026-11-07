@@ -21,7 +21,7 @@ from .image_context import (business_arguments, decorate_tool, end_image_round,
 from .vln_stick import bridge_request
 from .tool_manual_context import attach_tool_manual
 from .model_projection import compact_memory_overview, compact_navigation_state
-from .navigation_manual import tool_description
+from .legacy_api_contract import tool_description
 
 
 TERMINAL_TOOLS = {"set_lidar_goal", "step", "finish_navigation", "answer_user"}

@@ -5,7 +5,8 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 from .vln_stick import STEP_DURATION_MIN_S, STEP_DURATION_MAX_S, bridge_request
-from .navigation_manual import read_manual, tool_description
+from .navigation_manual import read_manual
+from .legacy_api_contract import tool_description
 
 
 def _result(payload: dict, error: bool = False) -> CallToolResult:

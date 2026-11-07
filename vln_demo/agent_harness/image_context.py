@@ -15,7 +15,7 @@ import time
 from agents.run import ModelInputData
 from mcp.types import TextContent
 
-from .navigation_manual import section
+from .legacy_api_contract import IMAGE_CONTEXT_INSTRUCTIONS
 
 
 # Instructions are sent once per visual request; each tool only needs the
@@ -45,7 +45,6 @@ IMAGE_CONTEXT_SCHEMA = {
     "required": ["summaries", "reuse_image_ids"],
     "additionalProperties": False,
 }
-IMAGE_CONTEXT_INSTRUCTIONS = section("兼容图片上下文")
 
 
 _LIVE_IMAGE_TOOLS = {

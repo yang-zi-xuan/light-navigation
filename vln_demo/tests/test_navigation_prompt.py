@@ -41,7 +41,7 @@ class NavigationPromptTests(unittest.TestCase):
         self.assertNotIn("箱子右侧", text)
         self.assertNotIn("绕行方向", text)
         self.assertNotIn("抵消", text)
-        self.assertIn("observe_phone_history", text)
+        self.assertNotIn("observe_phone_history", text)
 
     def test_stale_sensor_does_not_end_navigation(self):
         session = NavigationSession(goal="前往前面办公桌前方1米处")

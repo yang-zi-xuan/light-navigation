@@ -21,7 +21,7 @@ import time
 import uuid
 import warnings
 
-from .navigation_manual import section
+from .legacy_api_contract import REFERENCE_INSTRUCTIONS
 
 
 class TaskInputError(ValueError):
@@ -241,10 +241,6 @@ class ReferenceInitializationContext:
     status: str = "pending"
     error: str | None = None
     model_requests: int = 0
-
-
-REFERENCE_INSTRUCTIONS = section("参考图预理解")
-
 
 
 def _initialization_error(exc):

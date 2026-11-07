@@ -13,7 +13,8 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent, Tool
 
 from .memory_store import MemoryStore
-from .navigation_manual import read_manual, tool_description
+from .navigation_manual import read_manual
+from .legacy_api_contract import tool_description
 
 
 _memory: MemoryStore | None = None

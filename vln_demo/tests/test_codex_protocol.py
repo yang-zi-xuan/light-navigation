@@ -432,7 +432,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         program = '''import sys
 class BlockModels:
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'agents', 'openai'}:
+        if fullname.split('.')[0] in {'agents', 'openai'} or fullname == 'agent_harness.legacy_api_contract':
             raise RuntimeError('model SDK import prohibited')
 sys.meta_path.insert(0, BlockModels())
 from agent_harness import codex_mcp, codex_cli

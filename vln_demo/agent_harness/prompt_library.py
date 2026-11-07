@@ -12,7 +12,8 @@ import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Mapping
 
-from .navigation_manual import read_manual, section, tool_description
+from .navigation_manual import read_manual, section
+from .legacy_api_contract import tool_description
 
 
 class PromptLibraryError(ValueError):
@@ -39,7 +40,7 @@ class PromptLibrary:
             self._documents = {
                 "phone_camera": "设备与观测", "pocket3": "设备与观测", "realsense": "设备与观测",
                 "lidar_navigation": "坐标与选点", "phone_navigation": "手机导航",
-                "memory": "记忆与归档", "direct_motion": "兼容入口", "sensor_status": "设备与观测",
+                "memory": "参考与归档", "direct_motion": "原生工具", "sensor_status": "设备与观测",
             }
             self._tools = {}
             return

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_harness.memory_store import MemoryStore
-from agent_harness.navigation_manual import tool_description
+from agent_harness.legacy_api_contract import tool_description
 
 try:
     from agent_harness import memory_mcp

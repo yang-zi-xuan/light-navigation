@@ -207,7 +207,7 @@ class CoarseControlsTests(unittest.TestCase):
         self.assertNotIn("navigation_action", repr(calls))
 
     def test_mcp_module_toggle_and_read_only_bridge_command(self):
-        from agent_harness.navigation_manual import tool_description
+        from agent_harness.legacy_api_contract import tool_description
         source = VLN / "agent_harness/mcp_server.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
         tree.body = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in {"list_tools", "call_tool"}]

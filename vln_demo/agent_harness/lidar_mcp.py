@@ -1,6 +1,7 @@
 """Map-goal catalogue for the compatibility task runtime."""
 import asyncio
-from .navigation_manual import read_manual, tool_description
+from .navigation_manual import read_manual
+from .legacy_api_contract import tool_description
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import ListToolsResult, Tool

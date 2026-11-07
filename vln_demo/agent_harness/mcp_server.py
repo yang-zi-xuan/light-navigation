@@ -14,7 +14,8 @@ import numpy as np
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent, Tool
-from .navigation_manual import read_manual, tool_description
+from .navigation_manual import read_manual
+from .legacy_api_contract import tool_description
 from .config import Settings
 from .d435 import D435Subscriber
 from .navigation import list_phone_cycles, read_phone_history

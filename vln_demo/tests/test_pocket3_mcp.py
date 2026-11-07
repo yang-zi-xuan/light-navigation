@@ -12,7 +12,8 @@ from unittest.mock import Mock, patch
 from agent_harness import mcp_server, ros_sensor_bridge
 from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS
 from agent_harness.navigation import NavigationSession
-from agent_harness.navigation_manual import read_manual, tool_description
+from agent_harness.navigation_manual import read_manual
+from agent_harness.legacy_api_contract import tool_description
 from agent_harness.config import Settings
 
 
@@ -217,7 +218,7 @@ class Pocket3PromptTests(unittest.TestCase):
         for name, prompt in prompts.items():
             with self.subTest(prompt=name):
                 self.assertEqual(prompt.count(read_manual()), 1)
-                for keyword in ("Pocket 3", "1.55", "observe_pocket3_at", "set_pocket3_control"):
+                for keyword in ("Pocket 3", "1.55", "robot_camera", "set_pocket3_control"):
                     self.assertIn(keyword, prompt)
                 self.assertNotIn("暂时禁用", prompt)
                 self.assertNotIn("用户明确恢复前", prompt)

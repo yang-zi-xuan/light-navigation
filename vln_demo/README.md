@@ -6,7 +6,7 @@
 
 ## 模型说明入口
 
-给新模型只需提供 [CODEX.md](CODEX.md)，它链接到打包的 `agent_harness/navigation_instructions.md`，是导航规则、工具说明、设备安装和任务注意事项的唯一来源。原生 MCP 与兼容 API 的基础 prompt、工具描述均从该文件读取，不再加载分散的 `agent_context` 文档。
+给新模型只需提供 [CODEX.md](CODEX.md)，它链接到打包的 `agent_harness/navigation_instructions.md`，是当前 MCP 导航规则、工具说明、设备安装和任务注意事项的唯一来源。原生 MCP 的说明和工具描述均从该文件读取。
 
 工具 schema 保留程序约束，任务目标、实时状态和回执仍由运行时提供。修改后须新建模型会话或 MCP 连接加载，文件修改不代表已有连接已热更新，不自动重启设备或服务。
 

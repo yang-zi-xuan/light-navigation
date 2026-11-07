@@ -200,7 +200,7 @@ class Pocket3ControlIntegrationContractTests(unittest.TestCase):
         for name, prompt in prompts.items():
             with self.subTest(prompt=name):
                 self.assertEqual(prompt.count(read_manual()), 1)
-                for keyword in ("Pocket 3", "1.55", "observe_pocket3_at", "set_pocket3_control"):
+                for keyword in ("Pocket 3", "1.55", "robot_camera", "set_pocket3_control"):
                     self.assertIn(keyword, prompt)
                 self.assertNotIn("暂时禁用", prompt)
                 self.assertNotIn("用户明确恢复前", prompt)

@@ -188,7 +188,7 @@ class ReasoningProviderWireTests(unittest.IsolatedAsyncioTestCase):
                     for removed in ('"description":', '"minLength":', '"uniqueItems":'):
                         self.assertNotIn(removed, metadata_schema)
             self.assertEqual(request['instructions'].count(read_manual()), 1)
-            self.assertEqual(request['instructions'].count(IMAGE_CONTEXT_INSTRUCTIONS), 1)
+            self.assertEqual(request['instructions'].count(IMAGE_CONTEXT_INSTRUCTIONS), int(has_images))
 
     async def test_reasoning_survives_plain_text_result_to_input_list_and_runner_reentry(self):
         agent = await self.make_agent([

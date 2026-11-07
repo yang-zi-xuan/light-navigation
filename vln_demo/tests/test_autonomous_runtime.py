@@ -294,8 +294,8 @@ class AutonomousRuntimeTests(unittest.IsolatedAsyncioTestCase):
             text = json.dumps(request["input"], ensure_ascii=False)
             self.assertIn(record_id, text)
             self.assertIn("当前任务记忆目录", text)
-            self.assertIn("模型请求", request["system_prompt"])
-            self.assertIn(section("记忆与归档"), request["system_prompt"])
+            self.assertIn("次推理（含本次）", request["system_prompt"])
+            self.assertIn(section("参考与归档"), request["system_prompt"])
             self.assertIn("memory_read", request["tools"])
         saved = self.store.get_record(record_id)["content"]
         self.assertEqual(saved, earlier)
