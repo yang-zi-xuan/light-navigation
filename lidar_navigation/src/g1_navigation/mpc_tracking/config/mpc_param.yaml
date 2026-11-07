@@ -75,7 +75,7 @@
       min_project_time: 0.1 # 投影时间下限 (s)
       # 到终点距离大于 close_threshold 时，命令线速度低于该值会被抬高，方向指向 MPC 预测轨迹末点
       # 本地直连参考 (replan.consider_previous_trajectory 为 false) 也以该值作为速度下限
-      min_lin_vel: 0.75 # 最终非零行走命令下限，m/s；原地对齐、到点及输入失效时为0
+      min_lin_vel: 1.1 # 最终非零行走命令下限，m/s；原地对齐、到点及输入失效时为0；2026-11-06按用户要求由0.75改为1.1，仅legacy mpc_tracking与se2节点读取，classic的forward_path_tracking不读取
       # G1 perception mode terminal in-place turn parameters
       final_yaw_tolerance_deg: 15.0 # terminal yaw tolerance in degree
       final_yaw_kp: 0.8 # terminal yaw proportional gain in (rad/s)/rad

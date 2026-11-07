@@ -38,7 +38,7 @@
       ground_z_m: 0.0 # 仅 ground_z 模式使用，须填写实际地面在 map 中的 z，不能由启动姿态推定
       odom_topic: /Odometry_to_base_link # 相对窗口的机体参考位姿，map 到 g1_base_link，SensorDataQoS
       odom_timeout_s: 1.0 # 相对窗口里程计的 ROS 时间戳和单调接收有效期，单位 s，失活保留上一张 SDF
-      obstacle_min_height_m: -0.50 # 相对所选参考 z 的窗口下界，单位 m；按用户要求为-0.4，平地地面约在参考下0.93m，需抬升约0.53m才进窗，重启地图节点生效
+      obstacle_min_height_m: -0.70 # 相对所选参考 z 的窗口下界，单位 m；平地地面约在参考下0.97m（2026-11-06 被动点云实测，原注释为0.93m），需抬升约0.27m才进窗；按用户要求由-0.55改为-0.70，重启地图节点生效
       obstacle_max_height_m: 0.5 # 相对所选参考 z 的窗口上界，单位 m；窗口内地面同样视为占据，不自动判别平面
       obstacle_min_points: 3 # 每个 XY 格的最少占据体素数；1 保留只有单层回波的水平桌面
       history:

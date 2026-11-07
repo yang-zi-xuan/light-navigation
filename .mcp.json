@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "longan_robot": {
+      "type": "stdio",
+      "command": "bash",
+      "args": [
+        "/home/unitree/astra-navigation/vln_demo/run_codex.sh",
+        "--backend",
+        "lidar",
+        "--attach",
+        "ipc:///tmp/longan_codex_bridge.sock"
+      ]
+    }
+  }
+}

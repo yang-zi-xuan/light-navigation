@@ -11,7 +11,7 @@
         is_omni: false # 轨迹优化采用全向运动模型
         is_plan_from_ego_pose: true  # /goal_pose is a target; use current odom as the planning start.
         PublishTrajectoryOdom: false # 非自车起点模式下允许发布轨迹采样里程计
-        MaxVelMag: 1.0 # 后端轨迹速度模长限制，单位 m/s
+        MaxVelMag: 1.2 # 后端轨迹速度模长限制，单位 m/s；2026-11-06按用户要求由1.0改为1.2
         MaxAccMag: 2.0 # 后端轨迹加速度模长限制，单位 m/s^2
         SafeDisMag: 0.6 # 后端轨迹与障碍物的安全距离，单位 m
         SpaciousSafeDis: 0.4  # 控制点周围是否“开阔”的ESDF阈值，低于该距离会在RViz中显示为蓝色窄区点，并影响MPC的follow_chassis判断，单位m
@@ -33,7 +33,7 @@
           Sample_Time: 0.5 # 前端轨迹时间采样间隔，单位 s
           Yaw_Weight: 0.26 # 截断长度计算中的航向变化权重
           Distance_Weight: 1.0 # 截断长度计算中的路径距离权重
-          Max_Vel: 1.0 # 前端速度规划上限，单位 m/s
+          Max_Vel: 1.2 # 前端速度规划上限，单位 m/s
           Max_Acc: 2.0 # 前端加速度规划上限，单位 m/s^2
         Lbfgs:
           Mem_Size: 128 # L-BFGS 保存的历史修正对数量
