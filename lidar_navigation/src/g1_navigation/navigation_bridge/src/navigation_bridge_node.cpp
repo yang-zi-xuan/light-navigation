@@ -255,7 +255,7 @@ private:
       report(step.request_id, "rejected_stale"); return;
     }
     if (!std::isfinite(step.lx) || !std::isfinite(step.ly) || !std::isfinite(step.rx) || !std::isfinite(step.duration_s) ||
-        std::abs(step.lx) > 1 || std::abs(step.ly) > 1 || std::abs(step.rx) > 1 || step.duration_s <= 0 || step.duration_s > 5) {
+        std::abs(step.lx) > 1 || std::abs(step.ly) > 1 || std::abs(step.rx) > 1 || step.duration_s <= 0 || step.duration_s > 3600.0) {
       report(step.request_id, "rejected_invalid"); return;
     }
     if (!control_enabled_) {report(step.request_id, "paused"); return;}

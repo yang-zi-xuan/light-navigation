@@ -23,6 +23,11 @@
 
 namespace navigation_bridge::waypoints {
 
+// Longest manual step accepted, seconds. A numeric sanity bound only: the caller
+// chooses the duration, and stopping early is the handheld's, the pause's or
+// robot_stop's job.
+constexpr double kManualStepMaxS=3600.0;
+
 inline std::string codexJson(const Json::Value &value) {
   Json::StreamWriterBuilder builder;builder["indentation"]="";
   return Json::writeString(builder,value);
@@ -124,7 +129,7 @@ public:
     const bool numeric=request["lx"].isNumeric()&&request["ly"].isNumeric()&&request["rx"].isNumeric()&&
       request["duration_s"].isNumeric();
     if(!numeric||!std::isfinite(lx)||!std::isfinite(ly)||!std::isfinite(rx)||!std::isfinite(duration)||
-       std::abs(lx)>1||std::abs(ly)>1||std::abs(rx)>1||duration<0.1||duration>5)
+       std::abs(lx)>1||std::abs(ly)>1||std::abs(rx)>1||duration<0.1||duration>kManualStepMaxS)
       return reject(id,request,"invalid_direct_command");
     Record record;record.request=request;record.result=base(id,owner);
     record.result["accepted"]=true;record.result["kind"]="manual_step";record.result["status"]="executing";

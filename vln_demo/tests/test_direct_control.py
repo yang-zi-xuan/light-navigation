@@ -17,7 +17,7 @@ class DirectControlTests(unittest.TestCase):
 
         def execute(payload, **limits):
             self.published.append(dict(payload))
-            self.assertEqual(limits, {"duration_min": 0.1, "duration_max": 5.0})
+            self.assertEqual(limits, {"duration_min": 0.1, "duration_max": 3600.0})
             self.latch.adopt(self.latch.seq + 1, payload["lx"], payload["ly"],
                              payload["rx"], payload["duration_s"], self.now)
             return {"ok": True, "accepted": True,
@@ -107,7 +107,7 @@ class DirectControlTests(unittest.TestCase):
     def test_restart_binding_and_invalid_commands_are_rejected(self):
         payload = self.request()
         for change in ({"bridge_session_id": "old"}, {"control_epoch": True},
-                       {"duration_s": 0.09}, {"duration_s": 5.1},
+                       {"duration_s": 0.09}, {"duration_s": 4000.0},
                        {"ly": 1.1}, {"rx": float("nan")}, {"lx": True}):
             with self.subTest(change=change):
                 self.assertFalse(self.control.submit(dict(payload, **change))["accepted"])

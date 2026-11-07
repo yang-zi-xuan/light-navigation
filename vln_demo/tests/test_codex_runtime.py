@@ -448,7 +448,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_schema_rejects_unknown_fields_nonfinite_bool_axes_and_backend(self):
         runtime, fake = self.runtime('direct')
         args = await self.args(runtime, 'robot_move')
-        for changes in [{'lx': True}, {'lx': float('nan')}, {'duration_s': 6}, {'duration_s': .01}, {'extra': 1}]:
+        for changes in [{'lx': True}, {'lx': float('nan')}, {'duration_s': 0}, {'duration_s': .01}, {'extra': 1}]:
             result, _ = await runtime.call('robot_move', {**args, **changes})
             self.assertFalse(result['ok'])
         result, _ = await runtime.call('robot_goal', await self.args(runtime))

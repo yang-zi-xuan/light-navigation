@@ -271,5 +271,10 @@ int main() {
         "missing bridge report times out the step");
   step_core.bridgeSeen(true,true,9000);
   check(step_core.manualStep(step("step-10"),10000000000LL)["error"]=="sdk_bridge_unavailable","stale bridge presence rejects");
+  step_core.bridgeSeen(true,true,10000000000LL);
+  check(step_core.manualStep(step("too-long",0.5,4000.0),10000000001LL)["error"]=="invalid_direct_command",
+        "only the numeric sanity bound rejects a duration");
+  check(step_core.manualStep(step("long-step",0.5,600.0),10000000002LL)["accepted"].asBool(),
+        "the caller chooses the duration: a 600 s step is accepted");
   std::cout<<"codex_queue checks="<<checks<<"\n";
 }

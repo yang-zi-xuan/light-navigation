@@ -81,7 +81,7 @@ TOOLS = {
     "robot_move": spec(
         tool_description("robot_move"),
         {**BINDING, "lx": axis("右移"), "ly": axis("前进"), "rx": axis("右转"),
-         "duration_s": {"type": "number", "minimum": 0.1, "maximum": 5, "description": "持续秒数 0.1–5，到时自动归零。"}},
+         "duration_s": {"type": "number", "minimum": 0.1, "description": "持续秒数，最少 0.1，由你按要走的距离和速度决定；到时自动归零。"}},
         [*BINDING, "lx", "ly", "rx", "duration_s"]),
     "robot_goal": spec(
         tool_description("robot_goal"),

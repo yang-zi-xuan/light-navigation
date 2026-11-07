@@ -4,6 +4,10 @@ import math
 import threading
 import uuid
 
+# Longest step accepted, seconds: a numeric sanity bound, not a motion policy.
+# The caller chooses the duration; takeover, cancel and stop end it early.
+DIRECT_DURATION_MAX_S = 3600.0
+
 
 class DirectControl:
     """Serialize callers, fence lost receipts, and invalidate manual-era decisions.
@@ -111,7 +115,7 @@ class DirectControl:
             values = [payload.get(key) for key in ("lx", "ly", "rx", "duration_s")]
             if (any(isinstance(v, bool) or not isinstance(v, (float, int)) or
                     not math.isfinite(v) for v in values) or
-                    any(abs(v) > 1 for v in values[:3]) or not 0.1 <= values[3] <= 5.0):
+                    any(abs(v) > 1 for v in values[:3]) or not 0.1 <= values[3] <= DIRECT_DURATION_MAX_S):
                 return {"ok": False, "accepted": False, "error": "invalid_direct_command"}
             if self.active_id is not None:
                 active = self.receipts[self.active_id]
@@ -130,7 +134,7 @@ class DirectControl:
                                      command_outcome_unknown=True, status="unknown")}
             self.receipts[request_id] = record
             try:
-                result = self.execute(dict(payload), duration_min=0.1, duration_max=5.0)
+                result = self.execute(dict(payload), duration_min=0.1, duration_max=DIRECT_DURATION_MAX_S)
             except Exception as exc:
                 record["result"]["error"] = type(exc).__name__ + ": " + str(exc)
                 self._finish("superseded_by_unknown_command")

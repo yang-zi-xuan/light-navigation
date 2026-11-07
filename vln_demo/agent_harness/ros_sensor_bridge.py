@@ -154,7 +154,7 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                     "decision_journal": journal_status(node),
                     "direct_protocol": 1 if lidar is None else None,
                     "direct_duration_min_s": 0.1,
-                    "direct_duration_max_s": 5.0,
+                    "direct_duration_max_s": 3600.0,
                     "lidar_manual_step": lidar is not None,
                     "deferred_writes": getattr(lidar, "deferred", None) is not None}
         if op == "archive_information":
