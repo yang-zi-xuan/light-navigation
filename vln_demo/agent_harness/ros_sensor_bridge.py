@@ -15,7 +15,7 @@ ENDPOINT = os.getenv("VLN_SENSOR_BRIDGE_ENDPOINT", "ipc:///tmp/vln_sensor_bridge
 
 MOTION_WRITES = frozenset({
     "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "cancel_lidar_goal",
-    "step", "direct_step", "direct_cancel", "stop",
+    "lidar_manual_step", "step", "direct_step", "direct_cancel", "stop",
 })
 CACHE_READS = frozenset({
     "snapshot", "realsense_color", "phone_image", "phone_image_hd", "pocket3_image",
@@ -154,7 +154,9 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                     "decision_journal": journal_status(node),
                     "direct_protocol": 1 if lidar is None else None,
                     "direct_duration_min_s": 0.1,
-                    "direct_duration_max_s": 5.0}
+                    "direct_duration_max_s": 5.0,
+                    "lidar_manual_step": lidar is not None,
+                    "deferred_writes": getattr(lidar, "deferred", None) is not None}
         if op == "archive_information":
             archive = getattr(node, "information_archive", None)
             if archive is None:
@@ -169,7 +171,8 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                                    "exception": type(exc).__name__}
             return {"ok": description.get("status") in {"queued", "saved", "skipped"},
                     "information_archive": description}
-        if op in {"lidar_state", "observe_lidar", "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "query_lidar_goal", "cancel_lidar_goal"}:
+        if op in {"lidar_state", "observe_lidar", "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2",
+                  "query_lidar_goal", "cancel_lidar_goal", "lidar_manual_step"}:
             return lidar.request(payload) if lidar else {"ok": False, "error": "lidar_backend_disabled"}
         if op == "pocket3_control":
             return pocket3.set_control({key: value for key, value in payload.items() if key != "op"})
@@ -238,6 +241,8 @@ def serve_requests(socket, executor_thread, node, lidar, pocket3, cfg, ros_ok):
     readers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bridge-read")
     commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-command")
     pending = {}
+    replay = None
+    last_replay = 0.0
     try:
         while ros_ok():
             if not executor_thread.is_alive():
@@ -254,6 +259,14 @@ def serve_requests(socket, executor_thread, node, lidar, pocket3, cfg, ros_ok):
                         # A timed-out/slow client must not block observations.
                         # Its motion outcome remains unknown; never redispatch.
                         pass
+            # Writes held during a navigation restart replay on the same serial
+            # command lane as live writes, so ordering with new requests holds.
+            if replay is not None and replay.done():
+                replay = None
+            if (replay is None and lidar is not None and getattr(lidar, "has_deferred", None)
+                    and lidar.has_deferred() and time.monotonic() - last_replay >= 0.5):
+                last_replay = time.monotonic()
+                replay = commands.submit(lidar.replay)
             if socket.poll(20 if pending else 250, zmq.POLLIN):
                 frames = socket.recv_multipart()
                 received_ns = time.monotonic_ns()

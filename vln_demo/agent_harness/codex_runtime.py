@@ -51,7 +51,9 @@ def compact_state(state):
             "state_bridge_age_s", "state_source_age_s", "source_topics", "source_stamps_ns",
             "source_ages_s", "source_skew_s", "source_grid_topic",
             "esdf_reused", "esdf_age_s", "obstacles_age_s", "source_received_ages_s",
-            "synchronized", "esdf_snapshot_reused", "freshness_basis")
+            "synchronized", "esdf_snapshot_reused", "freshness_basis",
+            "manual_step", "restored", "restore_pending", "restore_count", "restored_from_session",
+            "session_lineage", "deferred_writes")
     result = {key: state[key] for key in keys if key in state}
     for key in ("active_goal", "pending_goal", "last_goal"):
         if isinstance(state.get(key), dict):
@@ -275,9 +277,9 @@ class RobotRuntime:
                 setattr(self, source, reader)
             return await reader.adjust(args)
 
-    async def check_binding(self, token):
+    async def check_binding(self, token, strict=False):
         binding = self.tokens.get(token)
-        if self.backend == "lidar":
+        if self.backend == "lidar" and not strict:
             # Lidar map coordinates do not require an observation permit. A
             # real saved geometry is required only when converting pixels.
             return binding or {"map_session_id": "", "control_epoch": 0, "created": self.clock()}
@@ -311,13 +313,14 @@ class RobotRuntime:
         return x, y
 
     async def motion(self, name, args):
-        expected = "direct" if name == "robot_move" else "lidar"
-        if self.backend != expected:
-            return failure("backend_mismatch", required_backend=expected, backend=self.backend)
+        # The direct backend only drives joystick steps; the lidar backend takes
+        # every queue tool and, through its single actuator outlet, manual steps.
+        if self.backend == "direct" and name != "robot_move":
+            return failure("backend_mismatch", required_backend="lidar", backend=self.backend)
         async with self.lock:
             rid = args["request_id"]
             signature_args = dict(args)
-            if self.backend == "lidar" and "u" not in args:
+            if self.backend == "lidar" and "u" not in args and name != "robot_move":
                 signature_args.pop("observation_token", None)
             signature = json.dumps([name, signature_args], sort_keys=True, allow_nan=False)
             if rid in self.records:
@@ -326,7 +329,9 @@ class RobotRuntime:
                 return {**self.records[rid]["receipt"], "replayed": True}
             if any(r["receipt"].get("command_outcome_unknown") for r in self.records.values() if r["owner"] == self.owner):
                 return failure("unresolved_motion: query or stop before a new command")
-            binding = await self.check_binding(args.get("observation_token"))
+            # A manual step is open-loop: it must follow an observation of this owner.
+            binding = await (self.check_binding(args.get("observation_token"), strict=True)
+                             if name == "robot_move" else self.check_binding(args.get("observation_token")))
             # Preserve uniqueness if binding providers are overridden to yield.
             if rid in self.records:
                 return failure("request_id_conflict")
@@ -336,6 +341,10 @@ class RobotRuntime:
             if self.backend == "direct":
                 payload = {"op": "direct_step", "owner_id": self.owner, "request_id": wire_id,
                            "bridge_session_id": binding["bridge_session_id"], "control_epoch": binding["control_epoch"],
+                           **{key: args[key] for key in ("lx", "ly", "rx", "duration_s")}}
+            elif name == "robot_move":
+                payload = {"op": "lidar_manual_step", "owner_id": self.owner, "request_id": wire_id,
+                           "map_session_id": binding.get("map_session_id", ""), "reason": args["reason"],
                            **{key: args[key] for key in ("lx", "ly", "rx", "duration_s")}}
             else:
                 queue_operation = {"robot_set_final": 2, "robot_append_final": 5, "robot_add_waypoint": 1,
@@ -390,6 +399,10 @@ class RobotRuntime:
                 # An older running bridge must not silently drop the new
                 # clear/retain choice or receive a fallback motion request.
                 reply = failure("navigation_queue_choice_unsupported", dispatched=False)
+            elif payload["op"] == "lidar_manual_step" and reply.get("error") in {
+                    "unknown request", "unknown_navigation_operation", "lidar_backend_disabled"}:
+                # A bridge without the manual-step op never started anything.
+                reply = failure("manual_step_unsupported", dispatched=False)
             if self.backend == "direct" and reply.get("error") in {"map_session_changed", "control_epoch_changed"}:
                 reply = {**reply, "receiver_error": reply["error"], "error": "control_changed"}
             uncertain = (reply.get("command_outcome_unknown") or reply.get("transport_unknown") or "accepted" not in reply or

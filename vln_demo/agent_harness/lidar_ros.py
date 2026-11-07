@@ -6,6 +6,7 @@ import time
 import uuid
 
 from .decision_journal import safe_emit
+from .lidar_deferred import WRITE_OPS, DeferredWrites, request_key
 from .lidar_fused import (ESDF_TOPIC, OBSTACLES_TOPIC, InvalidFusedMap,
                           fused_observation, read_esdf, read_obstacles)
 
@@ -18,6 +19,12 @@ class LidarRosBridge:
         from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
         from plan_interfaces.srv import (SubmitNavigationGoal, QueryNavigationGoal,
                                          CancelNavigationGoal, ManageFusionWaypointQueue)
+        try:
+            # Added with the persistent queue; an older installed overlay has no
+            # manual-step service and must still serve every other operation.
+            from plan_interfaces.srv import ManualStep
+        except ImportError:
+            ManualStep = None
         self.node = node
         self.lock = threading.Lock()
         self.state_cache = None
@@ -26,6 +33,10 @@ class LidarRosBridge:
         self.layer_errors = {}
         self.session_floor_ns = 0
         self.received = {}
+        # Writes that arrive while the navigation group restarts are held here
+        # and replayed in order from the serial command lane once it is back.
+        self.deferred = DeferredWrites()
+        self.restart_window_s = 30.0
         # Recording is observational only. Its worker outlives individual CLI
         # calls and never occupies the serial ROS command lane while drawing.
         self.archive = None
@@ -49,6 +60,8 @@ class LidarRosBridge:
             "manage_lidar_queue": (node.create_client(ManageFusionWaypointQueue, "/g1/navigation/manage_queue"), ManageFusionWaypointQueue),
             "manage_lidar_queue_v2": (node.create_client(ManageFusionWaypointQueue, "/g1/navigation/manage_queue_v2"), ManageFusionWaypointQueue),
             "cancel_lidar_goal": (node.create_client(CancelNavigationGoal, "/g1/navigation/cancel"), CancelNavigationGoal)}
+        if ManualStep is not None:
+            self.clients["lidar_manual_step"] = (node.create_client(ManualStep, "/g1/navigation/manual_step"), ManualStep)
 
     def update(self, key, msg):
         if key != "state":
@@ -91,7 +104,8 @@ class LidarRosBridge:
                 "map_session_id", "control_epoch", "generation", "owner_id", "execution_owner",
                 "active_id", "ready", "status", "reason",
                 "manual_latched", "remote_active", "remote_fresh", "operator_paused", "sdk_paused",
-                "sdk_status_fresh", "bridge_reason")
+                "sdk_status_fresh", "bridge_reason",
+                "restored", "restore_pending", "restore_count", "restored_from_session")
                 if key in value}
             goal_keys = ("id", "goal_id", "request_id", "command_id", "owner_id", "waypoint_id", "status", "reason", "generation",
                          "kind", "x", "y", "yaw", "has_yaw", "controller_reason")
@@ -122,7 +136,8 @@ class LidarRosBridge:
             if not changed and now - getattr(self, "_journal_sample_at", float("-inf")) < 1.0:
                 return
             state = {**stable, **{key: value[key] for key in (
-                "pose", "pose_stamp_ns", "observation_stamp_ns", "distances", "health", "controller")
+                "pose", "pose_stamp_ns", "observation_stamp_ns", "distances", "health", "controller",
+                "manual_step", "session_lineage")
                 if key in value}}
             for key in ("active_goal", "pending_goal", "last_goal"):
                 if isinstance(value.get(key), dict) and "progress" in value[key]:
@@ -247,9 +262,11 @@ class LidarRosBridge:
             errors = _frozen["layer_errors"]
             now_ns, now_mono = _frozen["captured_ns"], _frozen["captured_monotonic"]
         if value is None:
-            return {"ok": False, "error": "navigation_not_received"}
+            return {"ok": False, "error": "navigation_not_received",
+                    "deferred_writes": self._deferred_summary()}
         value["bridge_age_s"] = max(0, now_mono - received)
         value.pop("images", None)
+        value["deferred_writes"] = self._deferred_summary()
         stamp = value.get("observation_stamp_ns")
         value["source_age_s"] = max(0.0, (now_ns - stamp) / 1e9) if isinstance(stamp, int) and stamp > 0 else None
         value["fresh"] = (value["bridge_age_s"] <= 3.0 and value["source_age_s"] is not None
@@ -322,6 +339,76 @@ class LidarRosBridge:
         result["image_base64"] = encoded
         return result
 
+    # ---- restart gap: hold writes, replay them in order ---------------------------
+    def _deferred_summary(self):
+        deferred = getattr(self, "deferred", None)
+        return deferred.summary() if deferred is not None else None
+
+    def has_deferred(self):
+        deferred = getattr(self, "deferred", None)
+        return deferred is not None and deferred.has_pending()
+
+    def _recent_state(self, max_age_s):
+        """The group reported state within max_age_s: it is restarting, not absent."""
+        if not hasattr(self, "lock"):
+            return None, False
+        with self.lock:
+            value = copy.deepcopy(self.state_cache)
+            received = self.received.get("state")
+        recent = received is not None and time.monotonic() - received <= max_age_s
+        return value, recent
+
+    def _observed_session(self):
+        """Session the caller last saw; coordinates were computed against it."""
+        state, _ = self._recent_state(float("inf"))
+        session = (state or {}).get("map_session_id")
+        return session if isinstance(session, str) else ""
+
+    def _should_defer(self, op, service_ready):
+        if op not in WRITE_OPS or getattr(self, "deferred", None) is None:
+            return False
+        state, recent = self._recent_state(getattr(self, "restart_window_s", 30.0))
+        if not recent:
+            return False
+        if not service_ready:
+            return True
+        # The queue is back but still waits for its first pose before restoring the
+        # previous route; writes applied now would be rejected or race the restore.
+        _, fresh = self._recent_state(3.0)
+        return bool(fresh and isinstance(state, dict) and state.get("restore_pending"))
+
+    def _replay_ready(self):
+        state, fresh = self._recent_state(3.0)
+        if not fresh or not isinstance(state, dict) or state.get("restore_pending"):
+            return False
+        client, _ = self.clients["manage_lidar_queue_v2"]
+        return bool(client.wait_for_service(timeout_sec=.2))
+
+    def replay(self):
+        """Dispatch held writes in arrival order; call only from the command lane."""
+        deferred = getattr(self, "deferred", None)
+        if deferred is None:
+            return 0
+        deferred.expire()
+        pending = deferred.pending()
+        if not pending or not self._replay_ready():
+            return 0
+        count = 0
+        for entry in pending:
+            if entry["status"] != "pending":
+                continue
+            payload = dict(entry["payload"])
+            if not payload.get("map_session_id"):
+                payload["map_session_id"] = entry["session"]
+            result = self._dispatch(payload)
+            recorded = deferred.complete(entry, result)
+            journal = getattr(getattr(self, "node", None), "decision_journal", None)
+            safe_emit(journal, "navigation.deferred_replayed", op=entry["payload"].get("op"),
+                      request_id=entry["key"], original_map_session_id=entry["session"],
+                      result={key: recorded.get(key) for key in ("ok", "accepted", "status", "error", "reason")})
+            count += 1
+        return count
+
     def request(self, payload):
         op = payload.get("op")
         if op == "lidar_state":
@@ -330,14 +417,38 @@ class LidarRosBridge:
             return self.observe(payload.get("include_image", False), payload.get("view", "fused"))
         if op not in self.clients:
             return {"ok": False, "error": "unknown_navigation_operation"}
+        deferred = getattr(self, "deferred", None)
+        if op == "query_lidar_goal" and deferred is not None:
+            held = deferred.query(payload.get("goal_id", ""))
+            if held is not None:
+                return self._archive_status(payload, held)
         client, service = self.clients[op]
-        if not client.wait_for_service(timeout_sec=.5):
+        service_ready = bool(client.wait_for_service(timeout_sec=.5))
+        if self._should_defer(op, service_ready):
+            result = deferred.offer(payload, self._observed_session())
+            journal = getattr(getattr(self, "node", None), "decision_journal", None)
+            safe_emit(journal, "navigation.write_deferred", op=op, request_id=request_key(payload),
+                      map_session_id=result.get("map_session_id"), status=result.get("status"),
+                      error=result.get("error"))
+            return result
+        if not service_ready:
             # No request was sent: callers need not reconcile a nonexistent
             # dispatch. A timeout after call_async remains an unknown outcome.
             result = {"ok": False, "error": "navigation_service_unavailable", "dispatched": False}
-            if op in {"set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2"}:
+            if op in {"set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "lidar_manual_step"}:
                 result["accepted"] = False
             return result
+        result = self._dispatch(payload)
+        if op == "query_lidar_goal" and deferred is not None and isinstance(result, dict):
+            metadata = deferred.replay_metadata(payload.get("goal_id", ""))
+            if metadata:
+                result.update(metadata)
+        return result
+
+    def _dispatch(self, payload):
+        """Send one request to the navigation services; the client must be ready."""
+        op = payload.get("op")
+        client, service = self.clients[op]
         request = service.Request()
         if op == "manage_lidar_queue_v2" and "clear_intermediates" not in request.get_fields_and_field_types():
             return {"ok": False, "accepted": False, "dispatched": False,
@@ -346,7 +457,8 @@ class LidarRosBridge:
         map_session_id = ""
         snapshot_factory = None
         try:
-            for name in request.get_fields_and_field_types():
+            fields = request.get_fields_and_field_types()
+            for name in fields:
                 if name in payload:
                     setattr(request, name, payload[name])
             # Identity here describes the image coordinate frame only. It is
@@ -362,6 +474,11 @@ class LidarRosBridge:
                         capture_error = {"ok": False, "error": "decision_snapshot_capture_failed",
                                          "exception": type(exc).__name__}
                         snapshot_factory = lambda value=capture_error: value
+            # Untagged point writes were computed against the session the model
+            # last saw; the queue carries them across one automatic restart.
+            if (op in WRITE_OPS and "map_session_id" in fields and not payload.get("map_session_id")
+                    and isinstance(map_session_id, str) and map_session_id):
+                request.map_session_id = map_session_id
             event = threading.Event()
             submitted_ns = time.time_ns()
             future = client.call_async(request)

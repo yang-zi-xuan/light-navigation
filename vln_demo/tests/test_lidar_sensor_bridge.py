@@ -4,6 +4,7 @@ import copy
 from pathlib import Path
 import json
 import os
+import re
 import threading
 import time
 import unittest
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from agent_harness import ros_subscribers as sensors
+from agent_harness.lidar_deferred import DeferredWrites
 from agent_harness.lidar_ros import LidarRosBridge
 
 
@@ -88,7 +90,7 @@ class LidarSensorBridgeTests(unittest.TestCase):
 
     def test_ros_client_service_names_match_actual_manager_services(self):
         root = Path(__file__).resolve().parents[2]
-        manager = root / "lidar_navigation/src/g1_navigation/lidar_fusion/lidar_fusion/node.py"
+        adapter = root / "lidar_navigation/src/g1_navigation/navigation_bridge/include/navigation_bridge/codex_queue_adapter.hpp"
         def service_names(source, function):
             tree = ast.parse(source)
             return {node.args[1].value for node in ast.walk(tree)
@@ -97,9 +99,80 @@ class LidarSensorBridgeTests(unittest.TestCase):
                     and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)}
         clients = service_names(Path(__import__("agent_harness.lidar_ros", fromlist=["x"]).__file__).read_text(encoding="utf8"), "create_client")
         self.assertEqual(clients, {"/g1/navigation/submit", "/g1/navigation/query", "/g1/navigation/cancel",
-                                   "/g1/navigation/manage_queue", "/g1/navigation/manage_queue_v2"})
-        if manager.exists():
-            self.assertLessEqual(clients, service_names(manager.read_text(encoding="utf8"), "create_service"))
+                                   "/g1/navigation/manage_queue", "/g1/navigation/manage_queue_v2",
+                                   "/g1/navigation/manual_step"})
+        if adapter.exists():
+            # The native C++ queue adapter is the only process serving these names.
+            served = set(re.findall(r'create_service<[^>]*>\("(/g1/navigation/[^"]+)"', adapter.read_text(encoding="utf8")))
+            self.assertLessEqual(clients, served)
+
+    def test_writes_during_restart_are_deferred_tagged_and_replayed_in_order(self):
+        bridge = object.__new__(LidarRosBridge)
+        bridge.lock = threading.Lock()
+        bridge.node = SimpleNamespace(decision_journal=None)
+        bridge.archive = None
+        bridge.layers, bridge.layer_errors, bridge.snapshot_cache = {}, {}, None
+        bridge.state_cache = {"map_session_id": "session-1", "restore_pending": False}
+        bridge.received = {"state": time.monotonic()}
+        bridge.deferred = DeferredWrites()
+        bridge.restart_window_s = 30.0
+        client = Mock()
+        client.wait_for_service.return_value = False
+        bridge.clients = {op: (client, Mock()) for op in (
+            "set_lidar_goal", "manage_lidar_queue_v2", "cancel_lidar_goal", "query_lidar_goal")}
+        first = bridge.request({"op": "manage_lidar_queue_v2", "owner_id": "o", "request_id": "r1",
+                                "operation": 1, "x": 1.0, "y": 0.0})
+        second = bridge.request({"op": "set_lidar_goal", "owner_id": "o", "goal_id": "r2", "x": 3.0, "y": 0.0,
+                                 "map_session_id": "session-0"})
+        self.assertEqual((first["status"], second["status"]), ("deferred", "deferred"))
+        self.assertTrue(first["accepted"] and first["deferred"])
+        self.assertEqual(first["map_session_id"], "session-1", "untagged writes take the session the model last saw")
+        self.assertEqual(bridge.deferred.pending()[1]["payload"]["map_session_id"], "session-0",
+                         "an explicit session identity is kept")
+        client.call_async.assert_not_called()
+        held = bridge.request({"op": "query_lidar_goal", "goal_id": "r1"})
+        self.assertEqual((held["status"], held["found"]), ("deferred", True))
+        # The group is back but still waits for its first pose: keep holding.
+        client.wait_for_service.return_value = True
+        bridge.state_cache = {"map_session_id": "session-2", "restore_pending": True}
+        bridge.received["state"] = time.monotonic()
+        self.assertEqual(bridge.replay(), 0)
+        third = bridge.request({"op": "manage_lidar_queue_v2", "owner_id": "o", "request_id": "r3",
+                                "operation": 5, "x": 5.0, "y": 0.0})
+        self.assertEqual(third["status"], "deferred")
+        # Restored: replay in arrival order through the normal dispatch path.
+        bridge.state_cache = {"map_session_id": "session-2", "restore_pending": False}
+        bridge.received["state"] = time.monotonic()
+        sent = []
+        def dispatch(payload):
+            sent.append(dict(payload))
+            return {"ok": True, "accepted": True, "status": "queued", "coordinates_transformed_from": "session-1"}
+        bridge._dispatch = dispatch
+        self.assertEqual(bridge.replay(), 3)
+        self.assertEqual([p.get("request_id") or p.get("goal_id") for p in sent], ["r1", "r2", "r3"])
+        self.assertEqual([p["map_session_id"] for p in sent], ["session-1", "session-0", "session-2"])
+        self.assertFalse(bridge.deferred.has_pending())
+        live = bridge.request({"op": "query_lidar_goal", "goal_id": "r1"})
+        self.assertEqual(live["status"], "queued")
+        self.assertTrue(live["replayed_after_restart"])
+        self.assertEqual(live["original_map_session_id"], "session-1")
+        self.assertEqual(bridge.observe()["deferred_writes"]["replayed"], 3)
+
+    def test_long_absent_navigation_is_unavailable_not_deferred(self):
+        bridge = object.__new__(LidarRosBridge)
+        bridge.lock = threading.Lock()
+        bridge.node = SimpleNamespace(decision_journal=None)
+        bridge.state_cache = {"map_session_id": "session-1"}
+        bridge.received = {"state": time.monotonic() - 120}
+        bridge.deferred = DeferredWrites()
+        bridge.restart_window_s = 30.0
+        client = Mock()
+        client.wait_for_service.return_value = False
+        bridge.clients = {"set_lidar_goal": (client, Mock())}
+        result = bridge.request({"op": "set_lidar_goal", "owner_id": "o", "goal_id": "g", "x": 0.0, "y": 0.0})
+        self.assertEqual(result["error"], "navigation_service_unavailable")
+        self.assertFalse(result["accepted"])
+        self.assertFalse(bridge.deferred.has_pending())
 
     def test_snapshot_returns_one_requested_image_without_mutating_cache_or_time(self):
         from test_lidar_grid import bridge_fixture, grid_message, cloud_message

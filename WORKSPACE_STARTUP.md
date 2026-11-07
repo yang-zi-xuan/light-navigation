@@ -140,7 +140,9 @@ ssh -L 8875:127.0.0.1:8875 unitree-new-hotspot
 | 恢复 | `bash scripts/fusion_control.sh resume` | 明确恢复软件暂停，手柄和急停仍优先 |
 | 退出雷达组 | `bash scripts/fusion_control.sh shutdown` | 退出本工作区当前雷达进程组 |
 | 查看管理状态 | `bash scripts/fusion_control.sh lifecycle-status` | 查看是否运行及退出状态 |
-| 重启观察模式 | `bash scripts/fusion_control.sh restart --no-actuate` | 重建定位会话，旧目标不自动重发 |
+| 重启观察模式 | `bash scripts/fusion_control.sh restart --no-actuate` | 重建定位会话，清空持久队列，旧目标不自动重发 |
+
+雷达因定位故障自动整组重启时，队列节点会把未完成的中间点和终点连同它们相对机身的位置写在 `lidar_navigation/runtime/goal_queue.json`，新会话收到首个位姿后按该相对位置重新换算并继续执行，不需要模型重发；记录超过 30 秒或操作员执行 `start` / `restart` / `shutdown` 时该文件被清除，不恢复。重启空窗期模型下发的队列指令由工具桥代收，恢复后按原顺序补发。
 
 关闭联合入口的服务：
 

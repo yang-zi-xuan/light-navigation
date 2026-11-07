@@ -24,6 +24,7 @@ class Backend:
         self.calls = []
         self.unknown = False
         self.lose_receipt = False
+        self.deferred = False
         self.receipts = {}
         self.image = base64.b64encode(b'original png bytes').decode()
 
@@ -44,7 +45,7 @@ class Backend:
         if op == 'archive_information':
             return {'ok': True, 'information_archive': {'status': 'queued',
                     'observation_id': payload['observation_id']}}
-        if op in {'set_lidar_goal', 'manage_lidar_queue', 'manage_lidar_queue_v2', 'direct_step'}:
+        if op in {'set_lidar_goal', 'manage_lidar_queue', 'manage_lidar_queue_v2', 'direct_step', 'lidar_manual_step'}:
             key = 'bridge_session_id' if op == 'direct_step' else 'map_session_id'
             if op == 'direct_step' and (payload.get(key) != self.state[key] or payload['control_epoch'] != self.state['control_epoch']):
                 return {'ok': False, 'accepted': False, 'error': 'control_changed'}
@@ -53,6 +54,11 @@ class Backend:
             rid = payload.get('goal_id', payload.get('request_id'))
             reply = {'ok': not self.unknown, 'accepted': not self.unknown, 'status': 'executing',
                      'command_outcome_unknown': self.unknown}
+            if op == 'lidar_manual_step':
+                reply['kind'] = 'manual_step'
+            if self.deferred and op != 'lidar_manual_step':
+                reply = {'ok': True, 'accepted': True, 'status': 'deferred', 'deferred': True,
+                         'reason': 'navigation_restarting'}
             self.receipts[rid] = reply
             if self.lose_receipt:
                 return {'ok': False, 'error': 'bridge_unavailable', 'transport_unknown': True}
@@ -66,7 +72,7 @@ class Backend:
 
     def motions(self):
         return [x for x in self.calls if isinstance(x, dict) and x['op'] in {
-            'set_lidar_goal', 'manage_lidar_queue', 'manage_lidar_queue_v2', 'direct_step'}]
+            'set_lidar_goal', 'manage_lidar_queue', 'manage_lidar_queue_v2', 'direct_step', 'lidar_manual_step'}]
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -88,6 +94,78 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(images, [])
         self.assertEqual(fake.calls, [{'op': 'lidar_state'}])
         self.assertLess(len(str(data)), 1000)
+
+    async def test_lidar_backend_runs_manual_step_through_the_navigation_bridge(self):
+        runtime, fake = self.runtime()
+        args = await self.args(runtime, 'robot_move')
+        first, _ = await runtime.call('robot_move', args)
+        self.assertTrue(first['accepted'], first)
+        self.assertEqual(first['status'], 'executing')
+        self.assertEqual(first['kind'], 'manual_step')
+        self.assertFalse(first['command_outcome_unknown'])
+        sent = fake.motions()[0]
+        self.assertEqual(sent['op'], 'lidar_manual_step')
+        self.assertEqual(sent['owner_id'], runtime.owner)
+        self.assertEqual(sent['map_session_id'], 'map-1')
+        self.assertEqual((sent['lx'], sent['ly'], sent['rx'], sent['duration_s']), (0, .3, 0, .2))
+        self.assertEqual(sent['reason'], 'test')
+        again, _ = await runtime.call('robot_move', args)
+        self.assertTrue(again['replayed'])
+        queried, _ = await runtime.call('robot_query', {'request_id': 'one'})
+        self.assertTrue(queried['found'])
+        self.assertEqual([p['op'] for p in fake.calls if p['op'] != 'lidar_state'],
+                         ['lidar_manual_step', 'query_lidar_goal'])
+        stopped, _ = await runtime.call('robot_stop', {'reason': 'done'})
+        self.assertTrue(stopped['ok'])
+        self.assertEqual(fake.calls[-1]['op'], 'cancel_lidar_goal')
+
+    async def test_lidar_manual_step_needs_an_observation_of_this_owner(self):
+        runtime, fake = self.runtime()
+        args = {**await self.args(runtime, 'robot_move'), 'observation_token': 'never-issued'}
+        refused, _ = await runtime.call('robot_move', args)
+        self.assertIn('observation_token_unknown', refused['error'])
+        self.assertEqual(fake.motions(), [])
+        goal, _ = await runtime.call('robot_goal', {'request_id': 'g', 'reason': 'test', 'x': 1, 'y': 0})
+        self.assertTrue(goal['accepted'], 'metric queue goals still need no token')
+
+    async def test_manual_step_unsupported_by_an_old_bridge_is_definitive(self):
+        fake = Backend()
+        def request(payload, timeout_ms=0):
+            if isinstance(payload, dict) and payload['op'] == 'lidar_manual_step':
+                return {'ok': False, 'error': 'unknown request'}
+            return fake.request(payload, timeout_ms)
+        runtime = RobotRuntime('lidar', request=request)
+        result, _ = await runtime.call('robot_move', await self.args(runtime, 'robot_move'))
+        self.assertEqual(result['error'], 'manual_step_unsupported')
+        self.assertFalse(result['command_outcome_unknown'])
+        goal, _ = await runtime.call('robot_goal', {'request_id': 'g', 'reason': 'test', 'x': 1, 'y': 0})
+        self.assertTrue(goal['accepted'], 'a definitive refusal does not fence later commands')
+
+    async def test_deferred_queue_receipt_is_accepted_and_does_not_fence_later_writes(self):
+        runtime, fake = self.runtime()
+        fake.deferred = True
+        held, _ = await runtime.call('robot_set_final', {'request_id': 'f', 'reason': 'test', 'waypoint_id': 'f',
+                                                         'x': 2, 'y': 0, 'clear_intermediates': True})
+        self.assertEqual(held['status'], 'deferred')
+        self.assertTrue(held['accepted'] and held['deferred'])
+        self.assertFalse(held['command_outcome_unknown'])
+        more, _ = await runtime.call('robot_add_waypoint', {'request_id': 'w', 'reason': 'test', 'waypoint_id': 'w',
+                                                            'x': 1, 'y': 0})
+        self.assertEqual(more['status'], 'deferred')
+        self.assertEqual(len(fake.motions()), 2)
+
+    async def test_status_keeps_restore_and_manual_step_fields(self):
+        runtime, fake = self.runtime()
+        fake.state.update(restored=True, restore_pending=False, restore_count=1, restored_from_session='map-0',
+                          session_lineage={'previous_session': 'map-0'}, manual_step={'request_id': 'm', 'active': True},
+                          deferred_writes={'pending': 0, 'expired': 0, 'replayed': 2, 'pending_ids': []})
+        data, _ = await runtime.call('robot_status', {})
+        state = data['state']
+        self.assertTrue(state['restored'])
+        self.assertEqual(state['restored_from_session'], 'map-0')
+        self.assertEqual(state['session_lineage']['previous_session'], 'map-0')
+        self.assertTrue(state['manual_step']['active'])
+        self.assertEqual(state['deferred_writes']['replayed'], 2)
 
     async def test_acceptance_does_not_wait_for_completion_and_same_id_never_resends(self):
         runtime, fake = self.runtime('direct')
