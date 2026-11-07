@@ -10,6 +10,7 @@
 #include <plan_interfaces/msg/navigation_goal.hpp>
 #include <plan_interfaces/navigation_identity.hpp>
 #include <plan_interfaces/msg/navigation_progress.hpp>
+#include <plan_interfaces/msg/navigation_queue_state.hpp>
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <plan_interfaces/msg/cmd_vel_ori.hpp>
 #include <std_msgs/msg/empty.hpp>
@@ -63,11 +64,19 @@ public:
     replan_cooldown_=declare_parameter("replan.cooldown",2.0);
     endpoint_tolerance_=declare_parameter("forward.endpoint_match_tolerance_m",0.52);
     sample_spacing_=declare_parameter("forward.sample_spacing_m",0.05);
+    // Intermediate waypoints are passed, not reached: the queue advances at the pass
+    // radius and the robot keeps moving on its current path until the next segment's
+    // trajectory replaces it. The final goal keeps the original stop and alignment.
+    pass_enabled_=declare_parameter("forward.pass_through_intermediates",true);
+    pass_radius_=declare_parameter("forward.pass_radius_m",0.8);
+    pass_hold_s_=declare_parameter("forward.pass_hold_s",1.0);
     world_=declare_parameter("frames.world",std::string("map"));
     body_=declare_parameter("frames.body",std::string("g1_base_link"));
     if(odom_timeout_<=0||replan_cooldown_<=0||endpoint_tolerance_<0||
-       sample_spacing_<=0||sample_spacing_>0.2||world_.empty()||body_.empty())
+       sample_spacing_<=0||sample_spacing_>0.2||world_.empty()||body_.empty()||
+       !std::isfinite(pass_radius_)||pass_radius_<c.stop_radius||!std::isfinite(pass_hold_s_)||pass_hold_s_<=0)
       throw std::invalid_argument("invalid forward node parameters");
+    stop_radius_=c.stop_radius;
     cmd_pub_=create_publisher<plan_interfaces::msg::CmdVelOri>("/g1/cmd_vel_ori",10);
     status_pub_=create_publisher<std_msgs::msg::String>("/g1/controller/status",10);
     path_pub_=create_publisher<nav_msgs::msg::Path>("/g1/controller/reference_path",rclcpp::QoS(1).reliable().transient_local());
@@ -78,10 +87,16 @@ public:
     queue_descriptor.description="Use generation-tagged commands from the sole waypoint queue; startup only.";
     queue_enabled_=declare_parameter("queue.enabled",false,queue_descriptor);
     progress_pub_=create_publisher<plan_interfaces::msg::NavigationProgress>("/g1/navigation/progress",10);
-    if(queue_enabled_)
+    if(queue_enabled_) {
       queue_goal_sub_=create_subscription<plan_interfaces::msg::NavigationGoal>("/g1/navigation/active_goal",
         rclcpp::QoS(1).reliable().transient_local(),
         [this](plan_interfaces::msg::NavigationGoal::ConstSharedPtr m){onQueueGoal(*m);});
+      // An appended final turns the executing final into an intermediate without a new
+      // generation; the queue state reports that change for the same identity.
+      queue_state_sub_=create_subscription<plan_interfaces::msg::NavigationQueueState>("/g1/navigation/queue_state",
+        rclcpp::QoS(1).reliable().transient_local(),
+        [this](plan_interfaces::msg::NavigationQueueState::ConstSharedPtr m){onQueueState(*m);});
+    }
     else
       goal_sub_=create_subscription<geometry_msgs::msg::PoseStamped>("/g1/goal_pose",10,
         [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr m){onGoal(*m);});
@@ -100,19 +115,38 @@ private:
     if(!queue_enabled_)requested_has_yaw_=true;
     g1_se2::Pose p;const rclcpp::Time stamp(msg.header.stamp);
     if(msg.header.frame_id!=world_||!fresh(stamp,odom_timeout_)||!decode(msg.pose,p)){
-      tracker_->clear();have_path_=false;have_goal_=false;clearPathDisplay();stop("invalid_goal");return;
+      passing_=false;tracker_->clear();have_path_=false;have_goal_=false;clearPathDisplay();stop("invalid_goal");return;
     }
     const bool same=have_goal_&&g1_se2::distance(p,requested_goal_)<0.1&&
       std::abs(g1_se2::wrap(p.yaw-requested_goal_.yaw))<1e-3;
-    if(!same){tracker_->clear();have_path_=false;clearPathDisplay();requested_goal_=p;goal_stamp_=stamp.nanoseconds();have_goal_=true;stop("waiting_for_new_goal_trajectory");}
+    if(!same){
+      requested_goal_=p;goal_stamp_=stamp.nanoseconds();have_goal_=true;
+      // While passing an intermediate the current path keeps the robot moving until
+      // the next segment's trajectory replaces it; otherwise wait for it at rest.
+      if(!passing_){tracker_->clear();have_path_=false;clearPathDisplay();stop("waiting_for_new_goal_trajectory");}
+    }
+  }
+  void onQueueState(const plan_interfaces::msg::NavigationQueueState &msg){
+    queue_state_session_=msg.session_id;queue_state_generation_=msg.generation;
+    queue_state_intermediate_=msg.has_final&&!msg.completed&&!msg.intermediates.empty()&&
+      msg.active_id==msg.intermediates.front().id;
+  }
+  bool intermediateGoal()const{
+    if(queue_state_session_==navigation_session_&&queue_state_generation_==navigation_generation_)
+      return queue_state_intermediate_;
+    return goal_intermediate_;
   }
   void onQueueGoal(const plan_interfaces::msg::NavigationGoal &msg){
     if(!queue_identity_gate_.accept(msg.session_id,msg.generation,
       msg.header.stamp.sec,msg.header.stamp.nanosec,now().nanoseconds()))return;
+    // Carry the current path across the switch only when an intermediate was just
+    // passed and the queue moved on to its next point in the same session.
+    const bool carry=passing_&&msg.active&&have_path_&&msg.session_id==navigation_session_;
     navigation_session_=msg.session_id;navigation_generation_=msg.generation;completion_sent_=false;
-    requested_has_yaw_=msg.queue_has_yaw;
-    tracker_->clear();have_path_=false;have_goal_=false;trajectory_stamp_=0;clearPathDisplay();
-    if(!msg.active){stop("queue_cancelled");return;}
+    requested_has_yaw_=msg.queue_has_yaw;goal_intermediate_=msg.intermediate;trajectory_stamp_=0;
+    if(!carry){passing_=false;tracker_->clear();have_path_=false;have_goal_=false;clearPathDisplay();}
+    if(!msg.active){passing_=false;tracker_->clear();have_path_=false;have_goal_=false;clearPathDisplay();
+      stop("queue_cancelled");return;}
     // Latched active state may predate this subscriber. Identity, rather than
     // its publication age, gates every MINCO packet in queue mode.
     geometry_msgs::msg::PoseStamped goal;goal.header=msg.header;goal.header.stamp=now();goal.pose=msg.pose;
@@ -166,6 +200,8 @@ private:
     path_goal_=endpoint;trajectory_stamp_=stamp.nanoseconds();
     endpoint_adjustment_=have_goal_?g1_se2::distance(endpoint,requested_goal_):0;
     have_path_=true;publishPath();
+    // The next segment's trajectory has replaced the passed intermediate's path.
+    if(passing_&&navigation_generation_!=pass_generation_)passing_=false;
   }
   double tracker_speed()const{return tracker_speed_;}
   void onOdom(const nav_msgs::msg::Odometry &msg){
@@ -187,19 +223,41 @@ private:
     const auto stamp=now();
     const double dt=last_tick_>0?std::clamp(begin-last_tick_,0.001,0.05):0.01;
     last_tick_=begin;
-    if(last_clock_&&stamp.nanoseconds()<last_clock_){tracker_->clear();have_path_=false;have_goal_=false;
+    if(last_clock_&&stamp.nanoseconds()<last_clock_){passing_=false;tracker_->clear();have_path_=false;have_goal_=false;
       clearPathDisplay();odom_valid_=false;odom_stamp_=0;
       trajectory_stamp_=0;last_clock_=stamp.nanoseconds();stop("clock_reversed");return;}
     last_clock_=stamp.nanoseconds();
     if(!odom_valid_||begin-odom_received_>odom_timeout_||!fresh(rclcpp::Time(odom_stamp_,RCL_ROS_TIME),odom_timeout_)){
-      stop("stale_odometry");return;}
-    if(!have_goal_){stop("waiting_for_goal");return;}
-    if(!have_path_){stop("waiting_for_trajectory");return;}
+      passing_=false;stop("stale_odometry");return;}
+    if(!have_goal_){passing_=false;stop("waiting_for_goal");return;}
+    if(!have_path_){passing_=false;stop("waiting_for_trajectory");return;}
     const double age=std::max(0.0,(stamp-rclcpp::Time(odom_stamp_,RCL_ROS_TIME)).seconds());
     const auto current=g1_se2::advance(odom_pose_,velocity_[0],velocity_[1],velocity_[2],age);
-    const auto result=tracker_->step(current,dt,velocity_[2]);
+    if(!passing_&&pass_enabled_&&queue_enabled_&&!completion_sent_&&intermediateGoal()&&
+       std::min(g1_se2::distance(current,requested_goal_),g1_se2::distance(current,path_goal_))<=pass_radius_){
+      // Passed, not reached: no stop and no terminal alignment at an intermediate.
+      passing_=true;pass_started_=begin;pass_generation_=navigation_generation_;
+      publishProgress("waypoint_passed");
+    }
+    if(passing_&&begin-pass_started_>pass_hold_s_){
+      passing_=false;
+      if(navigation_generation_==pass_generation_)completion_sent_=false;  // queue never moved on: arrive normally
+      else{tracker_->clear();have_path_=false;clearPathDisplay();stop("pass_next_trajectory_timeout");return;}
+    }
+    if(passing_&&g1_se2::distance(current,path_goal_)<=stop_radius_+0.05){
+      // The old path is used up before the next trajectory arrived: hold course and speed.
+      g1_forward::Output coast;coast.vx=last_vx_;coast.mode="passing";coast.reason="passing_waypoint";
+      publish(coast,1000.0*(steadyNow()-begin));return;
+    }
+    auto result=tracker_->step(current,dt,velocity_[2]);
     if(result.replan)requestReplan(begin);
+    if(passing_){result.mode="passing";if(result.reason=="goal_reached")result.reason="passing_waypoint";}
     publish(result,1000.0*(steadyNow()-begin));
+  }
+  void publishProgress(const std::string &reason){
+    plan_interfaces::msg::NavigationProgress progress;progress.header.stamp=now();progress.header.frame_id=world_;
+    progress.session_id=navigation_session_;progress.generation=navigation_generation_;
+    progress.reached=true;progress.reason=reason;progress_pub_->publish(progress);completion_sent_=true;
   }
   void requestReplan(double now_steady){
     if(now_steady-last_replan_>=replan_cooldown_){replan_pub_->publish(std_msgs::msg::Empty());last_replan_=now_steady;}
@@ -208,12 +266,8 @@ private:
   void publish(const g1_forward::Output &result,double elapsed_ms){
     plan_interfaces::msg::CmdVelOri command;command.header.stamp=now();command.header.frame_id=body_;
     command.v_x=result.vx;command.v_y=0;command.v_yaw=result.yaw;command.ori_yaw=result.heading_error;
-    cmd_pub_->publish(command);
-    if(queue_enabled_&&have_goal_&&!completion_sent_&&result.reason=="goal_reached"){
-      plan_interfaces::msg::NavigationProgress progress;progress.header.stamp=now();progress.header.frame_id=world_;
-      progress.session_id=navigation_session_;progress.generation=navigation_generation_;
-      progress.reached=true;progress.reason=result.reason;progress_pub_->publish(progress);completion_sent_=true;
-    }
+    cmd_pub_->publish(command);last_vx_=result.vx;
+    if(queue_enabled_&&have_goal_&&!completion_sent_&&result.reason=="goal_reached")publishProgress(result.reason);
     const double instant=steadyNow();
     if(result.reason==last_reason_&&instant-last_status_<0.1)return;
     last_reason_=result.reason;last_status_=instant;
@@ -221,6 +275,7 @@ private:
       <<",\"generation\":"<<navigation_generation_
       <<",\"has_goal\":"<<(have_goal_?"true":"false")
       <<",\"has_path\":"<<(have_path_?"true":"false")
+      <<",\"passing\":"<<(passing_?"true":"false")
       <<",\"mode\":\""<<result.mode
       <<"\",\"reason\":\""<<result.reason<<"\",\"progress_m\":"<<result.progress
       <<",\"reference_yaw\":"<<result.reference_yaw<<",\"deviation_m\":"<<result.deviation
@@ -266,6 +321,10 @@ private:
   bool odom_valid_{false},have_path_{false},have_goal_{false},requested_has_yaw_{true};
   plan_interfaces::NavigationIdentityGate queue_identity_gate_;
   bool queue_enabled_{false},completion_sent_{false};std::string navigation_session_;std::uint64_t navigation_generation_{};
+  bool pass_enabled_{true},passing_{false},goal_intermediate_{false},queue_state_intermediate_{false};
+  double pass_radius_{0.8},pass_hold_s_{1.0},pass_started_{0},stop_radius_{0.4},last_vx_{0};
+  std::uint64_t pass_generation_{},queue_state_generation_{};std::string queue_state_session_;
+  rclcpp::Subscription<plan_interfaces::msg::NavigationQueueState>::SharedPtr queue_state_sub_;
   rclcpp::Subscription<plan_interfaces::msg::NavigationGoal>::SharedPtr queue_goal_sub_;
   rclcpp::Publisher<plan_interfaces::msg::NavigationProgress>::SharedPtr progress_pub_;
   rclcpp::Publisher<plan_interfaces::msg::CmdVelOri>::SharedPtr cmd_pub_;

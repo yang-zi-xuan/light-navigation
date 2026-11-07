@@ -28,7 +28,7 @@ BINDING = {"request_id": REQUEST_ID, "observation_token": TOKEN, "reason": REASO
 WAYPOINT_ID = described(ID, "队列内唯一的点 ID，雷达重启后保持不变。")
 MAP_X = described(NUMBER, "map 绝对坐标 x，米。")
 MAP_Y = described(NUMBER, "map 绝对坐标 y，米。")
-YAW_DEG = described(NUMBER, "可选终点朝向，从 map +X 逆时针的角度；省略则不限制朝向。")
+YAW_DEG = described(NUMBER, "可选终点朝向，从 map +X 逆时针的角度；省略则不限制朝向。只在点作为终点时生效，中间点经过时不对朝向。")
 POINT = {"waypoint_id": WAYPOINT_ID, "x": MAP_X, "y": MAP_Y, "yaw_deg": YAW_DEG}
 
 
