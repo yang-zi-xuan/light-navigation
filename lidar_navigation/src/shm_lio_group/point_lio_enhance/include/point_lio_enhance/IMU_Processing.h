@@ -51,9 +51,9 @@ class ImuProcess
     // 最近一次未能完成初始化的原因，仅用于日志和测试，不参与接受判断。
     const char *initializationWaitReason() const { return init_wait_reason_; }
     double expected_acc_norm = 9.7947;  // 静止比力模长，m/s^2，由 mapping.acc_norm 赋值
-    double stationary_duration_s = 1.0;  // 窗口最短连续时长，s；与 MAX_INI_COUNT 同时满足
-    double stationary_gyro_rad_s = 0.2;  // 窗口平均角速度向量模长上限，rad/s
-    double stationary_accel_ratio = 0.10;  // 窗口平均比力模长偏离 expected_acc_norm 的比例上限
+    double stationary_duration_s = 0.5;  // 窗口最短连续时长，s；与 MAX_INI_COUNT 同时满足
+    double stationary_gyro_rad_s = 1.5;  // 窗口平均角速度向量模长上限，rad/s，只用于排除明显异常数据
+    double stationary_accel_ratio = 0.5;  // 窗口平均比力模长偏离 expected_acc_norm 的比例上限，只用于排除明显异常数据
 
     MD(12, 12) state_cov = MD(12, 12)::Identity();  // 当前源码没有使用
     int lidar_type;  // 由 main 赋值为 preprocess.lidar_type，当前没有读取

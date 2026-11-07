@@ -63,9 +63,9 @@
       initial_base_link_T: [0.0, 0.0, 0.0] # 雷达参考 XYZ 初值，单位 m；默认启动原点为零，地面绝对高度未知。
       pre_build_map_yaw: 0.0 # 预建地图中的初始偏航，单位 degree。
       frames_skip_before_mapping: -200 # 沿用在线地图更新配置。
-      stationary_duration_s: 1.0 # 初始化窗口最短连续时长，单位 s，另需至少 100 个 IMU 样本；站立和躺卧采用相同判据。
-      stationary_gyro_rad_s: 0.2 # 窗口平均角速度向量的模长上限，单位 rad/s；窗口内逐样本抖动不拒绝。
-      stationary_accel_ratio: 0.10 # 窗口平均比力模长偏离重力模长的比例上限，无量纲；窗口内逐样本抖动不拒绝。
+      stationary_duration_s: 0.5 # 初始化窗口最短连续时长，单位 s，另需至少 100 个 IMU 样本；站立、躺卧和行走中采用相同判据。
+      stationary_gyro_rad_s: 1.5 # 窗口平均角速度向量的模长上限，单位 rad/s；只排除明显异常数据，窗口内逐样本抖动不拒绝。
+      stationary_accel_ratio: 0.5 # 窗口平均比力模长偏离重力模长的比例上限，无量纲；只排除明显异常数据，窗口内逐样本抖动不拒绝。
     mapping:
       imu_en: true # 使用 IMU 初始化和状态观测。
       vel_en: false # 未接入 G1 机身速度控制或轮速约束。

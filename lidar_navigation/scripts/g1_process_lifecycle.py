@@ -11,6 +11,14 @@ import time
 import uuid
 
 
+# A generation that ran at least this long reached initialization and produced states, so its
+# exit is a runtime fault, not a startup crash loop: restart at once and reset the backoff.
+STARTED_SECONDS = 5.0
+RESTART_DELAY_SECONDS = 0.2
+# Only generations that die before STARTED_SECONDS back off, doubling up to this bound.
+MAX_BACKOFF_SECONDS = 2.0
+
+
 @dataclass(frozen=True)
 class Process:
     pid: int
@@ -222,12 +230,12 @@ def run_owned(root, command, startup_lock_fd=None):
                 break
             # Whole launch generation restarts: map origin, manager and targets
             # are recreated together. No remembered goal is sent after restart.
-            if run_seconds >= 30.0:
+            if run_seconds >= STARTED_SECONDS:
                 state['attempt'] = 0
-                delay = .2
+                delay = RESTART_DELAY_SECONDS
             else:
                 # Bound the exponent as well as the delay for persistent failure.
-                delay = min(5.0, .4 * 2**min(state['attempt']-1, 4))
+                delay = min(MAX_BACKOFF_SECONDS, RESTART_DELAY_SECONDS * 2**min(state['attempt']-1, 4))
             state.update(phase='backoff', last_exit=child.returncode, retry_seconds=delay)
             write_owned_state(root, state)
             print('G1 stack launch exited {}; retry in {:.1f}s'.format(child.returncode, delay), flush=True)

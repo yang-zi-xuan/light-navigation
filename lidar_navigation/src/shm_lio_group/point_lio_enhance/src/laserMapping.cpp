@@ -899,7 +899,8 @@ int main(int argc, char **argv)
                 std::fprintf(stderr, "LIO cleanup exceeded 5 s; forcing process exit\n");
                 std::_Exit(EXIT_FAILURE);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            // 20 ms keeps deadline detection and the post-cleanup join prompt at negligible cost.
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
     });
 

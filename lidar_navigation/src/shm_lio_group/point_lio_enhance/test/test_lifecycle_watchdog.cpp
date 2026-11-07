@@ -603,3 +603,39 @@ TEST(LifecycleWatchdog, PositionPathBelowThreePassesAndExactlyThreeTriggers)
         else EXPECT_STREQ("path_speed_exceeded", watchdog.poll(at(1.0)));
     }
 }
+
+TEST(LifecycleWatchdog, ConfiguredWindowDeadlineToleratesSlowStartupStates)
+{
+    // lifecycle_restart.yaml uses 10 s so startup congestion does not restart the stack.
+    Watchdog::Config config;
+    config.window_timeout_s = 10.0;
+    Watchdog watchdog(config, origin);
+    watchdog.onInitialized(origin);
+    // States 0.75 s apart exceed the 0.5 s interpolation gap, so no window ever forms.
+    for (double t = 0; t <= 9.0; t += 0.75) state(watchdog, t);
+    EXPECT_FALSE(watchdog.evidence().window_covered);
+    EXPECT_EQ(nullptr, watchdog.poll(at(9.999)));
+    EXPECT_STREQ("state_window_timeout", watchdog.poll(at(10)));
+}
+
+TEST(LifecycleWatchdog, SlowStartupRecoversOnceAFullWindowForms)
+{
+    Watchdog::Config config;
+    config.window_timeout_s = 10.0;
+    Watchdog watchdog(config, origin);
+    watchdog.onInitialized(origin);
+    for (double t = 0; t < 4.5; t += 0.75) state(watchdog, t);
+    for (double t = 4.5; t <= 6.0; t += 0.125) state(watchdog, t);
+    ASSERT_TRUE(watchdog.evidence().window_covered);
+    EXPECT_EQ(nullptr, watchdog.poll(at(7.5)));
+}
+
+TEST(LifecycleWatchdog, GenuineFaultsStillTriggerWithTheRelaxedWindowDeadline)
+{
+    Watchdog::Config config;
+    config.window_timeout_s = 10.0;
+    Watchdog watchdog(config, origin);
+    watchdog.onInitialized(origin);
+    for (int i = 0; i <= 8; ++i) state(watchdog, i * .125, zero, {{3.5, 0, 0}});
+    EXPECT_STREQ("mean_speed_exceeded", watchdog.poll(at(1.0)));
+}

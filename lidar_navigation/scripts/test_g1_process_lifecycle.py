@@ -128,29 +128,44 @@ class OwnedLifecycleRetryTests(unittest.TestCase):
     def test_startup_failure_backoff_follows_exponential_sequence_and_caps(self):
         result, starts, exits, states, _ = self.run_generations([.1] * 7)
         backoffs = [state for state in states if state['phase'] == 'backoff']
-        expected = [.4, .8, 1.6, 3.2, 5.0, 5.0, 5.0]
+        expected = [.2, .4, .8, 1.6, 2.0, 2.0, 2.0]
         self.assertEqual(result, 73)
         self.assertEqual([state['retry_seconds'] for state in backoffs], expected)
         for index, delay in enumerate(expected):
             self.assertGreaterEqual(starts[index + 1] - exits[index], delay - 1e-9)
             self.assertLess(starts[index + 1] - exits[index], delay + .051)
 
-    def test_healthy_generation_retries_in_point_two_seconds_and_resets_failures(self):
+    def test_started_generation_retries_in_point_two_seconds_and_resets_failures(self):
         result, starts, exits, states, _ = self.run_generations([.1, .1, 30.0, .1])
         backoffs = [state for state in states if state['phase'] == 'backoff']
         self.assertEqual(result, 73)
-        self.assertEqual([state['retry_seconds'] for state in backoffs], [.4, .8, .2, .4])
+        self.assertEqual([state['retry_seconds'] for state in backoffs], [.2, .4, .2, .2])
         self.assertEqual([state['attempt'] for state in backoffs], [1, 2, 0, 1])
         self.assertGreaterEqual(starts[3] - exits[2], .2 - 1e-9)
         self.assertLess(starts[3] - exits[2], .251)
 
-    def test_shutdown_cleanup_does_not_count_towards_healthy_runtime(self):
-        _, starts, exits, states, cleanups = self.run_generations([29.9], cleanup_seconds=1.0)
+    def test_generation_started_after_five_seconds_restarts_quickly_without_backoff(self):
+        # Faults after initialization (state window, speed) are frequent and must not accumulate delay.
+        _, starts, exits, states, _ = self.run_generations([5.5, 6.0, 12.0, 5.5])
         backoffs = [state for state in states if state['phase'] == 'backoff']
-        self.assertEqual([state['retry_seconds'] for state in backoffs], [.4])
+        self.assertEqual([state['retry_seconds'] for state in backoffs], [.2] * 4)
+        self.assertEqual([state['attempt'] for state in backoffs], [0] * 4)
+        for index in range(3):
+            self.assertLess(starts[index + 1] - exits[index], .251)
+
+    def test_generation_dying_before_five_seconds_is_a_startup_failure(self):
+        _, _, _, states, _ = self.run_generations([4.9, 4.9, 4.9])
+        backoffs = [state for state in states if state['phase'] == 'backoff']
+        self.assertEqual([state['retry_seconds'] for state in backoffs], [.2, .4, .8])
+        self.assertEqual([state['attempt'] for state in backoffs], [1, 2, 3])
+
+    def test_shutdown_cleanup_does_not_count_towards_started_runtime(self):
+        _, starts, exits, states, cleanups = self.run_generations([4.5], cleanup_seconds=1.0)
+        backoffs = [state for state in states if state['phase'] == 'backoff']
+        self.assertEqual([state['retry_seconds'] for state in backoffs], [.2])
         self.assertEqual(backoffs[0]['attempt'], 1)
-        self.assertGreaterEqual(starts[1] - exits[0], 1.4 - 1e-9)
-        self.assertGreaterEqual(starts[1], cleanups[0] + 1.0 + .4 - 1e-9)
+        self.assertGreaterEqual(starts[1] - exits[0], 1.2 - 1e-9)
+        self.assertGreaterEqual(starts[1], cleanups[0] + 1.0 + .2 - 1e-9)
 
     def test_explicit_stop_during_short_backoff_cancels_retry(self):
         result, starts, _, states, _ = self.run_generations([30.0], stop_in_backoff=True)

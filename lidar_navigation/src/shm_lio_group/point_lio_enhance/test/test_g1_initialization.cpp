@@ -177,7 +177,7 @@ TEST(G1ImuInitialization, AcceptsGaitJitterThatAveragesOut)
     ImuProcess imu;
     imu.gravity_ = V3D(0, 0, -9.7947);
     const double two_pi = 2.0 * std::acos(-1.0);
-    feedImu(imu, 12, [&](sensor_msgs::msg::Imu &sample, double t) {
+    feedImu(imu, 6, [&](sensor_msgs::msg::Imu &sample, double t) {
         sample.linear_acceleration.z = 9.7947 + 1.5 * std::sin(two_pi * 2.0 * t);
         sample.angular_velocity.x = 0.6 * std::sin(two_pi * 2.0 * t);
     });
@@ -186,12 +186,26 @@ TEST(G1ImuInitialization, AcceptsGaitJitterThatAveragesOut)
     EXPECT_NEAR(imu.mean_acc.z(), 9.7947, 0.5);
 }
 
+TEST(G1ImuInitialization, AcceptsModerateRotationAndHigherAccelerationMagnitude)
+{
+    // 启动时机器人仍在转向或被搬动：持续 0.9 rad/s 与偏高 30% 的比力模长也要完成初始化，
+    // 否则整组会因初始化超时反复重启。
+    ImuProcess imu;
+    imu.gravity_ = V3D(0, 0, -9.7947);
+    feedImu(imu, 6, [](sensor_msgs::msg::Imu &sample, double) {
+        sample.linear_acceleration.z = 9.7947 * 1.3;
+        sample.angular_velocity.z = 0.9;
+    });
+    EXPECT_FALSE(imu.imu_need_init_);
+    EXPECT_TRUE(imu.after_imu_init_);
+}
+
 TEST(G1ImuInitialization, RejectsWholeWindowWithSustainedRotation)
 {
     ImuProcess imu;
-    feedImu(imu, 11, [](sensor_msgs::msg::Imu &sample, double) {
+    feedImu(imu, 6, [](sensor_msgs::msg::Imu &sample, double) {
         sample.linear_acceleration.z = 9.7947;
-        sample.angular_velocity.y = 0.5; // 持续转动，平均值不会抵消。
+        sample.angular_velocity.y = 2.0; // 持续转动且超过平均角速度上限，平均值不会抵消。
     });
     EXPECT_TRUE(imu.imu_need_init_);
     EXPECT_FALSE(imu.after_imu_init_);
@@ -201,8 +215,8 @@ TEST(G1ImuInitialization, RejectsWholeWindowWithSustainedRotation)
 TEST(G1ImuInitialization, RejectsWholeWindowWithWrongAccelerationMagnitude)
 {
     ImuProcess imu;
-    feedImu(imu, 11, [](sensor_msgs::msg::Imu &sample, double) {
-        sample.linear_acceleration.z = 5.0; // 偏离重力模长超过 10%。
+    feedImu(imu, 6, [](sensor_msgs::msg::Imu &sample, double) {
+        sample.linear_acceleration.z = 2.0; // 偏离重力模长超过 50%。
     });
     EXPECT_TRUE(imu.imu_need_init_);
     EXPECT_STREQ("mean_acceleration_magnitude", imu.initializationWaitReason());
@@ -212,13 +226,13 @@ TEST(G1ImuInitialization, RecoversAfterRejectedWindow)
 {
     ImuProcess imu;
     imu.gravity_ = V3D(0, 0, -9.7947);
-    feedImu(imu, 11, [](sensor_msgs::msg::Imu &sample, double) {
+    feedImu(imu, 6, [](sensor_msgs::msg::Imu &sample, double) {
         sample.linear_acceleration.z = 9.7947;
-        sample.angular_velocity.y = 0.5;
+        sample.angular_velocity.y = 2.0;
     });
     ASSERT_TRUE(imu.imu_need_init_);
     // 时间戳接续在被拒窗口之后，下一个窗口只含静止数据，应在同一实例内完成初始化。
-    for (int frame = 11; frame < 23; ++frame)
+    for (int frame = 6; frame < 12; ++frame)
     {
         MeasureGroup measure;
         measure.lidar.reset(new PointCloudXYZI());
