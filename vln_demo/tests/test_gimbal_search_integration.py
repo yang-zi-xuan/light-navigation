@@ -70,7 +70,7 @@ class GimbalSearchIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("寻找参照物时同样把", instructions)
         self.assertNotIn("参照物不在已看到的画面里时，用 |rx|", instructions)
         self.assertNotIn("不要为了寻找参照物转动机身", instructions)
-        self.assertIn("不固定相机顺序", instructions)
+        self.assertIn("只补取会改变规划或行动的必要信息", instructions)
         from agent_harness.navigation_manual import read_manual
         from agent_harness.legacy_api_contract import tool_description
         self.assertEqual(instructions, read_manual())
