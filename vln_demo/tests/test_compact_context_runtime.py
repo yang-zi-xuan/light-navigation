@@ -81,8 +81,8 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
             1, '观察前方', self.store, '当前任务', math.inf, manuals=self.manuals)
         self.server = support.LocalGuardedServer()
         self.server.catalogue.extend([
-            support.Tool(name='observe_lidar', description='Offline map observation', inputSchema={
-                'type':'object', 'properties':{'include_image':{'type':'boolean'}, 'view':{'type':'string'}},
+            support.Tool(name='observe_pocket3_image_hd', description='Offline Pocket HD observation', inputSchema={
+                'type':'object', 'properties':{},
                 'additionalProperties':False}),
             support.Tool(name='set_pocket3_control', description='Offline one-parameter control', inputSchema={
                 'type':'object', 'properties':{'control':{'type':'string'}, 'value':{'type':'number'}},
@@ -123,34 +123,29 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('image_context', schema.get('required', []))
         self.assertEqual({tool.name:tool_schema(tool) for tool in self.server.catalogue}, original)
 
-    async def test_single_map_image_keeps_one_metadata_manifest_and_original_bytes(self):
+    async def test_single_pocket_hd_image_keeps_one_metadata_manifest_and_original_bytes(self):
         image = picture('orange')
-        transform = {'xmin':-4.0, 'xmax':6.0, 'ymin':-3.0, 'ymax':5.0,
-            'pixels_per_metre':54.0, 'plot_rect':[60,65,920,605], 'x_right':True, 'y_up':True,
-            'width':960, 'height':720, 'source_grid_width':115}
-        raw = {'ok':True, 'fresh':True, 'ready':True, 'frame_id':'map', 'units':'m',
-            'stamp_ns':123456, 'observation_stamp_ns':123456, 'pose_stamp_ns':123457,
-            'pose':{'x':1.1,'y':2.7,'yaw':2.4}, 'map_session_id':'internal-map',
-            'control_epoch':44, 'snapshot_id':'internal-map:12', 'view':'overview',
-            'views':{'overview':transform, 'local':dict(transform, xmin=-1.0)},
-            'health':{'map':True,'lio':True}}
-        self.server.responses['observe_lidar'] = support.native_result(raw, image=image)
+        raw = {'ok':True, 'fresh':True, 'sensor':'pocket3_image_hd',
+            'frame_id':'pocket3_camera_optical_frame', 'stamp_ns':123456,
+            'receive_time_ns':123457, 'width':1280, 'height':720,
+            'jpeg_width':1280, 'jpeg_height':720, 'topic':'/sensors/pocket3/image_hd_raw'}
+        self.server.responses['observe_pocket3_image_hd'] = support.native_result(raw, image=image)
 
         def script(number, request):
             if number == 1:
                 self.assertFalse(image_bytes(request['input']))
                 self.assertNotIn('image_context={', request['system_prompt'])
-                return [support.function_call('observe_lidar', {'include_image':True,'view':'overview'}, 1)]
+                return [support.function_call('observe_pocket3_image_hd', {}, 1)]
             self.assertEqual(number, 2)
             self.assertIn('image_context={summaries:', request['system_prompt'])
             visible = self.state.image_requests[-1]['images']
             image_id = visible[0]['image_id']
             return [support.function_call('answer_user', {'answer':'图像已收到', 'image_context':{
-                'summaries':[{'image_id':image_id,'label':'地图','summary':'仅作输入投影测试'}],
+                'summaries':[{'image_id':image_id,'label':'Pocket高清图','summary':'仅作输入投影测试'}],
                 'reuse_image_ids':[]}}, 2)]
 
         # A note cached by an earlier operation must not even be enumerated or
-        # formatted while this request uses only the map observation.
+        # formatted while this request uses only the Pocket observation.
         self.manuals.manual_for_result('set_lidar_goal')
         with patch.object(self.manuals, 'render', side_effect=AssertionError('cached topic render forbidden')) as render:
             model = await self.run_sdk(script)
@@ -160,9 +155,12 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(image_bytes(second['input']), [image])
         manifests = visible_image_metadata(second['input'])
         self.assertEqual(len(manifests), 1)
-        self.assertEqual(manifests[0]['metadata']['view'], 'overview')
-        self.assertEqual(manifests[0]['metadata']['frame_id'], 'map')
-        self.assertEqual(set(manifests[0]['metadata']['views']), {'overview'})
+        self.assertEqual(manifests[0]['metadata']['resolution'], 'hd')
+        self.assertEqual(manifests[0]['metadata']['frame_id'], 'pocket3_camera_optical_frame')
+        self.assertEqual(manifests[0]['metadata']['source_tool'], 'observe_pocket3_image_hd')
+        self.assertNotIn('source_stream', manifests[0]['metadata'])
+        self.assertEqual(manifests[0]['metadata']['width'], 1280)
+        self.assertEqual(manifests[0]['metadata']['height'], 720)
         self.assertNotIn('sha256', manifests[0]['metadata'])
         self.assertNotIn('task_id', manifests[0]['metadata'])
         # The tool-history manifest is represented by IDs, rather than a
@@ -170,15 +168,15 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any('image_manifest' in text for text in text_blocks(second['input'])))
         image_id = manifests[0]['image_id']
         self.assertEqual(self.store.get_image(image_id)[1], image)
-        record = self.store.list_records(kind='tool_result',source='observe_lidar')['records'][0]
+        record = self.store.list_records(kind='tool_result',source='observe_pocket3_image_hd')['records'][0]
         saved = self.store.get_record(record['record_id'])['content']
         saved_payload = json.loads(saved['content'][0]['text'])
         self.assertEqual(saved_payload, raw)
-        called = self.manuals.library.tool_snapshot('observe_lidar').text.strip()
+        called = self.manuals.library.tool_snapshot('observe_pocket3_image_hd').text.strip()
         uncalled = self.manuals.library.tool_snapshot('set_lidar_goal').text.strip()
         self.assertIn(called, second['system_prompt'])
         self.assertNotIn(uncalled, second['system_prompt'])
-        self.assertEqual(self.state.request_manual_versions.keys(), {'tool:observe_lidar'})
+        self.assertEqual(self.state.request_manual_versions.keys(), {'tool:observe_pocket3_image_hd'})
         self.assertEqual(model.requests[0]['tools'], second['tools'])
 
     async def test_unknown_camera_control_outcome_keeps_uncertainty_and_error(self):

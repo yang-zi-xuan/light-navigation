@@ -183,8 +183,8 @@ class ImageContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(number, 2, "Image summaries must not add a model round")
             self.assertCountEqual(image_bytes(request["input"]), [self.a, self.b, self.c])
             self.assertIn("本次共3张实际可见图片", request["system_prompt"])
-            self.assertIn("不要只提交工具业务参数", request["system_prompt"])
-            self.assertIn("即使直接回答、提交目标或结束", request["system_prompt"])
+            self.assertIn("首条工具调用附image_context={summaries:", request["system_prompt"])
+            self.assertIn("随本次调用填写，不另开总结轮次", request["system_prompt"])
             ids = self.state.image_visible_ids
             self.assertEqual(len(ids), 3)
             metadata = annotation([summarized(image_id, "图" + str(index), "任务相关可见特征" + str(index))

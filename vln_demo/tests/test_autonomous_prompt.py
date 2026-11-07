@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS
+from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS, instructions_for_backend
 
 
 class AutonomousPromptTests(unittest.TestCase):
@@ -19,11 +19,22 @@ class AutonomousPromptTests(unittest.TestCase):
                          "8 轮", "连续 3 轮", "第一圈 verdict 用 confirm"):
             self.assertNotIn(old_rule, NAV_INSTRUCTIONS)
 
-    def test_observation_contract_keeps_enabled_sources_and_pocket_restriction(self):
+    def test_observation_contract_enables_pocket_and_keeps_camera_limits(self):
         for term in ("1.05米", "640×360", "1280×720", "center_m", "彩色图不是深度图",
-                     "GPS 不表示机身朝向", "Pocket 3暂时禁用", "用户明确恢复前",
-                     "observe_pocket3_*", "set_pocket3_control"):
+                     "地理方向不表示机身朝向", "1.55米", "独立云台",
+                     "observe_pocket3_at", "set_pocket3_control", "横滚roll", "俯仰tilt"):
             self.assertIn(term, NAV_INSTRUCTIONS)
+        for removed in ("暂时禁用", "用户明确恢复前", "雷达广视角", "observe_phone_gps", "map_fused"):
+            self.assertNotIn(removed, NAV_INSTRUCTIONS)
+
+
+    def test_lidar_targets_transform_body_offsets_using_one_pose_before_dispatch(self):
+        prompt = instructions_for_backend("lidar")
+        for term in ("前dx、左dy", "同一有效时刻", "pose.yaw旋转到map", "再加pose.x/y",
+                     "证据充分即下发", "每个点", "明确坐标来源", "不凭相机像素猜测米距",
+                     "map会话重置后重新建立坐标依据"):
+            self.assertIn(term, prompt)
+        self.assertLess(prompt.index("pose.yaw旋转到map"), prompt.index("再加pose.x/y"))
 
 
 @unittest.skipUnless(importlib.util.find_spec("mcp"), "MCP dependency is not installed")

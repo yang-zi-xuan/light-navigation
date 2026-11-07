@@ -34,7 +34,10 @@ class FakeRobot:
         image = io.BytesIO()
         Image.new('RGB', (200, 100), (1, 2, 3)).save(image, format='PNG')
         self.png = image.getvalue()
-        self.backend.image = base64.b64encode(self.png).decode()
+        image = io.BytesIO()
+        Image.new('RGB', (200, 100), (1, 2, 3)).save(image, format='JPEG')
+        self.jpeg = image.getvalue()
+        self.backend.image = base64.b64encode(self.jpeg).decode()
         self.ready = threading.Event()
         self.stop = threading.Event()
         self.cancel_requested = threading.Event()
@@ -74,14 +77,8 @@ class FakeRobot:
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
-    async def test_model_observation_is_brief_while_archive_keeps_full_metadata(self):
+    async def test_disabled_sources_and_pixels_are_absent_and_rejected_before_bridge(self):
         robot = FakeRobot()
-        diagnostics = {'grid_received_s': 0.02, 'odometry_received_s': 0.01}
-        ages = {'/esdf_map': 12.0, '/dynamic_obstacles': 0.1}
-        robot.backend.state.update(
-            observation_ages=diagnostics, source_ages_s=ages,
-            source_stamps_ns={'/esdf_map': 100, '/dynamic_obstacles': 200},
-            synchronized=False, esdf_snapshot_reused=True)
         try:
             parameters = StdioServerParameters(command=sys.executable,
                 args=['-m', 'agent_harness.codex_mcp'], env=robot.env(), cwd=str(ROOT))
@@ -90,25 +87,23 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     await client.initialize()
                     listed = await client.list_tools()
                     observe = next(tool for tool in listed.tools if tool.name == 'robot_observe')
-                    self.assertIn('蓝色小空心圈', observe.description)
-                    self.assertIn('ROBOT', observe.description)
-                    self.assertIn('observation_token', observe.description)
-                    result = await client.call_tool('robot_observe', {'sources': ['map_fused']})
-                    model = payload(result)['observations'][0]
-                    self.assertNotIn('observation_ages', model)
-                    self.assertNotIn('source_stamps_ns', model)
-                    self.assertEqual(model['source_ages_s'], ages)
-                    self.assertFalse(model['synchronized'])
-                    self.assertTrue(model['esdf_snapshot_reused'])
-                    self.assertTrue(model['observation_token'])
-                    archived = next(call for call in robot.backend.calls if call.get('op') == 'archive_information')
-                    original = archived['result']['observations'][0]
-                    self.assertEqual(original['observation_ages'], diagnostics)
-                    self.assertEqual(original['source_stamps_ns'], {'/esdf_map': 100, '/dynamic_obstacles': 200})
-                    image = next(item for item in result.content if item.type == 'image')
-                    self.assertEqual(base64.b64decode(image.data), robot.png)
-                    self.assertEqual(model['geometry'], original['geometry'])
-            self.assertEqual(robot.backend.motions(), [])
+                    sources = observe.input_schema['properties']['sources']['items']['enum']
+                    self.assertIn('Pocket', observe.description)
+                    self.assertIn('pocket3', sources)
+                    self.assertIn('pocket3_hd', sources)
+                    self.assertIn('camera_state', sources)
+                    self.assertNotIn('robot_goal_pixel', {tool.name for tool in listed.tools})
+                    self.assertIn('set_pocket3_control', {tool.name for tool in listed.tools})
+                    for source in ('map_fused', 'map_grid', 'gps'):
+                        self.assertNotIn(source, sources)
+                        result = await client.call_tool('robot_observe', {'sources': [source]})
+                        self.assertTrue(result.is_error, result)
+                        self.assertFalse(any(item.type == 'image' for item in result.content))
+                    result = await client.call_tool('robot_goal_pixel', {
+                        'request_id': 'disabled', 'reason': 'reject obsolete tool',
+                        'observation_token': 'old-map-token', 'u': 80, 'v': 70})
+                    self.assertTrue(result.is_error, result)
+            self.assertEqual(robot.backend.calls, [])
         finally:
             robot.close()
 
@@ -126,9 +121,11 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                         listed = {tool.name: tool for tool in (await client.list_tools()).tools}
                         for name in point_tools:
                             with self.subTest(client=client_name, tool=name):
-                                self.assertEqual('oneOf' in listed[name].input_schema, client_name != 'claude-code')
-                                if client_name != 'claude-code':
-                                    continue
+                                self.assertNotIn('oneOf', listed[name].input_schema)
+                                self.assertIn('x', listed[name].input_schema['required'])
+                                self.assertIn('y', listed[name].input_schema['required'])
+                                self.assertNotIn('u', listed[name].input_schema['properties'])
+                                self.assertNotIn('v', listed[name].input_schema['properties'])
                                 args = {'request_id': 'probe', 'reason': 'validate coordinates',
                                         'waypoint_id': 'test-point'}
                                 if name == 'robot_set_final':
@@ -192,7 +189,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         finally:
             robot.close()
 
-    async def test_attached_mcp_observe_delivers_native_radar_image_in_one_call(self):
+    async def test_attached_mcp_observe_delivers_native_pocket_image_in_one_call(self):
         robot = FakeRobot()
         try:
             parameters = StdioServerParameters(
@@ -202,24 +199,26 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             async with stdio_client(parameters) as (read, write):
                 async with ClientSession(read, write) as client:
                     await client.initialize()
-                    result = await client.call_tool('robot_observe', {'sources': ['map_fused']})
+                    result = await client.call_tool('robot_observe', {'sources': ['pocket3'], 'include_state': True})
                     wire = result.model_dump(by_alias=True)
                     self.assertFalse(wire.get('isError'))
                     data = payload(result)
                     self.assertTrue(data['ok'])
                     self.assertEqual(data['observations'][0]['image_indices'], [0])
-                    self.assertTrue(data['observations'][0]['observation_token'])
+                    self.assertTrue(data['robot']['observation_token'])
                     content = wire['content']
                     self.assertEqual([item['type'] for item in content], ['text', 'image'])
-                    self.assertEqual(content[1]['mimeType'], 'image/png')
-                    self.assertEqual(base64.b64decode(content[1]['data']), robot.png)
+                    self.assertEqual(content[1]['mimeType'], 'image/jpeg')
+                    self.assertEqual(base64.b64decode(content[1]['data']), robot.jpeg)
                     self.assertNotIn('images', data)  # Native content, no second file-read tool.
-                    self.assertEqual([call['op'] for call in robot.backend.calls],
-                                     ['observe_lidar', 'archive_information'])
-                    self.assertEqual(robot.backend.calls[0],
-                                     {'op': 'observe_lidar', 'include_image': True, 'view': 'fused'})
-                    archived = robot.backend.calls[1]['images'][0]
-                    self.assertEqual(archived['source'], 'map_fused')
+                    self.assertIn('pocket3_image', robot.backend.calls)
+                    self.assertIn({'op': 'lidar_state'}, robot.backend.calls)
+                    self.assertFalse(any(isinstance(call, dict) and call.get('op') == 'observe_lidar'
+                                         for call in robot.backend.calls))
+                    archive = next(call for call in robot.backend.calls
+                                   if isinstance(call, dict) and call.get('op') == 'archive_information')
+                    archived = archive['images'][0]
+                    self.assertEqual(archived['source'], 'pocket3')
                     self.assertEqual(archived['data'], content[1]['data'])
                     self.assertEqual(data['information_archive']['status'], 'queued')
             self.assertEqual(robot.backend.motions(), [])
@@ -272,11 +271,11 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                             image = next(item for item in result.model_dump(by_alias=True)['content'] if item['type'] == 'image')
                             self.assertEqual(image['mimeType'], 'image/png')
                             self.assertEqual(base64.b64decode(image['data']), png)
-                            rejected = payload(await client.call_tool('robot_goal_pixel', {
+                            rejected = await client.call_tool('robot_goal_pixel', {
                                 'request_id': 'phone-map-pixel',
                                 'observation_token': data['robot']['observation_token'],
-                                'reason': 'phone view is geographic context', 'u': 80, 'v': 70}))
-                            self.assertIn('map_image_token_required', rejected['error'])
+                                'reason': 'phone view is geographic context', 'u': 80, 'v': 70})
+                            self.assertTrue(rejected.is_error)
                     self.assertEqual(robot.backend.motions(), [])
         finally:
             robot.close()
@@ -315,18 +314,20 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             async with stdio_client(parameters) as (read, write):
                 async with ClientSession(read, write) as client:
                     initialized = await client.initialize()
-                    self.assertIn('结合视觉', initialized.instructions)
+                    self.assertIn('结合 Pocket', initialized.instructions)
                     self.assertIn('长距离规划', initialized.instructions)
-                    self.assertIn('地图外', initialized.instructions)
+                    self.assertIn('155 厘米', initialized.instructions)
                     self.assertNotIn('以视觉为主', initialized.instructions)
                     self.assertNotIn('视觉优先', initialized.instructions)
-                    self.assertIn('环境和硬件', initialized.instructions)
+                    self.assertIn('雷达负责底层规划、避障和跟踪', initialized.instructions)
+                    self.assertNotIn('map_fused', initialized.instructions)
+                    self.assertNotIn('`gps`', initialized.instructions)
                     self.assertIn('不绕过底层停止', initialized.instructions)
                     self.assertEqual(initialized.instructions, (ROOT / 'CODEX.md').read_text(encoding='utf-8'))
                     listed = await client.list_tools()
                     self.assertEqual(len(listed.tools), 14)
                     self.assertEqual({t.name for t in listed.tools}, {'robot_status', 'robot_observe', 'robot_move',
-                                                                    'robot_goal', 'robot_goal_pixel', 'robot_query',
+                                                                    'robot_goal', 'set_pocket3_control', 'robot_query',
                                                                     'robot_stop', 'robot_camera', 'robot_set_final', 'robot_append_final',
                                                                     'robot_add_waypoint', 'robot_remove_waypoints',
                                                                     'set_phone_navigation_target', 'set_phone_navigation_view'})
@@ -336,22 +337,16 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(final_schema['properties']['clear_intermediates']['type'], 'boolean')
                     status = payload(await client.call_tool('robot_status', {}))
                     self.assertTrue(status['ok'])
-                    observed = await client.call_tool('robot_observe', {'sources': ['map_fused']})
-                    map_info = payload(observed)['observations'][0]
-                    guidance = map_info['layer_legend']['selection_guidance']
-                    self.assertIn('结合视觉', guidance)
-                    self.assertIn('长距离规划', guidance)
-                    self.assertIn('地图外', guidance)
-                    self.assertNotIn('以视觉为主', guidance)
-                    self.assertNotIn('视觉优先', guidance)
-                    self.assertIn('环境与硬件', guidance)
+                    observed = await client.call_tool('robot_observe', {'sources': ['pocket3_hd']})
+                    pocket_info = payload(observed)['observations'][0]
+                    self.assertEqual(pocket_info['source'], 'pocket3_hd')
+                    self.assertEqual(pocket_info['image_indices'], [0])
                     images = [x for x in observed.model_dump(by_alias=True)['content'] if x['type'] == 'image']
-                    self.assertEqual(base64.b64decode(images[0]['data']), robot.png)
-                    args = {'request_id': 'walk', 'observation_token': map_info['observation_token'],
-                            'reason': 'offline test', 'u': 80, 'v': 70}
-                    accepted = payload(await client.call_tool('robot_goal_pixel', args))
+                    self.assertEqual(base64.b64decode(images[0]['data']), robot.jpeg)
+                    args = {'request_id': 'walk', 'reason': 'offline test', 'x': 1., 'y': 1.}
+                    accepted = payload(await client.call_tool('robot_goal', args))
                     self.assertTrue(accepted['accepted'])
-                    again = payload(await client.call_tool('robot_goal_pixel', args))
+                    again = payload(await client.call_tool('robot_goal', args))
                     self.assertTrue(again['replayed'])
                     self.assertEqual(len(robot.backend.motions()), 1)
                     query = payload(await client.call_tool('robot_query', {'request_id': 'walk'}))
@@ -370,10 +365,10 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     completed = subprocess.run(command, env=env or robot.env(), cwd=ROOT,
                                                capture_output=True, text=True, timeout=10)
                     return json.loads(completed.stdout), completed.returncode
-                observed, code = await asyncio.to_thread(call, 'robot_observe', {'sources': ['map_fused']})
+                observed, code = await asyncio.to_thread(call, 'robot_observe', {'sources': ['pocket3'], 'include_state': True})
                 self.assertEqual(code, 0)
-                self.assertEqual(Path(observed['images'][0]['path']).read_bytes(), robot.png)
-                args = {'request_id': 'walk', 'observation_token': observed['observations'][0]['observation_token'],
+                self.assertEqual(Path(observed['images'][0]['path']).read_bytes(), robot.jpeg)
+                args = {'request_id': 'walk', 'observation_token': observed['robot']['observation_token'],
                         'reason': 'test', 'x': 1, 'y': 1}
                 first, code = await asyncio.to_thread(call, 'robot_goal', args)
                 self.assertEqual(code, 0)

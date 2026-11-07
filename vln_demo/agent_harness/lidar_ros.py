@@ -171,7 +171,7 @@ class LidarRosBridge:
         if archive is not None:
             archive.close()
 
-    def _archive_submission(self, payload, result, submitted_ns, map_session_id):
+    def _archive_submission(self, payload, result, submitted_ns, map_session_id, snapshot_factory=None):
         point_write = (payload.get("op") == "set_lidar_goal" or
                        (payload.get("op") in ("manage_lidar_queue", "manage_lidar_queue_v2")
                         and payload.get("operation") in (1, 2, 5)))
@@ -182,8 +182,10 @@ class LidarRosBridge:
             if archive is None:
                 result["radar_archive"] = {"status": "error", "error": "archive_unavailable"}
                 return
-            result["radar_archive"] = archive.enqueue(
-                payload, result, submitted_ns=submitted_ns, map_session_id=map_session_id)
+            options = {"submitted_ns": submitted_ns, "map_session_id": map_session_id}
+            if snapshot_factory is not None:
+                options["snapshot_factory"] = snapshot_factory
+            result["radar_archive"] = archive.enqueue(payload, result, **options)
         except Exception as exc:
             result["radar_archive"] = {"status": "error", "error": type(exc).__name__}
 
@@ -197,25 +199,59 @@ class LidarRosBridge:
                 result["radar_archive"] = {"status": "error", "error": type(exc).__name__}
         return result
 
-    def observe(self, include_image=False, view="fused"):
+    def _freeze_decision_layers(self, payload):
+        """Capture immutable inputs at submission; drawing stays on the archive worker.
+
+        Called under self.lock. Parsed grid bytes and point tuples are immutable;
+        sharing them avoids copying a large map on the serial motion lane.
+        """
+        context = payload.get("archive_context")
+        if isinstance(context, dict) and context.get("source_snapshot_id") not in (None, ""):
+            return None  # Explicit historical evidence must never be substituted.
+        point_write = (payload.get("op") == "set_lidar_goal" or
+                       (payload.get("op") in ("manage_lidar_queue", "manage_lidar_queue_v2")
+                        and payload.get("operation") in (1, 2, 5)))
+        if (not point_write or "x" not in payload or "y" not in payload
+                or getattr(self, "archive", None) is None):
+            return None
+        frozen = {"state": copy.deepcopy(self.state_cache),
+                  "layers": {key: dict(value) for key, value in self.layers.items()},
+                  "layer_errors": dict(self.layer_errors), "received": dict(self.received),
+                  "captured_ns": time.time_ns(), "captured_monotonic": time.monotonic(),
+                  "snapshot_id": uuid.uuid4().hex}
+        return lambda: self.observe(True, "fused", _frozen=frozen)
+
+    def observe(self, include_image=False, view="fused", *, _frozen=None):
         if view == "grid" and include_image:
             return {"ok": False, "fresh": False, "error": "source_temporarily_unavailable",
                     "source": "map_grid", "replacement": "map_fused"}
         if view != "fused" or not isinstance(include_image, bool):
             return {"ok": False, "error": "invalid_lidar_view"}
-        with self.lock:
-            value = copy.deepcopy(self.state_cache)
-            received = self.received.get("state", 0)
-            esdf = self.layers.get("esdf")
-            obstacles = self.layers.get("obstacles")
-            errors = dict(self.layer_errors)
-            layer_received = dict(self.received)
+        if _frozen is None:
+            with self.lock:
+                value = copy.deepcopy(self.state_cache)
+                received = self.received.get("state", 0)
+                esdf = self.layers.get("esdf")
+                obstacles = self.layers.get("obstacles")
+                errors = dict(self.layer_errors)
+                layer_received = dict(self.received)
+            now_ns, now_mono = time.time_ns(), time.monotonic()
+        else:
+            # Only the internal decision archive supplies this frozen input.
+            # Later pose updates, layer changes and session resets cannot alter it.
+            value = _frozen["state"]
+            layer_received = _frozen["received"]
+            received = layer_received.get("state", 0)
+            esdf = _frozen["layers"].get("esdf")
+            obstacles = _frozen["layers"].get("obstacles")
+            errors = _frozen["layer_errors"]
+            now_ns, now_mono = _frozen["captured_ns"], _frozen["captured_monotonic"]
         if value is None:
             return {"ok": False, "error": "navigation_not_received"}
-        value["bridge_age_s"] = max(0, time.monotonic() - received)
+        value["bridge_age_s"] = max(0, now_mono - received)
         value.pop("images", None)
         stamp = value.get("observation_stamp_ns")
-        value["source_age_s"] = max(0.0, (time.time_ns() - stamp) / 1e9) if isinstance(stamp, int) and stamp > 0 else None
+        value["source_age_s"] = max(0.0, (now_ns - stamp) / 1e9) if isinstance(stamp, int) and stamp > 0 else None
         value["fresh"] = (value["bridge_age_s"] <= 3.0 and value["source_age_s"] is not None
                           and value["source_age_s"] <= 3.0)
         value["ok"] = value["bridge_age_s"] <= 3.0
@@ -235,7 +271,6 @@ class LidarRosBridge:
             if layer is None or not session or layer.get("map_session_id") != session:
                 value.update(ok=False, fresh=False, error=errors.get(key) or key + "_not_received")
                 return value
-        now_ns, now_mono = time.time_ns(), time.monotonic()
         ages = {ESDF_TOPIC: (now_ns - esdf["stamp_ns"]) / 1e9,
                 OBSTACLES_TOPIC: (now_ns - obstacles["stamp_ns"]) / 1e9}
         stamps = {ESDF_TOPIC: esdf["stamp_ns"], OBSTACLES_TOPIC: obstacles["stamp_ns"]}
@@ -255,18 +290,23 @@ class LidarRosBridge:
         if ages[OBSTACLES_TOPIC] > 3.0 or now_mono - layer_received["obstacles"] > 3.0:
             value.update(ok=False, fresh=False, error="dynamic_obstacles_stale")
             return value
-        if hasattr(self, "node") and self.node.count_publishers(ESDF_TOPIC) == 0:
+        if _frozen is None and hasattr(self, "node") and self.node.count_publishers(ESDF_TOPIC) == 0:
             value.update(ok=False, fresh=False, error="esdf_publisher_unavailable")
             return value
         encoded, geometry, full_encoded, full_geometry = fused_observation(
             esdf, obstacles, pose=value.get("pose"), pose_stamp_ns=value.get("pose_stamp_ns"))
         value.pop("error", None)
-        value.update(snapshot_id=uuid.uuid4().hex, rendered_stamp_ns=time.time_ns(),
+        value.update(snapshot_id=_frozen["snapshot_id"] if _frozen is not None else uuid.uuid4().hex,
+                     rendered_stamp_ns=time.time_ns(),
                      views={"fused": geometry, "fused_full": full_geometry},
                      images={"fused": encoded, "fused_full": full_encoded}, view="fused",
                      mime_type="image/png", sensor="lidar_map", frame_id="map", ok=True, fresh=True,
                      source_grid_stamp_ns=esdf["stamp_ns"], grid_bounds_m=dict(esdf["bounds_m"]),
                      layer_legend=geometry.get("legend", {}))
+        if _frozen is not None:
+            value.update(captured_stamp_ns=now_ns, archive_only=True,
+                         snapshot_origin="bridge_submission")
+            return value  # Complete crop/full pair stays inside the archive worker.
         with self.lock:
             if (self.state_cache or {}).get("map_session_id") != session:
                 return {"ok": False, "fresh": False, "error": "map_session_changed"}
@@ -304,6 +344,7 @@ class LidarRosBridge:
                     "error": "navigation_queue_choice_unsupported"}
         submitted_ns = None
         map_session_id = ""
+        snapshot_factory = None
         try:
             for name in request.get_fields_and_field_types():
                 if name in payload:
@@ -314,6 +355,13 @@ class LidarRosBridge:
                 with self.lock:
                     source = self.state_cache or self.snapshot_cache or {}
                     map_session_id = source.get("map_session_id", "")
+                    try:
+                        snapshot_factory = self._freeze_decision_layers(payload)
+                    except Exception as exc:
+                        # Capture is optional evidence, never a motion permit.
+                        capture_error = {"ok": False, "error": "decision_snapshot_capture_failed",
+                                         "exception": type(exc).__name__}
+                        snapshot_factory = lambda value=capture_error: value
             event = threading.Event()
             submitted_ns = time.time_ns()
             future = client.call_async(request)
@@ -330,5 +378,5 @@ class LidarRosBridge:
         except Exception as exc:
             result = {"ok": False, "error": type(exc).__name__ + ": " + str(exc)}
         if submitted_ns is not None:
-            self._archive_submission(payload, result, submitted_ns, map_session_id)
+            self._archive_submission(payload, result, submitted_ns, map_session_id, snapshot_factory)
         return self._archive_status(payload, result)

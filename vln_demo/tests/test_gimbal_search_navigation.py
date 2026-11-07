@@ -253,12 +253,13 @@ class GimbalSearchNavigationTests(unittest.TestCase):
         self.assertNotIn("USB\n", action.summary)
         self.assertLess(len(session.search_records[0]), 250)
 
-    def test_prompt_explains_approximate_turn_geometry_and_fresh_confirmation(self):
+    def test_prompt_explains_available_gimbal_and_uncalibrated_directions(self):
         prompt = NavigationSession(goal="走到门口").prompt()
-        for expected in ("不要仅为寻找目标而转动机身", "每轮最多调用一次 step", "duration_s=1.0",
-                         "实际回读 pan", "横向偏角", "pan 增大是向右看，rx 为正是机身向右转",
-                         "pan=0 尚未精确标定", "而非实测恒定角速度", "下一轮的新普通图重新确认"):
+        for expected in ("独立可转动云台", "更广泛的信息", "pan用于看左右", "tilt用于抬头/低头",
+                         "roll表示画面倾斜且当前只读", "设备绝对角，不直接等于机身方向",
+                         "控制须遵循实时范围", "未知回执先读状态", "每轮最多一个step"):
             self.assertIn(expected, prompt)
+        self.assertNotIn("pan 增大是向右看", prompt)
 
 
 if __name__ == "__main__":

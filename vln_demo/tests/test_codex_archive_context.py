@@ -9,7 +9,15 @@ from unittest.mock import patch
 
 from agent_harness.codex_cli import run
 from agent_harness.codex_runtime import RobotRuntime
-from test_codex_runtime import Backend
+from test_codex_runtime import Backend, GEOMETRY
+
+
+def seed_historical_map(runtime, backend, snapshot_id='snap-1'):
+    # Old saved sessions may retain picture provenance; seeding this fixture
+    # does not make the disabled observation or pixel tools available again.
+    token = runtime.bind({**backend.state, 'snapshot_id': snapshot_id,
+                          'views': {'fused': copy.deepcopy(GEOMETRY)}}, 'fused')
+    return {'observations': [{'observation_token': token}]}, []
 
 
 class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
@@ -35,7 +43,7 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((sent['x'], sent['y']), (12., -4.))
                 self.assertNotEqual(sent.get('goal_id', sent.get('request_id')), 'stage_01')
 
-    async def test_pixel_tools_record_resolved_metric_coordinates_and_original_tool(self):
+    async def test_old_image_tokens_cannot_dispatch_retired_pixel_tools(self):
         for name, options in [
             ('robot_goal_pixel', {}),
             ('robot_set_final', {'waypoint_id': 'final', 'clear_intermediates': True}),
@@ -44,25 +52,19 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
         ]:
             with self.subTest(tool=name):
                 backend = Backend()
-                runtime = RobotRuntime(request=backend.request, task_id='pixels')
-                observed, _ = await runtime.call('robot_observe', {'sources': ['map_fused']})
-                reply, _ = await runtime.call(name, {
-                    'request_id': 'pixel_01', 'reason': 'door passage', 'u': 80, 'v': 70,
+                runtime = RobotRuntime(request=backend.request, task_id='old-pixels')
+                observed, _ = seed_historical_map(runtime, backend)
+                reply, images = await runtime.call(name, {
+                    'request_id': 'pixel_01', 'reason': 'disabled', 'u': 80, 'v': 70,
                     'observation_token': observed['observations'][0]['observation_token'], **options})
-                self.assertTrue(reply['accepted'], reply)
-                self.assertEqual([p['op'] for p in backend.calls[:2]], ['observe_lidar', 'archive_information'])
-                self.assertEqual(len(backend.calls), 3)
-                sent = backend.calls[-1]
-                self.assertEqual((sent['x'], sent['y']), (1., 1.))
-                self.assertEqual(sent['archive_context']['tool'], name)
-                self.assertEqual(sent['archive_context']['request_id'], 'pixel_01')
-                self.assertEqual(sent['archive_context']['source_snapshot_id'], 'snap-1')
-                self.assertEqual(sent['archive_context']['map_session_id'], 'map-1')
+                self.assertFalse(reply['ok'], reply)
+                self.assertEqual(images, [])
+                self.assertEqual(backend.calls, [])
 
     async def test_metric_decision_uses_last_read_frame_after_restore_without_another_read(self):
         backend = Backend()
         runtime = RobotRuntime(request=backend.request, task_id='same_picture')
-        await runtime.call('robot_observe', {'sources': ['map_fused']})
+        seed_historical_map(runtime, backend)
         await runtime.status()  # A later status token must not hide the image token.
         restored = RobotRuntime(request=backend.request, saved=copy.deepcopy(runtime.export()))
         backend.calls.clear()
@@ -78,7 +80,7 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_image_token_keeps_its_frame_after_a_newer_read(self):
         backend = Backend()
         runtime = RobotRuntime(request=backend.request)
-        first, _ = await runtime.call('robot_observe', {'sources': ['map_fused']})
+        first, _ = seed_historical_map(runtime, backend)
         token = first['observations'][0]['observation_token']
         request = backend.request
 
@@ -89,7 +91,7 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
             return reply
 
         runtime.request = new_frame
-        await runtime.call('robot_observe', {'sources': ['map_fused']})
+        seed_historical_map(runtime, backend, 'snap-2')
         result, _ = await runtime.call('robot_goal', {'request_id': 'selected_frame',
             'reason': 'use original evidence', 'x': 2, 'y': 1, 'observation_token': token})
         self.assertTrue(result['accepted'], result)
@@ -98,7 +100,7 @@ class ArchiveContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_rotation_does_not_implicitly_archive_another_owners_picture(self):
         backend = Backend()
         runtime = RobotRuntime(request=backend.request)
-        await runtime.call('robot_observe', {'sources': ['map_fused']})
+        seed_historical_map(runtime, backend)
         await runtime.call('robot_goal', {'request_id': 'before', 'reason': 'first', 'x': 1, 'y': 1})
         await runtime.call('robot_stop', {'reason': 'stop'})
         await runtime.call('robot_goal', {'request_id': 'after', 'reason': 'continue', 'x': 2, 'y': 1})

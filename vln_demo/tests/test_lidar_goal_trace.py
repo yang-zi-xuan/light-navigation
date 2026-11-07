@@ -59,7 +59,7 @@ class LidarGoalTraceTests(unittest.TestCase):
         self.assertEqual(details["status"], "accepted")
         self.assertTrue(details["accepted_is_not_arrival"])
         self.assertTrue(any("不是避障规划路径" in line for line in details["legend_lines"]))
-        self.assertTrue(any("环境与硬件" in line and "结合视觉细节" in line
+        self.assertTrue(any("雷达负责底层规划" in line and "结合Pocket相机" in line
                             for line in details["legend_lines"]))
 
     def test_negative_world_coordinates_keep_the_same_orientation(self):

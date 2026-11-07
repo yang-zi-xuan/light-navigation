@@ -424,9 +424,9 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
     lines = ["模型本轮下发目标：({:.2f}, {:.2f}) m　编号：{}".format(*requested, goal_id),
              "接收状态："+status_text,
              "紫红色 {} 为本次提交点；虚线仅表示意图方向，不是避障规划路径。".format(point_label),
-             "底图为本次决策实际读取的栅格；本轮下发目标以紫红标记和目标编号为准。"]
+             "底图为本次下发关联的雷达快照，仅用于归档；下发目标以紫红标记和目标编号为准。"]
     lines.append("图内采用小空心圈、细箭头和细虚线，文字标签移至本说明区，减少遮挡；标记覆盖处仍须结合原图判断。")
-    lines.append("结合视觉细节、雷达广域远距信息和手机导航规划终点及必要中间点，依据充分时做长距离规划。雷达受环境与硬件影响，近处可能有较大噪声；遵守底层避障和停止约束。")
+    lines.append("结合Pocket相机、手机和导航计算路线等信息规划终点及必要中间点，依据充分时做长距离规划。雷达负责底层规划、避障和跟踪；遵守底层避障和停止约束。")
     if start_info["available"]:
         lines.append("蓝色 {} 为该决策快照的机器人起点：({:.2f}, {:.2f}) m；连线为起点到本次目标的方向示意。".format(
             start_info["marker_label"], *robot))
@@ -440,7 +440,7 @@ def render_goal_overlay(image_bytes, metadata, arguments, receipt, *, snapshot_a
             {"intermediate": "中间点", "final": "终点", "goal": "单目标"}[kind],
             arguments.get("waypoint_id") or "无"))
     if not visible:
-        lines.append("目标位于本次模型图片范围外，边缘箭头只表示方向，不是目标真实位置；真实 map 坐标保持不变，底图范围和比例尺保持不变。")
+        lines.append("目标位于本次归档图片范围外，边缘箭头只表示方向，不是目标真实位置；真实 map 坐标保持不变，底图范围和比例尺保持不变。")
         if full_visible is True:
             lines.append("目标在完整原图范围内；是否可规划和执行仍以底层实际回执为准。")
         elif full_visible is False:

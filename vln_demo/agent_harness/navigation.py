@@ -461,11 +461,12 @@ class NavigationSession:
 {recent}
 {self._search_context()}
 
-只完成用户已选择的direct任务，自己选择传感器，不自动切换后端。用必要且尽量少的信息快速决策，依据充分即行动，尽量走宽敞道路和大路。融合视觉细节、雷达广域远距离信息、手机导航及参考路线，规划终点和必要中间阶段，尽量做有依据的长距离规划。按各来源的新鲜度、可靠性和位置关系判断；手机视角有限、导航依赖定位，雷达可能受环境与硬件影响而有近处噪声，亮色或缺少障碍不证明可通行。
+只完成用户已选择的direct任务，自己选择传感器，不自动切换后端。用必要且尽量少的信息快速决策，依据充分即行动，尽量走宽敞道路和大路。结合Pocket相机和手机、导航计算路线及参考资料等信息，规划终点和必要中间阶段，尽量做有依据的长距离规划。按各来源的新鲜度、可靠性和位置关系判断；相机视角有限、导航依赖定位，未知区域不当空闲。
+终点和必要中间点先根据现有信息确定相对自身的位置；需要提交map目标时，用雷达返回的当前pose.yaw（弧度）将机身相对前/左位移旋转到map坐标系，再加pose.x/y合成绝对x/y并直接下发，无需查看雷达图；不将机身位移直接加到map坐标上，仍遵守本会话既定后端。
 只按工具说明收发信息和指令，不读源码、日志或进程，不分析故障原因或排障，不修改、启动或重启服务。信息缺失或报错时按返回状态用现有信息继续决策，不凭空设点、不据此结束任务；关键依据缺失时等待必要新信息。不重发相同动作或无变化轮询，必要新信息和未知回执查询仍可读取，不绕过底层停止。
-Pocket 3暂时禁用：用户明确恢复前，不调用robot_camera、observe_pocket3_*、set_pocket3_control，不请求pocket3、pocket3_hd、camera_state。不要调用 observe_livox。
+Pocket 3相机安装高度距地面约1.55米，配有独立可转动云台，可持续转动获取更广泛的信息；pan用于看左右、tilt用于抬头/低头，roll表示画面倾斜且当前只读；可用observe_pocket3_image、observe_pocket3_image_hd读取普通或高清图，observe_pocket3_state读取角度和可写范围，observe_pocket3_at转向后取图，set_pocket3_control调整云台或变焦。角度是设备绝对角，不直接等于机身方向；控制须遵循实时范围，未知回执先读状态，不盲目重发。不要调用 observe_livox。
 本轮已预取手机普通图，成功即用，不重复读取；失败可选其他必要来源，不分析原因。细节用observe_phone_image_hd，脚前外观用observe_realsense_color，深度用observe_d435；center_m仅中心像素距离。旧图不当新观测；必要历史图用observe_phone_history(cycle)，未必每轮都有。
-可按需用手机、联网检索或地图接口，核验地点和坐标来源；实时定位以观测为准。set_phone_navigation_target用已核验GCJ02，start_navigation=true才请求步行导航；已有匹配导航或结果未知时可直接读observe_phone_navigation，核对目标ID及ok/fresh/navigable，不盲目重发。observe_phone_gps为可选来源，没有有效 GPS 时继续使用其他观测。GPS为WGS84，地理方位非机身方向，粗定位非GPS，步行ETA非动作时长。
+可按需用手机、联网检索或地图接口，核验地点和坐标来源；实时定位以观测为准。set_phone_navigation_target用已核验GCJ02，start_navigation=true才请求步行导航；已有匹配导航或结果未知时可直接读observe_phone_navigation，核对目标ID及ok/fresh/navigable，不盲目重发。地理方位非机身方向，定位须核对精度与新鲜度，步行ETA非动作时长。
 
 lx右移、ly前进、rx右转；运控死区是 0.15。时长按距离/预计速度选择1.0 到 60.0 秒，60秒只是上限；策略未知满杆初始参考0.5米/秒，非实测。D435策略限幅0.8 m/s、0.8 rad/s，不保证实际位移或转角。底层负责步态、平衡与落脚；台阶任务规划接近、对正和前进。
 每轮最多一个step，信息够用即行动，运动不与观测混批；不增加等待或停顿来分析。调用 step 之前写简短原因，并放入reason；手柄、急停和显式暂停优先。末行：

@@ -123,21 +123,18 @@ def _fresh(record, threshold_ms: float) -> bool:
 async def list_tools(ctx, params) -> ListToolsResult:
     tools = [
         Tool(name="observe_d435", description="Read the latest D435 depth observation from the existing shared stream. Returns metric depth statistics in meters and a compact grayscale depth image (normally 85x48), not an RGB photograph. Preview: brighter is nearer, black is invalid, and valid distances at or beyond 5 meters are darkest. Missing or stale depth returns a status without an image.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        Tool(name="observe_phone_navigation", description="Read existing phone walking guidance: route state, destination, next instruction/waypoint, remaining distance/ETA, route deviation and location quality. Use guidance only when ok/fresh/navigable and the target matches. To use walking navigation, first request start_navigation=true with set_phone_navigation_target; matching active navigation and unknown requests can be read directly. Unavailable guidance alone does not end the task or call for diagnosis. Raw phone GPS is WGS84; map locations, destinations and route waypoints are GCJ02. Geographic bearing is not robot heading, and walking ETA is not motion duration. Read-only: this tool never starts navigation or moves the robot.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        Tool(name="observe_phone_gps", description="Read the latest phone GPS NavSatFix from the ROS sensor bridge. Returns WGS84 latitude/longitude in degrees, altitude in meters when available, original header and timestamps, fix status, GNSS service mask/names, 3x3 position covariance and its type, and receive/fix ages. Check ok, has_fix and fresh: no fix, stale or invalid data returns null coordinates with an explicit status. Covariance type 0 means uncertainty is unknown, not zero. This message does not encode Android provider, satellite count, or robot heading. Use as an optional geographic reference; GPS absence does not prevent visual navigation.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
+        Tool(name="observe_phone_navigation", description="Read existing phone walking guidance: route state, destination, next instruction/waypoint, remaining distance/ETA, route deviation and location quality. Use guidance only when ok/fresh/navigable and the target matches. To use walking navigation, first request start_navigation=true with set_phone_navigation_target; matching active navigation and unknown requests can be read directly. Unavailable guidance alone does not end the task or call for diagnosis. Phone navigation locations report their coordinate system; map locations, destinations and route waypoints are GCJ02. Geographic bearing is not robot heading, and walking ETA is not motion duration. Read-only: this tool never starts navigation or moves the robot.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
         Tool(name="observe_realsense_color", description="Read the latest RealSense RGB photograph. It shows nearby appearance, not a wide or far view, and it is a color image, not a depth map.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
         Tool(name="observe_phone_image", description="Read the latest phone color photograph. It is a wide-angle view that sees wider and farther than the RealSense. Use it for scene appearance, objects, and indoor/outdoor cues. This is a color image, not a depth map.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
         Tool(name="observe_phone_image_hd", description="Read the latest high-resolution phone color photograph from the separate HD stream. Preserves the source resolution by default (currently 1280x720), with more detail than observe_phone_image for inspecting small objects, text, and scene details. This is a color image, not a depth map. Returns availability and frame age alongside the image.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        Tool(name="observe_pocket3_image", description="Read one latest DJI Pocket 3 low-resolution color photograph (640x360) from its 1 Hz ROS stream. Use for a compact scene overview. Choose this tool OR observe_pocket3_image_hd according to the task; each call returns only the selected stream, and neither tool reads the 30 Hz stream. Returns frame timestamps and freshness; missing or stale data returns status without an image. This is a color image, not a depth map or calibrated robot pose.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        Tool(name="observe_pocket3_image_hd", description="Read one latest DJI Pocket 3 HD color photograph (1280x720) from its 1 Hz ROS stream, preserving source resolution by default. Use for text, small objects, and scene details. May be called directly without first fetching the low-resolution image; do not automatically request both Pocket tools. Returns frame timestamps and freshness; missing or stale data returns status without an image. This is a color image, not a depth map or calibrated robot pose.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        Tool(name="observe_pocket3_state", description="Read current DJI Pocket 3 camera state and live writable ranges before controlling it: pan/tilt angles in degrees in the uncalibrated device reference, read-only roll, native zoom_raw value/range/step, and zoom_ratio using the user-confirmed mapping zoom_raw/100. Check ok/fresh and controls[control].writable. The ratio is derived from that mapping; it is not an independently measured optical calibration. This tool never changes the camera or robot.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        Tool(name="observe_pocket3_at", description="Aim the independent Pocket 3 gimbal, then read post-aim color images. Specify BOTH absolute pan_deg and tilt_deg in the current device reference, the tool checks current writable ranges internally; an extra state query is optional when current angles are needed. This reference is not calibrated to robot left/right. resolution selects low (640x360), hd (1280x720), or both. The tool serializes camera controls, checks device angle readback, waits for new frames after settling, and returns requested/applied/reported positions with each image. Readback is not independent physical pose measurement. Unavailable state, invalid direction, timeout or no new image yields explicit status; a timed-out control may have applied, so read state before retrying. Do not call set_pocket3_control or step in parallel with this observation.", inputSchema={"type": "object", "properties": {"pan_deg": {"type": "number", "description": "Absolute horizontal angle in degrees from current device state ranges"}, "tilt_deg": {"type": "number", "description": "Absolute vertical angle in degrees from current device state ranges"}, "resolution": {"type": "string", "enum": ["low", "hd", "both"], "description": "low=640×360普通图，hd=1280×720高清图，both=同方向两张；两路均为1Hz。"}}, "required": ["pan_deg", "tilt_deg", "resolution"], "additionalProperties": False}),
-        Tool(name="set_pocket3_control", description="Set one absolute DJI Pocket 3 camera control. Read observe_pocket3_state first for current values and allowed ranges: pan_deg and tilt_deg are degrees in the device reference; zoom_ratio is a multiplier (e.g. 2.5 for 2.5x) using the user-confirmed mapping zoom_raw/100; zoom_raw is the integer native value. Use the corresponding live range, not a fixed assumed range. Only the specified control changes; the camera driver quantizes to the native step and rejects out-of-range values. A successful write is acceptance, not confirmed physical arrival; read state and a new image afterward to verify. Timeout has an unknown outcome: do not blindly retry; read state first. This adjusts the camera only and does not move the robot chassis.", inputSchema={"type": "object", "properties": {"control": {"type": "string", "enum": ["pan_deg", "tilt_deg", "zoom_ratio", "zoom_raw"]}, "value": {"type": "number"}}, "required": ["control", "value"], "additionalProperties": False}),
+        Tool(name="observe_pocket3_image", description="Read one latest DJI Pocket 3 low-resolution color photograph (640x360) from its 1 Hz ROS stream. The camera is mounted approximately 1.55 m above the ground; its independently rotatable gimbal supports ongoing observation across a wider scene. Use for a compact scene overview. Choose this tool OR observe_pocket3_image_hd according to the task; each call returns only the selected stream, and neither tool reads the 30 Hz stream. Returns frame timestamps and freshness; missing or stale data returns status without an image. This is a color image, not a depth map or calibrated robot pose.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
+        Tool(name="observe_pocket3_image_hd", description="Read one latest DJI Pocket 3 HD color photograph (1280x720) from its 1 Hz ROS stream, preserving source resolution by default. The camera is mounted approximately 1.55 m above the ground; its independently rotatable gimbal supports ongoing observation across a wider scene. Use for text, small objects, and scene details. May be called directly without first fetching the low-resolution image; do not automatically request both Pocket tools. Returns frame timestamps and freshness; missing or stale data returns status without an image. This is a color image, not a depth map or calibrated robot pose.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
+        Tool(name="observe_pocket3_state", description="Read current DJI Pocket 3 camera state and live writable ranges before controlling it. Pan scans left/right, tilt raises/lowers the view, and roll is image-plane inclination (currently read-only): pan/tilt angles in degrees in the uncalibrated device reference, read-only roll, native zoom_raw value/range/step, and zoom_ratio using the user-confirmed mapping zoom_raw/100. Check ok/fresh and controls[control].writable. The ratio is derived from that mapping; it is not an independently measured optical calibration. This tool never changes the camera or robot.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
+        Tool(name="observe_pocket3_at", description="Aim the independent Pocket 3 gimbal, then read post-aim color images. Pan scans left/right and tilt raises/lowers the view, enabling ongoing observations across a wider scene; roll is read-only. Specify BOTH absolute pan_deg and tilt_deg in the current device reference, the tool checks current writable ranges internally; an extra state query is optional when current angles are needed. This reference is not calibrated to robot left/right. resolution selects low (640x360), hd (1280x720), or both. The tool serializes camera controls, checks device angle readback, waits for new frames after settling, and returns requested/applied/reported positions with each image. Readback is not independent physical pose measurement. Unavailable state, invalid direction, timeout or no new image yields explicit status; a timed-out control may have applied, so read state before retrying. Do not call set_pocket3_control or step in parallel with this observation.", inputSchema={"type": "object", "properties": {"pan_deg": {"type": "number", "description": "Absolute horizontal angle in degrees from current device state ranges"}, "tilt_deg": {"type": "number", "description": "Absolute vertical angle in degrees from current device state ranges"}, "resolution": {"type": "string", "enum": ["low", "hd", "both"], "description": "low=640×360普通图，hd=1280×720高清图，both=同方向两张；两路均为1Hz。"}}, "required": ["pan_deg", "tilt_deg", "resolution"], "additionalProperties": False}),
+        Tool(name="set_pocket3_control", description="Set one absolute DJI Pocket 3 camera control. Pan scans left/right, tilt raises/lowers the view; roll only reports image-plane inclination and cannot be written. Read observe_pocket3_state first for current values and allowed ranges: pan_deg and tilt_deg are degrees in the device reference; zoom_ratio is a multiplier (e.g. 2.5 for 2.5x) using the user-confirmed mapping zoom_raw/100; zoom_raw is the integer native value. Use the corresponding live range, not a fixed assumed range. Only the specified control changes; the camera driver quantizes to the native step and rejects out-of-range values. A successful write is acceptance, not confirmed physical arrival; read state and a new image afterward to verify. Timeout has an unknown outcome: do not blindly retry; read state first. This adjusts the camera only and does not move the robot chassis.", inputSchema={"type": "object", "properties": {"control": {"type": "string", "enum": ["pan_deg", "tilt_deg", "zoom_ratio", "zoom_raw"]}, "value": {"type": "number"}}, "required": ["control", "value"], "additionalProperties": False}),
         Tool(name="observe_phone_history", description="Read the wide-angle phone photograph saved for one earlier navigation cycle. Call it only when the current view needs comparison with a past view. The cycle argument is that cycle's number. A cycle that did not call observe_phone_image has no saved image.", inputSchema={"type": "object", "properties": {"cycle": {"type": "integer"}}, "required": ["cycle"], "additionalProperties": False}),
         Tool(name="sensor_health", description="Read source availability and age only when needed to select navigation information. Do not use for routine health checks or error diagnosis; this tool does not start or repair devices.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
     ]
-    if os.getenv("VLN_POCKET3_DIRECTED_ONLY") == "1":
-        tools = [tool for tool in tools if tool.name not in {"observe_pocket3_image", "observe_pocket3_image_hd"}]
     if cfg.phone_coarse_location_enabled:
         tools.append(Tool(name="observe_phone_coarse_location", description="Read independent approximate phone location as optional visual context, including WGS84 location, provider, reported accuracy and data age; when a matching fresh GCJ02 conversion and target are available, return robot-recomputed distance and geographic compass direction. Check ok/usable_for_visual_context; direction is null when the target is too close relative to position uncertainty. This is not precise indoor navigation, robot heading or robot-relative left/right, and never provides motor commands. Missing strict GPS/key/walking guidance does not by itself invalidate this separate context. Only reads the existing phone-navigation channel; never starts location, navigation or an app.", inputSchema={"type": "object", "properties": {}, "additionalProperties": False}))
     if cfg.phone_navigation_target_enabled:
@@ -155,30 +152,12 @@ async def list_tools(ctx, params) -> ListToolsResult:
     if getattr(cfg, "motion_backend", "lidar") == "lidar":
         tools.append(Tool(
             name="observe_lidar",
-            description=("Read map pose, goal and progress without stopping. include_image=true adds /esdf_map "
-                         "distance field with /dynamic_obstacles in orange-red, plus a small hollow blue ROBOT "
-                         "position ring and thin valid-yaw arrow, without opaque map labels. Uniform borders are cropped without resampling; geometry "
-                         "describes this frame's native picture. Pixel tools use its native u/v and token within "
-                         "plot_rect, never client display pixels, old geometry or secondary scaling. Map x/y are "
-                         "absolute metres, not GPS; justified goals may lie outside the picture. "
-                         "Combine visual detail, wide-field/long-range lidar and phone navigation for justified "
-                         "long-distance goals and necessary intermediate points. Phone views are limited; lidar "
-                         "may have nearby noise, distortion or missed/false detections from environmental or "
-                         "hardware factors. Bright, unmarked or marker-covered cells do not prove traversability. "
-                         "Lidar owns low-level path planning and avoidance; do not audit its path or bypass stops. "
-                         "Invalid poses are not guessed. pose_stamp_ns is independent of map timestamps; fresh "
-                         "does not imply synchronized layers. Archive keeps identical model PNG bytes plus the "
-                         "full frame and transform. The old grid view is temporarily unavailable. Read-only."),
-            inputSchema={"type": "object", "properties": {
-                "include_image": {"type": "boolean", "default": False,
-                                  "description": "true 返回自适应ESDF与障碍融合图及当前图片geometry；false 仅读取状态。"},
-                "view": {"type": "string", "enum": ["fused"], "default": "fused",
-                         "description": "fused：ESDF灰度底图叠加橙红障碍、蓝色小空心圈（ROBOT）和细朝向箭头，无黑底文字块；仅裁纯色边缘，不缩放。geometry为本帧原生图，像素点用图内u/v+token，地图外点用可靠map x/y。完整全图另存；图例、标记和时间以返回值为准。"}},
-                "additionalProperties": False}))
-    for tool in tools:
-        if tool.name.startswith("observe_pocket3_") or tool.name == "set_pocket3_control":
-            tool.description = ("TEMPORARILY DISABLED by the user: do not call until Pocket 3 is explicitly restored. "
-                                + tool.description)
+            description=("Read current map pose, goal and progress without stopping. Map x/y are absolute "
+                         "metres; use reliable position evidence when setting goals. Combine Pocket 3 and "
+                         "phone camera observations with phone navigation routes to plan the destination "
+                         "and necessary intermediate points. Lidar owns low-level path planning, obstacle "
+                         "avoidance and tracking; do not bypass stops. Read-only."),
+            inputSchema={"type": "object", "properties": {}, "additionalProperties": False}))
     return ListToolsResult(tools=tools)
 
 
@@ -239,16 +218,23 @@ def _depth_result() -> CallToolResult:
 async def call_tool(ctx, params) -> CallToolResult:
     name = params.name
     arguments = params.arguments or {}
-    if name == "observe_lidar":
-        data = await asyncio.to_thread(_bridge_request, json.dumps({"op": "observe_lidar", **arguments}), 4000)
-        image = data.pop("image_base64", None)
-        content = [TextContent(type="text", text=json.dumps(data, ensure_ascii=False, allow_nan=False))]
-        if data.get("ok") and image:
-            content.append(ImageContent(type="image", data=image, mimeType="image/png"))
-        return CallToolResult(content=content, isError=not bool(data.get("ok")))
-    if os.getenv("VLN_POCKET3_DIRECTED_ONLY") == "1" and name in {"observe_pocket3_image", "observe_pocket3_image_hd"}:
+    if name == "observe_phone_gps":
         return CallToolResult(content=[TextContent(type="text", text=json.dumps({
-            "ok": False, "error": "This session requires observe_pocket3_at with pan_deg, tilt_deg and resolution"}))], isError=True)
+            "ok": False, "error": "tool_disabled", "tool": name}))], isError=True)
+    if name == "observe_lidar":
+        # Keep old state-only callers working, but never forward a request for a
+        # model-facing map picture, including calls using a stale tool schema.
+        if (not isinstance(arguments, dict) or set(arguments) - {"include_image"}
+                or arguments.get("include_image", False) is not False):
+            return CallToolResult(content=[TextContent(type="text", text=json.dumps({
+                "ok": False, "error": "lidar_image_observation_disabled"}))], isError=True)
+        data = await asyncio.to_thread(
+            _bridge_request, json.dumps({"op": "observe_lidar", "include_image": False}), 4000)
+        data = {key: value for key, value in data.items()
+                if key not in {"image_base64", "full_image_base64", "jpeg_base64", "images",
+                               "layer_legend", "views", "view", "geometry", "robot_pixel"}}
+        content = [TextContent(type="text", text=json.dumps(data, ensure_ascii=False, allow_nan=False))]
+        return CallToolResult(content=content, isError=not bool(data.get("ok")))
     if name == "observe_pocket3_at":
         try:
             timeout_ms = float(cfg.pocket3_control_timeout_ms)
@@ -316,12 +302,6 @@ async def call_tool(ctx, params) -> CallToolResult:
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(frame, separators=(",", ":"), allow_nan=False))])
     if name == "observe_phone_navigation":
         frame = await _phone_context()
-        return CallToolResult(content=[TextContent(type="text", text=json.dumps(frame, separators=(",", ":"), allow_nan=False))])
-    if name == "observe_phone_gps":
-        frame = {"sensor": "phone_gps", "topic": cfg.phone_gps_topic,
-                 "available": False, "has_fix": False, "fresh": False,
-                 "latitude": None, "longitude": None, "altitude": None,
-                 **_bridge_request("phone_gps")}
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(frame, separators=(",", ":"), allow_nan=False))])
     if name == "observe_phone_history":
         return _phone_history_result(arguments)

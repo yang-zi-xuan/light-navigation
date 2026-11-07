@@ -166,13 +166,12 @@ class StepDurationTests(unittest.TestCase):
     def test_active_prompt_advertises_sixty_seconds_and_nominal_speed(self):
         # The autonomous prompt is data-only: no agent import, credentials or network.
         self.assertIn('1.0 到 60.0 秒', NAV_INSTRUCTIONS)
-        self.assertIn('60.0 秒是上限', NAV_INSTRUCTIONS)
+        self.assertIn('60秒仅为上限', NAV_INSTRUCTIONS)
         self.assertNotIn('20.0 秒是上限', NAV_INSTRUCTIONS)
-        self.assertIn('不是固定时长', NAV_INSTRUCTIONS)
-        self.assertIn('duration_s ≈ 距离 / 预计速度', NAV_INSTRUCTIONS)
-        self.assertIn('0.5 米/秒', NAV_INSTRUCTIONS)
-        self.assertIn('较长动作', NAV_INSTRUCTIONS)
-        self.assertIn('16 秒', NAV_INSTRUCTIONS)
+        self.assertIn('按距离/预计速度选时长', NAV_INSTRUCTIONS)
+        self.assertIn('初始参考约0.5米/秒', NAV_INSTRUCTIONS)
+        self.assertIn('长距离规划', NAV_INSTRUCTIONS)
+        self.assertIn('8米约16秒', NAV_INSTRUCTIONS)
         self.assertNotIn('前向满杆约 1.0 m/s', NAV_INSTRUCTIONS)
 
 

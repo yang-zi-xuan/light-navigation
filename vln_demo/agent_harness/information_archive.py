@@ -1,4 +1,4 @@
-"""Bounded asynchronous archives of exact phone and original fused map images.
+"""Bounded asynchronous archives of exact camera and phone map images.
 
 Only the worker decodes images or touches disk. An archive error is metadata,
 never a failed observation or an instruction to retry a sensor or motion tool.
@@ -21,7 +21,7 @@ from .archive_directories import task_directories
 from .lidar_goal_archive import _atomic_write, _safe_name, default_archive_dir
 
 
-SOURCES = frozenset({"phone", "phone_hd", "route_map", "route_screen", "map_fused"})
+SOURCES = frozenset({"phone", "phone_hd", "pocket3", "pocket3_hd", "route_map", "route_screen", "map_fused"})
 FORMATS = {"image/png": ("PNG", ".png"), "image/jpeg": ("JPEG", ".jpg")}
 
 
@@ -62,7 +62,7 @@ class InformationArchive:
             task_id = payload.get("task_id")
             if not isinstance(task_id, str) or not task_id or len(task_id) > 4096:
                 return self._error("invalid_task_id", observation_id)
-            if payload.get("tool") not in {"robot_observe", "set_phone_navigation_view"}:
+            if payload.get("tool") not in {"robot_observe", "robot_camera", "set_phone_navigation_view"}:
                 return self._error("unsupported_information_tool", observation_id)
             if not isinstance(payload.get("arguments"), dict) or not isinstance(payload.get("result"), dict):
                 return self._error("invalid_information_metadata", observation_id)

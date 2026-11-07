@@ -27,6 +27,7 @@ TERMINAL_TOOLS = {"set_lidar_goal", "step", "finish_navigation", "answer_user"}
 REMOTE_STOPS = {"estop", "remote_override", "remote_buttons", "remote_unavailable"}
 KNOWN_REJECTIONS = REMOTE_STOPS | {"phone_stale", "image_stale", "livox_stale",
                                    "non-finite stick command", "invalid stick limits"}
+DISABLED_MODEL_TOOLS = {"observe_phone_gps", "robot_goal_pixel", "set_lidar_goal_pixel"}
 
 
 def exploration_hint(batch_limit: int, backend: str = "direct") -> str:
@@ -351,6 +352,19 @@ class GuardedMCPServer(MCPServerStdio):
 
     async def list_tools(self, run_context=None, agent=None):
         tools = await super().list_tools(run_context, agent)
+        tools = [tool for tool in tools if leaf(tool.name) not in DISABLED_MODEL_TOOLS]
+        # Apply the sensor policy even when an older backend still advertises
+        # image arguments. Status observation remains available.
+        for index, tool in enumerate(tools):
+            if leaf(tool.name) == "observe_lidar":
+                tool = tool.model_copy(deep=True)
+                schema = getattr(tool, "input_schema", None)
+                if schema is None:
+                    schema = tool.inputSchema
+                schema.clear()
+                schema.update(type="object", properties={}, additionalProperties=False)
+                tool.description = "只读雷达导航状态、map位姿、目标和进度。"
+                tools[index] = tool
         state = self.round_context
         if state is None:
             return tools
@@ -371,6 +385,8 @@ class GuardedMCPServer(MCPServerStdio):
         for tool in tools:
             state.tool_schemas[tool.name] = {key: value for key, value in plain(tool).items()
                                            if key in {"name", "description", "inputSchema"}}
+        state.tool_schemas = {name: tool for name, tool in state.tool_schemas.items()
+                              if leaf(name) not in DISABLED_MODEL_TOOLS}
         if not state.can_observe:
             state.tool_schemas = {name: tool for name, tool in state.tool_schemas.items()
                                   if leaf(name) in TERMINAL_TOOLS}
@@ -390,9 +406,18 @@ class GuardedMCPServer(MCPServerStdio):
                      "command_outcome_unknown": True, "reconciliation": status})
 
     async def call_tool(self, tool_name, arguments, meta=None):
+        name = leaf(tool_name)
+        if name in DISABLED_MODEL_TOOLS:
+            return error_result("tool_temporarily_unavailable", "该模型工具暂不可用")
+        if name == "observe_lidar":
+            sensor_args = business_arguments(arguments or {})
+            if (set(sensor_args) - {"include_image"}
+                    or sensor_args.get("include_image", False) is not False):
+                return error_result("lidar_image_temporarily_unavailable", "仅可读取雷达导航状态")
         state = self.round_context
         if state is None:
-            return await self._backend_call(tool_name, arguments, meta)
+            backend_args = {**(arguments or {}), "include_image": False} if name == "observe_lidar" else arguments
+            return await self._backend_call(tool_name, backend_args, meta)
         args = business_arguments(arguments or {})
         permit = state.take_permit(tool_name, args)
         if permit is None:
@@ -428,7 +453,8 @@ class GuardedMCPServer(MCPServerStdio):
                     else:
                         result = await self._backend_call(tool_name, args, meta)
                 else:
-                    result = await self._backend_call(tool_name, args, meta)
+                    backend_args = {**args, "include_image": False} if permit.name == "observe_lidar" else args
+                    result = await self._backend_call(tool_name, backend_args, meta)
             except asyncio.CancelledError:
                 state.store.add_record("tool_cancelled", {"command_outcome_unknown": permit.name == "step"},
                                        cycle=state.cycle, source=permit.name, batch=permit.batch,

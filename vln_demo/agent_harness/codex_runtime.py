@@ -18,7 +18,6 @@ from types import SimpleNamespace
 
 from .codex_tools import validate
 from .decision_journal import DecisionJournal, safe_emit
-from .lidar_fused import SELECTION_GUIDANCE
 
 
 def failure(error, **extra):
@@ -50,7 +49,7 @@ def compact_state(state):
             "direct_protocol", "motion_backend", "snapshot_id", "health", "waypoint_queue",
             "planning_bounds_m", "history", "observation_ages", "navigation_state_ok",
             "state_bridge_age_s", "state_source_age_s", "source_topics", "source_stamps_ns",
-            "source_ages_s", "source_skew_s", "layer_legend", "source_grid_topic",
+            "source_ages_s", "source_skew_s", "source_grid_topic",
             "esdf_reused", "esdf_age_s", "obstacles_age_s", "source_received_ages_s",
             "synchronized", "esdf_snapshot_reused", "freshness_basis")
     result = {key: state[key] for key in keys if key in state}
@@ -167,30 +166,9 @@ class RobotRuntime:
         return result
 
     async def observation(self, source):
-        if source == "map_grid":
+        if source in {"map_fused", "map_grid", "map_local", "map_overview", "gps"}:
             return failure("source_temporarily_unavailable", source=source,
-                           replacement="map_fused", observation_token=None), []
-        if source == "map_fused":
-            if self.backend != "lidar":
-                return failure("requires_lidar_backend", source=source), []
-            view = source[4:]
-            data = await self.rpc({"op": "observe_lidar", "include_image": True, "view": view})
-            encoded = data.pop("image_base64", None)
-            result = compact_state(data)
-            # Keep the current selection policy visible even when a long-lived
-            # ROS bridge still carries an earlier version of the image legend.
-            previous_legend = result.get("layer_legend")
-            legend = dict(previous_legend) if isinstance(previous_legend, dict) else {}
-            legend["selection_guidance"] = SELECTION_GUIDANCE
-            result["layer_legend"] = legend
-            result.update(source=source, snapshot_id=data.get("snapshot_id"),
-                          view=view, geometry=compact_map_geometry(data.get("views", {}).get(view)),
-                          source_grid_topic=data.get("source_grid_topic"),
-                          robot_pixel=data.get("views", {}).get(view, {}).get("robot_pixel"),
-                          pose_stamp_ns=data.get("pose_stamp_ns"),
-                          observation_token=self.bind(data, view) if encoded else None)
-            return result, ([{"data": encoded, "mime_type": "image/png", "source": source}]
-                            if encoded and data.get("ok") else [])
+                           observation_token=None), []
         if source == "depth":
             from .codex_depth import CodexDepthReader
             if self.depth is None:
@@ -204,9 +182,9 @@ class RobotRuntime:
                 setattr(self, source, reader)
             return await reader.read()
         command = {"phone": "phone_image", "phone_hd": "phone_image_hd", "pocket3": "pocket3_image",
-                   "pocket3_hd": "pocket3_image_hd", "color": "realsense_color", "gps": "phone_gps",
+                   "pocket3_hd": "pocket3_image_hd", "color": "realsense_color",
                    "route": "phone_navigation", "camera_state": "pocket3_state"}[source]
-        if source.startswith("pocket3"):
+        if source.startswith("pocket3") or source == "camera_state":
             async with self.camera_lock:
                 data = await self.rpc(command, 1500)
         else:
@@ -221,9 +199,8 @@ class RobotRuntime:
                 if encoded and data.get("ok") and data.get("fresh", True) else [])
 
     async def observe(self, sources, include_state=False):
-        has_map = "map_fused" in sources
-        need_state = sources != ["map_grid"] and not has_map and (include_state or not any(
-            token.get("owner") == self.owner for token in self.tokens.values()))
+        need_state = include_state or not any(
+            token.get("owner") == self.owner for token in self.tokens.values())
         tasks = [self.observation(source) for source in sources]
         if need_state:
             tasks.append(self.status())
@@ -457,10 +434,13 @@ class RobotRuntime:
                 self.save()
             return {**reply, "scope": "this_session"}
 
-    async def camera(self, args):
+    async def camera(self, args, name="robot_camera"):
+        if name == "set_pocket3_control":
+            from .pocket3_control import validate_control_request
+            validate_control_request(args)
         async with self.camera_lock:
             rid = args["request_id"]
-            signature = json.dumps(["robot_camera", args], sort_keys=True)
+            signature = json.dumps([name, args], sort_keys=True)
             if rid in self.records:
                 if self.records[rid]["signature"] != signature:
                     return failure("request_id_conflict"), []
@@ -471,25 +451,30 @@ class RobotRuntime:
                       "receipt": failure("camera_outcome_unknown", may_have_applied=True)}
             self.records[rid] = record
             self.save()
+            if name == "set_pocket3_control":
+                metadata = await self.rpc({"op": "pocket3_control", **args})
+                record["receipt"] = {**metadata, "request_id": rid}
+                self.save()
+                return record["receipt"], []
             from .pocket3_observation import Pocket3Observer
             observer = Pocket3Observer()
             metadata, frames = await observer.observe(
                 {key: value for key, value in args.items() if key != "request_id"}, self.rpc)
             record["receipt"] = {**metadata, "request_id": rid}
             self.save()
-            return record["receipt"], [{"source": "pocket3_" + stream, "data": frame["jpeg_base64"],
+            return record["receipt"], [{"source": "pocket3" if stream == "low" else "pocket3_hd", "data": frame["jpeg_base64"],
                                         "mime_type": frame.get("mime_type", "image/jpeg")}
                                        for stream, frame in frames.items()]
 
     async def archive_information(self, name, args, data, images, requested_ns, returned_ns):
-        """Hand returned phone and fused map pictures to the persistent bridge worker.
+        """Hand returned camera and phone map pictures to the persistent bridge worker.
 
         Only an enqueue acknowledgement is awaited. No second sensor read,
         image conversion or local disk write happens in the model client.
         """
         selected = [{**frame, "image_index": index} for index, frame in enumerate(images)
                     if isinstance(frame, dict) and frame.get("source") in {
-                        "phone", "phone_hd", "route_map", "route_screen", "map_fused"}
+                        "phone", "phone_hd", "pocket3", "pocket3_hd", "route_map", "route_screen"}
                     and frame.get("data")]
         if not selected:
             return None
@@ -548,7 +533,7 @@ class RobotRuntime:
         archive_args = None
         try:
             validate(name, args)
-            if name in {"robot_observe", "set_phone_navigation_view"}:
+            if name in {"robot_observe", "robot_camera", "set_phone_navigation_view"}:
                 archive_args = copy.deepcopy(args)
             if name == "robot_status":
                 data, images = await self.status(**args), []
@@ -558,7 +543,7 @@ class RobotRuntime:
                 data, images = await self.set_phone_navigation_target(args), []
             elif name == "set_phone_navigation_view":
                 data, images = await self.set_phone_navigation_view(args)
-            elif name in ("robot_move", "robot_goal", "robot_goal_pixel", "robot_set_final", "robot_append_final",
+            elif name in ("robot_move", "robot_goal", "robot_set_final", "robot_append_final",
                           "robot_add_waypoint", "robot_remove_waypoints"):
                 data, images = await self.motion(name, args), []
             elif name == "robot_query":
@@ -567,7 +552,7 @@ class RobotRuntime:
             elif name == "robot_stop":
                 data, images = await self.stop(**args), []
             else:
-                data, images = await self.camera(args)
+                data, images = await self.camera(args, name)
         except Exception as exc:
             # Invalid inputs are tool errors, not transport failures; avoid
             # returning schemas or giant instances from ValidationError.

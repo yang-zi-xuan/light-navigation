@@ -85,7 +85,7 @@ class AutonomousNavigationTests(unittest.IsolatedAsyncioTestCase):
                 return
             if first_state is None:
                 first_state = state
-                await harness.response(agent, inputs, state, hooks, [model_call("observe_phone_gps")])
+                await harness.response(agent, inputs, state, hooks, [model_call("observe_phone_navigation")])
                 self.assertEqual(state.batches_used, 1)
                 await harness.response(agent, inputs, state, hooks, text="PLAIN_TEXT_WITHOUT_A_TERMINAL_TOOL")
                 return FakeResult(inputs, "PLAIN_TEXT_WITHOUT_A_TERMINAL_TOOL")
@@ -99,7 +99,7 @@ class AutonomousNavigationTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             harness = NavigationHarness(directory, script,
-                                        {"observe_phone_gps": tool_result({"ok": False, "has_fix": False}),
+                                        {"observe_phone_navigation": tool_result({"ok": False, "navigable": False}),
                                          "observe_pocket3_state": tool_result({"ok": True})})
             self.assertIn("导航成功", await harness.run())
         self.assertIs(harness.runner_contexts[0], harness.runner_contexts[1])

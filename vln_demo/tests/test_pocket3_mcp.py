@@ -21,13 +21,18 @@ POCKET_TOOLS = (
 
 
 class Pocket3McpTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        phone = patch.object(mcp_server, "_phone_context", return_value={})
+        phone.start()
+        self.addCleanup(phone.stop)
+
     async def test_both_streams_are_discoverable_alongside_existing_phone_tools(self):
         tools = (await mcp_server.list_tools(None, None)).tools
         names = [tool.name for tool in tools]
         self.assertEqual(len(names), len(set(names)))
         self.assertTrue({
             "observe_pocket3_image", "observe_pocket3_image_hd", "observe_phone_image",
-            "observe_phone_image_hd", "observe_phone_history", "observe_phone_gps",
+            "observe_phone_image_hd", "observe_phone_history",
             "observe_phone_navigation", "observe_realsense_color", "sensor_health",
         } <= set(names))
         by_name = {tool.name: tool for tool in tools}
@@ -36,6 +41,8 @@ class Pocket3McpTests(unittest.IsolatedAsyncioTestCase):
                 schema = by_name[name].model_dump(by_alias=True)["inputSchema"]
                 self.assertEqual(schema["properties"], {})
                 self.assertFalse(schema["additionalProperties"])
+                self.assertNotIn("DISABLED", by_name[name].description)
+                self.assertIn("1.55 m", by_name[name].description)
 
     async def test_each_call_fetches_only_selected_stream_and_one_image_with_metadata(self):
         for tool, command, topic, width, height in POCKET_TOOLS:
@@ -194,7 +201,7 @@ class Pocket3SettingsTests(unittest.TestCase):
 
 
 class Pocket3PromptTests(unittest.TestCase):
-    def test_active_and_legacy_prompts_keep_pocket_disabled(self):
+    def test_active_and_legacy_prompts_expose_pocket_observation_and_controls(self):
         package = Path(__file__).resolve().parents[1] / "agent_harness"
         agent_tree = ast.parse((package / "agent.py").read_text(encoding="utf-8"))
         alias = next(node for node in agent_tree.body if isinstance(node, ast.Assign)
@@ -212,9 +219,10 @@ class Pocket3PromptTests(unittest.TestCase):
         self.assertEqual(set(prompts), {"UnifiedInstructions", "LegacyNavigationSession.prompt"})
         for name, prompt in prompts.items():
             with self.subTest(prompt=name):
-                for keyword in ("Pocket 3暂时禁用", "用户明确恢复前", "observe_pocket3_*", "set_pocket3_control"):
+                for keyword in ("Pocket 3", "1.55", "observe_pocket3_at", "set_pocket3_control"):
                     self.assertIn(keyword, prompt)
-                self.assertNotIn("优先转动云台", prompt)
+                self.assertNotIn("暂时禁用", prompt)
+                self.assertNotIn("用户明确恢复前", prompt)
 
 
 

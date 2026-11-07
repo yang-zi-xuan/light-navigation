@@ -10,16 +10,18 @@ from agent_harness.pocket3_observation import Pocket3Observer
 
 
 class Pocket3DirectedMcpTests(unittest.IsolatedAsyncioTestCase):
-    async def test_navigation_session_requires_direction_for_all_pocket_images(self):
+    async def test_all_pocket_observation_tools_remain_available_with_legacy_session_flag(self):
         with patch.dict('os.environ', {'VLN_POCKET3_DIRECTED_ONLY': '1'}):
             names = {tool.name for tool in (await mcp_server.list_tools(None, None)).tools}
-            self.assertIn('observe_pocket3_at', names)
-            self.assertNotIn('observe_pocket3_image', names)
-            self.assertNotIn('observe_pocket3_image_hd', names)
-            with patch.object(mcp_server, '_bridge_request') as request:
+            self.assertTrue({'observe_pocket3_at', 'observe_pocket3_image',
+                             'observe_pocket3_image_hd', 'observe_pocket3_state',
+                             'set_pocket3_control'} <= names)
+            with patch.object(mcp_server, '_bridge_request', return_value={
+                    'ok': True, 'jpeg_base64': 'anBlZw=='}) as request:
                 result = await mcp_server.call_tool(None, SimpleNamespace(name='observe_pocket3_image', arguments={}))
-            request.assert_not_called()
-            self.assertTrue(result.model_dump(by_alias=True)['isError'])
+            request.assert_called_once_with('pocket3_image', timeout_ms=1500)
+            self.assertFalse(result.model_dump(by_alias=True)["isError"])
+            self.assertEqual([part.type for part in result.content], ['text', 'image'])
 
     async def test_direction_and_resolution_are_required_in_one_tool(self):
         tools = (await mcp_server.list_tools(None, None)).tools

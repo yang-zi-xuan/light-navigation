@@ -5,14 +5,13 @@ import math
 from jsonschema import Draft202012Validator
 
 
-SOURCES = ["map_fused", "map_grid", "phone", "phone_hd", "pocket3", "pocket3_hd",
-           "depth", "color", "gps", "route", "route_map", "route_screen", "camera_state"]
+SOURCES = ["phone", "phone_hd", "pocket3", "pocket3_hd", "depth", "color",
+           "route", "route_map", "route_screen", "camera_state"]
 ID = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}
 NUMBER = {"type": "number"}
 REASON = {"type": "string", "minLength": 1, "maxLength": 500}
 BINDING = {"request_id": ID, "observation_token": ID, "reason": REASON}
-POINT = {"waypoint_id": ID, "x": NUMBER, "y": NUMBER, "u": NUMBER, "v": NUMBER,
-         "yaw_deg": NUMBER}
+POINT = {"waypoint_id": ID, "x": NUMBER, "y": NUMBER, "yaw_deg": NUMBER}
 
 PHONE_POINT = {"type": "object", "properties": {
     "longitude": {"type": "number", "minimum": -180, "maximum": 180},
@@ -47,10 +46,10 @@ TOOLS = {
         {"detail": {"type": "boolean", "default": False}}, read_only=True),
     "robot_observe": spec(
         "读取1–3个必要来源及新鲜度，同次返回文字和原生图片；include_state=true附状态。"
-        "phone/phone_hd看细节，map_fused看广域和远距离空间关系；蓝色小空心圈（ROBOT）标机器人，细箭头标朝向。"
-        "融合各来源规划终点和必要中间点，依据充分时尽量长距离规划。地图外点用可靠map x/y；像素点须在本帧geometry.plot_rect内，用原生u/v和observation_token，不用界面显示像素。"
-        "route为文字导航，route_map/route_screen为手机地图/界面，不能当雷达目标图。"
-        "按ok/fresh及导航navigable判断可用性。map_grid和Pocket 3暂不可用。",
+        "Pocket 3安装高度约离地1.55米，独立云台便于转动，可持续获取更广泛的信息；pocket3/pocket3_hd为普通/高清图，camera_state读云台与变焦状态。"
+        "结合Pocket相机、手机和导航计算路线等信息规划终点及必要中间点，依据充分时尽量长距离规划。"
+        "route为文字导航，route_map/route_screen为手机地图/界面；相机和手机地图像素不能直接作运动目标。"
+        "按ok/fresh及导航navigable判断可用性；雷达负责底层规划、避障和跟踪。",
         {"sources": {"type": "array", "items": {"type": "string", "enum": SOURCES},
                      "minItems": 1, "maxItems": 3, "uniqueItems": True},
          "include_state": {"type": "boolean", "default": False}}, ["sources"], True),
@@ -60,22 +59,19 @@ TOOLS = {
          "duration_s": {"type": "number", "minimum": 0.1, "maximum": 5}},
         [*BINDING, "lx", "ly", "rx", "duration_s"]),
     "robot_goal": spec(
-        "仅lidar：提交map绝对x/y米制目标，替换旧目标并清空队列；yaw_deg可选，从+X逆时针。坐标有可靠依据可在图外，不能传经纬度。无需token或预检；返回受理后继续任务观察，不等待到达。",
+        "仅lidar：依据Pocket、手机和路线信息确定目标相对位移，按当前pose.yaw转到map坐标系后加pose.x/y，直接提交绝对x/y米制目标，无需查看雷达图。替换旧目标并清空队列；yaw_deg可选，从+X逆时针。坐标须有可靠依据，不能传经纬度或相机像素。无需token或预检；受理后继续任务观察，不等待到达。",
         {**BINDING, "x": NUMBER, "y": NUMBER, "yaw_deg": NUMBER}, ["request_id", "reason", "x", "y"]),
-    "robot_goal_pixel": spec(
-        "仅lidar：以本帧map_fused原生u/v+observation_token选点，由工具按geometry换算；替换目标并清空队列。像素须在geometry.plot_rect内，不二次缩放、不用客户端显示像素或旧帧参数。图外点改用有依据的map x/y；手机/相机像素和经纬度不能直接作目标。融合视觉、雷达和导航依据，未知不当空闲，遵守底层避障和停止约束。",
-        {**BINDING, "u": NUMBER, "v": NUMBER, "yaw_deg": NUMBER}, [*BINDING, "u", "v"]),
     "robot_set_final": spec(
-        "设置终点；clear_intermediates必填：true清空中间点重置路线，false保留未完成点及顺序，保留点的当前执行不中断。提供唯一waypoint_id和map x/y，或当前map_fused原生u/v+本帧token；启动暂存中间点须用false。",
+        "设置终点；clear_intermediates必填：true清空中间点重置路线，false保留未完成点及顺序，保留点的当前执行不中断。提供唯一waypoint_id；相对位移按当前pose.yaw转到map后加pose.x/y，直接提交map x/y，无需查看雷达图；启动暂存中间点须用false。",
         {**BINDING, **POINT, "clear_intermediates": {
             "type": "boolean", "description": "Explicit route choice: true clears prior intermediates; false retains them in order."}},
-        ["request_id", "reason", "waypoint_id", "clear_intermediates"]),
+        ["request_id", "reason", "waypoint_id", "x", "y", "clear_intermediates"]),
     "robot_append_final": spec(
-        "原子追加新终点：保留中间点顺序，将未完成旧终点移为最后中间点，再设新终点，当前点及执行不中断。无旧终点则直接设置，已完成旧终点不重复经过。提供唯一waypoint_id和map x/y，或当前map_fused原生u/v+本帧token；转换后最多4个中间点。超限、ID重复或服务不支持时整次拒绝，不拆成多步。",
-        {**BINDING, **POINT}, ["request_id", "reason", "waypoint_id"]),
+        "原子追加新终点：保留中间点顺序，将未完成旧终点移为最后中间点，再设新终点，当前点及执行不中断。无旧终点则直接设置，已完成旧终点不重复经过。提供唯一waypoint_id；相对位移按当前pose.yaw转到map后加pose.x/y，直接提交map x/y，无需查看雷达图；转换后最多4个中间点。超限、ID重复或服务不支持时整次拒绝，不拆成多步。",
+        {**BINDING, **POINT}, ["request_id", "reason", "waypoint_id", "x", "y"]),
     "robot_add_waypoint": spec(
-        "添加必要中间点，最多4个。提供唯一waypoint_id及map x/y或当前map_fused原生u/v+本帧token。before_id插到指定中间点之前，省略则追加；无终点时暂存不执行。普通局部避障交给雷达。",
-        {**BINDING, **POINT, "before_id": ID}, ["request_id", "reason", "waypoint_id"]),
+        "添加必要中间点，最多4个。提供唯一waypoint_id；相对位移按当前pose.yaw转到map后加pose.x/y，直接提交map x/y，无需查看雷达图。before_id插到指定中间点之前，省略则追加；无终点时暂存不执行。普通局部避障交给雷达。",
+        {**BINDING, **POINT, "before_id": ID}, ["request_id", "reason", "waypoint_id", "x", "y"]),
     "robot_remove_waypoints": spec(
         "按已知ID原子删除未完成中间点，其他顺序保留；删除当前点则切到下一点。不能删除终点。ID/顺序见waypoint_queue，未知回执查原request_id。",
         {**BINDING, "ids": {"type": "array", "items": ID, "minItems": 1,
@@ -87,27 +83,21 @@ TOOLS = {
         "取消本会话已知运动和队列，不解除手柄、急停或显式暂停。结束任务必须调用并按真实回执报告。",
         {"reason": REASON}, ["reason"]),
     "robot_camera": spec(
-        "Pocket 3暂时禁用，用户明确恢复前不得调用。恢复后pan_deg/tilt_deg为设备绝对角，非机身方向；不移动底盘。",
+        "转动离地约1.55米的Pocket 3独立云台并读取转向后新图。云台便于转动，可持续获取更广泛的信息；pan水平扫视左右，tilt俯仰抬头或低头，roll横滚使画面倾斜且当前只读。pan_deg/tilt_deg为设备绝对角，非机身方向；内部检查实时可写范围并确认回读。resolution选low普通图、hd高清图或both两张。超时可能已生效，先读camera_state再决定；不移动底盘。",
         {"request_id": ID, "pan_deg": NUMBER, "tilt_deg": NUMBER,
-         "resolution": {"type": "string", "enum": ["low", "hd"]}},
+         "resolution": {"type": "string", "enum": ["low", "hd", "both"]}},
         ["request_id", "pan_deg", "tilt_deg", "resolution"]),
+    "set_pocket3_control": spec(
+        "设置Pocket 3单个云台或变焦参数，不移动底盘。云台便于转动，可持续获取更广泛的信息；pan左右扫视，tilt俯仰看高低，roll横滚使画面倾斜且只读。先用robot_observe的camera_state读取当前值、可写范围和步长；pan_deg/tilt_deg为设备绝对角，zoom_ratio为倍率，zoom_raw为原生整数。受理不等于到位，随后读状态和新图核实；结果未知先读状态，不盲目重发。",
+        {"request_id": ID, "control": {"type": "string", "enum": ["pan_deg", "tilt_deg", "zoom_ratio", "zoom_raw"]},
+         "value": NUMBER}, ["request_id", "control", "value"]),
 }
-
-for _point_tool in ("robot_set_final", "robot_append_final", "robot_add_waypoint"):
-    TOOLS[_point_tool]["inputSchema"]["oneOf"] = [
-        {"required": ["x", "y"], "not": {"anyOf": [{"required": ["u"]}, {"required": ["v"]}]}},
-        {"required": ["u", "v", "observation_token"], "not": {"anyOf": [{"required": ["x"]}, {"required": ["y"]}]}},
-    ]
 
 
 def validate(name, arguments):
     if name not in TOOLS:
         raise ValueError("unknown_tool")
     Draft202012Validator(TOOLS[name]["inputSchema"]).validate(arguments)
-    if name in {"robot_set_final", "robot_append_final", "robot_add_waypoint"}:
-        coordinates = {key for key in ("x", "y", "u", "v") if key in arguments}
-        if coordinates not in ({"x", "y"}, {"u", "v"}):
-            raise ValueError("provide_exactly_one_coordinate_pair: x/y or u/v")
 
     def finite(value):
         if isinstance(value, float) and not math.isfinite(value):

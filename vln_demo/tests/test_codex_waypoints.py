@@ -1,4 +1,4 @@
-"""Queue tools preserve image geometry, coordinates and durable request receipts."""
+"""Queue tools preserve metric coordinates and durable request receipts."""
 import copy
 import math
 import unittest
@@ -11,9 +11,7 @@ class WaypointToolTests(unittest.IsolatedAsyncioTestCase):
     async def setup_runtime(self, backend='lidar', **kwargs):
         fake = Backend()
         runtime = RobotRuntime(backend, request=fake.request, **kwargs)
-        observed, _ = await runtime.call('robot_observe', {'sources': ['map_fused']}) if backend == 'lidar' else (None, None)
-        token = (observed['observations'][0]['observation_token'] if observed else
-                 (await runtime.status())['observation_token'])
+        token = (await runtime.status())['observation_token']
         binding = {'request_id': 'edit', 'observation_token': token, 'reason': 'ordered task route'}
         return runtime, fake, binding
 
@@ -29,7 +27,7 @@ class WaypointToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result['waited_for_arrival'])
             self.assertEqual(images, [])
             self.assertEqual([p['op'] for p in fake.calls],
-                             ['observe_lidar', 'archive_information', 'manage_lidar_queue_v2'])
+                             ['lidar_state', 'manage_lidar_queue_v2'])
             wire = fake.calls[-1]
             self.assertEqual(wire['op'], 'manage_lidar_queue_v2')
             self.assertEqual(wire['operation'], operation)
@@ -68,14 +66,12 @@ class WaypointToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(conflict['error'], 'request_id_conflict')
         self.assertEqual(len(fake.motions()), 1)
 
-    async def test_final_keep_route_choice_uses_the_original_pixel_geometry(self):
+    async def test_final_keep_route_choice_rejects_pixels_before_dispatch(self):
         runtime, fake, args = await self.setup_runtime()
         reply, _ = await runtime.call('robot_set_final', {
             **args, 'waypoint_id': 'D', 'u': 80, 'v': 70, 'clear_intermediates': False})
-        self.assertTrue(reply['accepted'], reply)
-        self.assertEqual((fake.calls[-1]['x'], fake.calls[-1]['y']), (1., 1.))
-        self.assertIs(fake.calls[-1]['clear_intermediates'], False)
-        self.assertEqual(reply['snapshot_id'], 'snap-1')
+        self.assertFalse(reply['ok'], reply)
+        self.assertEqual(fake.motions(), [])
 
     async def test_old_bridge_rejects_choice_protocol_without_falling_back_to_clearing(self):
         runtime, fake, args = await self.setup_runtime()
@@ -97,30 +93,23 @@ class WaypointToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call['op'] for call in calls], ['manage_lidar_queue_v2'])
         self.assertEqual(fake.motions(), [])
 
-    async def test_insertion_pixels_use_original_lidar_geometry(self):
+    async def test_metric_insertion_preserves_before_id(self):
         runtime, fake, args = await self.setup_runtime()
         result, _ = await runtime.call('robot_add_waypoint', {
-            **args, 'waypoint_id': 'X', 'before_id': 'B', 'u': 80, 'v': 70})
+            **args, 'waypoint_id': 'X', 'before_id': 'B', 'x': 2, 'y': 3})
         self.assertTrue(result['accepted'], result)
-        wire = fake.calls[-1]
-        self.assertEqual((wire['x'], wire['y']), (1.0, 1.0))
-        self.assertEqual(wire['before_id'], 'B')
-        self.assertEqual(result['snapshot_id'], 'snap-1')
-        rejected, _ = await runtime.call('robot_add_waypoint', {
-            **args, 'request_id': 'outside', 'waypoint_id': 'outside', 'u': 19, 'v': 30})
-        self.assertIn('pixel_outside_map', rejected['error'])
-        self.assertEqual(len(fake.motions()), 1)
+        self.assertEqual((fake.calls[-1]['x'], fake.calls[-1]['y']), (2., 3.))
+        self.assertEqual(fake.calls[-1]['before_id'], 'B')
 
-    async def test_append_final_preserves_pixel_geometry_and_has_no_replacement_flags(self):
+    async def test_append_final_preserves_metric_target_and_has_no_replacement_flags(self):
         runtime, fake, args = await self.setup_runtime()
         result, _ = await runtime.call('robot_append_final', {
-            **args, 'waypoint_id': 'far-end', 'u': 80, 'v': 70})
+            **args, 'waypoint_id': 'far-end', 'x': 1, 'y': 2})
         self.assertTrue(result['accepted'], result)
-        self.assertEqual(result['snapshot_id'], 'snap-1')
         self.assertEqual(len(fake.motions()), 1)
         sent = fake.motions()[0]
         self.assertEqual((sent['op'], sent['operation']), ('manage_lidar_queue_v2', 5))
-        self.assertEqual((sent['x'], sent['y']), (1., 1.))
+        self.assertEqual((sent['x'], sent['y']), (1., 2.))
         self.assertNotIn('clear_intermediates', sent)
         for extra in ({'clear_intermediates': False}, {'before_id': 'old-final'}):
             rejected, _ = await runtime.call('robot_append_final', {
@@ -233,7 +222,7 @@ class WaypointToolTests(unittest.IsolatedAsyncioTestCase):
         denied, _ = await runtime.call('robot_remove_waypoints', {**args, 'request_id': 'manual', 'ids': ['A']})
         self.assertFalse(denied['accepted'])
         self.assertEqual([item['op'] for item in fake.calls],
-                         ['observe_lidar', 'archive_information', 'manage_lidar_queue_v2', 'manage_lidar_queue_v2'])
+                         ['lidar_state', 'manage_lidar_queue_v2', 'manage_lidar_queue_v2'])
         runtime, fake, args = await self.setup_runtime('direct')
         rejected, _ = await runtime.call('robot_add_waypoint', {**args, 'waypoint_id': 'A', 'x': 1, 'y': 2})
         self.assertEqual(rejected['error'], 'backend_mismatch')

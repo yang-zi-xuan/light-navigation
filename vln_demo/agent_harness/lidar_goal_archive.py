@@ -1,4 +1,4 @@
-"""Archive dispatched targets on the exact fused map image used for a decision.
+"""Archive dispatched targets with their explicit or bridge-frozen fused snapshot.
 
 This observer never publishes motion. Its callback and enqueue methods perform
 no filesystem work, and failures remain archive metadata rather than command
@@ -88,7 +88,10 @@ def _snapshot_full_image(snapshot, snapshot_id, map_session_id, model_image=None
 
 
 class LidarGoalArchive:
-    def __init__(self, root=None):
+    def __init__(self, root=None, max_pending=32):
+        if isinstance(max_pending, bool) or not isinstance(max_pending, int) or max_pending < 1:
+            raise ValueError("max_pending must be a positive integer")
+        self.max_pending = max_pending
         self.root = Path(root if root is not None else default_archive_dir()).expanduser().absolute()
         self._directories = task_directories(self.root)
         self._condition = threading.Condition()
@@ -99,7 +102,7 @@ class LidarGoalArchive:
         self._worker = threading.Thread(target=self._run, name="lidar-goal-archive", daemon=True)
         self._worker.start()
 
-    def enqueue(self, payload, receipt, *, submitted_ns, map_session_id):
+    def enqueue(self, payload, receipt, *, submitted_ns, map_session_id, snapshot_factory=None):
         """Queue once per wire command ID; never wait for a picture or disk."""
         try:
             command_id = payload.get("goal_id") or payload.get("request_id")
@@ -134,9 +137,11 @@ class LidarGoalArchive:
                            "full_source_image_path": str(directory / (basename + "_full.png")),
                            "image_path": str(directory / (basename + "_target.png"))}
             source_snapshot_id = context.get("source_snapshot_id")
+            deferred = callable(snapshot_factory) and context.get("source_snapshot_id") in (None, "")
             record = {"version": 4, "command_id": command_id, "task_id": str(task_id),
                       "request_id": str(request_id), "tool": context.get("tool"), "kind": kind,
                       "source_snapshot_id": source_snapshot_id,
+                      "snapshot_origin": "bridge_submission" if deferred else "explicit_snapshot",
                       "submitted_ns": submitted_ns, "enqueued_ns": time.time_ns(),
                       "map_session_id": map_session_id, "payload": copy.deepcopy(payload),
                       "receipt": copy.deepcopy(receipt),
@@ -145,21 +150,25 @@ class LidarGoalArchive:
                                  if key in payload}}
             error = ("invalid_submitted_timestamp" if not valid_stamp else
                      "missing_map_session" if not isinstance(map_session_id, str) or not map_session_id else
-                     "missing_source_snapshot" if not isinstance(source_snapshot_id, str) or not source_snapshot_id else None)
+                     "missing_source_snapshot" if not deferred and (
+                         not isinstance(source_snapshot_id, str) or not source_snapshot_id) else None)
             with self._condition:
                 old = self._jobs.get(command_id)
                 if old is not None:
                     return dict(old["description"])
                 if self._closed:
                     return {"status": "error", "error": "archive_closed", "command_id": command_id}
-                # Capture the already observed frame now. A later fused frame must
-                # never replace the one on which the model based this command.
-                snapshot = self._snapshots.get(source_snapshot_id) if not error else None
-                if not error:
+                if len(self._pending) >= self.max_pending:
+                    return {"status": "error", "error": "archive_queue_full", "command_id": command_id}
+                # Explicit historical IDs retain their strict same-frame contract.
+                # New metric decisions render already frozen inputs on this worker.
+                snapshot = self._snapshots.get(source_snapshot_id) if not error and not deferred else None
+                if not error and not deferred:
                     error = ("source_snapshot_unavailable" if snapshot is None else
                              "map_session_changed" if snapshot.get("map_session_id") != map_session_id else None)
                 job = {"record": record, "description": description,
-                       "snapshot": snapshot if not error else None, "error": error}
+                       "snapshot": snapshot if not error else None, "error": error,
+                       "snapshot_factory": snapshot_factory if deferred and not error else None}
                 self._jobs[command_id] = job
                 self._pending.append(job)
                 self._condition.notify_all()
@@ -217,7 +226,26 @@ class LidarGoalArchive:
                 if not self._pending:
                     return
                 job = self._pending.popleft()
-            self._save(job, job.pop("snapshot"), job.pop("error"))
+            snapshot, error = job.pop("snapshot"), job.pop("error")
+            factory = job.pop("snapshot_factory", None)
+            if factory is not None:
+                try:
+                    snapshot = factory()
+                    if not isinstance(snapshot, dict) or not snapshot.get("ok"):
+                        error = (snapshot.get("error") if isinstance(snapshot, dict) else None) or "decision_snapshot_unavailable"
+                    elif snapshot.get("map_session_id") != job["record"]["map_session_id"]:
+                        error = "map_session_changed"
+                    elif not isinstance(snapshot.get("snapshot_id"), str) or not snapshot["snapshot_id"]:
+                        error = "missing_source_snapshot"
+                    else:
+                        self.update_snapshot(snapshot)
+                        job["record"]["source_snapshot_id"] = snapshot["snapshot_id"]
+                except Exception as exc:
+                    error = "decision_snapshot_render_failed"
+                    job["record"]["snapshot_exception"] = type(exc).__name__
+                if error:
+                    snapshot = None
+            self._save(job, snapshot, error)
 
     def _save(self, job, snapshot, error):
         record = job["record"]
@@ -231,7 +259,7 @@ class LidarGoalArchive:
                 job.pop("record", None)
                 self._condition.notify_all()
             return
-        status = "missing" if error else "saved"
+        status = ("error" if record.get("snapshot_origin") == "bridge_submission" else "missing") if error else "saved"
         try:
             if snapshot is not None:
                 images = snapshot.get("images", {})
