@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_harness.memory_store import MemoryStore
-from agent_harness.navigation_manual import section, tool_description
+from agent_harness.navigation_manual import tool_description
 
 try:
     from agent_harness import memory_mcp
@@ -43,11 +43,9 @@ class MemoryMcpTests(unittest.IsolatedAsyncioTestCase):
         # protocol aliases remain inputSchema/isError in both versions.
         self.assertTrue(result.model_dump(by_alias=True).get("isError", False))
 
-    async def test_exactly_four_readonly_tools_and_budget_description(self):
+    async def test_exactly_four_readonly_tools_and_shared_descriptions(self):
         tools = (await memory_mcp.list_tools(None, None)).tools
         self.assertEqual({tool.name for tool in tools}, {"memory_overview", "memory_list", "memory_read", "memory_read_image"})
-        self.assertIn('读取记忆计信息批次', section('记忆与归档'))
-        self.assertIn('自动归档不计', section('兼容入口'))
         for tool in tools:
             schema = tool.model_dump(by_alias=True)["inputSchema"]
             self.assertEqual(tool.description, tool_description(tool.name))

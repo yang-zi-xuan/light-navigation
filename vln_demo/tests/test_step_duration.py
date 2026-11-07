@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from agent_harness.autonomous import remaining_wait
 from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS
-from agent_harness.navigation_manual import read_manual, section, tool_description
+from agent_harness.navigation_manual import read_manual, tool_description
 from agent_harness.navigation import NavigationSession, step_report_from_outputs
 from agent_harness.ros_subscribers import RosSensorNode
 from agent_harness.step_server import call_tool, list_tools
@@ -164,15 +164,11 @@ class StepDurationTests(unittest.TestCase):
         self.assertNotIn('deadline_monotonic_s', result)
         self.assertEqual(bridge._gate.status()['seq'], 0)
 
-    def test_active_prompt_advertises_sixty_seconds_and_nominal_speed(self):
+    def test_active_prompt_uses_shared_manual(self):
         # The autonomous prompt is data-only: no agent import, credentials or network.
         self.assertEqual(NAV_INSTRUCTIONS, read_manual())
         self.assertIn('1–60', tool_description('step'))
         self.assertNotIn('20.0 秒是上限', NAV_INSTRUCTIONS)
-        compatibility = section('兼容入口').replace(' ', '')
-        self.assertIn('距离/预计速度', compatibility)
-        self.assertIn('初始参考约0.5米/秒', compatibility)
-        self.assertIn('8米约16秒', compatibility)
         self.assertNotIn('前向满杆约 1.0 m/s', NAV_INSTRUCTIONS)
 
 
