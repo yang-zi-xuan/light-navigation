@@ -66,13 +66,14 @@ class GimbalSearchIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 snap = next(item for item in frame.texts if item.name == "step")
                 self.assertEqual("静止观察" in snap.label, idle)
 
-    def test_navigation_prompt_advertises_autonomy_eight_batches_and_sixty_seconds(self):
+    def test_navigation_prompt_shares_current_rules_with_backend_duration_distinction(self):
         instructions = app.NAV_INSTRUCTIONS
         self.assertNotIn("寻找参照物时同样把", instructions)
         self.assertNotIn("参照物不在已看到的画面里时，用 |rx|", instructions)
         self.assertNotIn("不要为了寻找参照物转动机身", instructions)
-        self.assertIn("无固定相机顺序", instructions)
+        self.assertIn("不固定相机顺序", instructions)
         self.assertIn("最多获取 4 批", instructions)
-        self.assertIn("1.0 到 60.0 秒", instructions)
-        self.assertIn("单次确认即可", instructions)
-        self.assertIn("这些不是实际位移或转角保证，按后续观测修正", instructions)
+        from agent_harness.navigation_manual import read_manual, tool_description
+        self.assertEqual(instructions, read_manual())
+        self.assertIn('1–60', tool_description('step'))
+        self.assertIn('0.1–5', tool_description('robot_move'))

@@ -16,10 +16,11 @@ from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent
 from .codex_runtime import RobotRuntime
 from .codex_tools import TOOLS
 from .model_projection import compact_codex_result
+from .navigation_manual import read_manual
 
 
 # CODEX.md links to this packaged source; MCP and handoff use identical instructions.
-INSTRUCTIONS = Path(__file__).with_name("navigation_instructions.md").read_text(encoding="utf-8")
+INSTRUCTIONS = read_manual()
 
 def create_server(runtime):
     async def list_tools(ctx, params):

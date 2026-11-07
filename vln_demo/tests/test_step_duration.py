@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from agent_harness.autonomous import remaining_wait
 from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS
+from agent_harness.navigation_manual import read_manual, section, tool_description
 from agent_harness.navigation import NavigationSession, step_report_from_outputs
 from agent_harness.ros_subscribers import RosSensorNode
 from agent_harness.step_server import call_tool, list_tools
@@ -165,13 +166,13 @@ class StepDurationTests(unittest.TestCase):
 
     def test_active_prompt_advertises_sixty_seconds_and_nominal_speed(self):
         # The autonomous prompt is data-only: no agent import, credentials or network.
-        self.assertIn('1.0 到 60.0 秒', NAV_INSTRUCTIONS)
-        self.assertIn('60秒仅为上限', NAV_INSTRUCTIONS)
+        self.assertEqual(NAV_INSTRUCTIONS, read_manual())
+        self.assertIn('1–60', tool_description('step'))
         self.assertNotIn('20.0 秒是上限', NAV_INSTRUCTIONS)
-        self.assertIn('按距离/预计速度选时长', NAV_INSTRUCTIONS)
-        self.assertIn('初始参考约0.5米/秒', NAV_INSTRUCTIONS)
-        self.assertIn('长距离规划', NAV_INSTRUCTIONS)
-        self.assertIn('8米约16秒', NAV_INSTRUCTIONS)
+        compatibility = section('兼容入口').replace(' ', '')
+        self.assertIn('距离/预计速度', compatibility)
+        self.assertIn('初始参考约0.5米/秒', compatibility)
+        self.assertIn('8米约16秒', compatibility)
         self.assertNotIn('前向满杆约 1.0 m/s', NAV_INSTRUCTIONS)
 
 
@@ -182,15 +183,8 @@ class StepToolDurationTests(unittest.IsolatedAsyncioTestCase):
         duration = step.model_dump(by_alias=True)['inputSchema']['properties']['duration_s']
         self.assertEqual(duration['minimum'], 1.0)
         self.assertEqual(duration['maximum'], 60.0)
-        self.assertIn('60.0 seconds is the maximum', step.description)
-        self.assertNotIn('20.0 seconds is the maximum', step.description)
-        self.assertIn('distance / estimated_speed', step.description)
-        self.assertIn('full-forward nominal speed of about 0.5 m/s', step.description)
-        self.assertIn('longer continuous segments', step.description)
-        self.assertNotIn('between 1.4 and 1.8', step.description)
-        self.assertIn('ascend or cross steps', step.description)
-        for removed in ('visible free space', 'near obstacles', 'gaps'):
-            self.assertNotIn(removed, step.description)
+        self.assertEqual(step.description, tool_description('step'))
+        self.assertIn('1–60', step.description)
 
 
 if __name__ == '__main__':

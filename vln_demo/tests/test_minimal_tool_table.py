@@ -7,6 +7,7 @@ import unittest
 
 import test_autonomous_runtime as support
 from agent_harness.memory_store import MemoryStore
+from agent_harness.navigation_manual import read_manual
 
 if support.autonomous is not None:
     from agents import Agent, RunContextWrapper
@@ -100,7 +101,7 @@ class MinimalToolTableTests(unittest.IsolatedAsyncioTestCase):
     async def test_pocket_brief_carries_resolution_meaning_and_schema_keeps_business_constraints(self):
         tool = next(tool for tool in await self.wire() if tool['name'] == 'observe_pocket3_at')
         for meaning in ('low', '640×360', 'hd', '1280×720', 'both', '1Hz'):
-            self.assertIn(meaning, tool['description'])
+            self.assertIn(meaning, tool['description'].replace(' ', ''))
         expected = copy.deepcopy(self.pocket_schema)
         for name in ('pan_deg', 'tilt_deg', 'resolution'):
             expected['properties'][name].pop('description')
@@ -108,10 +109,9 @@ class MinimalToolTableTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tool['parameters']['properties']['exposure_hint']['description'], '独有业务说明必须保留')
         self.assertEqual([tool.model_dump(by_alias=True) for tool in self.server.catalogue], self.original)
 
-    def test_shared_base_prompt_omits_image_protocol_until_an_image_is_selected(self):
+    def test_shared_base_prompt_contains_the_single_manual(self):
         base = self.state.manuals.library.base_instructions('lidar')
-        self.assertNotIn('image_context={', base)
-        self.assertNotIn('reuse_image_ids', base)
+        self.assertEqual(base, read_manual())
 
     async def test_new_resolution_restrictions_are_not_silently_removed(self):
         schema = getattr(self.server.catalogue[-1], 'input_schema', None)

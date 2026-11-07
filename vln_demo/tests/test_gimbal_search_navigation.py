@@ -242,7 +242,8 @@ class GimbalSearchNavigationTests(unittest.TestCase):
         self.assertIn("已看方向：pan=29.9° tilt=-9.8°", text)
         self.assertIn("静止观察 1/8 轮", text)
         self.assertIn("不是本轮实时状态", text)
-        self.assertIn("verdict 只能是 step、confirm、arrived。", text)
+        from agent_harness.navigation_manual import read_manual
+        self.assertEqual(text.count(read_manual()), 1)
         self.assertNotIn("data:image", text)
 
     def test_failure_text_is_compact_and_logged(self):
@@ -255,9 +256,9 @@ class GimbalSearchNavigationTests(unittest.TestCase):
 
     def test_prompt_explains_available_gimbal_and_uncalibrated_directions(self):
         prompt = NavigationSession(goal="走到门口").prompt()
-        for expected in ("独立可转动云台", "更广泛的信息", "pan用于看左右", "tilt用于抬头/低头",
-                         "roll表示画面倾斜且当前只读", "设备绝对角，不直接等于机身方向",
-                         "控制须遵循实时范围", "未知回执先读状态", "每轮最多一个step"):
+        for expected in ('独立云台', '更广泛的信息', 'pan 看左右', 'tilt 抬头',
+                         'roll 使画面倾斜且当前只读', '正负方向不等于机身方向',
+                         '控制遵循实时可写范围', '先读状态再决定'):
             self.assertIn(expected, prompt)
         self.assertNotIn("pan 增大是向右看", prompt)
 

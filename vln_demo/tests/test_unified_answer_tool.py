@@ -5,25 +5,23 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS
+from agent_harness.navigation_manual import read_manual, section, tool_description
 
 
 class UnifiedPromptTests(unittest.TestCase):
     def test_unified_model_can_answer_observe_or_execute_without_a_classifier(self):
-        self.assertIn("你是Unitree G1具身助手", NAV_INSTRUCTIONS)
-        self.assertIn("无需先做模式分类", NAV_INSTRUCTIONS)
-        self.assertIn("普通问答用answer_user", NAV_INSTRUCTIONS)
-        self.assertIn("信息缺失或报错时保留有效目标", NAV_INSTRUCTIONS)
-        self.assertIn("不默认移动", NAV_INSTRUCTIONS)
-        self.assertIn("不发送全零step", NAV_INSTRUCTIONS)
-        self.assertIn("核实整个任务完成后", NAV_INSTRUCTIONS)
+        self.assertEqual(NAV_INSTRUCTIONS, read_manual())
+        self.assertIn('普通问答直接回答', NAV_INSTRUCTIONS)
+        self.assertIn('answer_user', NAV_INSTRUCTIONS)
+        self.assertIn('不启动运动', NAV_INSTRUCTIONS)
+        self.assertIn('导航未完成', tool_description('answer_user'))
 
     def test_shared_observation_and_motion_manual_are_preserved(self):
-        for term in ("本轮最多获取 4 批信息", "失败或超时也计入", "memory_read_image",
-                     "原文、图片和回执自动归档", "已知ID直接memory_read", "默认输入不附图片",
-                     "640×360", "1280×720", "Pocket 3", "1.55", "1.0 到 60.0 秒",
-                     "0.5米/秒"):
+        for term in ('640×360', '1280×720', 'Pocket 3', '1.55', 'memory_read_image'):
             self.assertIn(term, NAV_INSTRUCTIONS)
-        self.assertIn("普通问答用answer_user", NAV_INSTRUCTIONS)
+        for title in ('行为准则', '设备与观测', '坐标与选点', '原生工具', '手机导航',
+                      '兼容入口', '兼容图片上下文', '记忆与归档'):
+            self.assertIn(section(title), NAV_INSTRUCTIONS)
 
 
 @unittest.skipUnless(importlib.util.find_spec("mcp"), "MCP dependency is not installed")

@@ -207,6 +207,7 @@ class CoarseControlsTests(unittest.TestCase):
         self.assertNotIn("navigation_action", repr(calls))
 
     def test_mcp_module_toggle_and_read_only_bridge_command(self):
+        from agent_harness.navigation_manual import tool_description
         source = VLN / "agent_harness/mcp_server.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
         tree.body = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in {"list_tools", "call_tool"}]
@@ -215,7 +216,7 @@ class CoarseControlsTests(unittest.TestCase):
         async def phone_context():
             calls.append("phone_navigation")
             return frame
-        env = dict(os=SimpleNamespace(getenv=lambda key: None),
+        env = dict(tool_description=tool_description, os=SimpleNamespace(getenv=lambda key: None),
                    ListToolsResult=lambda **kwargs: SimpleNamespace(**kwargs), Tool=lambda **kwargs: SimpleNamespace(**kwargs),
                    CallToolResult=lambda **kwargs: SimpleNamespace(**kwargs), TextContent=lambda **kwargs: SimpleNamespace(**kwargs),
                    cfg=SimpleNamespace(phone_coarse_location_enabled=True, phone_navigation_target_enabled=False), coarse_location=coarse, time=time, json=json,

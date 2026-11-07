@@ -265,6 +265,7 @@ class AutonomousRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_each_request_retains_catalogue_and_can_read_earlier_raw_memory_directly(self):
         from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS
+        from agent_harness.navigation_manual import section
 
         earlier = "EARLIER_OBSERVATION_NOT_AUTOMATICALLY_IN_CONTEXT\n原始空白  保留。"
         record_id = self.store.add_record("tool_result", earlier, cycle=1, source="observe_phone_image")
@@ -294,7 +295,7 @@ class AutonomousRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(record_id, text)
             self.assertIn("当前任务记忆目录", text)
             self.assertIn("模型请求", request["system_prompt"])
-            self.assertIn("已知ID直接memory_read", request["system_prompt"])
+            self.assertIn(section("记忆与归档"), request["system_prompt"])
             self.assertIn("memory_read", request["tools"])
         saved = self.store.get_record(record_id)["content"]
         self.assertEqual(saved, earlier)
@@ -344,6 +345,26 @@ class AutonomousRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["error"], "observation_budget_exhausted")
         self.assertIn("本轮2批获取信息额度已用尽", data["message"])
         self.assertEqual(self.server.backend_calls, before)
+
+    async def test_budget_reports_live_state_without_repeating_navigation_rules(self):
+        self.state.motion_backend = "lidar"
+        self.state.model_limit = 5
+        self.state.model_requests = 4
+        self.state.transient_failures = 1
+        text = self.state.budget_text()
+        self.assertIn("剩余 2 次推理", text)
+        self.assertIn("后端=lidar", text)
+        self.assertIn("最后一次推理=否", text)
+        self.assertIn("可获取信息=是", text)
+        self.state.model_requests += 1
+        final = self.state.budget_text()
+        self.assertIn("剩余 1 次推理", final)
+        self.assertIn("最后一次推理=是", final)
+        self.assertIn("可获取信息=否", final)
+        for reminder in (text, final, autonomous.exploration_hint(2, "lidar")):
+            self.assertNotIn("当前信息足以", reminder)
+            self.assertNotIn("立即调用", reminder)
+            self.assertLess(len(reminder), 160)
 
     async def test_failed_information_still_consumes_its_batch(self):
         self.server.responses["observe_phone_image"] = native_result({"ok": False, "error": "camera_unavailable"})

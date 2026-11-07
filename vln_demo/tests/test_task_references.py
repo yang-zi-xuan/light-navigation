@@ -353,7 +353,7 @@ class ReferenceUnderstandingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runner.call_args.kwargs["max_turns"], 1)
         self.assertEqual(model.requests[0]["tools"], [])
         self.assertEqual(model.requests[0]["handoffs"], [])
-        self.assertIn("不是当前实时相机图", model.requests[0]["system"])
+        self.assertEqual(model.requests[0]["system"], references.REFERENCE_INSTRUCTIONS)
         images = [part for item in model.requests[0]["input"] for part in item.get("content", [])
                   if isinstance(part, dict) and part.get("type") == "input_image"]
         self.assertEqual(base64.b64decode(images[0]["image_url"].partition(",")[2]), self.original)

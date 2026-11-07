@@ -21,6 +21,7 @@ from .image_context import (business_arguments, decorate_tool, end_image_round,
 from .vln_stick import bridge_request
 from .tool_manual_context import attach_tool_manual
 from .model_projection import compact_memory_overview, compact_navigation_state
+from .navigation_manual import tool_description
 
 
 TERMINAL_TOOLS = {"set_lidar_goal", "step", "finish_navigation", "answer_user"}
@@ -31,21 +32,7 @@ DISABLED_MODEL_TOOLS = {"observe_phone_gps", "robot_goal_pixel", "set_lidar_goal
 
 
 def exploration_hint(batch_limit: int, backend: str = "direct") -> str:
-    if backend == "lidar":
-        return (
-            f"本轮{batch_limit}批获取信息额度已用尽，不再获取新信息；依据已有任务信息作出高层判断。"
-            "已有信息支持新的远目标或路线约束时才提交set_lidar_goal，不为普通局部障碍转身、试探或重发原目标。"
-            "目标受理只结束本轮，任务期间应继续获取相关最新信息，不把交接或预算用尽当成任务完成。"
-            "只有核实完成、用户要求停止或真实阻塞无法继续才结束；独立普通问答仍可用answer_user。"
-            "遵守既有预算和时限，宿主或异常导致无法继续时如实报告未完成，不虚构续轮工具。"
-        )
-    return (
-        f"本轮{batch_limit}批获取信息额度已用尽，不再获取新信息。请依据已有信息作出决策；"
-        "传感器、历史和记忆读取共用这个预算。"
-        "可以用answer_user直接回答或询问缺失信息。用户实际要求移动时，可以规划到视野更开阔的位置或转身寻找。"
-        "你也可以发送全零step原地等待，或用finish_navigation结束；程序不会代你生成运动。"
-        "只获取完成任务必需的信息，避免重复和无关调用。"
-    )
+    return f"本轮{batch_limit}批获取信息额度已用尽；后端={backend}；可获取信息=否。"
 
 
 EXPLORATION_HINT = exploration_hint(INFORMATION_BATCH_LIMIT)
@@ -166,26 +153,13 @@ class RoundContext:
         return self.batches_used < self.batch_limit and self.remaining_model_requests > 1
 
     def budget_text(self) -> str:
-        if self.remaining_model_requests <= 1:
-            if self.motion_backend == "lidar":
-                hint = ("本轮最后一次推理，仅可提交set_lidar_goal、answer_user或finish_navigation，不再获取信息。"
-                        "已有信息明确支持后续目标，或任务、路线约束确需改变时，才提交新的高层目标；不能为续轮重发未变目标或安排局部试探。"
-                        "任务执行中持续高层观测与判断；受理或移动中不应结束，只在核实完成、用户停止或真实阻塞时退出。"
-                        "遵守既有预算和时限，宿主或异常使会话无法继续时如实报告未完成；独立普通问答仍用answer_user。")
-            else:
-                hint = ("本轮最后一次推理，仅可提交动作、answer_user或finish_navigation；"
-                        "依据已有信息决策，信息不足可回答或结束，不再获取信息。\n"
-                        "对尚未完成的移动任务，若已有信息足以支持继续探索，选择能推进任务、补足关键观察的阶段目标，"
-                        "例如路口、开阔处或便于辨认门牌的位置；目标被接受后进入下一轮继续判断。"
-                        "方向依据不足时，不盲目长距离推进。")
-        elif self.batches_used >= self.batch_limit:
-            hint = exploration_hint(self.batch_limit, self.motion_backend)
-        else:
-            hint = (f"本轮已获取 {self.batches_used}/{self.batch_limit} 批信息；"
-                    f"剩余 {self.remaining_model_requests} 次推理（含本次）。")
-        # This reminder is delivered on every model request in the round.
-        return (hint + "\n当前信息足以判断任务状态或决定下一步时，立即在本次响应中作出判断并调用相应工具；"
-                "不要推迟到下一轮，也不要继续获取多余信息。")
+        information = (f"本轮{self.batch_limit}批获取信息额度已用尽"
+                       if self.batches_used >= self.batch_limit else
+                       f"本轮已获取 {self.batches_used}/{self.batch_limit} 批信息")
+        return (f"{information}；剩余 {self.remaining_model_requests} 次推理（含本次）；"
+                f"后端={self.motion_backend}；"
+                f"最后一次推理={'是' if self.remaining_model_requests <= 1 else '否'}；"
+                f"可获取信息={'是' if self.can_observe else '否'}。")
 
     def authorize(self, output) -> None:
         calls = []
@@ -261,7 +235,7 @@ def initial_context(goal: str, cycle: int, store, previous_prompt: str | None,
                   "\n[/本会话任务参考图索引]")
     if motion_backend == "lidar":
         compact = compact_navigation_state(navigation_state or {})
-        own += "\n[当前雷达导航状态；地图可按需调用]\n" + json_text(compact)
+        own += "\n[当前雷达导航状态]\n" + json_text(compact)
     context = RoundContext(cycle, goal, store, own, deadline=math.inf, motion_backend=motion_backend)
     if motion_backend == "lidar" and navigation_state:
         context.lidar_binding = {key: navigation_state.get(key) for key in ("map_session_id", "control_epoch")}
@@ -363,7 +337,7 @@ class GuardedMCPServer(MCPServerStdio):
                     schema = tool.inputSchema
                 schema.clear()
                 schema.update(type="object", properties={}, additionalProperties=False)
-                tool.description = "只读雷达导航状态、map位姿、目标和进度。"
+                tool.description = tool_description("observe_lidar")
                 tools[index] = tool
         state = self.round_context
         if state is None:

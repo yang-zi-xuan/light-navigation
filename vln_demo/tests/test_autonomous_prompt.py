@@ -5,36 +5,30 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS, instructions_for_backend
+from agent_harness.navigation_manual import read_manual, section
 
 
 class AutonomousPromptTests(unittest.TestCase):
-    def test_active_contract_uses_autonomous_sources_and_terminal_tools(self):
-        self.assertIn("本轮最多获取 4 批信息", NAV_INSTRUCTIONS)
-        self.assertIn("已有信息足够即决策", NAV_INSTRUCTIONS)
-        self.assertIn("没有每轮必须获取新图的要求", NAV_INSTRUCTIONS)
-        self.assertIn("memory_read_image", NAV_INSTRUCTIONS)
-        self.assertIn("全零 step 也结束本轮", NAV_INSTRUCTIONS)
-        self.assertIn("finish_navigation(status=arrived", NAV_INSTRUCTIONS)
-        for old_rule in ("寻找参照物时同样把", "尚未找到就发送", "verdict 只能是",
-                         "8 轮", "连续 3 轮", "第一圈 verdict 用 confirm"):
-            self.assertNotIn(old_rule, NAV_INSTRUCTIONS)
+    def test_all_backends_share_the_full_manual(self):
+        self.assertEqual(NAV_INSTRUCTIONS, read_manual())
+        for backend in ('lidar', 'direct'):
+            self.assertEqual(instructions_for_backend(backend), read_manual())
+        with self.assertRaises(ValueError):
+            instructions_for_backend('unknown')
 
     def test_observation_contract_enables_pocket_and_keeps_camera_limits(self):
-        for term in ("1.05米", "640×360", "1280×720", "center_m", "彩色图不是深度图",
-                     "地理方向不表示机身朝向", "1.55米", "独立云台",
-                     "observe_pocket3_at", "set_pocket3_control", "横滚roll", "俯仰tilt"):
-            self.assertIn(term, NAV_INSTRUCTIONS)
+        devices = section('设备与观测')
+        for term in ('1.05', '640×360', '1280×720', 'center_m', '1.55', '独立云台', 'roll', 'tilt'):
+            self.assertIn(term, devices)
         for removed in ("暂时禁用", "用户明确恢复前", "雷达广视角", "observe_phone_gps", "map_fused"):
             self.assertNotIn(removed, NAV_INSTRUCTIONS)
 
 
     def test_lidar_targets_transform_body_offsets_using_one_pose_before_dispatch(self):
-        prompt = instructions_for_backend("lidar")
-        for term in ("前dx、左dy", "同一有效时刻", "pose.yaw旋转到map", "再加pose.x/y",
-                     "证据充分即下发", "每个点", "明确坐标来源", "不凭相机像素猜测米距",
-                     "map会话重置后重新建立坐标依据"):
+        prompt = section('坐标与选点')
+        for term in ('同一有效时刻', 'pose.x + dx*cos(pose.yaw) - dy*sin(pose.yaw)',
+                     'pose.y + dx*sin(pose.yaw) + dy*cos(pose.yaw)', '每个点', '明确坐标来源', 'map'):
             self.assertIn(term, prompt)
-        self.assertLess(prompt.index("pose.yaw旋转到map"), prompt.index("再加pose.x/y"))
 
 
 @unittest.skipUnless(importlib.util.find_spec("mcp"), "MCP dependency is not installed")

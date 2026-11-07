@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from agent_harness import lidar_mcp
+from agent_harness.navigation_manual import read_manual, section, tool_description
 from agent_harness.memory_store import MemoryStore
 import test_autonomous_runtime as support
 
@@ -14,15 +15,11 @@ class LidarCatalogueTests(unittest.IsolatedAsyncioTestCase):
     async def test_goal_uses_camera_and_route_evidence(self):
         tools = (await lidar_mcp.list_tools(None, None)).tools
         goal = next(tool for tool in tools if tool.name == "set_lidar_goal")
-        self.assertIn("Pocket 3", goal.description)
-        self.assertIn("1.55", goal.description)
-        self.assertIn("low-level path planning, avoidance and tracking", goal.description)
-        for required in ("both final goals and necessary intermediate points", "relative to the robot",
-                         "rotate body-relative forward/left offsets", "pose.yaw (radians)",
-                         "then add pose.x/y", "without a radar image"):
-            self.assertIn(required, goal.description)
-        self.assertNotIn("wide-field", goal.description)
-        self.assertNotIn("displayed", goal.description)
+        self.assertEqual(goal.description, tool_description("set_lidar_goal"))
+        instructions = read_manual()
+        for required in ("Pocket", "1.55", "雷达负责底层规划、避障和跟踪",
+                         "机身相对米制位移", "同一有效时刻", "无需查看雷达图"):
+            self.assertIn(required, instructions)
         schema = getattr(goal, "input_schema", None)
         if schema is None:
             schema = goal.inputSchema
@@ -30,10 +27,15 @@ class LidarCatalogueTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("set_lidar_goal_pixel", {tool.name for tool in tools})
 
     def test_compatibility_prompt_keeps_relative_to_map_conversion(self):
-        text = (Path(__file__).resolve().parents[1] / "agent_harness" / "navigation.py").read_text(encoding="utf-8")
-        for required in ("终点和必要中间点", "相对自身的位置", "当前pose.yaw（弧度）",
-                         "机身相对前/左位移旋转到map坐标系", "再加pose.x/y", "直接下发"):
+        text = section("坐标与选点")
+        for required in ("x_goal = pose.x + dx*cos(pose.yaw) - dy*sin(pose.yaw)",
+                         "y_goal = pose.y + dx*sin(pose.yaw) + dy*cos(pose.yaw)",
+                         "各点位移均相对该位姿", "map 会话重置"):
             self.assertIn(required, text)
+        # The compatibility entrypoint imports the shared manual, rather than
+        # maintaining a second copy of the coordinate instructions.
+        from agent_harness.navigation import NavigationSession
+        self.assertIn(read_manual(), NavigationSession("前往目标").prompt())
 
 
 @unittest.skipIf(support.autonomous is None, "Agents SDK dependencies unavailable")

@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_harness.memory_store import MemoryStore
+from agent_harness.navigation_manual import section, tool_description
 
 try:
     from agent_harness import memory_mcp
@@ -45,10 +46,11 @@ class MemoryMcpTests(unittest.IsolatedAsyncioTestCase):
     async def test_exactly_four_readonly_tools_and_budget_description(self):
         tools = (await memory_mcp.list_tools(None, None)).tools
         self.assertEqual({tool.name for tool in tools}, {"memory_overview", "memory_list", "memory_read", "memory_read_image"})
+        self.assertIn('读取记忆计信息批次', section('记忆与归档'))
+        self.assertIn('自动归档不计', section('兼容入口'))
         for tool in tools:
             schema = tool.model_dump(by_alias=True)["inputSchema"]
-            self.assertIn("占本轮获取信息批次", tool.description)
-            self.assertIn("自动归档不占批次", tool.description)
+            self.assertEqual(tool.description, tool_description(tool.name))
             self.assertFalse(schema["additionalProperties"])
             self.assertNotIn("path", schema["properties"])
             self.assertNotIn("task_id", schema["properties"])

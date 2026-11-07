@@ -1,8 +1,7 @@
-"""Local shared instructions and bounded, on-demand tool documentation.
+"""One default navigation manual, with explicit custom-library compatibility.
 
-This module does not execute tools. ``manual_for_result`` accompanies an
-already executed tool's result with its documentation; it is not an execution
-permission check or an extra model/tool round trip.
+The default library delivers the complete manual in the base prompt. Custom
+libraries retain their bounded, versioned tool-note delivery after execution.
 """
 from __future__ import annotations
 
@@ -12,6 +11,8 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Mapping
+
+from .navigation_manual import read_manual, section, tool_description
 
 
 class PromptLibraryError(ValueError):
@@ -31,8 +32,17 @@ class _Document:
 
 class PromptLibrary:
     def __init__(self, directory: Path | None = None):
-        self.directory = (Path(directory) if directory is not None else
-                          Path(__file__).resolve().parents[1] / "agent_context").resolve()
+        default_directory = Path(__file__).resolve().parents[1] / "agent_context"
+        self.directory = (Path(directory) if directory is not None else default_directory).resolve()
+        self.single_source = directory is None or self.directory == default_directory.resolve()
+        if self.single_source:
+            self._documents = {
+                "phone_camera": "设备与观测", "pocket3": "设备与观测", "realsense": "设备与观测",
+                "lidar_navigation": "坐标与选点", "phone_navigation": "手机导航",
+                "memory": "记忆与归档", "direct_motion": "兼容入口", "sensor_status": "设备与观测",
+            }
+            self._tools = {}
+            return
         if not self.directory.is_dir():
             raise PromptLibraryError("Shared prompt directory is unavailable")
         try:
@@ -84,11 +94,29 @@ class PromptLibrary:
             raise PromptLibraryError("Prompt file is unavailable: " + relative) from exc
 
     def _tool(self, tool_name: str) -> dict:
+        if self.single_source:
+            brief = tool_description(tool_name)
+            document = (None if tool_name in {"answer_user", "finish_navigation"} else
+                        "memory" if tool_name.startswith("memory_") or tool_name == "observe_phone_history" else
+                        "pocket3" if "pocket3" in tool_name or tool_name == "robot_camera" else
+                        "direct_motion" if tool_name in {"step", "robot_move"} else
+                        "sensor_status" if tool_name in {"sensor_health", "robot_observe"} else
+                        "realsense" if tool_name in {"observe_d435", "observe_realsense_color"} else
+                        "lidar_navigation" if "lidar" in tool_name or tool_name.startswith("robot_") else
+                        "phone_navigation" if "navigation" in tool_name or "coarse_location" in tool_name else
+                        "phone_camera")
+            return {"brief": brief, "document": document}
         if not isinstance(tool_name, str) or tool_name not in self._tools:
             raise KeyError("Unknown tool: " + str(tool_name))
         return self._tools[tool_name]
 
     def _snapshot(self, document_id: str) -> _Document:
+        if self.single_source:
+            if document_id not in self._documents:
+                raise KeyError("Unknown document: " + str(document_id))
+            title = self._documents[document_id]
+            text = section(title)
+            return _Document(document_id, title, hashlib.sha256(text.encode("utf-8")).hexdigest(), text)
         if not isinstance(document_id, str) or document_id not in self._documents:
             raise KeyError("Unknown document: " + str(document_id))
         entry = self._documents[document_id]
@@ -102,6 +130,8 @@ class PromptLibrary:
     def base_instructions(self, backend: str) -> str:
         if backend not in {"lidar", "direct"}:
             raise ValueError("Unknown motion backend: " + str(backend))
+        if self.single_source:
+            return read_manual()
         try:
             return "\n\n".join(self._read_relative(relative).decode("utf-8").strip() for relative in
                                 ("core.md", "profile.md", "rules/" + backend + ".md"))
@@ -125,6 +155,10 @@ class PromptLibrary:
         """Read only the operation actually called, never its topic's manual."""
         if self.document_for_tool(tool_name) is None:
             return None
+        if self.single_source:
+            text = tool_description(tool_name)
+            return _Document("tool:" + tool_name, tool_name,
+                             hashlib.sha256(text.encode("utf-8")).hexdigest(), text)
         payload = self._read_relative("tool_notes/" + tool_name + ".md")
         try:
             text = payload.decode("utf-8")
@@ -174,6 +208,8 @@ class ManualContext:
 
     def manual_for_result(self, tool_name: str) -> dict | None:
         """Attach details to an actual result, never delay or execute its tool."""
+        if getattr(self.library, "single_source", False):
+            return None  # The complete canonical manual is already in the base prompt.
         if self.library.document_for_tool(tool_name) is None:
             return None
         self.load_tools([tool_name])

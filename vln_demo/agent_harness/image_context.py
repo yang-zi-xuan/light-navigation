@@ -15,6 +15,8 @@ import time
 from agents.run import ModelInputData
 from mcp.types import TextContent
 
+from .navigation_manual import section
+
 
 # Instructions are sent once per visual request; each tool only needs the
 # structural contract. Non-empty values, visible IDs and reuse deduplication
@@ -43,11 +45,7 @@ IMAGE_CONTEXT_SCHEMA = {
     "required": ["summaries", "reuse_image_ids"],
     "additionalProperties": False,
 }
-IMAGE_CONTEXT_INSTRUCTIONS = (
-    "首条工具调用附image_context={summaries:[{image_id,label,summary}],reuse_image_ids:[]}。"
-    "每张可见图只留一句与目标或道路约束有关的线索，无相关线索则注明；随本次调用填写，不另开总结轮次。"
-    "reuse_image_ids仅选下次仍需的当前原图，不复用填[]；其余只留总结。同批不重复，跨轮回看读记忆。"
-)
+IMAGE_CONTEXT_INSTRUCTIONS = section("兼容图片上下文")
 
 
 _LIVE_IMAGE_TOOLS = {
@@ -391,7 +389,9 @@ def filter_model_input(data):
                          + "\n[/本运动轮图片观察总结]\n本次实际可见图片编号：" + _json(ordered)
                          + "。")
     if images:
-        instructions += f"\n本次共{len(images)}张实际可见图片。" + IMAGE_CONTEXT_INSTRUCTIONS
+        instructions += f"\n本次共{len(images)}张实际可见图片。"
+        if IMAGE_CONTEXT_INSTRUCTIONS not in instructions:
+            instructions += IMAGE_CONTEXT_INSTRUCTIONS
     if getattr(context, "manuals", None) is not None:
         from .tool_manual_context import filter_tool_manuals
         projected, manual_text, versions = filter_tool_manuals(projected, context)

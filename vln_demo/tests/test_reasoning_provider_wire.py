@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_harness.memory_store import MemoryStore
+from agent_harness.navigation_manual import read_manual
 import test_autonomous_runtime as support
 
 try:
@@ -123,7 +124,7 @@ class ReasoningProviderWireTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(client.close)
         model = OpenAIResponsesModel(model="deepseek-flash", openai_client=client)
         return support.Agent(name="Synthetic provider-wire navigator", model=model,
-            instructions=lambda context, _: context.context.own_prompt + "\n" + context.context.budget_text(),
+            instructions=lambda context, _: read_manual() + "\n" + context.context.own_prompt + "\n" + context.context.budget_text(),
             model_settings=support.ModelSettings(parallel_tool_calls=True, tool_choice="auto",
                                                  reasoning=Reasoning(effort="max")),
             mcp_servers=[self.server], mcp_config={"convert_schemas_to_strict": False},
@@ -167,7 +168,7 @@ class ReasoningProviderWireTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("image_context", tool["parameters"].get("properties", {}))
                 self.assertNotIn("image_context", tool["parameters"].get("required", []))
 
-    async def test_image_parameter_and_protocol_follow_actual_visible_images_on_wire(self):
+    async def test_shared_image_protocol_is_once_on_wire_while_schema_follows_visible_images(self):
         from test_phone_prefetch_navigation import picture
         self.server.responses['observe_phone_image'] = support.native_result(
             {'ok': True, 'fresh': True}, image=picture('orange'))
@@ -186,8 +187,8 @@ class ReasoningProviderWireTests(unittest.IsolatedAsyncioTestCase):
                     metadata_schema = json.dumps(tool['parameters']['properties']['image_context'])
                     for removed in ('"description":', '"minLength":', '"uniqueItems":'):
                         self.assertNotIn(removed, metadata_schema)
-            self.assertEqual('image_context={summaries:' in request['instructions'], has_images)
-            self.assertEqual(request['instructions'].count(IMAGE_CONTEXT_INSTRUCTIONS), int(has_images))
+            self.assertEqual(request['instructions'].count(read_manual()), 1)
+            self.assertEqual(request['instructions'].count(IMAGE_CONTEXT_INSTRUCTIONS), 1)
 
     async def test_reasoning_survives_plain_text_result_to_input_list_and_runner_reentry(self):
         agent = await self.make_agent([

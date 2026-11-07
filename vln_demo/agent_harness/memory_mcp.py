@@ -13,10 +13,10 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent, Tool
 
 from .memory_store import MemoryStore
+from .navigation_manual import read_manual, tool_description
 
 
 _memory: MemoryStore | None = None
-_BUDGET = "本工具调用占本轮获取信息批次；程序自动归档不占批次。只读取当前任务原文，不进行语义搜索或额外模型总结。已有信息足够就直接决策，不为用满预算读取历史。"
 
 
 def _store() -> MemoryStore:
@@ -43,18 +43,18 @@ def _result(data, *, error=False, image=None) -> CallToolResult:
 async def list_tools(ctx, params) -> ListToolsResult:
     integer = {"type": "integer", "minimum": 0}
     return ListToolsResult(tools=[
-        Tool(name="memory_overview", description="读取当前任务记忆计数、轮次范围和最近20条元数据，不返回内容摘要。每轮输入已有目录；只有需要更新时调用，已知记录/图片编号直接读取。" + _BUDGET,
+        Tool(name="memory_overview", description=tool_description("memory_overview"),
              inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        Tool(name="memory_list", description="所需编号未知时，按相关类别、轮次、来源或image_id分页列出当前任务原文记录。kind=image_annotation可列图片公开总结版本；latest_only=true仅列各图片当前有效总结，未指定image_id时列当前任务所有图片的最新总结。已有编号无需先列目录。" + _BUDGET,
+        Tool(name="memory_list", description=tool_description("memory_list"),
              inputSchema={"type": "object", "properties": {"kind": {"type": "string"}, "cycle": integer,
                           "source": {"type": "string"}, "offset": integer,
                           "image_id": {"type": "string"}, "latest_only": {"type": "boolean"},
                           "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "additionalProperties": False}),
-        Tool(name="memory_read", description="按record_id和字符偏移分页读取原文；用offset/limit只选择判断所需的原文字页，库内原文不截断。reference_description是任务参考图的详细说明，image_annotation是某次模型看图后的公开标签/总结，二者均为模型生成且独立于原图；图片保留image_id引用，确需看图时用memory_read_image取回。" + _BUDGET,
+        Tool(name="memory_read", description=tool_description("memory_read"),
              inputSchema={"type": "object", "properties": {"record_id": {"type": "string"}, "offset": integer,
                           "limit": {"type": "integer", "minimum": 1, "maximum": 16000}},
                           "required": ["record_id"], "additionalProperties": False}),
-        Tool(name="memory_read_image", description="按当前任务image_id返回已归档的原始图片及来源/轮次/批次/调用编号，并附latest_annotation的标签/记录编号/版本短索引，不自动展开总结全文。role=task_reference表示用户提供的任务参考图，不是实时传感器观测，导入时间不代表拍摄时间。" + _BUDGET,
+        Tool(name="memory_read_image", description=tool_description("memory_read_image"),
              inputSchema={"type": "object", "properties": {"image_id": {"type": "string"}},
                           "required": ["image_id"], "additionalProperties": False}),
     ])
@@ -88,7 +88,7 @@ async def call_tool(ctx, params) -> CallToolResult:
         return _result({"ok": False, "error": "current-task memory unavailable"}, error=True)
 
 
-server = Server("vln-task-memory", on_list_tools=list_tools, on_call_tool=call_tool)
+server = Server("vln-task-memory", instructions=read_manual(), on_list_tools=list_tools, on_call_tool=call_tool)
 
 
 async def main():

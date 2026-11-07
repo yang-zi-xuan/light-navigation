@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS
+from agent_harness.navigation_manual import read_manual
 from agent_harness.navigation import NavigationSession, StepReport, cycle_memory, is_navigation_goal, output_text, parse_verdict, phone_image_from_calls, read_phone_history, remembered_reason, save_phone_history, step_report_from_outputs
 
 
@@ -21,9 +22,8 @@ class NavigationPromptTests(unittest.TestCase):
                 self.assertIn("步态、平衡与落脚", prompt)
                 for removed in ("abort", "间隙", "0.45", "不要向前", "可见通行空间", "靠近障碍", "防碰撞", "不要调用 observe_d435"):
                     self.assertNotIn(removed, prompt)
-        self.assertIn("verdict 只能是 step、confirm、arrived。", legacy)
-        self.assertNotIn("verdict 只能是", NAV_INSTRUCTIONS)
-        self.assertIn("finish_navigation(status=arrived", NAV_INSTRUCTIONS)
+        self.assertEqual(NAV_INSTRUCTIONS, read_manual())
+        self.assertEqual(legacy.count(read_manual()), 1)
 
     def test_legacy_cycle_prompt_uses_the_user_goal(self):
         goal = "前往前面办公桌前方1米处"
@@ -32,17 +32,15 @@ class NavigationPromptTests(unittest.TestCase):
         self.assertIn(goal, text)
         self.assertNotIn("必须先调用 observe_phone_image", text)
         self.assertNotIn("不要调用 observe_d435", text)
-        self.assertIn("自己选择传感器", text)
-        self.assertIn("不要调用 observe_livox", text)
-        self.assertIn("运控死区是 0.15", text)
-        self.assertIn("0.8 m/s", text)
-        self.assertIn("0.8 rad/s", text)
+        self.assertEqual(text.count(read_manual()), 1)
+        self.assertTrue(text.startswith('用户任务：' + goal))
+        self.assertIn('当前入口：旧循环 VLN 格式。', text)
+        self.assertIn('锁定参照：尚未锁定', text)
+        self.assertIn('到达状态：尚未判断到达', text)
         self.assertNotIn("木头箱", text)
         self.assertNotIn("箱子右侧", text)
         self.assertNotIn("绕行方向", text)
         self.assertNotIn("抵消", text)
-        self.assertIn("调用 step 之前", text)
-        self.assertIn("简短原因", text)
         self.assertIn("observe_phone_history", text)
 
     def test_stale_sensor_does_not_end_navigation(self):

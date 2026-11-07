@@ -22,8 +22,7 @@ requires = ["setuptools>=61", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["agent_harness*", "agent_context*"]
+include = ["agent_harness*"]
 
 [tool.setuptools.package-data]
 agent_harness = ["navigation_instructions.md"]
-agent_context = ["*.json", "*.md", "documents/*.md", "rules/*.md", "tool_notes/*.md"]

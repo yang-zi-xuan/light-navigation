@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import test_autonomous_runtime as support
 from agent_harness.memory_store import MemoryStore
+from agent_harness.navigation_manual import read_manual
 from agent_harness.prompt_library import ManualContext
 
 if support.autonomous is not None:
@@ -105,12 +106,11 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
                                          call_model_input_filter=image_context.filter_model_input))
         return model
 
-    async def test_structured_image_protocol_is_present_only_with_visible_images(self):
+    async def test_shared_image_protocol_is_documented_but_schema_requires_visible_images(self):
         self.assertEqual(set(image_context.IMAGE_CONTEXT_SCHEMA['properties']),
                          {'summaries', 'reuse_image_ids'})
         base = self.manuals.library.base_instructions('direct')
-        for field in ('image_context', 'summaries', 'reuse_image_ids'):
-            self.assertNotIn(field, base)
+        self.assertEqual(base, read_manual())
         original = {tool.name:copy.deepcopy(tool_schema(tool)) for tool in self.server.catalogue}
         tools = await self.server.list_tools()
         for tool in tools:
@@ -134,7 +134,7 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         def script(number, request):
             if number == 1:
                 self.assertFalse(image_bytes(request['input']))
-                self.assertNotIn('image_context={', request['system_prompt'])
+                self.assertEqual(request['system_prompt'].count(read_manual()), 1)
                 return [support.function_call('observe_pocket3_image_hd', {}, 1)]
             self.assertEqual(number, 2)
             self.assertIn('image_context={summaries:', request['system_prompt'])
@@ -144,8 +144,7 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 'summaries':[{'image_id':image_id,'label':'Pocket高清图','summary':'仅作输入投影测试'}],
                 'reuse_image_ids':[]}}, 2)]
 
-        # A note cached by an earlier operation must not even be enumerated or
-        # formatted while this request uses only the Pocket observation.
+        # The default shared manual must not invoke the legacy note renderer.
         self.manuals.manual_for_result('set_lidar_goal')
         with patch.object(self.manuals, 'render', side_effect=AssertionError('cached topic render forbidden')) as render:
             model = await self.run_sdk(script)
@@ -172,11 +171,9 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         saved = self.store.get_record(record['record_id'])['content']
         saved_payload = json.loads(saved['content'][0]['text'])
         self.assertEqual(saved_payload, raw)
-        called = self.manuals.library.tool_snapshot('observe_pocket3_image_hd').text.strip()
-        uncalled = self.manuals.library.tool_snapshot('set_lidar_goal').text.strip()
-        self.assertIn(called, second['system_prompt'])
-        self.assertNotIn(uncalled, second['system_prompt'])
-        self.assertEqual(self.state.request_manual_versions.keys(), {'tool:observe_pocket3_image_hd'})
+        self.assertEqual(second['system_prompt'].count(read_manual()), 1)
+        self.assertEqual(second['system_prompt'].count(image_context.IMAGE_CONTEXT_INSTRUCTIONS), 1)
+        self.assertEqual(self.state.request_manual_versions, {})
         self.assertEqual(model.requests[0]['tools'], second['tools'])
 
     async def test_unknown_camera_control_outcome_keeps_uncertainty_and_error(self):
@@ -195,10 +192,8 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         model = await self.run_sdk(script)
         outputs = business_outputs(model.requests[1], 'set_pocket3_control')
         self.assertEqual(outputs, [raw])
-        called = self.manuals.library.tool_snapshot('set_pocket3_control').text.strip()
-        uncalled = self.manuals.library.tool_snapshot('observe_pocket3_at').text.strip()
-        self.assertIn(called, model.requests[1]['system_prompt'])
-        self.assertNotIn(uncalled, model.requests[1]['system_prompt'])
+        self.assertEqual(model.requests[1]['system_prompt'].count(read_manual()), 1)
+        self.assertEqual(self.state.request_manual_versions, {})
         self.assertEqual(len(model.requests), 2)
         self.assertEqual([name for name,_ in self.server.backend_calls], ['set_pocket3_control','answer_user'])
 

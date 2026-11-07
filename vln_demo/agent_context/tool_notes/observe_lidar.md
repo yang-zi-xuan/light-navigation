@@ -1,3 +1,0 @@
-observe_lidar只读map位姿、目标和进度；Codex用robot_status或robot_observe(include_state=true)获取状态。按返回的新鲜度和地图会话使用pose，map重置后重新建立坐标依据。
-
-结合Pocket相机、手机、导航计算路线等信息规划终点和必要中间点；雷达负责底层规划、避障和跟踪。目标使用有可靠依据的map绝对x/y，不能直接使用机身位移、相机像素或经纬度；未知区域不当空闲，执行以底层回执及停止约束为准。

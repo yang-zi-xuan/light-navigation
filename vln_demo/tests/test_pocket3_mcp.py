@@ -11,6 +11,8 @@ from unittest.mock import Mock, patch
 
 from agent_harness import mcp_server, ros_sensor_bridge
 from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS
+from agent_harness.navigation import NavigationSession
+from agent_harness.navigation_manual import read_manual, tool_description
 from agent_harness.config import Settings
 
 
@@ -42,7 +44,7 @@ class Pocket3McpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(schema["properties"], {})
                 self.assertFalse(schema["additionalProperties"])
                 self.assertNotIn("DISABLED", by_name[name].description)
-                self.assertIn("1.55 m", by_name[name].description)
+                self.assertEqual(by_name[name].description, tool_description(name))
 
     async def test_each_call_fetches_only_selected_stream_and_one_image_with_metadata(self):
         for tool, command, topic, width, height in POCKET_TOOLS:
@@ -210,15 +212,11 @@ class Pocket3PromptTests(unittest.TestCase):
         self.assertIsInstance(alias.value, ast.Name)
         self.assertEqual(alias.value.id, "NAV_INSTRUCTIONS")
         prompts = {"UnifiedInstructions": NAV_INSTRUCTIONS}
-        navigation_tree = ast.parse((package / "navigation.py").read_text(encoding="utf-8"))
-        session = next(node for node in navigation_tree.body
-                       if isinstance(node, ast.ClassDef) and node.name == "NavigationSession")
-        prompt = next(node for node in session.body if isinstance(node, ast.FunctionDef) and node.name == "prompt")
-        prompts["LegacyNavigationSession.prompt"] = " ".join(
-            node.value for node in ast.walk(prompt) if isinstance(node, ast.Constant) and isinstance(node.value, str))
+        prompts["LegacyNavigationSession.prompt"] = NavigationSession(goal='走到门口').prompt()
         self.assertEqual(set(prompts), {"UnifiedInstructions", "LegacyNavigationSession.prompt"})
         for name, prompt in prompts.items():
             with self.subTest(prompt=name):
+                self.assertEqual(prompt.count(read_manual()), 1)
                 for keyword in ("Pocket 3", "1.55", "observe_pocket3_at", "set_pocket3_control"):
                     self.assertIn(keyword, prompt)
                 self.assertNotIn("暂时禁用", prompt)

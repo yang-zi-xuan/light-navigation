@@ -87,7 +87,7 @@ from agents.exceptions import MaxTurnsExceeded
 from agents.mcp import MCPServerStdio
 from .navigation import cycle_memory, output_text, parse_verdict, phone_image_from_calls, remembered_reason, save_phone_history, step_report_from_outputs
 from .vln_stick import release_stick
-from .pocket3_context import MOUNTING_CONTEXT
+from .navigation_manual import section
 from .autonomous_prompt import NAV_INSTRUCTIONS, instructions_for_backend
 from .lidar_client import LidarClient, transient_api_error
 from .autonomous import GuardedMCPServer, NavigationHooks, initial_context, terminal_output, remaining_wait, ManualControlPause
@@ -102,16 +102,8 @@ from dataclasses import dataclass, field
 
 ROOT = Path(__file__).resolve().parents[1]
 
-PHONE_MOUNTING_CONTEXT = """[胸部手机相机安装参考]
-手机相机安装在机器人胸部，镜头正对机器人前方；相机离地约 1.05 米（用户提供的当前安装参考）。
-胸前手机接近水平直视前方，主要观察机器人前方较宽的场景、目标、门口和通行方向；画面中心大致对应机身前方，仍受实际安装偏差和机身姿态影响。
-observe_phone_image 和 observe_phone_image_hd 都来自这部胸部手机相机，共用上述安装位置、高度和朝向。
-[/胸部手机相机安装参考]
-[RealSense 安装与视野参考]
-按用户说明的当前安装，RealSense 相机明显向下俯视，往往主要看到机器人脚前的一小块近地面，视野范围比较受限，对远处及较高目标的覆盖很有限。
-observe_realsense_color 提供该机位的近处彩色外观，observe_d435 提供该机位的米制深度摘要与预览；适合查看脚前地面、台阶和局部地形。画面中没有远处目标不表示目标不存在，寻找前方或周围目标应结合胸前手机或 Pocket 3 视野。
-center_m 只表示这台下俯相机中心像素的深度，常对应脚前地面或物体；不能把它当作机身水平正前方目标或侧向云台目标的距离。当前未给出精确安装俯角、视场角或外参，不能仅凭上述描述做精确坐标变换；重新安装或机身倾斜后要结合新图判断。
-[/RealSense 安装与视野参考]"""
+PHONE_MOUNTING_CONTEXT = section("设备与观测")  # Compatibility alias; not injected separately.
+
 INSTRUCTIONS = NAV_INSTRUCTIONS  # Public compatibility alias; one active instruction set.
 
 
@@ -312,7 +304,7 @@ def _new_session() -> ExecutionSession:
     manuals = ManualContext() if getattr(settings, "prompt_docs_enabled", False) else None
     backend = getattr(settings, "motion_backend", "direct")
     global_prompt = (manuals.library.base_instructions(backend) if manuals is not None else
-                     PHONE_MOUNTING_CONTEXT + "\n\n" + MOUNTING_CONTEXT + "\n\n" + instructions_for_backend(backend))
+                     instructions_for_backend(backend))
     store = MemoryStore(trace_dir / "memory" / task_id, task_id)
     store.add_record("global_prompt", global_prompt, source="assistant")
     return ExecutionSession(store, trace_dir / "history_phone_image" / task_id, manuals=manuals)
@@ -333,7 +325,7 @@ async def run_task(prompt: str, *, session: ExecutionSession | None = None, imag
     store = session.store
     history_dir = session.history_dir
     global_prompt = (session.manuals.library.base_instructions(backend) if session.manuals is not None else
-                     PHONE_MOUNTING_CONTEXT + "\n\n" + MOUNTING_CONTEXT + "\n\n" + instructions_for_backend(backend))
+                     instructions_for_backend(backend))
     request_content = {"prompt": prompt, "max_cycles": settings.vln_max_cycles,
                        "max_seconds": settings.vln_max_seconds}
     if images:

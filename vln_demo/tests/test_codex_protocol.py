@@ -18,6 +18,7 @@ from mcp.client.stdio import stdio_client
 from mcp.types import Implementation
 from PIL import Image
 
+from agent_harness.codex_tools import TOOLS
 from test_codex_runtime import Backend
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,7 +89,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     listed = await client.list_tools()
                     observe = next(tool for tool in listed.tools if tool.name == 'robot_observe')
                     sources = observe.input_schema['properties']['sources']['items']['enum']
-                    self.assertIn('Pocket', observe.description)
+                    self.assertEqual(observe.description, TOOLS['robot_observe']['description'])
                     self.assertIn('pocket3', sources)
                     self.assertIn('pocket3_hd', sources)
                     self.assertIn('camera_state', sources)
@@ -258,7 +259,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                             observe = next(tool for tool in listed.tools if tool.name == 'robot_observe')
                             schema = observe.model_dump(by_alias=True)['inputSchema']
                             self.assertIn(source, schema['properties']['sources']['items']['enum'])
-                            self.assertIn(source, observe.description)
+                            self.assertEqual(observe.description, TOOLS['robot_observe']['description'])
                             result = await client.call_tool('robot_observe', {'sources': [source]})
                             data = payload(result)
                             self.assertTrue(data['ok'], data)
@@ -315,14 +316,14 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 async with ClientSession(read, write) as client:
                     initialized = await client.initialize()
                     self.assertIn('结合 Pocket', initialized.instructions)
-                    self.assertIn('长距离规划', initialized.instructions)
-                    self.assertIn('155 厘米', initialized.instructions)
+                    self.assertIn('尽量远的可靠目标', initialized.instructions)
+                    self.assertIn('1.55 米', initialized.instructions)
                     self.assertNotIn('以视觉为主', initialized.instructions)
                     self.assertNotIn('视觉优先', initialized.instructions)
                     self.assertIn('雷达负责底层规划、避障和跟踪', initialized.instructions)
                     self.assertNotIn('map_fused', initialized.instructions)
                     self.assertNotIn('`gps`', initialized.instructions)
-                    self.assertIn('不绕过底层停止', initialized.instructions)
+                    self.assertIn('手柄接管、急停和显式暂停优先', initialized.instructions)
                     self.assertEqual(initialized.instructions, (ROOT / 'CODEX.md').read_text(encoding='utf-8'))
                     listed = await client.list_tools()
                     self.assertEqual(len(listed.tools), 14)

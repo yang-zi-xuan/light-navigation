@@ -1,1 +1,0 @@
-按image_id取归档原图及原始来源/时间，latest_annotation仅是总结索引。参考图和旧图不是当前观测。

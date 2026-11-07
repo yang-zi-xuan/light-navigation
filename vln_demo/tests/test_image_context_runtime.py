@@ -14,7 +14,7 @@ import test_autonomous_runtime as support
 
 
 if support.autonomous is not None:
-    from agent_harness.image_context import filter_model_input
+    from agent_harness.image_context import IMAGE_CONTEXT_INSTRUCTIONS, filter_model_input
 
 
 def image_bytes(value):
@@ -183,7 +183,7 @@ class ImageContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(number, 2, "Image summaries must not add a model round")
             self.assertCountEqual(image_bytes(request["input"]), [self.a, self.b, self.c])
             self.assertIn("本次共3张实际可见图片", request["system_prompt"])
-            self.assertIn("首条工具调用附image_context={summaries:", request["system_prompt"])
+            self.assertIn(IMAGE_CONTEXT_INSTRUCTIONS, request["system_prompt"])
             self.assertIn("随本次调用填写，不另开总结轮次", request["system_prompt"])
             ids = self.state.image_visible_ids
             self.assertEqual(len(ids), 3)

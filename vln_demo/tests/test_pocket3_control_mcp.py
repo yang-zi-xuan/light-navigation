@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 from agent_harness import mcp_server
 from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS
+from agent_harness.navigation import NavigationSession
+from agent_harness.navigation_manual import read_manual
 from agent_harness.config import Settings
 
 
@@ -193,14 +195,11 @@ class Pocket3ControlIntegrationContractTests(unittest.TestCase):
         self.assertIsInstance(alias.value, ast.Name)
         self.assertEqual(alias.value.id, "NAV_INSTRUCTIONS")
         prompts = {"UnifiedInstructions": NAV_INSTRUCTIONS}
-        tree = ast.parse((package / "navigation.py").read_text(encoding="utf-8"))
-        session = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "NavigationSession")
-        function = next(node for node in session.body if isinstance(node, ast.FunctionDef) and node.name == "prompt")
-        prompts["LegacyNavigationSession.prompt"] = " ".join(
-            node.value for node in ast.walk(function) if isinstance(node, ast.Constant) and isinstance(node.value, str))
+        prompts["LegacyNavigationSession.prompt"] = NavigationSession(goal='走到门口').prompt()
         self.assertEqual(set(prompts), {"UnifiedInstructions", "LegacyNavigationSession.prompt"})
         for name, prompt in prompts.items():
             with self.subTest(prompt=name):
+                self.assertEqual(prompt.count(read_manual()), 1)
                 for keyword in ("Pocket 3", "1.55", "observe_pocket3_at", "set_pocket3_control"):
                     self.assertIn(keyword, prompt)
                 self.assertNotIn("暂时禁用", prompt)
