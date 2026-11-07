@@ -210,7 +210,7 @@ class CoarseControlsTests(unittest.TestCase):
         from agent_harness.legacy_api_contract import tool_description
         source = VLN / "agent_harness/mcp_server.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
-        tree.body = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in {"list_tools", "call_tool"}]
+        tree.body = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in {"list_tools", "call_tool", "_dispatch_tool"}]
         calls = []
         frame = {"ok": False, "coarse_location": coarse.sanitize_snapshot(fixture(), 101)}
         async def phone_context():

@@ -212,10 +212,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.motions()[0]['map_session_id'], '')
         self.assertEqual(fake.motions()[0]['control_epoch'], 0)
 
-    async def test_pocket_observation_returns_original_images_and_state(self):
+    async def test_internal_pocket_observation_retains_original_images_and_state(self):
         runtime, fake = self.runtime()
-        result, images = await runtime.call('robot_observe', {
-            'sources': ['pocket3', 'pocket3_hd', 'camera_state'], 'include_state': True})
+        result, images = await runtime.observe(
+            ['pocket3', 'pocket3_hd', 'camera_state'], include_state=True)
         self.assertTrue(result['ok'], result)
         self.assertEqual([image['source'] for image in images], ['pocket3', 'pocket3_hd'])
         self.assertTrue(all(image['data'] == fake.image for image in images))

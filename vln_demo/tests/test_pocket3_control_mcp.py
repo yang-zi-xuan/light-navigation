@@ -25,28 +25,24 @@ class Pocket3ControlMcpTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(phone.stop)
 
     async def call(self, name, arguments=None):
-        return await mcp_server.call_tool(None, SimpleNamespace(name=name, arguments=arguments))
+        return await mcp_server._dispatch_tool(None, SimpleNamespace(name=name, arguments=arguments))
 
     def text(self, result):
         self.assertEqual([part.type for part in result.content], ["text"])
         return json.loads(result.content[0].text)
 
-    async def test_state_and_control_tools_are_discoverable_with_precise_schemas(self):
+    async def test_state_and_control_tools_are_hidden_and_reject_model_calls(self):
         tools = (await mcp_server.list_tools(None, None)).tools
-        by_name = {tool.name: tool for tool in tools}
-        self.assertEqual(len(by_name), len(tools))
-        self.assertTrue({"observe_pocket3_state", "set_pocket3_control", "observe_pocket3_image",
-                         "observe_pocket3_image_hd", "observe_phone_image", "observe_phone_image_hd"} <= set(by_name))
-        state = by_name["observe_pocket3_state"].model_dump(by_alias=True)["inputSchema"]
-        self.assertEqual(state["properties"], {})
-        self.assertFalse(state["additionalProperties"])
-        schema = by_name["set_pocket3_control"].model_dump(by_alias=True)["inputSchema"]
-        self.assertEqual(set(schema["required"]), {"control", "value"})
-        self.assertFalse(schema["additionalProperties"])
-        self.assertEqual(set(schema["properties"]), {"control", "value"})
-        self.assertEqual(set(schema["properties"]["control"]["enum"]),
-                         {"pan_deg", "tilt_deg", "zoom_raw", "zoom_ratio"})
-        self.assertEqual(schema["properties"]["value"]["type"], "number")
+        names = {tool.name for tool in tools}
+        self.assertEqual(len(names), len(tools))
+        self.assertTrue({"observe_phone_image", "observe_phone_image_hd"} <= names)
+        for name in ("observe_pocket3_state", "set_pocket3_control", "observe_pocket3_image",
+                     "observe_pocket3_image_hd", "observe_pocket3_at"):
+            self.assertNotIn(name, names)
+            with patch.object(mcp_server, "_bridge_request") as request:
+                result = await mcp_server.call_tool(None, SimpleNamespace(name=name, arguments={}))
+            self.assertTrue(result.model_dump(by_alias=True)["isError"])
+            request.assert_not_called()
 
     async def test_state_is_a_single_read_only_bridge_request_with_no_image_fetch(self):
         snapshot = {"sensor": "pocket3_state", "ok": True, "available": True, "connected": True,
@@ -186,7 +182,7 @@ class Pocket3ControlIntegrationContractTests(unittest.TestCase):
                           cfg.pocket3_control_service, cfg.pocket3_control_timeout_ms),
                          ("/test/camera/state", 500, "/test/camera/set", 800))
 
-    def test_all_prompts_expose_pocket_without_disabled_advice(self):
+    def test_all_prompts_omit_pocket_tools(self):
         package = Path(__file__).resolve().parents[1] / "agent_harness"
         tree = ast.parse((package / "agent.py").read_text(encoding="utf-8"))
         alias = next(node for node in tree.body if isinstance(node, ast.Assign)
@@ -201,7 +197,7 @@ class Pocket3ControlIntegrationContractTests(unittest.TestCase):
             with self.subTest(prompt=name):
                 self.assertEqual(prompt.count(read_manual()), 1)
                 for keyword in ("Pocket 3", "1.55", "robot_camera", "set_pocket3_control"):
-                    self.assertIn(keyword, prompt)
+                    self.assertNotIn(keyword, prompt)
                 self.assertNotIn("暂时禁用", prompt)
                 self.assertNotIn("用户明确恢复前", prompt)
 

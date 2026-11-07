@@ -10,26 +10,26 @@ from agent_harness.pocket3_observation import Pocket3Observer
 
 
 class Pocket3DirectedMcpTests(unittest.IsolatedAsyncioTestCase):
-    async def test_all_pocket_observation_tools_remain_available_with_legacy_session_flag(self):
+    async def test_legacy_session_flag_cannot_reenable_pocket_tools(self):
         with patch.dict('os.environ', {'VLN_POCKET3_DIRECTED_ONLY': '1'}):
             names = {tool.name for tool in (await mcp_server.list_tools(None, None)).tools}
-            self.assertTrue({'observe_pocket3_at', 'observe_pocket3_image',
-                             'observe_pocket3_image_hd', 'observe_pocket3_state',
-                             'set_pocket3_control'} <= names)
-            with patch.object(mcp_server, '_bridge_request', return_value={
-                    'ok': True, 'jpeg_base64': 'anBlZw=='}) as request:
+            self.assertFalse({'observe_pocket3_at', 'observe_pocket3_image',
+                              'observe_pocket3_image_hd', 'observe_pocket3_state',
+                              'set_pocket3_control'} & names)
+            with patch.object(mcp_server, '_bridge_request') as request:
                 result = await mcp_server.call_tool(None, SimpleNamespace(name='observe_pocket3_image', arguments={}))
-            request.assert_called_once_with('pocket3_image', timeout_ms=1500)
-            self.assertFalse(result.model_dump(by_alias=True)["isError"])
-            self.assertEqual([part.type for part in result.content], ['text', 'image'])
+            request.assert_not_called()
+            self.assertTrue(result.model_dump(by_alias=True)["isError"])
+            self.assertEqual([part.type for part in result.content], ['text'])
 
-    async def test_direction_and_resolution_are_required_in_one_tool(self):
-        tools = (await mcp_server.list_tools(None, None)).tools
-        tool = next(t for t in tools if t.name == 'observe_pocket3_at')
-        schema = tool.model_dump(by_alias=True)['inputSchema']
-        self.assertEqual(set(schema['required']), {'pan_deg', 'tilt_deg', 'resolution'})
-        self.assertEqual(schema['properties']['resolution']['enum'], ['low', 'hd', 'both'])
-        self.assertFalse(schema['additionalProperties'])
+    async def test_internal_direction_and_resolution_validation_is_preserved(self):
+        required = {'pan_deg': 0, 'tilt_deg': 0, 'resolution': 'hd'}
+        for missing in required:
+            arguments = {key: value for key, value in required.items() if key != missing}
+            with patch.object(mcp_server, '_pocket3_request') as request:
+                result = await mcp_server._dispatch_tool(None, SimpleNamespace(name='observe_pocket3_at', arguments=arguments))
+            self.assertTrue(result.model_dump(by_alias=True)['isError'])
+            request.assert_not_called()
 
     async def test_selected_images_and_positions_are_returned_in_a_declared_order(self):
         observer = Pocket3Observer()
@@ -41,7 +41,7 @@ class Pocket3DirectedMcpTests(unittest.IsolatedAsyncioTestCase):
             {'hd': {'jpeg_base64': base64.b64encode(b'hd').decode()},
              'low': {'jpeg_base64': base64.b64encode(b'low').decode()}}))
         with patch.object(mcp_server, 'pocket3_observer', observer):
-            result = await mcp_server.call_tool(None, SimpleNamespace(name='observe_pocket3_at', arguments=args))
+            result = await mcp_server._dispatch_tool(None, SimpleNamespace(name='observe_pocket3_at', arguments=args))
         meta = json.loads(result.content[0].text)
         self.assertEqual(meta['image_stream_order'], ['low', 'hd'])
         self.assertEqual(meta['requested_position'], meta['reported_position'])
@@ -56,7 +56,7 @@ class Pocket3DirectedMcpTests(unittest.IsolatedAsyncioTestCase):
         observer.observe = AsyncMock(return_value=({'ok': False, 'error': 'No post-aim frame',
             'requested_position': {'pan_deg': 12, 'tilt_deg': 0}}, {}))
         with patch.object(mcp_server, 'pocket3_observer', observer):
-            result = await mcp_server.call_tool(None, SimpleNamespace(name='observe_pocket3_at',
+            result = await mcp_server._dispatch_tool(None, SimpleNamespace(name='observe_pocket3_at',
                 arguments={'pan_deg': 12, 'tilt_deg': 0, 'resolution': 'hd'}))
         self.assertTrue(result.model_dump(by_alias=True)['isError'])
         self.assertEqual([p.type for p in result.content], ['text'])
@@ -67,7 +67,7 @@ class Pocket3DirectedMcpTests(unittest.IsolatedAsyncioTestCase):
         cfg = SimpleNamespace(pocket3_control_timeout_ms=1500, pocket3_angle_tolerance_deg=2.5)
         arguments = {'pan_deg': 25, 'tilt_deg': -10, 'resolution': 'low'}
         with patch.object(mcp_server, 'pocket3_observer', observer), patch.object(mcp_server, 'cfg', cfg):
-            result = await mcp_server.call_tool(None, SimpleNamespace(name='observe_pocket3_at', arguments=arguments))
+            result = await mcp_server._dispatch_tool(None, SimpleNamespace(name='observe_pocket3_at', arguments=arguments))
         self.assertFalse(result.model_dump(by_alias=True)['isError'])
         observer.observe.assert_awaited_once()
         self.assertEqual(observer.observe.call_args.kwargs['angle_tolerance_deg'], 2.5)
@@ -80,7 +80,7 @@ class Pocket3DirectedMcpTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(mcp_server, 'pocket3_observer', observer), \
                      patch.object(mcp_server, 'cfg', cfg), \
                      patch.object(mcp_server, '_pocket3_request') as request:
-                    result = await mcp_server.call_tool(None, SimpleNamespace(name='observe_pocket3_at',
+                    result = await mcp_server._dispatch_tool(None, SimpleNamespace(name='observe_pocket3_at',
                         arguments={'pan_deg': 12, 'tilt_deg': 0, 'resolution': 'low'}))
                 self.assertTrue(result.model_dump(by_alias=True)['isError'])
                 self.assertFalse(json.loads(result.content[0].text)['ok'])
@@ -92,7 +92,7 @@ class Pocket3DirectedMcpTests(unittest.IsolatedAsyncioTestCase):
         await observer.lock.acquire()
         with patch.object(mcp_server, 'pocket3_observer', observer), \
              patch.object(mcp_server, '_bridge_request', return_value={'ok': True}) as request:
-            task = asyncio.create_task(mcp_server.call_tool(None, SimpleNamespace(name='set_pocket3_control',
+            task = asyncio.create_task(mcp_server._dispatch_tool(None, SimpleNamespace(name='set_pocket3_control',
                 arguments={'control': 'pan_deg', 'value': 10})))
             try:
                 await asyncio.sleep(0)

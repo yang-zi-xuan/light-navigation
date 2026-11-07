@@ -129,11 +129,6 @@ async def list_tools(ctx, params) -> ListToolsResult:
         Tool(name="observe_realsense_color", description=tool_description("observe_realsense_color"), inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
         Tool(name="observe_phone_image", description=tool_description("observe_phone_image"), inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
         Tool(name="observe_phone_image_hd", description=tool_description("observe_phone_image_hd"), inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        Tool(name="observe_pocket3_image", description=tool_description("observe_pocket3_image"), inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        Tool(name="observe_pocket3_image_hd", description=tool_description("observe_pocket3_image_hd"), inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        Tool(name="observe_pocket3_state", description=tool_description("observe_pocket3_state"), inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        Tool(name="observe_pocket3_at", description=tool_description("observe_pocket3_at"), inputSchema={"type": "object", "properties": {"pan_deg": {"type": "number", "description": "Absolute horizontal angle in degrees from current device state ranges"}, "tilt_deg": {"type": "number", "description": "Absolute vertical angle in degrees from current device state ranges"}, "resolution": {"type": "string", "enum": ["low", "hd", "both"], "description": "low=640×360普通图，hd=1280×720高清图，both=同方向两张；两路均为1Hz。"}}, "required": ["pan_deg", "tilt_deg", "resolution"], "additionalProperties": False}),
-        Tool(name="set_pocket3_control", description=tool_description("set_pocket3_control"), inputSchema={"type": "object", "properties": {"control": {"type": "string", "enum": ["pan_deg", "tilt_deg", "zoom_ratio", "zoom_raw"]}, "value": {"type": "number"}}, "required": ["control", "value"], "additionalProperties": False}),
         Tool(name="observe_phone_history", description=tool_description("observe_phone_history"), inputSchema={"type": "object", "properties": {"cycle": {"type": "integer"}}, "required": ["cycle"], "additionalProperties": False}),
         Tool(name="sensor_health", description=tool_description("sensor_health"), inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
     ]
@@ -214,6 +209,18 @@ def _depth_result() -> CallToolResult:
 
 
 async def call_tool(ctx, params) -> CallToolResult:
+    # Keep Pocket components available to operator/internal callers while the
+    # model transport rejects stale or forged catalogue entries before any I/O.
+    if params.name in {"observe_pocket3_image", "observe_pocket3_image_hd",
+                       "observe_pocket3_state", "observe_pocket3_at",
+                       "set_pocket3_control", "robot_camera"}:
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps({
+            "ok": False, "error": "tool_disabled", "tool": params.name}))], isError=True)
+    return await _dispatch_tool(ctx, params)
+
+
+async def _dispatch_tool(ctx, params) -> CallToolResult:
+    """Retained sensor/control implementation for explicit internal callers."""
     name = params.name
     arguments = params.arguments or {}
     if name == "observe_phone_gps":

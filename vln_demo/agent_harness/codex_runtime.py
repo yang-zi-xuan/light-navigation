@@ -383,7 +383,7 @@ class RobotRuntime:
         if record.get("closed"):
             return record["receipt"]
         if record["backend"] == "camera":
-            return {**record["receipt"], "hint": "Read camera_state for current device position"}
+            return dict(record["receipt"])
         payload = ({"op": "query_lidar_goal", "goal_id": record["wire_id"]} if record["backend"] == "lidar"
                    else {"op": "direct_query", "request_id": record["wire_id"], "owner_id": record["owner"]})
         reply = await self.rpc(payload)

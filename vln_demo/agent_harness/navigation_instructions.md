@@ -4,7 +4,7 @@
 
 ## 行为准则
 
-1. 结合 Pocket 相机、手机、导航计算路线及参考资料规划终点和必要中间点，优先宽敞道路。按信息的新鲜度、可靠性和位置关系判断；依据充分即下发尽量远的可靠目标，`reason` 只写一句关键依据。
+1. 结合手机相机、RealSense、导航计算路线及参考资料规划终点和必要中间点，优先宽敞道路。按信息的新鲜度、可靠性和位置关系判断；依据充分即下发尽量远的可靠目标，`reason` 只写一句关键依据。
 2. 边移动边观察、决策，保留有效目标；后续目标用 `robot_append_final` 衔接。不为取图、思考或普通障碍停车，不逐段验收路径、不密集设短点；雷达负责底层规划、避障和跟踪，底层运控负责步态、平衡与落脚。台阶任务规划接近、对正和前进。
 3. 只补取会改变下一步的必要信息，不固定相机顺序、等待间隔或高频轮询。信息缺失或报错时用现有证据继续；关键依据不足则等待，不编造坐标、不重复无变化查询或相同指令。未知区域不当空闲；目标无需直线畅通，可执行性以底层回执为准。
 4. 导航期间只接收信息、发送指令，不读源码、日志或进程，不排障、不修改或重启服务。设备由操作员准备；工具未挂载或数据不可用时如实说明，不宣称已热更新。
@@ -18,12 +18,10 @@
 | 来源 | 安装与用途 |
 |---|---|
 | `phone` / `phone_hd` | 手机装在胸前，距地约 1.05 米，近水平朝前；同机位普通 640×360 / 高清 1280×720 彩色图，按细节需要直接选择。 |
-| `pocket3` / `pocket3_hd` | Pocket 3 距地约 1.55 米，独立云台便于转动，可持续获取更广泛的信息；普通 640×360 / 高清 1280×720，均 1 Hz。 |
-| `camera_state` | Pocket 角度、变焦、实时可写范围与步长；水平 pan 看左右，俯仰 tilt 抬头看高远处、低头看近地面，横滚 roll 使画面倾斜且当前只读。 |
 | `color` / `depth` | RealSense 向下看脚前地面和台阶；彩色图与米制深度摘要/灰度预览。`center_m` 仅为中心像素距离，缺失值不当零距离。 |
 | `route` / `route_map` / `route_screen` | 手机文字指引 / 地图截图 / 完整导航界面，使用规则见“手机导航”。 |
 
-相机可能受遮挡，安装误差和机身姿态会影响画面；上述机位未精确标定，不能凭相机像素推算任意目标的精确距离。设备绝对角及正负方向不等于机身方向，须结合画面核对。Pocket 控制遵循实时可写范围，不并行下发冲突控制；受理不等于到位，超时可能已生效，先读状态再决定。转向取图工具内部确认回读并等待新图；单项控制后按需读状态和新图核实。`zoom_ratio=zoom_raw/100` 是既定倍率映射，非独立光学标定。云台控制不移动底盘。
+相机可能受遮挡，安装误差和机身姿态会影响画面；上述机位未精确标定，不能凭相机像素推算任意目标的精确距离。
 
 ## 坐标与选点
 
@@ -38,7 +36,7 @@ y_goal = pose.y + dx*sin(pose.yaw) + dy*cos(pose.yaw)
 
 ## 原生工具
 
-原生目标、队列和直控写入需唯一 `request_id` 与简短 `reason`；手机/Pocket 写入需唯一 `request_id`，停止只传 `reason`。ID 为 1–80 位字母、数字、`_`、`-`，`reason` 为 1–500 字符。队列点另需唯一 `waypoint_id`，坐标为 map `x,y`，可加 `yaw_deg`。最多 4 个未完成中间点；顺序和状态见 `waypoint_queue`。
+原生目标、队列和直控写入需唯一 `request_id` 与简短 `reason`；手机写入需唯一 `request_id`，停止只传 `reason`。ID 为 1–80 位字母、数字、`_`、`-`，`reason` 为 1–500 字符。队列点另需唯一 `waypoint_id`，坐标为 map `x,y`，可加 `yaw_deg`。最多 4 个未完成中间点；顺序和状态见 `waypoint_queue`。
 
 | 工具 | 用法 |
 |---|---|
@@ -52,8 +50,6 @@ y_goal = pose.y + dx*sin(pose.yaw) + dy*cos(pose.yaw)
 | `robot_query` | 用原 `request_id` 查运动/队列回执和进度，不发运动，不查手机请求。 |
 | `robot_stop` | `reason` 取消本会话已知运动和队列；不解除接管、急停或暂停，不清手机目标。 |
 | `robot_move` | 仅 direct；有效 `observation_token` 加 `lx,ly,rx,duration_s` 直控。轴在 [-1,1]、死区 0.15；lx 右移、ly 前进、rx 右转，非米/秒或角度；持续 0.1–5 秒，到时归零。 |
-| `robot_camera` | 绝对 `pan_deg,tilt_deg` 转向并取新图；`resolution=low/hd/both` 选普通/高清/同方向两张。 |
-| `set_pocket3_control` | `control=pan_deg/tilt_deg/zoom_ratio/zoom_raw` 加 `value` 设置单个云台或变焦参数，先读状态/实时范围；zoom_raw 为整数。 |
 | `set_phone_navigation_target` | `coordinate_system=gcj02`、`destination` 及可选 ≤8 个有序 `waypoints`；`start_navigation=true` 请求步行导航，默认 false 仅设目标。 |
 | `set_phone_navigation_view` | 返回调整后的手机截图；`zoom=0.125–8`（1 为基准），`offset_east_m/offset_north_m` 各 ±50000 米，`source=route_map/route_screen`。偏移相对本次有效 GCJ02 位置，不累计，不改目标或移动机器人。 |
 

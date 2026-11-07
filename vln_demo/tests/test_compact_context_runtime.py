@@ -82,12 +82,12 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
             1, '观察前方', self.store, '当前任务', math.inf, manuals=self.manuals)
         self.server = support.LocalGuardedServer()
         self.server.catalogue.extend([
-            support.Tool(name='observe_pocket3_image_hd', description='Offline Pocket HD observation', inputSchema={
+            support.Tool(name='observe_phone_image_hd', description='Offline phone HD observation', inputSchema={
                 'type':'object', 'properties':{},
                 'additionalProperties':False}),
-            support.Tool(name='set_pocket3_control', description='Offline one-parameter control', inputSchema={
-                'type':'object', 'properties':{'control':{'type':'string'}, 'value':{'type':'number'}},
-                'required':['control','value'], 'additionalProperties':False}),
+            support.Tool(name='set_phone_navigation_view', description='Offline phone map view control', inputSchema={
+                'type':'object', 'properties':{'request_id':{'type':'string'}, 'zoom':{'type':'number'}},
+                'required':['request_id'], 'additionalProperties':False}),
         ])
         self.server.bind(self.state)
         blocker = patch.object(support.autonomous, 'bridge_request', side_effect=AssertionError('real bridge forbidden'))
@@ -124,26 +124,26 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('image_context', schema.get('required', []))
         self.assertEqual({tool.name:tool_schema(tool) for tool in self.server.catalogue}, original)
 
-    async def test_single_pocket_hd_image_keeps_one_metadata_manifest_and_original_bytes(self):
+    async def test_single_phone_hd_image_keeps_one_metadata_manifest_and_original_bytes(self):
         image = picture('orange')
-        raw = {'ok':True, 'fresh':True, 'sensor':'pocket3_image_hd',
-            'frame_id':'pocket3_camera_optical_frame', 'stamp_ns':123456,
+        raw = {'ok':True, 'fresh':True, 'sensor':'phone_image_hd',
+            'frame_id':'phone_camera_optical_frame', 'stamp_ns':123456,
             'receive_time_ns':123457, 'width':1280, 'height':720,
-            'jpeg_width':1280, 'jpeg_height':720, 'topic':'/sensors/pocket3/image_hd_raw'}
-        self.server.responses['observe_pocket3_image_hd'] = support.native_result(raw, image=image)
+            'jpeg_width':1280, 'jpeg_height':720, 'topic':'/sensors/phone/image_hd_raw'}
+        self.server.responses['observe_phone_image_hd'] = support.native_result(raw, image=image)
 
         def script(number, request):
             if number == 1:
                 self.assertFalse(image_bytes(request['input']))
                 self.assertEqual(request['system_prompt'].count(read_manual()), 1)
                 self.assertNotIn(image_context.IMAGE_CONTEXT_INSTRUCTIONS, request['system_prompt'])
-                return [support.function_call('observe_pocket3_image_hd', {}, 1)]
+                return [support.function_call('observe_phone_image_hd', {}, 1)]
             self.assertEqual(number, 2)
             self.assertIn('image_context={summaries:', request['system_prompt'])
             visible = self.state.image_requests[-1]['images']
             image_id = visible[0]['image_id']
             return [support.function_call('answer_user', {'answer':'图像已收到', 'image_context':{
-                'summaries':[{'image_id':image_id,'label':'Pocket高清图','summary':'仅作输入投影测试'}],
+                'summaries':[{'image_id':image_id,'label':'手机高清图','summary':'仅作输入投影测试'}],
                 'reuse_image_ids':[]}}, 2)]
 
         # The default shared manual must not invoke the legacy note renderer.
@@ -156,9 +156,8 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(image_bytes(second['input']), [image])
         manifests = visible_image_metadata(second['input'])
         self.assertEqual(len(manifests), 1)
-        self.assertEqual(manifests[0]['metadata']['resolution'], 'hd')
-        self.assertEqual(manifests[0]['metadata']['frame_id'], 'pocket3_camera_optical_frame')
-        self.assertEqual(manifests[0]['metadata']['source_tool'], 'observe_pocket3_image_hd')
+        self.assertEqual(manifests[0]['metadata']['frame_id'], 'phone_camera_optical_frame')
+        self.assertEqual(manifests[0]['metadata']['source_tool'], 'observe_phone_image_hd')
         self.assertNotIn('source_stream', manifests[0]['metadata'])
         self.assertEqual(manifests[0]['metadata']['width'], 1280)
         self.assertEqual(manifests[0]['metadata']['height'], 720)
@@ -169,7 +168,7 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any('image_manifest' in text for text in text_blocks(second['input'])))
         image_id = manifests[0]['image_id']
         self.assertEqual(self.store.get_image(image_id)[1], image)
-        record = self.store.list_records(kind='tool_result',source='observe_pocket3_image_hd')['records'][0]
+        record = self.store.list_records(kind='tool_result',source='observe_phone_image_hd')['records'][0]
         saved = self.store.get_record(record['record_id'])['content']
         saved_payload = json.loads(saved['content'][0]['text'])
         self.assertEqual(saved_payload, raw)
@@ -178,26 +177,26 @@ class CompactContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state.request_manual_versions, {})
         self.assertEqual(model.requests[0]['tools'], second['tools'])
 
-    async def test_unknown_camera_control_outcome_keeps_uncertainty_and_error(self):
+    async def test_unknown_map_view_control_outcome_keeps_uncertainty_and_error(self):
         raw = {'ok':False,'outcome':'unknown','may_have_applied':True,
-            'command_outcome_unknown':True,'physical_arrival_confirmed':False,
-            'feedback_valid':False,'error':'control timeout','current_value':None,
-            'control':'pan_deg','requested_value':15.0}
-        self.server.responses['set_pocket3_control'] = support.native_result(raw)
+            'command_outcome_unknown':True, 'transport_unknown':True,
+            'error':'map adjustment timeout', 'map_viewport':None,
+            'request_id':'map_view_1', 'requested_zoom':2.0}
+        self.server.responses['set_phone_navigation_view'] = support.native_result(raw)
 
         def script(number, request):
             if number == 1:
-                return [support.function_call('set_pocket3_control', {'control':'pan_deg','value':15.0}, 1)]
+                return [support.function_call('set_phone_navigation_view', {'request_id':'map_view_1','zoom':2.0}, 1)]
             self.assertEqual(number, 2)
             return [support.function_call('answer_user', {'answer':'控制结果未知，需要核实'}, 2)]
 
         model = await self.run_sdk(script)
-        outputs = business_outputs(model.requests[1], 'set_pocket3_control')
+        outputs = business_outputs(model.requests[1], 'set_phone_navigation_view')
         self.assertEqual(outputs, [raw])
         self.assertEqual(model.requests[1]['system_prompt'].count(read_manual()), 1)
         self.assertEqual(self.state.request_manual_versions, {})
         self.assertEqual(len(model.requests), 2)
-        self.assertEqual([name for name,_ in self.server.backend_calls], ['set_pocket3_control','answer_user'])
+        self.assertEqual([name for name,_ in self.server.backend_calls], ['set_phone_navigation_view','answer_user'])
 
 
 if __name__ == '__main__':

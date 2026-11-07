@@ -27,7 +27,7 @@ class MinimalToolTableTests(unittest.IsolatedAsyncioTestCase):
             1, '查看前方', self.store, '当前任务', math.inf, manuals=ManualContext())
         self.server = support.LocalGuardedServer()
         self.server.bind(self.state)
-        self.pocket_schema = {'type':'object', 'properties': {
+        self.camera_schema = {'type':'object', 'properties': {
             'pan_deg': {'type':'number', 'minimum':-35, 'maximum':215, 'default':0,
                         'description':'device absolute pan degrees'},
             'tilt_deg': {'type':'number', 'minimum':-45, 'maximum':90,
@@ -36,9 +36,9 @@ class MinimalToolTableTests(unittest.IsolatedAsyncioTestCase):
                            'description':'low=640×360普通图，hd=1280×720高清图，both=同方向两张；两路均为1Hz。'},
             'exposure_hint': {'type':'string', 'description':'独有业务说明必须保留'}},
             'required':['pan_deg','tilt_deg','resolution'], 'additionalProperties':False}
-        self.server.catalogue.append(support.Tool(name='observe_pocket3_at',
+        self.server.catalogue.append(support.Tool(name='observe_phone_image_hd',
             title='backend-only title', description='backend original description',
-            inputSchema=copy.deepcopy(self.pocket_schema),
+            inputSchema=copy.deepcopy(self.camera_schema),
             outputSchema={'type':'object','properties':{'backend_output':{'type':'string'}}},
             _meta={'backend_metadata':'must not become model tool fields'}))
         self.original = [tool.model_dump(by_alias=True) for tool in self.server.catalogue]
@@ -98,13 +98,9 @@ class MinimalToolTableTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('image_context', tool['parameters'].get('properties', {}))
         self.assertEqual([tool.model_dump(by_alias=True) for tool in self.server.catalogue], self.original)
 
-    async def test_pocket_brief_carries_resolution_meaning_and_schema_keeps_business_constraints(self):
-        tool = next(tool for tool in await self.wire() if tool['name'] == 'observe_pocket3_at')
-        for meaning in ('low', '640×360', 'hd', '1280×720', 'both', '1Hz'):
-            self.assertIn(meaning, tool['description'].replace(' ', ''))
-        expected = copy.deepcopy(self.pocket_schema)
-        for name in ('pan_deg', 'tilt_deg', 'resolution'):
-            expected['properties'][name].pop('description')
+    async def test_phone_extension_schema_keeps_business_constraints(self):
+        tool = next(tool for tool in await self.wire() if tool['name'] == 'observe_phone_image_hd')
+        expected = copy.deepcopy(self.camera_schema)
         self.assertEqual(tool['parameters'], expected)
         self.assertEqual(tool['parameters']['properties']['exposure_hint']['description'], '独有业务说明必须保留')
         self.assertEqual([tool.model_dump(by_alias=True) for tool in self.server.catalogue], self.original)
@@ -118,7 +114,7 @@ class MinimalToolTableTests(unittest.IsolatedAsyncioTestCase):
         if schema is None:
             schema = self.server.catalogue[-1].inputSchema
         schema['properties']['resolution']['description'] = '新增限制：hd仅允许特定曝光模式'
-        tool = next(t for t in await self.wire() if t['name'] == 'observe_pocket3_at')
+        tool = next(t for t in await self.wire() if t['name'] == 'observe_phone_image_hd')
         self.assertEqual(tool['parameters']['properties']['resolution']['description'],
                          '新增限制：hd仅允许特定曝光模式')
 

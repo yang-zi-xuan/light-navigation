@@ -90,16 +90,18 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     observe = next(tool for tool in listed.tools if tool.name == 'robot_observe')
                     sources = observe.input_schema['properties']['sources']['items']['enum']
                     self.assertEqual(observe.description, TOOLS['robot_observe']['description'])
-                    self.assertIn('pocket3', sources)
-                    self.assertIn('pocket3_hd', sources)
-                    self.assertIn('camera_state', sources)
                     self.assertNotIn('robot_goal_pixel', {tool.name for tool in listed.tools})
-                    self.assertIn('set_pocket3_control', {tool.name for tool in listed.tools})
-                    for source in ('map_fused', 'map_grid', 'gps'):
+                    self.assertNotIn('set_pocket3_control', {tool.name for tool in listed.tools})
+                    self.assertNotIn('robot_camera', {tool.name for tool in listed.tools})
+                    for source in ('map_fused', 'map_grid', 'gps', 'pocket3', 'pocket3_hd', 'camera_state'):
                         self.assertNotIn(source, sources)
                         result = await client.call_tool('robot_observe', {'sources': [source]})
                         self.assertTrue(result.is_error, result)
                         self.assertFalse(any(item.type == 'image' for item in result.content))
+                    for tool, args in (('robot_camera', {'request_id': 'look', 'pan_deg': 0, 'tilt_deg': 0, 'resolution': 'low'}),
+                                       ('set_pocket3_control', {'request_id': 'aim', 'control': 'pan_deg', 'value': 0})):
+                        result = await client.call_tool(tool, args)
+                        self.assertTrue(result.is_error, result)
                     result = await client.call_tool('robot_goal_pixel', {
                         'request_id': 'disabled', 'reason': 'reject obsolete tool',
                         'observation_token': 'old-map-token', 'u': 80, 'v': 70})
@@ -190,7 +192,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         finally:
             robot.close()
 
-    async def test_attached_mcp_observe_delivers_native_pocket_image_in_one_call(self):
+    async def test_attached_mcp_observe_delivers_native_phone_image_in_one_call(self):
         robot = FakeRobot()
         try:
             parameters = StdioServerParameters(
@@ -200,7 +202,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             async with stdio_client(parameters) as (read, write):
                 async with ClientSession(read, write) as client:
                     await client.initialize()
-                    result = await client.call_tool('robot_observe', {'sources': ['pocket3'], 'include_state': True})
+                    result = await client.call_tool('robot_observe', {'sources': ['phone'], 'include_state': True})
                     wire = result.model_dump(by_alias=True)
                     self.assertFalse(wire.get('isError'))
                     data = payload(result)
@@ -212,14 +214,14 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(content[1]['mimeType'], 'image/jpeg')
                     self.assertEqual(base64.b64decode(content[1]['data']), robot.jpeg)
                     self.assertNotIn('images', data)  # Native content, no second file-read tool.
-                    self.assertIn('pocket3_image', robot.backend.calls)
+                    self.assertIn('phone_image', robot.backend.calls)
                     self.assertIn({'op': 'lidar_state'}, robot.backend.calls)
                     self.assertFalse(any(isinstance(call, dict) and call.get('op') == 'observe_lidar'
                                          for call in robot.backend.calls))
                     archive = next(call for call in robot.backend.calls
                                    if isinstance(call, dict) and call.get('op') == 'archive_information')
                     archived = archive['images'][0]
-                    self.assertEqual(archived['source'], 'pocket3')
+                    self.assertEqual(archived['source'], 'phone')
                     self.assertEqual(archived['data'], content[1]['data'])
                     self.assertEqual(data['information_archive']['status'], 'queued')
             self.assertEqual(robot.backend.motions(), [])
@@ -315,9 +317,10 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             async with stdio_client(parameters) as (read, write):
                 async with ClientSession(read, write) as client:
                     initialized = await client.initialize()
-                    self.assertIn('结合 Pocket', initialized.instructions)
+                    self.assertIn('结合手机相机', initialized.instructions)
+                    self.assertNotIn('Pocket', initialized.instructions)
                     self.assertIn('尽量远的可靠目标', initialized.instructions)
-                    self.assertIn('1.55 米', initialized.instructions)
+                    self.assertIn('1.05 米', initialized.instructions)
                     self.assertNotIn('以视觉为主', initialized.instructions)
                     self.assertNotIn('视觉优先', initialized.instructions)
                     self.assertIn('雷达负责底层规划、避障和跟踪', initialized.instructions)
@@ -326,10 +329,10 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('手柄接管、急停和显式暂停优先', initialized.instructions)
                     self.assertEqual(initialized.instructions, (ROOT / 'CODEX.md').read_text(encoding='utf-8'))
                     listed = await client.list_tools()
-                    self.assertEqual(len(listed.tools), 14)
+                    self.assertEqual(len(listed.tools), 12)
                     self.assertEqual({t.name for t in listed.tools}, {'robot_status', 'robot_observe', 'robot_move',
-                                                                    'robot_goal', 'set_pocket3_control', 'robot_query',
-                                                                    'robot_stop', 'robot_camera', 'robot_set_final', 'robot_append_final',
+                                                                    'robot_goal', 'robot_query',
+                                                                    'robot_stop', 'robot_set_final', 'robot_append_final',
                                                                     'robot_add_waypoint', 'robot_remove_waypoints',
                                                                     'set_phone_navigation_target', 'set_phone_navigation_view'})
                     final_schema = next(tool for tool in listed.tools if tool.name == 'robot_set_final').model_dump(
@@ -338,10 +341,10 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(final_schema['properties']['clear_intermediates']['type'], 'boolean')
                     status = payload(await client.call_tool('robot_status', {}))
                     self.assertTrue(status['ok'])
-                    observed = await client.call_tool('robot_observe', {'sources': ['pocket3_hd']})
-                    pocket_info = payload(observed)['observations'][0]
-                    self.assertEqual(pocket_info['source'], 'pocket3_hd')
-                    self.assertEqual(pocket_info['image_indices'], [0])
+                    observed = await client.call_tool('robot_observe', {'sources': ['phone_hd']})
+                    phone_info = payload(observed)['observations'][0]
+                    self.assertEqual(phone_info['source'], 'phone_hd')
+                    self.assertEqual(phone_info['image_indices'], [0])
                     images = [x for x in observed.model_dump(by_alias=True)['content'] if x['type'] == 'image']
                     self.assertEqual(base64.b64decode(images[0]['data']), robot.jpeg)
                     args = {'request_id': 'walk', 'reason': 'offline test', 'x': 1., 'y': 1.}
@@ -366,7 +369,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     completed = subprocess.run(command, env=env or robot.env(), cwd=ROOT,
                                                capture_output=True, text=True, timeout=10)
                     return json.loads(completed.stdout), completed.returncode
-                observed, code = await asyncio.to_thread(call, 'robot_observe', {'sources': ['pocket3'], 'include_state': True})
+                observed, code = await asyncio.to_thread(call, 'robot_observe', {'sources': ['phone'], 'include_state': True})
                 self.assertEqual(code, 0)
                 self.assertEqual(Path(observed['images'][0]['path']).read_bytes(), robot.jpeg)
                 args = {'request_id': 'walk', 'observation_token': observed['robot']['observation_token'],

@@ -29,23 +29,18 @@ class Pocket3McpTests(unittest.IsolatedAsyncioTestCase):
         phone.start()
         self.addCleanup(phone.stop)
 
-    async def test_both_streams_are_discoverable_alongside_existing_phone_tools(self):
+    async def test_pocket_streams_are_hidden_while_phone_tools_remain_available(self):
         tools = (await mcp_server.list_tools(None, None)).tools
         names = [tool.name for tool in tools]
         self.assertEqual(len(names), len(set(names)))
-        self.assertTrue({
-            "observe_pocket3_image", "observe_pocket3_image_hd", "observe_phone_image",
-            "observe_phone_image_hd", "observe_phone_history",
-            "observe_phone_navigation", "observe_realsense_color", "sensor_health",
-        } <= set(names))
-        by_name = {tool.name: tool for tool in tools}
+        self.assertTrue({"observe_phone_image", "observe_phone_image_hd", "observe_phone_history",
+                         "observe_phone_navigation", "observe_realsense_color", "sensor_health"} <= set(names))
         for name, _, _, _, _ in POCKET_TOOLS:
-            with self.subTest(tool=name):
-                schema = by_name[name].model_dump(by_alias=True)["inputSchema"]
-                self.assertEqual(schema["properties"], {})
-                self.assertFalse(schema["additionalProperties"])
-                self.assertNotIn("DISABLED", by_name[name].description)
-                self.assertEqual(by_name[name].description, tool_description(name))
+            self.assertNotIn(name, names)
+            with patch.object(mcp_server, "_bridge_request") as request:
+                result = await mcp_server.call_tool(None, SimpleNamespace(name=name, arguments={}))
+            self.assertTrue(result.model_dump(by_alias=True)["isError"])
+            request.assert_not_called()
 
     async def test_each_call_fetches_only_selected_stream_and_one_image_with_metadata(self):
         for tool, command, topic, width, height in POCKET_TOOLS:
@@ -64,7 +59,7 @@ class Pocket3McpTests(unittest.IsolatedAsyncioTestCase):
                 }
                 expected = {key: value for key, value in frame.items() if key not in {"jpeg_base64", "mime_type"}}
                 with patch.object(mcp_server, "_bridge_request", return_value=frame) as request:
-                    result = await mcp_server.call_tool(None, SimpleNamespace(name=tool, arguments={}))
+                    result = await mcp_server._dispatch_tool(None, SimpleNamespace(name=tool, arguments={}))
                 request.assert_called_once_with(command, timeout_ms=1500)
                 self.assertEqual([part.type for part in result.content], ["text", "image"])
                 self.assertEqual(json.loads(result.content[0].text), expected)
@@ -87,7 +82,7 @@ class Pocket3McpTests(unittest.IsolatedAsyncioTestCase):
                     payload = dict(failure, jpeg_base64=base64.b64encode(b"stale-jpeg").decode("ascii"),
                                    mime_type="image/jpeg")
                     with patch.object(mcp_server, "_bridge_request", return_value=payload) as request:
-                        result = await mcp_server.call_tool(None, SimpleNamespace(name=tool, arguments={}))
+                        result = await mcp_server._dispatch_tool(None, SimpleNamespace(name=tool, arguments={}))
                     request.assert_called_once_with(command, timeout_ms=1500)
                     self.assertEqual([part.type for part in result.content], ["text"])
                     state = json.loads(result.content[0].text)
@@ -106,7 +101,7 @@ class Pocket3McpTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(tool=tool):
                 payload = {"ok": True, "sensor": command, "jpeg_base64": "anBlZw==", "mime_type": "image/jpeg"}
                 with patch.object(mcp_server, "_bridge_request", return_value=payload) as request:
-                    result = await mcp_server.call_tool(None, SimpleNamespace(name=tool, arguments={}))
+                    result = await mcp_server._dispatch_tool(None, SimpleNamespace(name=tool, arguments={}))
                 request.assert_called_once_with(command, timeout_ms=1500)
                 self.assertEqual(json.loads(result.content[0].text)["sensor"], command)
                 self.assertEqual([part.type for part in result.content], ["text", "image"])
@@ -123,7 +118,7 @@ class Pocket3McpTests(unittest.IsolatedAsyncioTestCase):
                 sensors = {"phone_image": {"age_ms": 5.0}, "phone_image_hd": {"age_ms": 5.0},
                            "pocket3_image": low, "pocket3_image_hd": hd}
                 with patch.object(mcp_server, "_bridge_snapshot", return_value={"ok": True, "sensors": sensors}):
-                    result = await mcp_server.call_tool(None, SimpleNamespace(name="sensor_health", arguments={}))
+                    result = await mcp_server._dispatch_tool(None, SimpleNamespace(name="sensor_health", arguments={}))
                 state = json.loads(result.content[0].text)
                 self.assertTrue(state["phone_image"]["fresh"])
                 self.assertTrue(state["phone_image_hd"]["fresh"])
@@ -136,7 +131,7 @@ class Pocket3McpTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(mcp_server, "_bridge_snapshot", return_value={
             "ok": False, "error": "ROS sensor bridge is not responding", "sensors": {},
         }):
-            result = await mcp_server.call_tool(None, SimpleNamespace(name="sensor_health", arguments={}))
+            result = await mcp_server._dispatch_tool(None, SimpleNamespace(name="sensor_health", arguments={}))
         self.assertEqual([part.type for part in result.content], ["text"])
         state = json.loads(result.content[0].text)
         self.assertFalse(state["ros_bridge"])
@@ -204,7 +199,7 @@ class Pocket3SettingsTests(unittest.TestCase):
 
 
 class Pocket3PromptTests(unittest.TestCase):
-    def test_active_and_legacy_prompts_expose_pocket_observation_and_controls(self):
+    def test_active_and_legacy_prompts_omit_pocket_tools(self):
         package = Path(__file__).resolve().parents[1] / "agent_harness"
         agent_tree = ast.parse((package / "agent.py").read_text(encoding="utf-8"))
         alias = next(node for node in agent_tree.body if isinstance(node, ast.Assign)
@@ -219,7 +214,7 @@ class Pocket3PromptTests(unittest.TestCase):
             with self.subTest(prompt=name):
                 self.assertEqual(prompt.count(read_manual()), 1)
                 for keyword in ("Pocket 3", "1.55", "robot_camera", "set_pocket3_control"):
-                    self.assertIn(keyword, prompt)
+                    self.assertNotIn(keyword, prompt)
                 self.assertNotIn("暂时禁用", prompt)
                 self.assertNotIn("用户明确恢复前", prompt)
 

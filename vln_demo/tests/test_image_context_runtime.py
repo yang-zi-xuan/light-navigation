@@ -100,7 +100,7 @@ class ImageContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.state, self.inputs = support.autonomous.initial_context("寻找敞开的门", 1, self.store, None, [])
         self.state.deadline = math.inf
         self.server.bind(self.state)
-        self.server.catalogue.append(support.Tool(name="observe_pocket3_at", description="Offline directed Pocket camera",
+        self.server.catalogue.append(support.Tool(name="observe_phone_image_hd", description="Offline multi-image phone camera",
             inputSchema={"type": "object", "properties": {"pan_deg": {"type": "number"},
                 "tilt_deg": {"type": "number"}, "resolution": {"type": "string", "enum": ["low", "hd", "both"]}},
                 "required": ["pan_deg", "tilt_deg", "resolution"], "additionalProperties": False}))
@@ -168,7 +168,7 @@ class ImageContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_three_visible_images_are_summarized_with_the_terminal_call_without_an_extra_request(self):
         self.server.responses["observe_phone_image"] = support.native_result({"ok": True}, image=self.a)
-        self.server.responses["observe_pocket3_at"] = support.CallToolResult(content=[
+        self.server.responses["observe_phone_image_hd"] = support.CallToolResult(content=[
             support.TextContent(type="text", text=json.dumps({"ok": True, "image_stream_order": ["low", "hd"]})),
             support.ImageContent(type="image", data=base64.b64encode(self.b).decode(), mimeType="image/jpeg"),
             support.ImageContent(type="image", data=base64.b64encode(self.c).decode(), mimeType="image/jpeg"),
@@ -178,7 +178,7 @@ class ImageContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
             if number == 1:
                 self.assertNotIn("本次共", request["system_prompt"])
                 return [support.function_call("observe_phone_image", {}, "phone_first"),
-                        support.function_call("observe_pocket3_at", {"pan_deg": 30, "tilt_deg": 0,
+                        support.function_call("observe_phone_image_hd", {"pan_deg": 30, "tilt_deg": 0,
                                                                    "resolution": "both"}, "pocket_first")]
             self.assertEqual(number, 2, "Image summaries must not add a model round")
             self.assertCountEqual(image_bytes(request["input"]), [self.a, self.b, self.c])
@@ -195,16 +195,16 @@ class ImageContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(model.requests), 2)
         self.assertEqual(self.state.batches_used, 1)
         self.assertEqual(self.state.terminal_result["kind"], "step")
-        ids = self.ids("observe_phone_image") + self.ids("observe_pocket3_at")
+        ids = self.ids("observe_phone_image") + self.ids("observe_phone_image_hd")
         self.assertEqual(len(ids), 3)
         self.assertTrue(all(self.store.latest_image_annotation(image_id) is not None for image_id in ids))
         self.assertEqual([name for name, _ in self.server.backend_calls],
-                         ["observe_phone_image", "observe_pocket3_at", "step"])
+                         ["observe_phone_image", "observe_phone_image_hd", "step"])
         self.assertTrue(all("image_context" not in arguments for _, arguments in self.server.backend_calls))
 
     async def test_explicit_reuse_merges_new_images_and_default_keeps_latest_round_summaries_only(self):
         self.server.responses["observe_phone_image"] = support.native_result({"ok": True}, image=self.a)
-        self.server.responses["observe_pocket3_at"] = support.CallToolResult(content=[
+        self.server.responses["observe_phone_image_hd"] = support.CallToolResult(content=[
             support.TextContent(type="text", text=json.dumps({"ok": True, "image_stream_order": ["low", "hd"]})),
             support.ImageContent(type="image", data=base64.b64encode(self.b).decode(), mimeType="image/jpeg"),
             support.ImageContent(type="image", data=base64.b64encode(self.c).decode(), mimeType="image/jpeg"),
@@ -218,9 +218,9 @@ class ImageContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(aid, str(request["input"]))
             if number == 2:
                 self.assertEqual(image_bytes(request["input"]), [self.a])
-                return [support.function_call("observe_pocket3_at", {"pan_deg": 30, "tilt_deg": 0, "resolution": "both",
+                return [support.function_call("observe_phone_image_hd", {"pan_deg": 30, "tilt_deg": 0, "resolution": "both",
                     "image_context": annotation([summarized(aid, "LABEL_A_V1", "A_PUBLIC_SUMMARY_V1")], [aid])}, "pocket_bc")]
-            bid, cid = self.ids("observe_pocket3_at")
+            bid, cid = self.ids("observe_phone_image_hd")
             if number == 3:
                 self.assertCountEqual(image_bytes(request["input"]), [self.a, self.b, self.c])
                 self.assertIn("A_PUBLIC_SUMMARY_V1", request_text(request))
@@ -245,7 +245,7 @@ class ImageContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("image_context", json.loads(item["arguments"]))
         pocket_calls = [item for item in model.requests[2]["input"]
                         if isinstance(item, dict) and item.get("type") == "function_call"
-                        and item.get("name") == "observe_pocket3_at"]
+                        and item.get("name") == "observe_phone_image_hd"]
         self.assertEqual(json.loads(pocket_calls[0]["arguments"]),
                          {"pan_deg": 30, "tilt_deg": 0, "resolution": "both"})
         self.assertEqual(self.state.batches_used, 3)
@@ -309,15 +309,15 @@ class ImageContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_record(request["decision_record_id"])["content"]["missing_image_ids"], [aid])
 
     async def test_duplicate_reuse_ids_are_deduplicated_locally_in_first_selected_order(self):
-        self.server.responses["observe_pocket3_at"] = support.CallToolResult(content=[
+        self.server.responses["observe_phone_image_hd"] = support.CallToolResult(content=[
             support.ImageContent(type="image", data=base64.b64encode(data).decode(), mimeType="image/jpeg")
             for data in (self.a, self.b)])
 
         def script(number, request):
             if number == 1:
-                return [support.function_call("observe_pocket3_at", {"pan_deg": 0, "tilt_deg": 0,
+                return [support.function_call("observe_phone_image_hd", {"pan_deg": 0, "tilt_deg": 0,
                                                                     "resolution": "both"}, "capture_reuse")]
-            aid, bid = self.ids("observe_pocket3_at")
+            aid, bid = self.ids("observe_phone_image_hd")
             if number == 2:
                 self.assertEqual(image_bytes(request["input"]), [self.a, self.b])
                 summaries = [summarized(image_id, "图" + str(index), "公开观察" + str(index))
@@ -362,7 +362,7 @@ class ImageContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 aid = self.ids("observe_phone_image")[0]
                 return [support.function_call("memory_overview", {"image_context": annotation([
                     summarized(aid, "FIRST_ANNOTATION_LABEL", "FIRST_ANNOTATION_SUMMARY")])}, "first_annotation"),
-                    support.function_call("observe_pocket3_state", {"image_context": annotation([
+                    support.function_call("observe_realsense_color", {"image_context": annotation([
                         summarized(aid, "SECOND_IGNORED_LABEL", "SECOND_IGNORED_SUMMARY")])}, "ignored_annotation")]
             self.assertEqual(number, 3)
             self.assertIn("FIRST_ANNOTATION_SUMMARY", request_text(request))
@@ -374,7 +374,7 @@ class ImageContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(model.requests), 3)
         self.assertEqual(self.state.batches_used, 2)
         self.assertCountEqual([name for name, _ in self.server.backend_calls],
-                              ["observe_phone_image", "memory_overview", "observe_pocket3_state", "answer_user"])
+                              ["observe_phone_image", "memory_overview", "observe_realsense_color", "answer_user"])
         self.assertTrue(all("image_context" not in arguments for _, arguments in self.server.backend_calls))
         self.assertIn("SECOND_IGNORED_SUMMARY", self.all_raw_text(), "Ignoring an annotation must not erase its original public output")
         self.assertEqual(self.store.latest_image_annotation(self.ids("observe_phone_image")[0])["label"], "FIRST_ANNOTATION_LABEL")

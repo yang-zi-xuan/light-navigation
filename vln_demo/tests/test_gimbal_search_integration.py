@@ -29,14 +29,13 @@ def command(rx=0):
 
 
 class GimbalSearchIntegrationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_model_selects_gimbal_then_zero_or_body_turn_without_legacy_search_stops(self):
+    async def test_model_observes_then_waits_or_turns_without_legacy_search_stops(self):
         requests = []
 
         async def script(harness, agent, user_input, state, hooks):
             requests.append(user_input)
             if state.cycle == 1:
-                await harness.response(agent, user_input, state, hooks, [model_call("observe_pocket3_at",
-                    {"pan_deg": -20, "tilt_deg": 0, "resolution": "hd"})])
+                await harness.response(agent, user_input, state, hooks, [model_call("observe_realsense_color")])
                 await harness.response(agent, user_input, state, hooks,
                                        [step_call("本轮选择静止等待", lx=0, ly=0, rx=0)])
             elif state.cycle == 2:
@@ -50,7 +49,7 @@ class GimbalSearchIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await harness.response(agent, user_input, state, hooks, [finish_call()])
 
         with tempfile.TemporaryDirectory() as directory:
-            harness = NavigationHarness(directory, script, {"observe_pocket3_at": tool_result(camera(-20, 1002))})
+            harness = NavigationHarness(directory, script, {"observe_realsense_color": tool_result({"ok": True})})
             result = await harness.run()
         self.assertIn("导航成功", result)
         self.assertIn("共 1 段", result)

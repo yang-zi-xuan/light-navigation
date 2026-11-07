@@ -239,9 +239,11 @@ class GimbalSearchNavigationTests(unittest.TestCase):
         for expected in ("请求 pan=30° tilt=-10°", "回读 pan=29.9° tilt=-9.8°", "stamp_ns=100", "新方向新图"):
             self.assertIn(expected, action.summary)
             self.assertIn(expected, text)
-        self.assertIn("已看方向：pan=29.9° tilt=-9.8°", text)
-        self.assertIn("静止观察 1/8 轮", text)
-        self.assertIn("不是本轮实时状态", text)
+        internal_context = session._search_context()
+        self.assertIn("已看方向：pan=29.9° tilt=-9.8°", internal_context)
+        self.assertIn("静止观察 1/8 轮", internal_context)
+        self.assertIn("不是本轮实时状态", internal_context)
+        self.assertNotIn("云台搜索记录", text)
         from agent_harness.navigation_manual import read_manual
         self.assertEqual(text.count(read_manual()), 1)
         self.assertNotIn("data:image", text)
@@ -254,13 +256,11 @@ class GimbalSearchNavigationTests(unittest.TestCase):
         self.assertNotIn("USB\n", action.summary)
         self.assertLess(len(session.search_records[0]), 250)
 
-    def test_prompt_explains_available_gimbal_and_uncalibrated_directions(self):
+    def test_model_prompt_omits_pocket_tools_and_gimbal_guidance(self):
         prompt = NavigationSession(goal="走到门口").prompt()
-        for expected in ('独立云台', '更广泛的信息', 'pan 看左右', 'tilt 抬头',
-                         'roll 使画面倾斜且当前只读', '正负方向不等于机身方向',
-                         '控制遵循实时可写范围', '先读状态再决定'):
-            self.assertIn(expected, prompt)
-        self.assertNotIn("pan 增大是向右看", prompt)
+        for removed in ('Pocket', 'pocket3', 'robot_camera', 'set_pocket3_control',
+                        '云台搜索记录', '独立云台', 'pan 看左右', 'tilt 抬头'):
+            self.assertNotIn(removed, prompt)
 
 
 if __name__ == "__main__":

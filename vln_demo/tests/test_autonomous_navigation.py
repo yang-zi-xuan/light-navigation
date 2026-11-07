@@ -93,14 +93,14 @@ class AutonomousNavigationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state.batches_used, 1)
             self.assertEqual(state.model_requests, 2)
             self.assertIn("PLAIN_TEXT_WITHOUT_A_TERMINAL_TOOL", str(inputs))
-            await harness.response(agent, inputs, state, hooks, [model_call("observe_pocket3_state")])
+            await harness.response(agent, inputs, state, hooks, [model_call("observe_realsense_color")])
             self.assertEqual(state.batches_used, 2)
             await harness.response(agent, inputs, state, hooks, [step_call()])
 
         with tempfile.TemporaryDirectory() as directory:
             harness = NavigationHarness(directory, script,
                                         {"observe_phone_navigation": tool_result({"ok": False, "navigable": False}),
-                                         "observe_pocket3_state": tool_result({"ok": True})})
+                                         "observe_realsense_color": tool_result({"ok": True})})
             self.assertIn("导航成功", await harness.run())
         self.assertIs(harness.runner_contexts[0], harness.runner_contexts[1])
         self.assertEqual(harness.runner_contexts[0].terminal_result["batches_used"], 2)

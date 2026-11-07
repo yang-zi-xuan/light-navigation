@@ -18,7 +18,7 @@ class UnifiedPromptTests(unittest.TestCase):
         self.assertIn('导航未完成', tool_description('answer_user'))
 
     def test_shared_observation_and_motion_manual_are_preserved(self):
-        for term in ('640×360', '1280×720', 'Pocket 3', '1.55'):
+        for term in ('640×360', '1280×720', 'RealSense', '1.05'):
             self.assertIn(term, NAV_INSTRUCTIONS)
         for title in ('行为准则', '设备与观测', '坐标与选点', '原生工具', '手机导航',
                       '参考与归档'):

@@ -211,7 +211,7 @@ class ProviderCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state.batch_limit, 4)
             if number <= 2:
                 self.assertEqual(state.batches_used, number - 1)
-                return [support.function_call("observe_pocket3_state", {}, "observation_" + str(number))]
+                return [support.function_call("observe_realsense_color", {}, "observation_" + str(number))]
             self.assertEqual(state.batches_used, 2)
             if number == 3:
                 return [plain(number)]
@@ -226,7 +226,7 @@ class ProviderCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(model.requests), 4)
         self.assertTrue(all(state is states[0] for state in states))
         self.assertEqual(states[-1].batches_used, 2)
-        self.assertEqual([name for name, _ in self.sensor.backend_calls], ["observe_pocket3_state"] * 2)
+        self.assertEqual([name for name, _ in self.sensor.backend_calls], ["observe_realsense_color"] * 2)
         self.assertEqual([name for name, _ in self.step.backend_calls], ["answer_user"])
         self.release.assert_not_called()
 

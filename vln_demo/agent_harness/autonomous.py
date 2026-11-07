@@ -28,7 +28,12 @@ TERMINAL_TOOLS = {"set_lidar_goal", "step", "finish_navigation", "answer_user"}
 REMOTE_STOPS = {"estop", "remote_override", "remote_buttons", "remote_unavailable"}
 KNOWN_REJECTIONS = REMOTE_STOPS | {"phone_stale", "image_stale", "livox_stale",
                                    "non-finite stick command", "invalid stick limits"}
-DISABLED_MODEL_TOOLS = {"observe_phone_gps", "robot_goal_pixel", "set_lidar_goal_pixel"}
+DISABLED_MODEL_TOOLS = {
+    "observe_phone_gps", "robot_goal_pixel", "set_lidar_goal_pixel",
+    "observe_pocket3_image", "observe_pocket3_image_hd", "observe_pocket3_state",
+    "observe_pocket3_at", "set_pocket3_control", "robot_camera",
+}
+DISABLED_MODEL_SOURCES = {"pocket3", "pocket3_hd", "camera_state"}
 
 
 def exploration_hint(batch_limit: int, backend: str = "direct") -> str:
@@ -327,10 +332,33 @@ class GuardedMCPServer(MCPServerStdio):
     async def list_tools(self, run_context=None, agent=None):
         tools = await super().list_tools(run_context, agent)
         tools = [tool for tool in tools if leaf(tool.name) not in DISABLED_MODEL_TOOLS]
-        # Apply the sensor policy even when an older backend still advertises
-        # image arguments. Status observation remains available.
-        for index, tool in enumerate(tools):
-            if leaf(tool.name) == "observe_lidar":
+        # Cached legacy schemas must not re-expose Pocket through the generic
+        # observation tool. Clone only modified schemas; never mutate transport
+        # caches or silently weaken unrelated backend constraints.
+        visible_tools = []
+        hidden_source_tools = set()
+        for tool in tools:
+            name = leaf(tool.name)
+            if name == "robot_observe":
+                schema = getattr(tool, "input_schema", None)
+                if schema is None:
+                    schema = tool.inputSchema
+                sources = schema.get("properties", {}).get("sources", {}).get("items", {}).get("enum")
+                if isinstance(sources, list):
+                    allowed = [source for source in sources
+                               if not isinstance(source, str) or source not in DISABLED_MODEL_SOURCES]
+                    if not allowed:
+                        hidden_source_tools.add(tool.name)
+                        continue
+                    if allowed != sources:
+                        tool = tool.model_copy(deep=True)
+                        schema = getattr(tool, "input_schema", None)
+                        if schema is None:
+                            schema = tool.inputSchema
+                        schema["properties"]["sources"]["items"]["enum"] = allowed
+            # Keep radar state-only observation available even when an older
+            # backend still advertises image parameters.
+            elif name == "observe_lidar":
                 tool = tool.model_copy(deep=True)
                 schema = getattr(tool, "input_schema", None)
                 if schema is None:
@@ -338,10 +366,13 @@ class GuardedMCPServer(MCPServerStdio):
                 schema.clear()
                 schema.update(type="object", properties={}, additionalProperties=False)
                 tool.description = tool_description("observe_lidar")
-                tools[index] = tool
+            visible_tools.append(tool)
+        tools = visible_tools
         state = self.round_context
         if state is None:
             return tools
+        for name in hidden_source_tools:
+            state.tool_schemas.pop(name, None)
         tools = [tool for tool in tools if leaf(tool.name) != "observe_livox"
                  and (leaf(tool.name) in TERMINAL_TOOLS or state.can_observe)]
         has_images = bool(getattr(state, "image_pending", ()) or getattr(state, "image_next_reuse_ids", ()))
@@ -383,6 +414,14 @@ class GuardedMCPServer(MCPServerStdio):
         name = leaf(tool_name)
         if name in DISABLED_MODEL_TOOLS:
             return error_result("tool_temporarily_unavailable", "该模型工具暂不可用")
+        if name == "robot_observe":
+            sensor_args = business_arguments(arguments or {})
+            sources = sensor_args.get("sources", ()) if isinstance(sensor_args, dict) else ()
+            if isinstance(sources, str):
+                sources = [sources]
+            if (isinstance(sources, (list, tuple)) and any(
+                    isinstance(source, str) and source in DISABLED_MODEL_SOURCES for source in sources)):
+                return error_result("source_temporarily_unavailable", "该模型观测来源暂不可用")
         if name == "observe_lidar":
             sensor_args = business_arguments(arguments or {})
             if (set(sensor_args) - {"include_image"}

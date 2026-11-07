@@ -51,7 +51,7 @@ def tool_catalogue():
         return Tool(name=name, description="offline test tool", inputSchema=schema)
     return [
         tool("observe_phone_image", {"view": {"type": "string"}}),
-        tool("observe_pocket3_state", {}),
+        tool("observe_realsense_color", {}),
         tool("observe_livox", {}),
         tool("step", {"lx": {"type": "number"}, "ly": {"type": "number"}, "rx": {"type": "number"},
                       "duration_s": {"type": "number", "minimum": 1, "maximum": 20}, "reason": {"type": "string"}}, list(STEP_ARGS)),
@@ -188,7 +188,7 @@ class AutonomousRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state.model_limit, 4)
         model, _ = await self.sdk_run([
             [function_call("observe_phone_image", {"view": "first"}, "batch1a"),
-             function_call("observe_pocket3_state", {}, "batch1b")],
+             function_call("observe_realsense_color", {}, "batch1b")],
             [function_call("memory_overview", {}, "batch2")],
             [function_call("observe_phone_image", {"view": "third"}, "batch3")],
             [function_call("step", STEP_ARGS, "final_fourth")],
@@ -211,7 +211,7 @@ class AutonomousRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.state.model_limit = 6
         model, _ = await self.sdk_run([
             [function_call("observe_phone_image", {"view": "first"}, "batch1a"),
-             function_call("observe_pocket3_state", {}, "batch1b")],
+             function_call("observe_realsense_color", {}, "batch1b")],
             [function_call("memory_overview", {}, "batch2_memory")],
             [function_call("observe_phone_image", {"view": "third"}, "batch3")],
             [function_call("memory_overview", {}, "batch4_memory")],
@@ -232,7 +232,7 @@ class AutonomousRuntimeTests(unittest.IsolatedAsyncioTestCase):
         model, _ = await self.sdk_run([
             [function_call("observe_phone_image", {}, "failed_read")],
             [function_call("memory_overview", {}, "read2")],
-            [function_call("observe_pocket3_state", {}, "read3")],
+            [function_call("observe_realsense_color", {}, "read3")],
             [function_call("answer_user", ANSWER_ARGS, "final_answer")],
         ])
         self.assertEqual(len(model.requests), 4)

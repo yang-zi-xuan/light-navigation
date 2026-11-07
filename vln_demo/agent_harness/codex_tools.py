@@ -7,8 +7,8 @@ from jsonschema import Draft202012Validator
 from .navigation_manual import tool_description
 
 
-SOURCES = ["phone", "phone_hd", "pocket3", "pocket3_hd", "depth", "color",
-           "route", "route_map", "route_screen", "camera_state"]
+SOURCES = ["phone", "phone_hd", "depth", "color",
+           "route", "route_map", "route_screen"]
 ID = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}
 NUMBER = {"type": "number"}
 REASON = {"type": "string", "minLength": 1, "maxLength": 500}
@@ -80,15 +80,6 @@ TOOLS = {
     "robot_stop": spec(
         tool_description("robot_stop"),
         {"reason": REASON}, ["reason"]),
-    "robot_camera": spec(
-        tool_description("robot_camera"),
-        {"request_id": ID, "pan_deg": NUMBER, "tilt_deg": NUMBER,
-         "resolution": {"type": "string", "enum": ["low", "hd", "both"]}},
-        ["request_id", "pan_deg", "tilt_deg", "resolution"]),
-    "set_pocket3_control": spec(
-        tool_description("set_pocket3_control"),
-        {"request_id": ID, "control": {"type": "string", "enum": ["pan_deg", "tilt_deg", "zoom_ratio", "zoom_raw"]},
-         "value": NUMBER}, ["request_id", "control", "value"]),
 }
 
 

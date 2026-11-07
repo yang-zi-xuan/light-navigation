@@ -456,7 +456,7 @@ class NavigationSession:
         target = self.target or "尚未锁定"
         pending = "待确认到达" if self.pending_arrival else "尚未判断到达"
         return (f"用户任务：{self.goal}\n当前入口：旧循环 VLN 格式。\n锁定参照：{target}\n到达状态：{pending}\n"
-                f"最近几圈：\n{recent}\n{self._search_context()}\n\n" + read_manual())
+                f"最近几圈：\n{recent}\n\n" + read_manual())
 
     def observe_cycle(self, verdict: dict, step: StepReport | None, pocket_observations=None) -> CycleAction:
         self.cycles += 1

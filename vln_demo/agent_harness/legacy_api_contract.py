@@ -8,6 +8,10 @@ from .navigation_manual import tool_description as native_tool_description
 
 
 _TOOL_DESCRIPTIONS = {
+    # Retained internal Pocket contracts; model catalogues exclude these tools.
+    'robot_camera': '绝对 pan_deg、tilt_deg 转向并取新图；resolution=low/hd/both。',
+    'set_pocket3_control': '设置单个 pan_deg、tilt_deg、zoom_ratio 或 zoom_raw 参数，按实时范围和步长控制。',
+
     'observe_phone_image': '对应 `phone`，读取胸前普通彩色图。',
     'observe_phone_image_hd': '对应 `phone_hd`，直接读取同机位高清图。',
     'observe_realsense_color': '对应 `color`，读取向下机位的脚前 RGB 图。',

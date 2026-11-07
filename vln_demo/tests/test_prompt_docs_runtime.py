@@ -72,7 +72,7 @@ class PromptDocsRuntimeTests(unittest.IsolatedAsyncioTestCase):
         # Tool schemas remain available independently of the shared manual.
         self.assertEqual(model.requests[0]["tools"], model.requests[1]["tools"])
         self.assertIn("observe_phone_image", model.requests[1]["tools"])
-        self.assertIn("observe_pocket3_state", model.requests[1]["tools"])
+        self.assertIn("observe_realsense_color", model.requests[1]["tools"])
         self.assertEqual(self.state.tool_schemas["observe_phone_image"]["description"],
                          self.manuals.library.short_description("observe_phone_image"))
         self.assertIn("view", self.state.tool_schemas["observe_phone_image"]["inputSchema"]["properties"])
@@ -109,7 +109,7 @@ class PromptDocsRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_different_operations_do_not_append_tool_notes(self):
         model = await self.run_model([
             [support.function_call("observe_phone_image", {}, 1)],
-            [support.function_call("observe_pocket3_state", {}, 2)],
+            [support.function_call("observe_realsense_color", {}, 2)],
             [support.function_call("answer_user", {"answer": "完成观察"}, 3)],
         ])
         self.assert_shared_manual(model)

@@ -197,7 +197,7 @@ class PhoneReaderTests(unittest.IsolatedAsyncioTestCase):
     async def test_mcp_phone_tools_share_reader_and_propagate_transport(self):
         source = Path(phone_reader.__file__).with_name("mcp_server.py")
         tree = ast.parse(source.read_text(encoding="utf-8"))
-        tree.body = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in {"_phone_context", "call_tool"}]
+        tree.body = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in {"_phone_context", "call_tool", "_dispatch_tool"}]
         self.settings.phone_coarse_location_enabled = True
         frame = payload(); frame["coarse_location"] = coarse()
         env = dict(os=SimpleNamespace(getenv=lambda key: None),

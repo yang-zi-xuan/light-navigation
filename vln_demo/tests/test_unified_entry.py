@@ -53,16 +53,16 @@ class UnifiedEntryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(request, state.own_prompt)
             self.assertNotIn("data:image", str(inputs))
             if state.cycle == 1:
-                await harness.response(agent, inputs, state, hooks, [model_call("observe_pocket3_state")])
+                await harness.response(agent, inputs, state, hooks, [model_call("observe_realsense_color")])
                 await harness.response(agent, inputs, state, hooks, [step_call("朝已观察到的门口移动")])
             else:
                 await harness.response(agent, inputs, state, hooks, [finish_call("已找到敞开的门")])
 
         with tempfile.TemporaryDirectory() as directory:
-            harness = UnifiedHarness(directory, script, {"observe_pocket3_state": tool_result({"ok": True})})
+            harness = UnifiedHarness(directory, script, {"observe_realsense_color": tool_result({"ok": True})})
             result = await harness.invoke(lambda: app.chat(request))
         self.assertIn("已找到敞开的门", result)
-        self.assertEqual([name for name, _ in harness.sensor.calls], ["observe_pocket3_state"])
+        self.assertEqual([name for name, _ in harness.sensor.calls], ["observe_realsense_color"])
         self.assertEqual([name for name, _ in harness.step.calls], ["step", "finish_navigation"])
         self.assertEqual([state.batches_used for state in harness.runner_contexts], [1, 0])
         harness.release.assert_called_once()

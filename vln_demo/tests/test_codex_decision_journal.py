@@ -78,11 +78,11 @@ class RuntimeJournalTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_image_archive_reference_logged_without_image_contents(self):
         runtime, backend, journal = self.runtime()
-        result, frames = await runtime.call("robot_observe", {"sources": ["pocket3"]})
+        result, frames = await runtime.call("robot_observe", {"sources": ["phone"]})
         completed = [e for e in journal.events if e["event"] == "tool.completed"][0]
         self.assertEqual(completed["image_count"], 1)
         self.assertEqual(completed["result"]["information_archive"], result["information_archive"])
-        self.assertEqual(completed["images"], [{"source": "pocket3", "mime_type": frames[0]["mime_type"]}])
+        self.assertEqual(completed["images"], [{"source": "phone", "mime_type": frames[0]["mime_type"]}])
         self.assertNotIn(backend.image, str(journal.events))
         self.assertEqual(frames[0]["data"], backend.image)
         await runtime.close(cancel=False)
@@ -144,7 +144,7 @@ class ProtocolJournalTests(unittest.IsolatedAsyncioTestCase):
                         await client.initialize()
                         status = payload(await client.call_tool("robot_status", {}))
                         self.assertTrue(status["ok"])
-                        observation = payload(await client.call_tool("robot_observe", {"sources": ["pocket3"]}))
+                        observation = payload(await client.call_tool("robot_observe", {"sources": ["phone"]}))
                         self.assertTrue(observation["ok"])
                         rejected = payload(await client.call_tool("robot_goal", {}))
                         self.assertFalse(rejected["ok"])
@@ -161,7 +161,7 @@ class ProtocolJournalTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(robot.backend.image, str(records))
                 self.assertEqual(records[-1]["event"], "runtime.closed")
                 self.assertEqual([c["op"] if isinstance(c, dict) else c for c in robot.backend.calls],
-                                 ["lidar_state", "pocket3_image", "archive_information"])
+                                 ["lidar_state", "phone_image", "archive_information"])
                 self.assertEqual(robot.backend.motions(), [])
         finally:
             robot.close()
