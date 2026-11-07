@@ -171,9 +171,11 @@ print(json.dumps(dict(request_id=p['request_id'], action=p['action'],
 
     def test_prompt_explains_receipts_and_coordinate_boundaries(self):
         validate('set_phone_navigation_target', arguments())
-        for text in ('GCJ02', 'WGS84', 'target_request_id', 'target_waypoints',
-                     'waiting_location', 'robot_query', 'start_navigation=true'):
+        for text in ('target_request_id', 'waiting_location', 'robot_query', 'start_navigation=true'):
             self.assertIn(text, INSTRUCTIONS)
+        # Drifting phone positions are hidden from the model, and so is their wording.
+        for text in ('WGS84', '定位精度', '粗定位'):
+            self.assertNotIn(text, INSTRUCTIONS)
 
 
 if __name__ == '__main__':

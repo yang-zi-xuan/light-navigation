@@ -302,5 +302,58 @@ class NativeModelProjectionTests(unittest.TestCase):
                          original["observations"][0]["new_business_evidence"])
 
 
+
+class GeolocationHiddenTests(unittest.TestCase):
+    ROUTE = {"ok": True, "source": "route", "state": "navigating", "navigable": True, "fresh": True,
+             "location": {"longitude": 116.1, "latitude": 39.1, "coordinate_system": "wgs84",
+                          "accuracy_m": 35.0, "age_ms": 900, "provider": "gps", "is_mock": False},
+             "map_location": {"longitude": 116.2, "latitude": 39.2, "coordinate_system": "gcj02"},
+             "destination": {"longitude": 116.3, "latitude": 39.3, "coordinate_system": "gcj02", "name": "门口"},
+             "coarse_location": {"status": "ready", "position": {"longitude": 1, "latitude": 2}},
+             "effective_location_age_seconds": 1.2, "target_request_id": "t1",
+             "navigation": {"instruction": "向前直行", "remaining_distance_m": 120.0, "distance_to_next_turn_m": 40.0,
+                            "next_waypoint": {"longitude": 116.25, "latitude": 39.25, "coordinate_system": "gcj02"}}}
+    VIEW = {"ok": True, "request_id": "v", "map_viewport": {
+        "status": "applied", "request_id": "v", "zoom_level": 17, "anchor_source": "gps",
+        "origin": {"longitude": 1, "latitude": 2, "coordinate_system": "gcj02"},
+        "center": {"longitude": 1, "latitude": 2, "coordinate_system": "gcj02"},
+        "bounds": {"west": 1, "south": 2, "east": 3, "north": 4}}}
+
+    def test_route_and_map_view_reach_the_model_without_any_geographic_position(self):
+        observed = compact_codex_result("robot_observe", {"ok": True, "observations": [copy.deepcopy(self.ROUTE)]})
+        route = observed["observations"][0]
+        for key in ("location", "map_location", "destination", "coarse_location", "effective_location_age_seconds"):
+            self.assertNotIn(key, route)
+        self.assertNotIn("next_waypoint", route["navigation"])
+        self.assertEqual(route["navigation"]["instruction"], "向前直行")
+        self.assertEqual(route["navigation"]["distance_to_next_turn_m"], 40.0)
+        self.assertEqual(route["target_request_id"], "t1")
+        text = json.dumps(observed, ensure_ascii=False)
+        for word in ("longitude", "latitude", "wgs84", "gcj02"):
+            self.assertNotIn(word, text)
+        view = compact_codex_result("set_phone_navigation_view", copy.deepcopy(self.VIEW))
+        self.assertEqual(view["map_viewport"], {"status": "applied", "request_id": "v", "zoom_level": 17})
+
+    def test_failed_route_is_filtered_too_and_the_input_is_not_mutated(self):
+        failed = {**copy.deepcopy(self.ROUTE), "ok": False, "error": "Phone navigation is stale", "navigation": None}
+        original = copy.deepcopy(failed)
+        result = compact_codex_result("robot_observe", {"ok": False, "observations": [failed]})
+        self.assertNotIn("location", result["observations"][0])
+        self.assertEqual(failed, original)
+
+    def test_target_receipt_and_lidar_status_are_untouched(self):
+        receipt = {"ok": True, "destination": {"longitude": 116.3, "latitude": 39.3}, "status": "accepted"}
+        self.assertEqual(compact_codex_result("set_phone_navigation_target", copy.deepcopy(receipt)), receipt)
+        status = {"ok": False, "state": {"ok": False, "pose": {"x": 1, "y": 2, "yaw": 0}}}
+        self.assertEqual(compact_codex_result("robot_status", copy.deepcopy(status)), status)
+
+    def test_operator_can_expose_positions_again(self):
+        import os
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"LONGAN_MODEL_GEOLOCATION": "1"}):
+            observed = compact_codex_result("robot_observe", {"ok": True, "observations": [copy.deepcopy(self.ROUTE)]})
+        self.assertIn("location", observed["observations"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

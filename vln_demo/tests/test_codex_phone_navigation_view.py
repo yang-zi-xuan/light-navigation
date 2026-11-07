@@ -135,7 +135,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         schema = TOOLS['set_phone_navigation_view']['inputSchema']
         for field in ('zoom', 'offset_east_m', 'offset_north_m'):
             self.assertIn(field, schema['properties'])
-        for text in ('map_viewport', 'GCJ02', '手机地图像素'):
+        for text in ('map_viewport', '手机地图像素'):
             self.assertIn(text, INSTRUCTIONS)
 
 

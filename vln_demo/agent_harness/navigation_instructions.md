@@ -36,7 +36,7 @@ x_goal = pose.x + dx*cos(pose.yaw) - dy*sin(pose.yaw)
 y_goal = pose.y + dx*sin(pose.yaw) + dy*cos(pose.yaw)
 ```
 
-每个点都要有明确坐标来源；以同一位姿算多个点时，各点位移均相对该位姿，不逐点累计，不混用移动前后的位姿。雷达图的标尺、geometry 和位姿可用于换算，但目标只提交 map `x,y`；相机或手机地图像素、WGS84/GCJ02 经纬度不能直接作 map 目标。
+每个点都要有明确坐标来源；以同一位姿算多个点时，各点位移均相对该位姿，不逐点累计，不混用移动前后的位姿。雷达图的标尺、geometry 和位姿可用于换算，但目标只提交 map `x,y`；相机或手机地图像素不能直接作 map 目标。
 
 雷达偶尔会自动重启并使 map 会话重置：队列里的点会按最近的相对位置自动换算到新会话并继续执行，不需要重发；`robot_status` 里 `restored=true` 时补一次观察确认，每个点的 `relative` 给出当前的相对位移和距离。重启空窗期的指令回执为 `status=deferred`，恢复后自动按原顺序补发，用 `robot_query` 核对。
 
@@ -61,7 +61,7 @@ y_goal = pose.y + dx*sin(pose.yaw) + dy*cos(pose.yaw)
 
 ## 手机导航
 
-地点和路线可联网检索或用地图接口，核验坐标来源。使用指引前须已发起导航；已有匹配的导航时直接读 `route`，不重复发起。设置后核对 `target_request_id`、`destination`、`target_waypoints` 和 `ok/navigable`；`confirmed` 不保证已定位算路，`waiting_location` 表示等待定位。路线里的 WGS84 坐标和地图的 GCJ02 坐标是两套，不能混用；结合定位精度使用指引，指引里的地理方向不是机身朝向，步行 ETA 不是机器人耗时，粗定位不能当室内精确定位，地图可见不等于指引可用。地图调整结果未知时读同来源核对 `map_viewport.request_id`，瓦片未加载完可补取截图。
+地点和路线可联网检索或用地图接口，核验坐标来源。使用指引前须已发起导航；已有匹配的导航时直接读 `route`，不重复发起。设置后核对 `target_request_id` 和 `ok/navigable`；`confirmed` 不保证已算路，`waiting_location` 表示手机还在等待定位。指引里的地理方向不是机身朝向，步行 ETA 不是机器人耗时，地图可见不等于指引可用。地图调整结果未知时读同来源核对 `map_viewport.request_id`，瓦片未加载完可补取截图。
 
 ## 参考与归档
 

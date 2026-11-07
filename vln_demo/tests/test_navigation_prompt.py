@@ -18,7 +18,8 @@ class NavigationPromptTests(unittest.TestCase):
         legacy = NavigationSession(goal="登上前面的木质平台").prompt()
         for prompt in (NAV_INSTRUCTIONS, legacy):
             with self.subTest(prompt=prompt[:30]):
-                self.assertIn("规划接近、对正和前进", prompt)
+                self.assertIn("先接近、对正", prompt)
+                self.assertIn("一次走完到下一处能停的地方", prompt)
                 self.assertIn("步态、平衡与落脚", prompt)
                 for removed in ("abort", "间隙", "0.45", "不要向前", "可见通行空间", "靠近障碍", "防碰撞", "不要调用 observe_d435"):
                     self.assertNotIn(removed, prompt)
