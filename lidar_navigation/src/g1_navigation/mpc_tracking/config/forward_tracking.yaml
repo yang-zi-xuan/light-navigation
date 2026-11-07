@@ -21,5 +21,5 @@
       sample_spacing_m: 0.05 # MINCO 在接收回调中的近似空间采样间距，m
       endpoint_match_tolerance_m: 0.52 # 优化尾点与原目标最大距离，m；包含0.5m优化及数值容差
       pass_through_intermediates: true # 中间点经过即切到下一段，不停、不对朝向；终点仍按到达半径停下并对正
-      pass_radius_m: 0.8 # 距中间点或其优化后的轨迹尾点小于此值即视为经过，m；不得小于 controller.stop_threshold
+      pass_radius_m: 0.4 # 距中间点或其优化后的轨迹尾点小于此值即视为经过，m；不得小于 controller.stop_threshold（当前 0.4）
       pass_hold_s: 1.0 # 经过后沿当前路径继续走、等待下一段轨迹的最长时间，s；规划通常百毫秒内完成，超时则按原逻辑到达或停下

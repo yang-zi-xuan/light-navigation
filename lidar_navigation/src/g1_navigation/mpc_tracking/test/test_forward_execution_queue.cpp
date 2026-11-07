@@ -87,20 +87,20 @@ struct ForwardNodeTestPeer {
     auto first=goal(*node,10,3);first.intermediate=true;
     odom(*node,0);node->onQueueGoal(first);node->onTrajectory(trajectory(*node,10,3));drive(0);
     require(node->have_path_&&commands.back().v_x>0,"intermediate segment did not start");
-    progress.clear();drive(2.3);
+    progress.clear();drive(2.65);
     require(node->passing_&&!progress.empty()&&progress.back().generation==10&&progress.back().reason=="waypoint_passed",
       "intermediate inside the pass radius was not reported as passed");
     require(commands.back().v_x>0,"passing an intermediate stopped the robot");
-    const auto passes=progress.size();drive(2.35);
+    const auto passes=progress.size();drive(2.7);
     require(progress.size()==passes,"a passed intermediate was reported twice");
 
     // The queue moves on: the old path keeps the robot moving until the next trajectory arrives.
-    node->onQueueGoal(goal(*node,11,6));drive(2.4);
+    node->onQueueGoal(goal(*node,11,6));drive(2.75);
     require(node->passing_&&node->have_path_&&commands.back().v_x>0,"switching to the next point stopped the robot");
-    drive(2.75);require(commands.back().v_x>0,"old path end before the next trajectory stopped the robot");
+    drive(2.8);require(commands.back().v_x>0,"old path end before the next trajectory stopped the robot");
     node->onTrajectory(trajectory(*node,11,6));
     require(!node->passing_,"the next segment's trajectory did not end the pass");
-    drive(2.8);require(commands.back().v_x>0,"next segment did not continue at speed");
+    drive(2.85);require(commands.back().v_x>0,"next segment did not continue at speed");
 
     // The final goal keeps the original arrival: stop and report goal_reached.
     progress.clear();drive(5.7);
@@ -111,13 +111,14 @@ struct ForwardNodeTestPeer {
     auto appended=goal(*node,12,9);odom(*node,6);node->onQueueGoal(appended);node->onTrajectory(trajectory(*node,12,9));drive(6);
     plan_interfaces::msg::NavigationQueueState state;state.session_id="queue";state.generation=12;state.has_final=true;
     plan_interfaces::msg::NavigationWaypoint active;active.id="12";state.intermediates.push_back(active);state.active_id="12";
-    node->onQueueState(state);progress.clear();drive(8.5);
+    node->onQueueState(state);progress.clear();drive(8.65);
     require(node->passing_&&!progress.empty()&&progress.back().reason=="waypoint_passed",
       "queue state promotion to intermediate was ignored");
 
     // If the queue never moves on, the pass expires and the point is arrived at normally.
-    node->pass_started_=steadyNow()-node->pass_hold_s_-.1;drive(8.6);
-    require(!node->passing_&&!node->completion_sent_,"expired pass did not fall back to normal arrival");
+    progress.clear();node->pass_started_=steadyNow()-node->pass_hold_s_-.1;drive(8.7);
+    require(!node->passing_&&commands.back().v_x==0&&!progress.empty()&&progress.back().reason=="goal_reached"&&
+      progress.back().generation==12,"expired pass did not fall back to normal arrival");
     std::cout<<"queue execution: intermediate pass-through checks passed\n";
   }
 };

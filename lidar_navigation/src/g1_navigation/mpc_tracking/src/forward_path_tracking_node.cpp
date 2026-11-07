@@ -68,7 +68,7 @@ public:
     // radius and the robot keeps moving on its current path until the next segment's
     // trajectory replaces it. The final goal keeps the original stop and alignment.
     pass_enabled_=declare_parameter("forward.pass_through_intermediates",true);
-    pass_radius_=declare_parameter("forward.pass_radius_m",0.8);
+    pass_radius_=declare_parameter("forward.pass_radius_m",0.4);
     pass_hold_s_=declare_parameter("forward.pass_hold_s",1.0);
     world_=declare_parameter("frames.world",std::string("map"));
     body_=declare_parameter("frames.body",std::string("g1_base_link"));
@@ -322,7 +322,7 @@ private:
   plan_interfaces::NavigationIdentityGate queue_identity_gate_;
   bool queue_enabled_{false},completion_sent_{false};std::string navigation_session_;std::uint64_t navigation_generation_{};
   bool pass_enabled_{true},passing_{false},goal_intermediate_{false},queue_state_intermediate_{false};
-  double pass_radius_{0.8},pass_hold_s_{1.0},pass_started_{0},stop_radius_{0.4},last_vx_{0};
+  double pass_radius_{0.4},pass_hold_s_{1.0},pass_started_{0},stop_radius_{0.4},last_vx_{0};
   std::uint64_t pass_generation_{},queue_state_generation_{};std::string queue_state_session_;
   rclcpp::Subscription<plan_interfaces::msg::NavigationQueueState>::SharedPtr queue_state_sub_;
   rclcpp::Subscription<plan_interfaces::msg::NavigationGoal>::SharedPtr queue_goal_sub_;
