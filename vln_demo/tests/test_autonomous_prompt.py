@@ -26,7 +26,7 @@ class AutonomousPromptTests(unittest.TestCase):
 
     def test_lidar_targets_transform_body_offsets_using_one_pose_before_dispatch(self):
         prompt = section('坐标与选点')
-        for term in ('同一有效时刻', 'pose.x + dx*cos(pose.yaw) - dy*sin(pose.yaw)',
+        for term in ('同一位姿', 'pose.x + dx*cos(pose.yaw) - dy*sin(pose.yaw)',
                      'pose.y + dx*sin(pose.yaw) + dy*cos(pose.yaw)', '每个点', '明确坐标来源', 'map'):
             self.assertIn(term, prompt)
 
