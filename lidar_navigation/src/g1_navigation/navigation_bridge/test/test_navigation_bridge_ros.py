@@ -17,11 +17,11 @@ import unittest
 
 try:
     import rclpy
-    from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
+    from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profile_sensor_data
     from ament_index_python.packages import get_package_prefix, get_package_share_directory
     from std_msgs.msg import String
     from std_srvs.srv import Trigger
-    from plan_interfaces.msg import CmdVelOri, NavigationControl
+    from plan_interfaces.msg import CmdVelOri, NavigationControl, ManualStep
     ROS_READY = True
 except ImportError:
     ROS_READY = False
@@ -56,6 +56,8 @@ class BridgeSimulation(unittest.TestCase):
         self.command_pub = self.node.create_publisher(CmdVelOri, '/g1/cmd_vel_ori', qos_profile_sensor_data)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.control_pub = self.node.create_publisher(NavigationControl, '/g1/navigation/control', latched)
+        self.step_pub = self.node.create_publisher(ManualStep, '/g1/navigation/manual_step',
+                                                   QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
         self.node.create_subscription(String, '/g1/navigation/bridge_state',
                                       lambda value: self.states.append(json.loads(value.data)), 10)
         self.resume_client = self.node.create_client(Trigger, '/g1/navigation/bridge_resume')
@@ -222,6 +224,59 @@ class BridgeSimulation(unittest.TestCase):
         self.until(lambda: sum(packet['kind'] == 6 for packet in self.packets) == clear_count + 1)
         self.send_command()
         self.until(lambda: len(self.commands()) == count + 1)
+
+    def send_step(self, request_id='step-1', ly=.4, duration=.3, cancel=False, age=0.):
+        value = ManualStep()
+        now = self.node.get_clock().now().nanoseconds - int(age * 1e9)
+        value.header.stamp.sec, value.header.stamp.nanosec = divmod(now, 1000000000)
+        value.header.frame_id = 'map'
+        value.session_id = 'simulated-session'
+        value.request_id = request_id
+        value.lx, value.ly, value.rx, value.duration_s, value.cancel = 0., ly, .1, duration, cancel
+        self.step_pub.publish(value)
+
+    def manual_step(self):
+        return (self.states[-1].get('manual_step') if self.states else None) or {}
+
+    def test_manual_step_preempts_tracker_output_then_releases_and_reports(self):
+        self.send_command()
+        self.until(lambda: len(self.commands()) == 1)
+        count = len(self.commands())
+        self.send_step('step-1', ly=.4, duration=.3)
+        self.until(lambda: len(self.commands()) > count and abs(self.commands()[-1]['ly'] - .4) < 1e-6)
+        self.until(lambda: self.manual_step().get('active') and self.manual_step()['request_id'] == 'step-1')
+        self.send_command(vx=.9)
+        self.spin(.1)
+        self.assertTrue(all(abs(packet['ly'] - .4) < 1e-6 for packet in self.commands()[count:]),
+                        'tracker command leaked through during the manual step')
+        self.until(lambda: not self.manual_step().get('active') and self.manual_step().get('reason') == 'duration_elapsed')
+        self.assertGreaterEqual(len(self.commands()) - count, 4, 'manual axes were not refreshed at the timer rate')
+        self.assertEqual((self.commands()[-1]['lx'], self.commands()[-1]['ly'], self.commands()[-1]['rx']), (0., 0., 0.),
+                         'step did not end with an explicit neutral packet')
+        self.assertGreater(self.states[-1]['preempted_commands'], 0)
+        count = len(self.commands())
+        self.send_command()
+        self.until(lambda: len(self.commands()) == count + 1)
+        self.assertAlmostEqual(self.commands()[-1]['ly'], .575, places=5)
+
+        self.send_step('step-2', duration=2.)
+        self.until(lambda: self.manual_step().get('active') and self.manual_step()['request_id'] == 'step-2')
+        self.send_step('step-2', cancel=True)
+        self.until(lambda: not self.manual_step().get('active') and self.manual_step().get('reason') == 'cancelled')
+        self.assertEqual(self.commands()[-1]['ly'], 0.)
+
+        self.send_step('step-3', duration=2.)
+        self.until(lambda: self.manual_step().get('active') and self.manual_step()['request_id'] == 'step-3')
+        self.send_control(False)
+        self.until(lambda: not self.manual_step().get('active') and self.manual_step().get('reason') == 'paused')
+        self.send_control(True)
+        self.until(lambda: any(packet['kind'] == 5 for packet in self.packets))
+
+        count = len(self.commands())
+        self.send_step('step-4', duration=1., age=1.)
+        self.until(lambda: self.manual_step().get('request_id') == 'step-4' and self.manual_step().get('reason') == 'rejected_stale')
+        self.spin(.1)
+        self.assertEqual(len(self.commands()), count, 'a stale manual step produced output')
 
     def test_adapter_restart_needs_no_retired_sender_identity(self):
         self.send_command()

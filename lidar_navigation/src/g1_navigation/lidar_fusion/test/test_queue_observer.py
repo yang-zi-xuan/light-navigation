@@ -57,6 +57,28 @@ class QueueObserverTest(unittest.TestCase):
         self.assertTrue(all(state['health'].values()))
         self.assertEqual(self.observer.core.records, {})
 
+    def test_restart_persistence_and_manual_step_fields_pass_through(self):
+        self.refresh_sensors()
+        lineage = dict(previous_session='old-session', previous_pose=dict(x=1., y=0., yaw=0., stamp_ns=5, valid=True),
+                       anchor_pose=dict(x=0., y=0., yaw=0., stamp_ns=9, valid=True))
+        step = dict(request_id='step-1', owner_id='owner', status='executing', reason='test', active=True,
+                    lx=0., ly=.5, rx=0., duration_s=1., remaining_s=.4, queue_active=True)
+        queue = dict(self.adapter['waypoint_queue'],
+                     final_goal={'id': 'last', 'relative': dict(dx=2., dy=0., dyaw=0., distance_m=2., bearing_deg=0.)},
+                     relative_pose_stamp_ns=9)
+        self.observer.update_adapter(dict(self.adapter, manual_step=step, restored=True, restore_pending=False,
+                                          restore_count=1, restored_from_session='old-session',
+                                          session_lineage=lineage, waypoint_queue=queue))
+        state = self.observer.state(self.clock.ns)
+        self.assertEqual(state['manual_step'], step)
+        self.assertTrue(state['restored'])
+        self.assertFalse(state['restore_pending'])
+        self.assertEqual(state['restore_count'], 1)
+        self.assertEqual(state['restored_from_session'], 'old-session')
+        self.assertEqual(state['session_lineage'], lineage)
+        self.assertEqual(state['waypoint_queue']['final_goal']['relative']['dx'], 2.)
+        self.assertEqual(state['waypoint_queue']['relative_pose_stamp_ns'], 9)
+
     def test_current_native_flags_do_not_inherit_legacy_takeover_reason(self):
         self.observer.core.reason = 'manual_takeover'
         self.observer.update_bridge(dict(ready=False, manual_latched=True, reason='manual_takeover'))

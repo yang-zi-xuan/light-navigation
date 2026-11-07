@@ -1,8 +1,10 @@
 #include "navigation_bridge/waypoint_queue.hpp"
+#include "navigation_bridge/queue_store.hpp"
 #include "navigation_bridge/codex_queue_adapter.hpp"
 #include <rclcpp/rclcpp.hpp>
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <nav_msgs/msg/odometry.hpp>
 #include <plan_interfaces/msg/navigation_goal.hpp>
 #include <plan_interfaces/msg/navigation_progress.hpp>
 #include <plan_interfaces/msg/navigation_queue_state.hpp>
@@ -31,11 +33,25 @@ public:
     direct_age_=declare_parameter("queue.direct_goal_max_age_s",5.0,d);
     d.description="Enable advisory adjacent-segment JPS previews; one outstanding request, at most 1 Hz.";
     previews_enabled_=declare_parameter("queue.preview_enabled",true,d);
-    if(frame_.empty()||!std::isfinite(direct_age_)||direct_age_<=0||direct_age_>60)
+    d.description="Persisted queue file; empty disables. Only a fresh file left by an automatic restart is restored.";
+    store_path_=declare_parameter("queue.store_path",std::string(""),d);
+    d.description="Maximum age of a persisted queue that may still be restored, wall-clock seconds.";
+    restore_max_age_s_=declare_parameter("queue.restore_max_age_s",30.0,d);
+    d.description="Minimum interval between pose-driven persistence writes, seconds; edits persist immediately.";
+    persist_period_s_=declare_parameter("queue.persist_period_s",0.2,d);
+    d.description="Consecutive poses implying a higher speed are not trusted for relative offsets, m/s.";
+    max_speed_=declare_parameter("queue.max_plausible_speed_m_s",1.5,d);
+    d.description="Odometry child frame expected for robot poses.";
+    body_frame_=declare_parameter("queue.body_frame",std::string("g1_base_link"),d);
+    if(frame_.empty()||!std::isfinite(direct_age_)||direct_age_<=0||direct_age_>60||
+       !std::isfinite(restore_max_age_s_)||restore_max_age_s_<0||!std::isfinite(persist_period_s_)||persist_period_s_<0||
+       !std::isfinite(max_speed_)||max_speed_<=0||body_frame_.empty())
       throw std::invalid_argument("invalid queue parameters");
     std::ostringstream id;
     id<<std::hex<<std::chrono::steady_clock::now().time_since_epoch().count()<<'-'<<std::random_device{}();
     session_=id.str();
+    // Read the previous generation's file before anything can overwrite it.
+    loadStore();
     goal_pub_=create_publisher<Goal>("/g1/navigation/active_goal",rclcpp::QoS(1).reliable().transient_local());
     state_pub_=create_publisher<State>("/g1/navigation/queue_state",rclcpp::QoS(1).reliable().transient_local());
     service_=create_service<Manage>("/g1/navigation/queue",[this](const std::shared_ptr<Manage::Request> req,std::shared_ptr<Manage::Response> res){
@@ -92,18 +108,34 @@ public:
       RCLCPP_WARN(get_logger(),"LIO recovery count changed to %u; queue cleared and active goal cancelled",m->recovery_count);
     });
     preview_=create_client<Preview>("/g1/navigation/preview_segment");
-    timer_=create_wall_timer(std::chrono::seconds(1),[this]{prefetch();});
+    timer_=create_wall_timer(std::chrono::seconds(1),[this]{abandonStaleRestore();prefetch();});
     direct_stamp_floor_=now().nanoseconds()+50000000;
     changed("ready"); // Latched inactive command also cancels an earlier session on startup.
-    if(declare_parameter("codex_adapter",false))
+    if(declare_parameter("codex_adapter",false)) {
       codex_adapter_=std::make_unique<wp::CodexQueueAdapter>(*this,queue_,frame_,session_,
         [this](const std::string &reason){changed(reason);},[this]{return state();},[this]{clearQueue();});
+      // A finished manual step leaves the robot off its trajectory: same route, new
+      // execution identity, so planner and tracker start again from the present pose.
+      codex_adapter_->setReplan([this]{if(queue_.replan())changed("manual_step_replan");});
+      codex_adapter_->setRestorePending(pending_restore_);
+    }
+    odom_=create_subscription<nav_msgs::msg::Odometry>("/Odometry_to_base_link",rclcpp::SensorDataQoS(),
+      [this](nav_msgs::msg::Odometry::ConstSharedPtr m){onOdom(*m);});
   }
 private:
+  static std::int64_t wallNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+  }
   // Empties the queue and fences external PoseStamped goals stamped before now + 50 ms.
   // The caller publishes the new generation through changed().
   void clearQueue() {
     queue_.clear();direct_stamp_floor_=std::max(direct_stamp_floor_,now().nanoseconds()+50000000);
+    if(pending_restore_) {
+      // An explicit clear while the old route still waits for its anchor discards it.
+      pending_restore_=false;
+      if(codex_adapter_)codex_adapter_->setRestorePending(false);
+      RCLCPP_WARN(get_logger(),"Persisted queue discarded by an explicit clear before it was re-anchored");
+    }
   }
   bool decode(const Waypoint &input,wp::Item &out,std::string &reason) const {
     if(input.pose.header.frame_id!=frame_) {reason="wrong_frame";return false;}
@@ -139,6 +171,90 @@ private:
     }
     state_pub_->publish(state());
     if(codex_adapter_)codex_adapter_->onChanged();
+    persist(true);
+  }
+  // ---- persistence across automatic restarts ----
+  void loadStore() {
+    if(store_path_.empty())return;
+    auto snapshot=wp::readSnapshot(store_path_);
+    if(!snapshot){wp::removeSnapshot(store_path_);return;}
+    const double age=(wallNs()-snapshot->saved_wall_ns)*1e-9;
+    if(!wp::fresh(*snapshot,wallNs(),restore_max_age_s_)||!snapshot->last_pose.valid) {
+      RCLCPP_INFO(get_logger(),"Persisted queue from session %s ignored: age %.1f s, pose_valid=%d",
+        snapshot->session.c_str(),age,snapshot->last_pose.valid?1:0);
+      wp::removeSnapshot(store_path_);return;
+    }
+    restore_=std::move(*snapshot);pending_lineage_=true;pending_restore_=restore_.hasPending();
+    RCLCPP_WARN(get_logger(),"Persisted queue from session %s (%zu intermediates, final=%d, age %.1f s) %s",
+      restore_.session.c_str(),restore_.intermediates.size(),restore_.final?1:0,age,
+      pending_restore_?"waits for the first pose to re-anchor and continue":"carries no pending points; only its session lineage is kept");
+  }
+  void abandonStaleRestore() {
+    if(!pending_restore_&&!pending_lineage_)return;
+    if(wp::fresh(restore_,wallNs(),restore_max_age_s_))return;
+    RCLCPP_WARN(get_logger(),"Persisted queue expired before the first pose arrived; discarded");
+    pending_restore_=false;pending_lineage_=false;
+    if(codex_adapter_)codex_adapter_->setRestorePending(false);
+    persist(true);
+  }
+  void restore() {
+    const wp::Pose anchor=pose_;
+    if(pending_lineage_) {
+      previous_session_=restore_.session;previous_pose_=restore_.last_pose;pending_lineage_=false;
+      if(codex_adapter_)codex_adapter_->setSessionLineage(previous_session_,previous_pose_,anchor);
+    }
+    if(!pending_restore_)return;
+    pending_restore_=false;
+    std::string reason;std::size_t restored=0;
+    for(const auto &stored:restore_.intermediates) {
+      if(queue_.add(wp::reanchor(stored.item,stored.rel,anchor),reason))++restored;
+      else RCLCPP_WARN(get_logger(),"Restoring intermediate %s failed: %s",stored.item.id.c_str(),reason.c_str());
+    }
+    if(restore_.final&&!restore_.completed) {
+      if(queue_.setFinal(wp::reanchor(restore_.final->item,restore_.final->rel,anchor),reason,false))++restored;
+      else RCLCPP_WARN(get_logger(),"Restoring final %s failed: %s",restore_.final->item.id.c_str(),reason.c_str());
+    }
+    restore_count_=restore_.restore_count+1;
+    if(codex_adapter_)codex_adapter_->importRecords(restore_.records,restore_count_,restore_.session);
+    RCLCPP_WARN(get_logger(),"Restored %zu queue points from session %s at anchor (%.2f, %.2f, yaw %.2f); execution continues",
+      restored,restore_.session.c_str(),anchor.x,anchor.y,anchor.yaw);
+    changed("restored_after_restart");
+  }
+  void persist(bool force) {
+    if(store_path_.empty()||pending_restore_)return;
+    const auto now_steady=std::chrono::steady_clock::now();
+    if(!force&&now_steady-last_persist_<std::chrono::duration<double>(persist_period_s_))return;
+    last_persist_=now_steady;
+    wp::Snapshot s;s.saved_wall_ns=wallNs();s.session=session_;s.previous_session=previous_session_;
+    s.restore_count=restore_count_;s.last_pose=pose_;s.completed=queue_.completed();
+    for(const auto &p:queue_.intermediates())
+      s.intermediates.push_back({p,pose_.valid?wp::relative(pose_,p):wp::Relative{}});
+    if(queue_.hasFinal())
+      s.final=wp::StoredItem{queue_.finalGoal(),pose_.valid?wp::relative(pose_,queue_.finalGoal()):wp::Relative{}};
+    if(codex_adapter_)s.records=codex_adapter_->exportRecords();
+    if(!wp::writeSnapshot(store_path_,s))
+      RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),5000,"Persisting the queue to %s failed",store_path_.c_str());
+  }
+  void onOdom(const nav_msgs::msg::Odometry &m) {
+    if(m.header.frame_id!=frame_||m.child_frame_id!=body_frame_)return;
+    const auto &q=m.pose.pose.orientation;
+    const double n=q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w;
+    if(!std::isfinite(n)||std::abs(n-1)>.05)return;
+    wp::Pose next{m.pose.pose.position.x,m.pose.pose.position.y,
+      std::atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z)),
+      static_cast<std::int64_t>(m.header.stamp.sec)*1000000000LL+m.header.stamp.nanosec,true};
+    // After a long gap the speed bound cannot be evaluated; accept and restart the chain.
+    const bool gap=pose_.valid&&next.stamp_ns-pose_.stamp_ns>2000000000LL;
+    if(!gap&&!wp::plausible(pose_,next,max_speed_)) {
+      ++implausible_poses_;
+      RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),5000,"Ignored implausible pose for queue offsets (%llu so far)",
+        static_cast<unsigned long long>(implausible_poses_));
+      return;
+    }
+    pose_=next;
+    if(pending_restore_||pending_lineage_)restore();
+    if(codex_adapter_)codex_adapter_->setPose(pose_);
+    persist(false);
   }
   void prefetch() {
     if(pending_ && std::chrono::steady_clock::now()-preview_started_>std::chrono::seconds(3)) {
@@ -177,11 +293,16 @@ private:
   bool previews_enabled_{true},pending_{false};std::uint64_t published_generation_{},preview_request_id_{};std::size_t preview_index_{};
   std::chrono::steady_clock::time_point preview_started_;
   std::vector<plan_interfaces::msg::NavigationSegmentPreview> cache_;
+  std::string store_path_,body_frame_,previous_session_;double restore_max_age_s_{30},persist_period_s_{.2},max_speed_{1.5};
+  wp::Pose pose_,previous_pose_;wp::Snapshot restore_;bool pending_restore_{false},pending_lineage_{false};
+  std::uint64_t restore_count_{},implausible_poses_{};
+  std::chrono::steady_clock::time_point last_persist_;
   rclcpp::Publisher<Goal>::SharedPtr goal_pub_;rclcpp::Publisher<State>::SharedPtr state_pub_;
   rclcpp::Service<Manage>::SharedPtr service_;rclcpp::Client<Preview>::SharedPtr preview_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr direct_;
   rclcpp::Subscription<plan_interfaces::msg::NavigationProgress>::SharedPtr progress_;
   rclcpp::Subscription<LioInfo>::SharedPtr lio_info_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_;
   rclcpp::TimerBase::SharedPtr timer_;
   std::unique_ptr<wp::CodexQueueAdapter> codex_adapter_;
 };

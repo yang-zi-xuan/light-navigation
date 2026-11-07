@@ -109,6 +109,16 @@ int main(){
   check(q.appendFinal(item("extended_final",8),reason)&&q.generation()==remaining_generation&&
         q.intermediates().size()==4&&q.intermediates()[3].id=="capacity_final"&&q.finalGoal().id=="extended_final",
         "append with space retains former final after remaining ordered intermediates");
+  // Replan renews only the execution identity; route and active point stay.
+  Queue replan_queue;
+  check(!replan_queue.replan(),"replan without an active point does nothing");
+  check(replan_queue.setFinal(item("goal",3),reason)&&replan_queue.add(item("via",1),reason),"route for replan");
+  const auto before_replan=replan_queue.generation(),revision_before_replan=replan_queue.revision();
+  check(replan_queue.replan()&&replan_queue.generation()>before_replan&&replan_queue.revision()>revision_before_replan&&
+        replan_queue.active()->id=="via"&&replan_queue.intermediates().size()==1&&replan_queue.finalGoal().id=="goal",
+        "replan keeps the route and renews execution identity");
+  check(!replan_queue.reached(before_replan)&&replan_queue.reached(replan_queue.generation())&&replan_queue.active()->id=="goal",
+        "old generation cannot complete after replan; the new one can");
   // Equivalent 1200 seconds of 100-Hz callbacks, no wall-clock waiting or devices.
   int completions=0;
   for(int tick=0;tick<120000;++tick){

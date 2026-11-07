@@ -19,6 +19,11 @@
     # Header validation uses ROS time. Zero timestamps are accepted for offline unit tests.
     input_header_max_age_s: 0.25
     header_future_tolerance_s: 0.05
+    manual_step:
+      # A queue-owned manual step older than this is ignored; the queue reports it as rejected_stale.
+      stale_s: 0.5
+      # How long the finished step's terminal report stays in bridge_state for the queue to read.
+      report_hold_s: 3.0
     encoder:
       # Longan applies the same deadband before converting joystick axes to policy velocity.
       deadband: 0.15

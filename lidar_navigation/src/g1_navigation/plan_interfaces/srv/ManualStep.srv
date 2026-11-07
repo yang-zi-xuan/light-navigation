@@ -1,0 +1,15 @@
+# Short open-loop joystick step through the lidar stack's single actuator outlet.
+# Accepted only while the SDK bridge is running and not paused or taken over.
+string owner_id
+string request_id
+string map_session_id
+# Axes in [-1, 1]; lx right, ly forward, rx turn right. The controller applies its own deadband.
+float64 lx
+float64 ly
+float64 rx
+# Seconds in [0.1, 5]; output returns to zero afterwards and the queue replans.
+float64 duration_s
+string reason
+---
+bool accepted
+string result_json

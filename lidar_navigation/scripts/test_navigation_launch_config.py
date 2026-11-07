@@ -47,6 +47,14 @@ class NavigationLaunchConfigTests(unittest.TestCase):
             self.assertTrue(flags['queue.enabled'])
         self.assertTrue(nodes['relative_goal_bridge'].parameters[0]['relative_goal.output_observation_stamp'])
 
+    def test_queue_store_path_comes_from_the_owning_shell_entry(self):
+        with patch.dict(os.environ, {'G1_QUEUE_STORE': '/tmp/owned/runtime/goal_queue.json'}):
+            self.assertEqual(self.nodes(True)['waypoint_queue'].parameters[0]['queue.store_path'],
+                             '/tmp/owned/runtime/goal_queue.json')
+        with patch.dict(os.environ, {}):
+            os.environ.pop('G1_QUEUE_STORE', None)
+            self.assertEqual(self.nodes(True)['waypoint_queue'].parameters[0]['queue.store_path'], '')
+
     def test_standalone_classic_enables_queue_and_observation_stamp_fence(self):
         nodes = self.nodes(False)
         self.assertFalse(nodes['waypoint_queue'].parameters[0]['codex_adapter'])

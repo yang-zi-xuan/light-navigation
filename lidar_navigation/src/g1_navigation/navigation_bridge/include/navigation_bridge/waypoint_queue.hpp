@@ -77,6 +77,12 @@ public:
     commit(before);reason="removed";return true;
   }
   void clear() {pending_.clear();has_final_=false;completed_=false;++revision_;++generation_;}
+  // Same route, new execution identity: consumers drop their current trajectory
+  // and plan again from the robot's present pose (used after a manual step).
+  bool replan() {
+    if (!active()) return false;
+    ++revision_;++generation_;return true;
+  }
   // External direct/relative world goal replaces the entire queue. Exact
   // repeats retain the existing completion latch and do not restart motion.
   bool single(Item p,std::string &reason) {

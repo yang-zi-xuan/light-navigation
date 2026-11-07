@@ -50,7 +50,7 @@ echo guard >> "$TEST_EVENTS"
         (binaries/'ros2').write_text('''#!/usr/bin/python3
 import os, signal, sys, time
 from pathlib import Path
-with open(os.environ['TEST_EVENTS'], 'a') as log: log.write('ros2 '+' '.join(sys.argv[1:])+'\\n')
+with open(os.environ['TEST_EVENTS'], 'a') as log: log.write('ros2 '+' '.join(sys.argv[1:])+' store='+os.environ.get('G1_QUEUE_STORE', '')+'\\n')
 if sys.argv[1] == 'launch':
   try: os.fstat(9)
   except OSError: pass
@@ -140,6 +140,28 @@ if sys.argv[1] == 'launch':
         self.assertEqual(self.child.wait(timeout=5), 0)
         self.assertFalse((self.root/'runtime/process_owner.json').exists())
         self.assertEqual(sum(line.startswith('ros2 launch') for line in self.events.read_text().splitlines()), 2)
+
+    def test_start_discards_persisted_route_but_automatic_relaunch_keeps_it(self):
+        store = self.root/'runtime/goal_queue.json'
+        store.parent.mkdir(exist_ok=True)
+        store.write_text('{"left_by": "an earlier run"}')
+        (self.root/'runtime/goal_queue.json.tmp').write_text('')
+        first = self.launch('--no-actuate')
+        self.assertFalse(store.exists(), 'operator start resumed an earlier route')
+        self.assertFalse((self.root/'runtime/goal_queue.json.tmp').exists())
+        self.assertIn('store='+str(store), self.events.read_text())
+        # The queue node persists while running; a crash relaunch must keep the file.
+        store.write_text('{"route": "in progress"}')
+        os.kill(first, signal.SIGKILL)
+        deadline = time.monotonic()+6
+        while int(self.launched.read_text()) == first and time.monotonic()<deadline:
+            time.sleep(.02)
+        self.assertNotEqual(int(self.launched.read_text()), first)
+        self.assertTrue(store.exists(), 'automatic relaunch discarded the persisted route')
+        self.assertEqual(self.events.read_text().count('store='+str(store)), 2)
+        self.assertEqual(self.run_entry('shutdown').returncode, 0)
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertFalse(store.exists(), 'explicit shutdown kept the persisted route')
 
     def test_stopped_uncooperative_child_is_killed_and_lock_reusable(self):
         first = self.launch(TEST_IGNORE_SIGNALS='1')

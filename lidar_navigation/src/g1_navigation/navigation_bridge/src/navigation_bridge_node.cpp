@@ -27,6 +27,7 @@
 #include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "plan_interfaces/msg/navigation_control.hpp"
+#include "plan_interfaces/msg/manual_step.hpp"
 
 namespace navigation_bridge
 {
@@ -108,6 +109,8 @@ public:
     fusion_mode_ = declare_parameter<bool>("fusion_mode", false);
     input_header_max_age_s_ = declare_parameter<double>("input_header_max_age_s", 0.25);
     header_future_tolerance_s_ = declare_parameter<double>("header_future_tolerance_s", 0.05);
+    manual_stale_s_ = declare_parameter<double>("manual_step.stale_s", 0.5);
+    manual_report_hold_s_ = declare_parameter<double>("manual_step.report_hold_s", 3.0);
     config_.deadband = declare_parameter<double>("encoder.deadband", 0.15);
     config_.forward_speed_mps = declare_parameter<double>("encoder.forward_speed_mps", 0.8);
     config_.backward_speed_mps = declare_parameter<double>("encoder.backward_speed_mps", 0.8);
@@ -171,8 +174,12 @@ public:
         }
         reply->message = "resume outcome unknown; query bridge_state before retrying";
       });
+    manual_sub_ = create_subscription<plan_interfaces::msg::ManualStep>(
+      "/g1/navigation/manual_step", rclcpp::QoS(1).reliable(),
+      [this](const plan_interfaces::msg::ManualStep::SharedPtr step) {onManualStep(*step);});
     timer_ = create_wall_timer(std::chrono::milliseconds(50), [this]() {
       pollStatus();
+      manualTick();
       publishBridgeState();
     });
     RCLCPP_INFO(
@@ -212,6 +219,7 @@ private:
       return;
     }
     if (!control_enabled_) return;  // Explicit pause/stop only; initially enabled.
+    if (manual_.active) {++preempted_; return;}  // A manual step owns the outlet until it ends.
     const auto converted = convert(*message, config_);
     if (!converted) {
       ++rejected_invalid_;
@@ -233,6 +241,77 @@ private:
       last_stamp_ns_ = stampNanoseconds(message->header.stamp);
     }
     ++accepted_;
+  }
+
+  // ---- manual step: the queue-owned open-loop joystick command ----
+  void onManualStep(const plan_interfaces::msg::ManualStep &step)
+  {
+    if (step.cancel) {
+      if (manual_.active && manual_.request_id == step.request_id) endManual("cancelled");
+      return;
+    }
+    const double age = (get_clock()->now() - rclcpp::Time(step.header.stamp)).seconds();
+    if (step.request_id.empty() || !(age <= manual_stale_s_ && age >= -header_future_tolerance_s_)) {
+      report(step.request_id, "rejected_stale"); return;
+    }
+    if (!std::isfinite(step.lx) || !std::isfinite(step.ly) || !std::isfinite(step.rx) || !std::isfinite(step.duration_s) ||
+        std::abs(step.lx) > 1 || std::abs(step.ly) > 1 || std::abs(step.rx) > 1 || step.duration_s <= 0 || step.duration_s > 5) {
+      report(step.request_id, "rejected_invalid"); return;
+    }
+    if (!control_enabled_) {report(step.request_id, "paused"); return;}
+    if (manual_.active) endManual("superseded");
+    manual_ = ManualStep{};
+    manual_.request_id = step.request_id;
+    manual_.lx = static_cast<float>(step.lx); manual_.ly = static_cast<float>(step.ly); manual_.rx = static_cast<float>(step.rx);
+    manual_.until_ns = steadyNs() + static_cast<std::int64_t>(step.duration_s * 1e9);
+    manual_.active = true; manual_.reason = "executing";
+    sendManualAxes();
+  }
+  void report(const std::string &request_id, const char *reason)
+  {
+    manual_ = ManualStep{}; manual_.request_id = request_id; manual_.reason = reason; manual_.ended_ns = steadyNs();
+  }
+  void manualTick()
+  {
+    if (!manual_.active) return;
+    if (!control_enabled_) {endManual("paused"); return;}
+    if (status_received_ns_ && (status_.flags & (ManualLatched | RemoteActive))) {endManual("manual_takeover"); return;}
+    if (status_received_ns_ && (status_.flags & Paused)) {endManual("paused"); return;}
+    if (steadyNs() >= manual_.until_ns) {endManual("duration_elapsed"); return;}
+    sendManualAxes();
+  }
+  void sendManualAxes()
+  {
+    IpcCommand packet;
+    packet.lx = manual_.lx; packet.ly = manual_.ly; packet.rx = manual_.rx; packet.ry = 0.0F; packet.keys = 0;
+    if (!sender_->send(packet)) {++send_failures_; publishDiagnostics("SDK2 bridge socket unavailable during manual step");}
+  }
+  void endManual(const char *reason)
+  {
+    // An explicit neutral packet: the outlet must not wait for its 0.2 s watchdog.
+    IpcCommand zero; sender_->send(zero);
+    manual_.active = false; manual_.reason = reason; manual_.ended_ns = steadyNs();
+  }
+  static std::string jsonEscape(const std::string &text)
+  {
+    std::string out;
+    for (const char c : text) {
+      if (c == '"' || c == '\\') {out.push_back('\\'); out.push_back(c);}
+      else if (static_cast<unsigned char>(c) < 0x20) out.push_back(' ');
+      else out.push_back(c);
+    }
+    return out;
+  }
+  std::string manualStepJson() const
+  {
+    if (manual_.request_id.empty()) return "null";
+    const auto now = steadyNs();
+    if (!manual_.active && now - manual_.ended_ns > static_cast<std::int64_t>(manual_report_hold_s_ * 1e9)) return "null";
+    const double remaining = manual_.active ? std::max(0.0, (manual_.until_ns - now) * 1e-9) : 0.0;
+    std::ostringstream out;
+    out << "{\"request_id\":\"" << jsonEscape(manual_.request_id) << "\",\"active\":" << (manual_.active ? "true" : "false")
+        << ",\"remaining_s\":" << remaining << ",\"reason\":\"" << manual_.reason << "\"}";
+    return out.str();
   }
 
   void acceptStatus(const IpcStatus &value)
@@ -266,6 +345,8 @@ private:
          << ",\"control_enabled\":" << (control_enabled_ ? "true" : "false")
          << ",\"fusion_mode\":" << (fusion_mode_ ? "true" : "false")
          << ",\"sdk_monotonic_ns\":" << status_.monotonic_ns
+         << ",\"manual_step\":" << manualStepJson()
+         << ",\"preempted_commands\":" << preempted_
          << ",\"reason\":\"" << (!seen ? "sdk_status_unseen" : gateReasonName(status_.reason)) << "\"}";
     output.data = json.str(); bridge_state_->publish(output);
   }
@@ -306,6 +387,16 @@ private:
   bool fusion_mode_{false}, control_enabled_{true};
   bool clear_applied_{false};
   std::string last_clear_goal_id_;
+  struct ManualStep {
+    std::string request_id, reason;
+    float lx{0.0F}, ly{0.0F}, rx{0.0F};
+    std::int64_t until_ns{0}, ended_ns{0};
+    bool active{false};
+  };
+  ManualStep manual_;
+  double manual_stale_s_{0.5}, manual_report_hold_s_{3.0};
+  uint64_t preempted_{0};
+  rclcpp::Subscription<plan_interfaces::msg::ManualStep>::SharedPtr manual_sub_;
   IpcStatus status_;
   bool status_this_poll_{false};
   std::int64_t status_received_ns_{0};

@@ -13,7 +13,7 @@ Json::Value point(std::string id,std::string waypoint,unsigned operation=2,std::
   value["operation"]=operation;value["waypoint_id"]=waypoint;value["x"]=x;value["y"]=0;
   value["has_yaw"]=false;value["yaw"]=0;value["before_id"]="";
   value["clear_intermediates"]=false;value["ids"]=Json::Value(Json::arrayValue);
-  value["map_session_id"]="old-session-is-not-a-permit";value["control_epoch"]=999;
+  value["map_session_id"]="";value["control_epoch"]=999;
   value["reason"]="test";return value;
 }
 Json::Value single(std::string id,std::string owner="alice",double x=1) {
@@ -25,7 +25,7 @@ Json::Value single(std::string id,std::string owner="alice",double x=1) {
 int main() {
   Queue queue;CodexQueueCore core(queue,"actual-session");
   auto a=point("request-a","a");
-  check(core.manage(a)["accepted"].asBool(),"old session/epoch metadata does not gate accepted point");
+  check(core.manage(a)["accepted"].asBool(),"empty session and stale epoch metadata do not gate accepted point");
   auto generation=queue.generation(),revision=queue.revision();
   check(core.manage(a)["accepted"].asBool()&&queue.generation()==generation&&queue.revision()==revision,
         "lost receipt retry returns the original result without editing the queue");
@@ -160,5 +160,116 @@ int main() {
   check(long_core.submit(single(legacy_id))["accepted"].asBool()&&long_core.query(legacy_id)["goal_id"]==legacy_id&&
         long_ids.finalGoal().id.size()<=128,"legacy submit keeps unrestricted receipt ID with bounded native point ID");
   check(long_core.cancel("alice",legacy_id,"long stop")["cancelled"].asBool(),"long legacy receipt retains precise cancellation scope");
+  // Session lineage: previous-session coordinates are moved into this session,
+  // unknown sessions are rejected, empty or current ones are used as-is.
+  const auto near=[](double a,double b){return std::abs(a-b)<1e-9;};
+  Queue lineage_queue;CodexQueueCore lineage_core(lineage_queue,"new-session");
+  auto unknown=point("unknown-session","u");unknown["map_session_id"]="never-seen";
+  check(!lineage_core.manage(unknown)["accepted"].asBool()&&lineage_core.query("unknown-session")["error"]=="map_session_unknown"&&
+        !lineage_queue.hasFinal(),"unknown map session is rejected without mutation");
+  lineage_core.setSessionLineage("old-session",Pose{3,4,kPi/2,1000,true},Pose{0,0,0,2000,true});
+  auto moved=point("moved","m",2,"alice",3);moved["y"]=6;moved["map_session_id"]="old-session";moved["clear_intermediates"]=true;
+  const auto moved_result=lineage_core.manage(moved);
+  check(moved_result["accepted"].asBool()&&near(moved_result["x"].asDouble(),2)&&near(moved_result["y"].asDouble(),0)&&
+        moved_result["coordinates_transformed_from"]=="old-session"&&near(lineage_queue.finalGoal().x,2),
+        "previous-session point two metres ahead lands straight ahead in the new session");
+  revision=lineage_queue.revision();
+  check(lineage_core.manage(moved)["accepted"].asBool()&&lineage_queue.revision()==revision,"transformed request replays idempotently");
+  auto current=point("current","c2",1,"alice",1);current["map_session_id"]="new-session";
+  check(lineage_core.manage(current)["accepted"].asBool()&&near(lineage_core.query("current")["x"].asDouble(),1),
+        "current session coordinates are used as-is");
+  auto unknown_submit=single("unknown-submit");unknown_submit["map_session_id"]="never-seen";
+  check(!lineage_core.submit(unknown_submit)["accepted"].asBool()&&lineage_queue.finalGoal().id=="m","submit also enforces the session gate");
+  lineage_core.setPose(Pose{1,0,0,3000,true});
+  const auto lineage_state=lineage_core.state();
+  check(near(lineage_state["waypoint_queue"]["final_goal"]["relative"]["dx"].asDouble(),1)&&
+        near(lineage_state["waypoint_queue"]["final_goal"]["relative"]["distance_m"].asDouble(),1)&&
+        near(lineage_state["waypoint_queue"]["intermediates"][0]["relative"]["dx"].asDouble(),0)&&
+        lineage_state["session_lineage"]["previous_session"]=="old-session",
+        "relative offsets and lineage are reported in the state");
+
+  // Receipts survive a restart: they follow the re-anchored points instead of
+  // being taken for replacements, and keep their owner for cancellation.
+  const auto exported=lineage_core.exportRecords();
+  Queue restored_queue;CodexQueueCore restored_core(restored_queue,"restored-session");
+  restored_core.setRestorePending(true);
+  const auto held=restored_core.manage(point("while-pending","wp",1,"alice",1));
+  check(!held["accepted"].asBool()&&held["error"]=="restore_pending"&&held["retry"].asBool()&&
+        !restored_core.query("while-pending")["found"].asBool()&&restored_queue.intermediates().empty(),
+        "point writes during a pending restore are refused without a receipt");
+  check(!restored_core.submit(single("submit-pending"))["accepted"].asBool()&&!restored_core.query("submit-pending")["found"].asBool(),
+        "submit during a pending restore is refused without a receipt");
+  check(restored_core.state()["restore_pending"].asBool(),"state reports the pending restore");
+  std::string restore_error;
+  check(restored_queue.add(Item{"c2",5,5,0,0,false},restore_error)&&restored_queue.setFinal(Item{"m",7,1,0,0,false},restore_error,false),
+        "re-anchored route rebuilt");
+  restored_core.importRecords(exported,1,"new-session");restored_core.onChanged("restored_after_restart");
+  check(restored_core.manage(point("while-pending","wp",1,"alice",1))["accepted"].asBool(),
+        "the request refused during the pending restore is accepted afterwards under the same ID");
+  check(restored_core.query("moved")["found"].asBool()&&restored_core.query("moved")["status"]=="queued"&&
+        near(restored_core.query("moved")["x"].asDouble(),7)&&restored_core.query("moved")["restored_from_session"]=="new-session",
+        "imported receipt follows the re-anchored point");
+  check(restored_core.query("current")["status"]=="accepted","imported receipt of the active point executes again");
+  check(restored_core.state()["restored"].asBool()&&restored_core.state()["restore_count"].asUInt64()==1&&
+        !restored_core.state()["restore_pending"].asBool(),"state reports the restoration");
+  check(restored_core.manage(current)["accepted"].asBool()&&restored_queue.revision()==restored_queue.revision(),
+        "replaying an imported request returns its receipt");
+  check(restored_core.cancel("alice","","stop")["cancelled"].asBool()&&!restored_queue.hasFinal(),
+        "restored points keep their owner for cancellation");
+
+  // Manual step receipts: bridge presence, one step at a time, bridge reports,
+  // owner-scoped cancellation, takeover interruption and report timeouts.
+  Queue step_queue;CodexQueueCore step_core(step_queue,"step-session");
+  std::vector<std::string> published;bool last_cancel=false;int replans=0;
+  step_core.setStepPublisher([&](const std::string &id,double,double,double,double,bool cancel){published.push_back(id);last_cancel=cancel;});
+  step_core.setReplan([&]{++replans;});
+  const auto step=[](const std::string &id,double ly=0.5,double duration=1.0,double lx=0){
+    Json::Value value(Json::objectValue);value["kind"]="manual_step";value["owner_id"]="alice";value["request_id"]=id;
+    value["map_session_id"]="";value["lx"]=lx;value["ly"]=ly;value["rx"]=0;value["duration_s"]=duration;value["reason"]="test";return value;
+  };
+  check(step_core.manualStep(step("step-1"),1000)["error"]=="sdk_bridge_unavailable","no bridge seen: step rejected");
+  step_core.bridgeSeen(false,true,2000);
+  check(step_core.manualStep(step("step-2"),2500)["error"]=="sdk_bridge_unavailable","bridge outside fusion mode rejects");
+  step_core.bridgeSeen(true,false,3000);
+  check(step_core.manualStep(step("step-3"),3500)["error"]=="sdk_not_ready","bridge not ready rejects");
+  step_core.bridgeSeen(true,true,4000);
+  check(step_core.manualStep(step("bad-axis",0.5,1.0,2.0),4500)["error"]=="invalid_direct_command","axis above one rejected");
+  check(step_core.manualStep(step("bad-duration",0.5,0.05),4600)["error"]=="invalid_direct_command","duration below 0.1 s rejected");
+  const auto accepted=step_core.manualStep(step("step-4"),5000);
+  check(accepted["accepted"].asBool()&&accepted["status"]=="executing"&&published.size()==1&&published[0]=="step-4"&&!last_cancel,
+        "step accepted and published once");
+  check(step_core.manualStep(step("step-5"),5001)["error"]=="manual_step_active","second concurrent step rejected");
+  check(step_core.manualStep(step("step-4"),5002)["status"]=="executing"&&published.size()==1,
+        "replay returns the executing receipt without republishing");
+  check(step_core.state()["manual_step"]["active"].asBool()&&step_core.state()["manual_step"]["request_id"]=="step-4",
+        "state exposes the executing step");
+  Json::Value report(Json::objectValue);report["request_id"]="step-4";report["active"]=true;report["remaining_s"]=0.4;
+  step_core.manualStepState(report);
+  check(step_core.query("step-4")["remaining_s"].asDouble()==0.4,"progress report updates remaining time");
+  report["active"]=false;report["reason"]="duration_elapsed";
+  step_core.manualStepState(report);
+  check(step_core.query("step-4")["status"]=="finished"&&replans==1&&!step_core.state()["manual_step"]["active"].asBool(),
+        "elapsed report finishes the step and requests one replan");
+  step_core.manualStepState(report);
+  check(replans==1,"repeated terminal report is ignored");
+  check(step_core.manualStep(step("step-6"),6000)["accepted"].asBool(),"next step accepted after the previous finished");
+  check(!step_core.cancel("bob","","other owner").isMember("manual_step_cancelled")&&step_core.query("step-6")["status"]=="executing",
+        "another owner cannot cancel the step");
+  check(step_core.cancel("alice","","stop")["manual_step_cancelled"].asBool()&&last_cancel&&published.back()=="step-6"&&
+        step_core.query("step-6")["status"]=="cancelled"&&replans==2,"owner stop cancels the step and publishes the cancel");
+  check(step_core.manualStep(step("step-7"),7000)["accepted"].asBool(),"step after cancel accepted");
+  step_core.bridgeState(true,false,false);
+  check(step_core.query("step-7")["status"]=="interrupted"&&step_core.query("step-7")["reason"]=="manual_takeover",
+        "handheld takeover interrupts the step");
+  check(step_core.manualStep(step("step-8"),7500)["error"]=="manual_takeover","latched takeover rejects new steps");
+  step_core.bridgeState(false,false,false);
+  check(step_core.manualStep(step("step-9"),8000)["accepted"].asBool(),"step accepted after release");
+  step_core.tick(8000+1900000000LL);
+  check(step_core.query("step-9")["status"]=="executing","within duration plus grace the step stays open");
+  step_core.tick(8000+2000000001LL);
+  check(step_core.query("step-9")["status"]=="interrupted"&&step_core.query("step-9")["reason"]=="bridge_no_report",
+        "missing bridge report times out the step");
+  step_core.bridgeSeen(true,true,9000);
+  check(step_core.manualStep(step("step-10"),10000000000LL)["error"]=="sdk_bridge_unavailable","stale bridge presence rejects");
   std::cout<<"codex_queue checks="<<checks<<"\n";
 }

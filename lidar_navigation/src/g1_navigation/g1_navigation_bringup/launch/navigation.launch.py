@@ -57,7 +57,10 @@ def _navigation_nodes(context):
     ]
     return [relative] + ([
         Node(package="navigation_bridge", executable="waypoint_queue", name="waypoint_queue",
-             parameters=[{"codex_adapter": codex}], output="both"),
+             # The store path comes from the owning shell entry; the supervisor's automatic
+             # relaunch inherits it, so only a fault restart restores the persisted queue.
+             parameters=[{"codex_adapter": codex,
+                          "queue.store_path": os.environ.get("G1_QUEUE_STORE", "")}], output="both"),
     ] if queue_enabled else []) + [
         planner,
         Node(package="mpc_tracking", executable="forward_path_tracking", name="g1_forward_path_tracking",

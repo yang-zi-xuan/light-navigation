@@ -22,7 +22,11 @@ case "$action" in
     ;;
   shutdown)
     [[ $# == 1 ]] || { echo "用法：$0 shutdown" >&2; exit 2; }
-    exec /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --shutdown-owned "$ROOT"
+    /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --shutdown-owned "$ROOT"
+    status=$?
+    # An explicit shutdown discards the persisted route; the next start begins empty.
+    rm -f "$ROOT/runtime/goal_queue.json" "$ROOT/runtime/goal_queue.json.tmp"
+    exit "$status"
     ;;
   restart)
     action=start
@@ -114,6 +118,11 @@ PY
     fi
     # The owner alone retains FD 9; children close it, so an orphan cannot keep
     # the startup lock forever. Explicit signals cancel automatic recovery.
+    # An operator start never resumes an earlier route: only the supervisor's
+    # automatic relaunch (which does not pass through here) keeps this file.
+    mkdir -p "$ROOT/runtime"
+    rm -f "$ROOT/runtime/goal_queue.json" "$ROOT/runtime/goal_queue.json.tmp"
+    export G1_QUEUE_STORE="$ROOT/runtime/goal_queue.json"
     exec /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --startup-lock-fd 7 --run-owned "$ROOT" \
       -- ros2 launch g1_navigation_bringup fusion.launch.py "actuate:=$actuate" console:=true
     ;;

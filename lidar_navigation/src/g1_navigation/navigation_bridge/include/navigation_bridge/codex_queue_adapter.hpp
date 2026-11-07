@@ -3,15 +3,18 @@
 // Compatibility and receipts only. Queue remains the sole execution owner;
 // this adapter never publishes a controller command or calculates a path.
 #include "navigation_bridge/waypoint_queue.hpp"
+#include "navigation_bridge/queue_store.hpp"
 #include <jsoncpp/json/json.h>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <plan_interfaces/msg/navigation_queue_state.hpp>
+#include <plan_interfaces/msg/manual_step.hpp>
 #include <plan_interfaces/srv/submit_navigation_goal.hpp>
 #include <plan_interfaces/srv/query_navigation_goal.hpp>
 #include <plan_interfaces/srv/cancel_navigation_goal.hpp>
 #include <plan_interfaces/srv/manage_fusion_waypoint_queue.hpp>
+#include <plan_interfaces/srv/manual_step.hpp>
 #include <functional>
 #include <chrono>
 #include <future>
@@ -29,6 +32,8 @@ inline std::string codexJson(const Json::Value &value) {
 class CodexQueueCore {
 public:
   using Changed=std::function<void(const std::string&)>;
+  // request_id, lx, ly, rx, duration_s, cancel
+  using StepPublisher=std::function<void(const std::string&,double,double,double,double,bool)>;
   CodexQueueCore(Queue &queue,std::string session,Changed changed={},std::function<void()> clear={})
     : queue_(queue),session_(std::move(session)),changed_(std::move(changed)),clear_(std::move(clear)) {}
 
@@ -36,14 +41,17 @@ public:
     const std::string id=request["goal_id"].asString(),owner=request["owner_id"].asString();
     Json::Value duplicate;
     if(!begin(id,owner,request,duplicate))return duplicate;
+    if(restore_pending_)return transient(id,owner,"restore_pending");
     if(blocked())return reject(id,request,barrier());
     const std::string point_id=id.size()<=128?id:compactPointId();
     Item point{point_id,request["x"].asDouble(),request["y"].asDouble(),0,
                request["has_yaw"].asBool()?request["yaw"].asDouble():0,request["has_yaw"].asBool()};
     if(!coordinates(request)||!valid(point))return reject(id,request,"invalid_goal");
+    std::string transformed_from;
+    if(!resolveSession(request,point,transformed_from))return reject(id,request,"map_session_unknown");
     std::string reason;
     if(!queue_.setFinal(point,reason,true))return reject(id,request,reason);
-    remember(id,owner,point,request);
+    remember(id,owner,point,request,transformed_from);
     finishChange("new_target");
     return query(id);
   }
@@ -54,12 +62,17 @@ public:
     if(!begin(id,owner,request,duplicate))return duplicate;
     const unsigned op=request["operation"].asUInt();
     const bool point_op=op==1||op==2||op==5;
+    // The persisted route is still waiting for its anchor: edits would race the
+    // re-anchoring. Transient, so the same request ID can be retried afterwards.
+    if(point_op&&restore_pending_)return transient(id,owner,"restore_pending");
     if(point_op&&blocked())return reject(id,request,barrier());
     if(!request["before_id"].asString().empty()&&op!=1)
       return reject(id,request,"before_id_only_for_intermediate");
     Item point{request["waypoint_id"].asString(),request["x"].asDouble(),request["y"].asDouble(),0,
                request["has_yaw"].asBool()?request["yaw"].asDouble():0,request["has_yaw"].asBool()};
     if(point_op&&(!coordinates(request)||!valid(point)))return reject(id,request,"invalid_waypoint");
+    std::string transformed_from;
+    if(point_op&&!resolveSession(request,point,transformed_from))return reject(id,request,"map_session_unknown");
     std::string reason;bool accepted=false;
     switch(op) {
       case 1: accepted=queue_.add(point,reason,request["before_id"].asString());break;
@@ -85,13 +98,43 @@ public:
       default:return reject(id,request,"unknown_operation");
     }
     if(!accepted)return reject(id,request,reason);
-    if(point_op)remember(id,owner,point,request);
+    if(point_op)remember(id,owner,point,request,transformed_from);
     else {
       Record record;record.request=request;record.result=base(id,owner);
       record.result["accepted"]=true;record.result["status"]="applied";record.result["reason"]=reason;
       records_[id]=std::move(record);
     }
     finishChange(reason);
+    return query(id);
+  }
+
+  // Open-loop joystick step through the bridge. It is a receipt like any other
+  // request: owner-scoped cancel, idempotent replay and query all apply.
+  Json::Value manualStep(const Json::Value &request,std::int64_t now_ns) {
+    const std::string id=request["request_id"].asString(),owner=request["owner_id"].asString();
+    Json::Value duplicate;
+    if(!begin(id,owner,request,duplicate))return duplicate;
+    if(restore_pending_)return transient(id,owner,"restore_pending");
+    if(blocked())return reject(id,request,barrier());
+    if(!bridgeFresh(now_ns)||!bridge_fusion_)return reject(id,request,"sdk_bridge_unavailable");
+    if(!bridge_ready_)return reject(id,request,"sdk_not_ready");
+    if(!active_step_.empty())return reject(id,request,"manual_step_active");
+    const double lx=request["lx"].asDouble(),ly=request["ly"].asDouble(),rx=request["rx"].asDouble(),
+      duration=request["duration_s"].asDouble();
+    const bool numeric=request["lx"].isNumeric()&&request["ly"].isNumeric()&&request["rx"].isNumeric()&&
+      request["duration_s"].isNumeric();
+    if(!numeric||!std::isfinite(lx)||!std::isfinite(ly)||!std::isfinite(rx)||!std::isfinite(duration)||
+       std::abs(lx)>1||std::abs(ly)>1||std::abs(rx)>1||duration<0.1||duration>5)
+      return reject(id,request,"invalid_direct_command");
+    Record record;record.request=request;record.result=base(id,owner);
+    record.result["accepted"]=true;record.result["kind"]="manual_step";record.result["status"]="executing";
+    record.result["lx"]=lx;record.result["ly"]=ly;record.result["rx"]=rx;record.result["duration_s"]=duration;
+    record.result["remaining_s"]=duration;record.result["reason"]=request["reason"].asString();
+    record.result["map_session_id"]=mapSession();record.result["queue_active"]=queue_.active()!=nullptr;
+    records_[id]=std::move(record);
+    active_step_=id;step_deadline_ns_=now_ns+static_cast<std::int64_t>((duration+1.0)*1e9);
+    if(step_)step_(id,lx,ly,rx,duration,false);
+    reason_="manual_step";
     return query(id);
   }
 
@@ -104,6 +147,11 @@ public:
       record.result["accepted"]=false;record.result["status"]="cancelled";
       record.result["reason"]="cancelled_before_acceptance";records_[id]=std::move(record);
       result["reason"]="cancelled_before_acceptance";
+    }
+    if(!active_step_.empty()&&(id.empty()||id==active_step_)&&
+       records_.at(active_step_).result["owner_id"].asString()==owner) {
+      endStep("cancelled",reason.empty()?"cancelled":reason,true);
+      result["cancelled"]=true;result["manual_step_cancelled"]=true;
     }
     auto ids=ownedIds(owner,id);
     if(!ids.empty()) {
@@ -199,11 +247,42 @@ public:
     const bool was=manual_latched_||remote_active_||sdk_paused_;
     manual_latched_=manual_latched;remote_active_=remote_active;sdk_paused_=sdk_paused;
     if((manual_latched_||remote_active_||sdk_paused_)&&!was) {
+      if(!active_step_.empty())endStep("interrupted",barrier(),false);
       clearQueue();finishChange(barrier());
     }
   }
+  // Presence of the actuator-facing bridge (fusion mode) decides whether a manual
+  // step can execute at all; --no-actuate launches have no bridge.
+  void bridgeSeen(bool fusion_mode,bool ready,std::int64_t now_ns) {
+    bridge_seen_ns_=now_ns;bridge_fusion_=fusion_mode;bridge_ready_=ready;
+  }
+  // Execution report from the bridge: {"request_id","active","remaining_s","reason"}.
+  void manualStepState(const Json::Value &report) {
+    if(!report.isObject()||!report["request_id"].isString())return;
+    const std::string id=report["request_id"].asString();
+    if(id.empty()||id!=active_step_)return;
+    auto &result=records_.at(id).result;
+    if(report["active"].asBool()) {
+      if(report["remaining_s"].isNumeric())result["remaining_s"]=report["remaining_s"].asDouble();
+      return;
+    }
+    const std::string reason=report["reason"].isString()?report["reason"].asString():"ended";
+    const std::string status=reason=="duration_elapsed"?"finished":(reason=="cancelled"?"cancelled":"interrupted");
+    endStep(status,reason,false);
+  }
+  // Bridge reports can be lost; an executing step must not stay open forever.
+  void tick(std::int64_t now_ns) {
+    if(!active_step_.empty()&&now_ns>=step_deadline_ns_)endStep("interrupted","bridge_no_report",false);
+  }
+  void setStepPublisher(StepPublisher publisher){step_=std::move(publisher);}
+  // Called whenever an executing step ends; the queue decides whether to replan.
+  void setReplan(std::function<void()> replan){replan_=std::move(replan);}
 
-  void pause() {paused_=true;clearQueue();finishChange("operator_pause");}
+  void pause() {
+    paused_=true;
+    if(!active_step_.empty())endStep("interrupted","operator_pause",true);
+    clearQueue();finishChange("operator_pause");
+  }
   bool resume() {
     if(manual_latched_||remote_active_||sdk_paused_)return false;
     paused_=false;reason_="resumed";return true;
@@ -229,6 +308,67 @@ public:
     // from Queue::reached after its session/generation-matched progress event.
   }
 
+  // Latest plausible robot pose; relative offsets in describe() derive from it.
+  void setPose(const Pose &pose){pose_=pose;}
+  const Pose &pose() const {return pose_;}
+
+  // Coordinates sent for the previous map session are moved into this one with
+  // the rigid transform between that session's last pose and this session's first.
+  void setSessionLineage(std::string previous_session,const Pose &previous_pose,const Pose &anchor) {
+    previous_session_=std::move(previous_session);previous_pose_=previous_pose;anchor_pose_=anchor;
+    lineage_valid_=!previous_session_.empty()&&previous_pose.valid&&anchor.valid;
+  }
+  void setRestorePending(bool pending){restore_pending_=pending;}
+  bool restorePending() const {return restore_pending_;}
+
+  Json::Value exportRecords() const {
+    Json::Value out(Json::objectValue);out["records"]=Json::Value(Json::objectValue);
+    std::size_t kept=0;
+    for(const auto &entry:records_) {
+      const auto &result=entry.second.result;
+      const bool bound=std::any_of(bindings_.begin(),bindings_.end(),[&](const auto &b){return b.second==entry.first;});
+      if(!bound&&!entry.second.tombstone&&terminal(result["status"].asString())&&kept>=64)continue;
+      Json::Value record(Json::objectValue);record["request"]=entry.second.request;record["result"]=result;
+      record["tombstone"]=entry.second.tombstone;out["records"][entry.first]=record;++kept;
+      if(kept>=256)break;
+    }
+    out["bindings"]=Json::Value(Json::objectValue);
+    for(const auto &binding:bindings_)out["bindings"][binding.first]=binding.second;
+    out["last_request"]=last_request_;out["last_active_request"]=last_active_request_;
+    out["point_sequence"]=Json::UInt64(point_sequence_);
+    return out;
+  }
+  // Restored points already carry their re-anchored coordinates; the receipts are
+  // rewritten to match so onChanged() does not take them for replacements.
+  void importRecords(const Json::Value &exported,std::uint64_t restore_count,const std::string &restored_from) {
+    if(exported.isObject()&&exported["records"].isObject()) {
+      for(const auto &id:exported["records"].getMemberNames()) {
+        const auto &entry=exported["records"][id];
+        if(!entry.isObject()||!entry["result"].isObject())continue;
+        Record record;record.request=entry["request"];record.result=entry["result"];
+        record.tombstone=entry["tombstone"].asBool();records_[id]=std::move(record);
+      }
+      if(exported["bindings"].isObject()) {
+        for(const auto &point_id:exported["bindings"].getMemberNames()) {
+          const std::string id=exported["bindings"][point_id].asString();
+          const Item *point=findPoint(point_id);
+          if(!point||!records_.count(id))continue;
+          bindings_[point_id]=id;
+          auto &result=records_.at(id).result;
+          result["x"]=point->x;result["y"]=point->y;result["z"]=point->z;result["yaw"]=point->yaw;result["has_yaw"]=point->has_yaw;
+          result["map_session_id"]=mapSession();result["restored_from_session"]=restored_from;
+          result["restore_count"]=Json::UInt64(restore_count);result["generation"]=Json::nullValue;
+        }
+      }
+      if(exported["last_request"].isString()&&records_.count(exported["last_request"].asString()))
+        last_request_=exported["last_request"].asString();
+      if(exported["point_sequence"].isUInt64())
+        point_sequence_=std::max<std::uint64_t>(point_sequence_,static_cast<std::uint64_t>(exported["point_sequence"].asUInt64()));
+    }
+    restore_count_=restore_count;restored_from_=restored_from;restore_pending_=false;
+  }
+  std::uint64_t restoreCount() const {return restore_count_;}
+
   Json::Value state() const {
     Json::Value result(Json::objectValue);
     result["ok"]=true;result["protocol"]="jiarun_queue";
@@ -252,13 +392,24 @@ public:
     result["active_id"]=last_active_request_.empty()?Json::Value(Json::nullValue):Json::Value(last_active_request_);
     result["pending_id"]=Json::nullValue;
     result["last_goal"]=last_request_.empty()?Json::Value(Json::nullValue):records_.at(last_request_).result;
+    result["manual_step"]=stepState();
+    result["restored"]=restore_count_>0&&!restored_from_.empty();
+    result["restore_pending"]=restore_pending_;
+    result["restore_count"]=Json::UInt64(restore_count_);
+    result["restored_from_session"]=restored_from_.empty()?Json::Value(Json::nullValue):Json::Value(restored_from_);
+    if(lineage_valid_) {
+      Json::Value lineage(Json::objectValue);lineage["previous_session"]=previous_session_;
+      lineage["previous_pose"]=poseJson(previous_pose_);lineage["anchor_pose"]=poseJson(anchor_pose_);
+      result["session_lineage"]=lineage;
+    } else result["session_lineage"]=Json::nullValue;
     return result;
   }
 
 private:
   struct Record {Json::Value request,result;bool tombstone{false};};
   static bool terminal(const std::string &status) {
-    return status=="reached"||status=="cancelled"||status=="superseded"||status=="rejected"||status=="applied";
+    return status=="reached"||status=="cancelled"||status=="superseded"||status=="rejected"||status=="applied"||
+      status=="finished"||status=="interrupted";
   }
   static Json::Value base(const std::string &id,const std::string &owner) {
     Json::Value result(Json::objectValue);result["ok"]=true;result["goal_id"]=id;
@@ -272,6 +423,37 @@ private:
   static bool sameRecordPose(const Item &point,const Json::Value &record) {
     return samePose(point,Item{point.id,record["x"].asDouble(),record["y"].asDouble(),
       record["z"].asDouble(),record["yaw"].asDouble(),record["has_yaw"].asBool()});
+  }
+  // Empty or current session: as-is. Previous session: transformed. Anything
+  // else was computed against a map this process cannot relate to.
+  bool resolveSession(const Json::Value &request,Item &point,std::string &transformed_from) const {
+    const std::string session=request["map_session_id"].isString()?request["map_session_id"].asString():"";
+    if(session.empty()||session==session_||session==mapSession())return true;
+    if(lineage_valid_&&session==previous_session_) {
+      point=transformBetweenSessions(point,previous_pose_,anchor_pose_);transformed_from=previous_session_;return true;
+    }
+    return false;
+  }
+  bool bridgeFresh(std::int64_t now_ns) const {
+    return bridge_seen_ns_>0&&now_ns>=bridge_seen_ns_&&now_ns-bridge_seen_ns_<=1000000000LL;
+  }
+  void endStep(const std::string &status,const std::string &reason,bool send_cancel) {
+    if(active_step_.empty())return;
+    auto &result=records_.at(active_step_).result;
+    if(!terminal(result["status"].asString())){result["status"]=status;result["reason"]=reason;result["remaining_s"]=0.;}
+    const std::string id=active_step_;active_step_.clear();last_step_=id;
+    if(send_cancel&&step_)step_(id,0,0,0,0,true);
+    if(replan_)replan_();
+  }
+  Json::Value stepState() const {
+    const std::string id=!active_step_.empty()?active_step_:last_step_;
+    if(id.empty()||!records_.count(id))return Json::nullValue;
+    const auto &result=records_.at(id).result;
+    Json::Value out(Json::objectValue);
+    for(const char *key:{"request_id","owner_id","status","reason","lx","ly","rx","duration_s","remaining_s","queue_active"})
+      if(result.isMember(key))out[key]=result[key];
+    out["active"]=!active_step_.empty();
+    return out;
   }
   bool begin(const std::string &id,const std::string &owner,const Json::Value &request,Json::Value &answer) {
     if(id.empty()||(request.isMember("request_id")&&id.size()>256)||owner.empty()) {
@@ -291,7 +473,15 @@ private:
     record.result["ok"]=false;record.result["accepted"]=false;record.result["status"]="rejected";
     record.result["error"]=reason;record.result["reason"]=reason;records_[id]=std::move(record);return query(id);
   }
-  void remember(const std::string &id,const std::string &owner,const Item &point,const Json::Value &request) {
+  // A refusal that leaves no receipt: the condition is temporary and the same
+  // request ID may be submitted again once it clears.
+  Json::Value transient(const std::string &id,const std::string &owner,const std::string &reason) const {
+    Json::Value result=base(id,owner);result["ok"]=false;result["accepted"]=false;result["found"]=false;
+    result["status"]="rejected";result["error"]=reason;result["reason"]=reason;result["retry"]=true;
+    result["waypoint_queue"]=queueState();return result;
+  }
+  void remember(const std::string &id,const std::string &owner,const Item &point,const Json::Value &request,
+                const std::string &transformed_from="") {
     auto previous=bindings_.find(point.id);
     if(previous!=bindings_.end()&&previous->second!=id) {
       auto &old=records_.at(previous->second).result;
@@ -304,6 +494,7 @@ private:
     record.result["map_session_id"]=mapSession();record.result["control_epoch"]=Json::UInt64(queue_.generation());
     record.result["generation"]=Json::nullValue;record.result["reason"]=request["reason"].asString();
     record.result["progress"]=0.;
+    if(!transformed_from.empty())record.result["coordinates_transformed_from"]=transformed_from;
     records_[id]=std::move(record);bindings_[point.id]=id;last_request_=id;
   }
   const Item *findPoint(const std::string &id) const {
@@ -335,6 +526,7 @@ private:
       result["goal_id"]=found->second;result["owner_id"]=record["owner_id"];
       result["status"]=record["status"];result["generation"]=record["generation"];
     } else {result["goal_id"]=Json::nullValue;result["owner_id"]=Json::nullValue;result["status"]="external";}
+    result["relative"]=pose_.valid?relativeJson(relative(pose_,point)):Json::Value(Json::nullValue);
     return result;
   }
   Json::Value queueState() const {
@@ -346,6 +538,7 @@ private:
     const auto active=queue_.active();result["active_id"]=active?Json::Value(active->id):Json::Value(Json::nullValue);
     const auto found=active?bindings_.find(active->id):bindings_.end();
     result["active_goal_id"]=found==bindings_.end()?Json::Value(Json::nullValue):Json::Value(found->second);
+    result["relative_pose_stamp_ns"]=pose_.valid?Json::Value(Json::Int64(pose_.stamp_ns)):Json::Value(Json::nullValue);
     return result;
   }
   bool blocked() const {return paused_||manual_latched_||remote_active_||sdk_paused_;}
@@ -354,9 +547,14 @@ private:
   void clearQueue(){if(clear_)clear_();else queue_.clear();}
   void finishChange(const std::string &reason){onChanged(reason);if(changed_)changed_(reason);}
   Queue &queue_;std::string session_;Changed changed_;std::function<void()> clear_;
+  StepPublisher step_;std::function<void()> replan_;
   std::map<std::string,Record> records_;std::map<std::string,std::string> bindings_;
   std::string last_active_request_,last_request_,reason_{"ready"};std::uint64_t last_generation_{},map_epoch_{},point_sequence_{};
   bool manual_latched_{false},remote_active_{false},sdk_paused_{false},paused_{false};
+  std::string active_step_,last_step_;std::int64_t step_deadline_ns_{};
+  std::int64_t bridge_seen_ns_{};bool bridge_fusion_{false},bridge_ready_{false};
+  Pose pose_,previous_pose_,anchor_pose_;std::string previous_session_,restored_from_;
+  bool lineage_valid_{false},restore_pending_{false};std::uint64_t restore_count_{};
 };
 
 class CodexQueueAdapter {
@@ -364,8 +562,14 @@ public:
   using State=plan_interfaces::msg::NavigationQueueState;
   CodexQueueAdapter(rclcpp::Node &node,Queue &queue,std::string frame,std::string session,
       CodexQueueCore::Changed changed,std::function<State()> state,std::function<void()> clear)
-    : node_(node),frame_(std::move(frame)),state_(std::move(state)),core_(queue,std::move(session),std::move(changed),std::move(clear)) {
+    : node_(node),frame_(std::move(frame)),state_(std::move(state)),core_(queue,std::move(session),std::move(changed),std::move(clear)),session_(core_.state()["map_session_id"].asString()) {
     publisher_=node_.create_publisher<std_msgs::msg::String>("/g1/navigation/adapter_state",rclcpp::QoS(1).reliable().transient_local());
+    step_publisher_=node_.create_publisher<plan_interfaces::msg::ManualStep>("/g1/navigation/manual_step",rclcpp::QoS(1).reliable());
+    core_.setStepPublisher([this](const std::string &id,double lx,double ly,double rx,double duration,bool cancel){
+      plan_interfaces::msg::ManualStep message;message.header.stamp=node_.now();message.header.frame_id=frame_;
+      message.session_id=session_;message.request_id=id;message.lx=lx;message.ly=ly;message.rx=rx;
+      message.duration_s=duration;message.cancel=cancel;step_publisher_->publish(message);
+    });
     submit_=node_.create_service<Submit>("/g1/navigation/submit",[this](const std::shared_ptr<Submit::Request> request,std::shared_ptr<Submit::Response> response){
       auto body=pointRequest(*request);body["goal_id"]=request->goal_id;body["kind"]="submit";
       auto result=core_.submit(body);response->accepted=result["accepted"].asBool();response->result_json=codexJson(result);publish();
@@ -386,6 +590,14 @@ public:
     };
     manage_=node_.create_service<Manage>("/g1/navigation/manage_queue",manage);
     manage_v2_=node_.create_service<Manage>("/g1/navigation/manage_queue_v2",manage);
+    manual_step_=node_.create_service<Step>("/g1/navigation/manual_step",[this](const std::shared_ptr<Step::Request> request,std::shared_ptr<Step::Response> response){
+      Json::Value body(Json::objectValue);body["kind"]="manual_step";body["owner_id"]=request->owner_id;
+      body["request_id"]=request->request_id;body["map_session_id"]=request->map_session_id;
+      body["lx"]=request->lx;body["ly"]=request->ly;body["rx"]=request->rx;body["duration_s"]=request->duration_s;
+      body["reason"]=request->reason;
+      auto result=core_.manualStep(body,steadyNs());response->accepted=result["accepted"].asBool();
+      response->result_json=codexJson(result);publish();
+    });
     bridge_=node_.create_subscription<std_msgs::msg::String>("/g1/navigation/bridge_state",10,
       [this](std_msgs::msg::String::ConstSharedPtr message){
         Json::CharReaderBuilder builder;Json::Value value;std::string error;
@@ -393,7 +605,10 @@ public:
         if(!reader->parse(message->data.data(),message->data.data()+message->data.size(),&value,&error)||!value.isObject()||
            !value["manual_latched"].isBool()||!value["remote_active"].isBool()||!value["sdk_paused"].isBool())return;
         // reason/freshness strings are historical diagnostics, never a latch.
-        core_.bridgeState(value["manual_latched"].asBool(),value["remote_active"].asBool(),value["sdk_paused"].asBool());publish();
+        core_.bridgeSeen(value["fusion_mode"].asBool(),value["ready"].asBool(),steadyNs());
+        core_.bridgeState(value["manual_latched"].asBool(),value["remote_active"].asBool(),value["sdk_paused"].asBool());
+        if(value["manual_step"].isObject())core_.manualStepState(value["manual_step"]);
+        publish();
       });
     controller_=node_.create_subscription<std_msgs::msg::String>("/g1/controller/status",10,
       [this](std_msgs::msg::String::ConstSharedPtr message){
@@ -425,28 +640,41 @@ public:
         if(sdk->success){core_.confirmedResume();publish();}
       }catch(const std::exception &error){response->message=std::string("SDK resume failed: ")+error.what();}
     });
-    timer_=node_.create_wall_timer(std::chrono::milliseconds(200),[this]{publish();});
+    timer_=node_.create_wall_timer(std::chrono::milliseconds(200),[this]{core_.tick(steadyNs());publish();});
     onChanged();
   }
   void onChanged(){core_.onChanged(state_().reason);publish();}
   bool acceptsGoals() const {return core_.acceptsGoals();}
   void noteExternalReplacement(const std::vector<std::string> &ids){core_.noteExternalReplacement(ids);publish();}
+  void setPose(const Pose &pose){core_.setPose(pose);}
+  void setReplan(std::function<void()> replan){core_.setReplan(std::move(replan));}
+  void setSessionLineage(const std::string &previous,const Pose &previous_pose,const Pose &anchor){core_.setSessionLineage(previous,previous_pose,anchor);}
+  void setRestorePending(bool pending){core_.setRestorePending(pending);publish();}
+  Json::Value exportRecords() const {return core_.exportRecords();}
+  void importRecords(const Json::Value &exported,std::uint64_t restore_count,const std::string &restored_from){core_.importRecords(exported,restore_count,restored_from);}
+  std::uint64_t restoreCount() const {return core_.restoreCount();}
 private:
   using Submit=plan_interfaces::srv::SubmitNavigationGoal;
   using Query=plan_interfaces::srv::QueryNavigationGoal;
   using Cancel=plan_interfaces::srv::CancelNavigationGoal;
   using Manage=plan_interfaces::srv::ManageFusionWaypointQueue;
+  using Step=plan_interfaces::srv::ManualStep;
+  static std::int64_t steadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
   template<class Request> static Json::Value pointRequest(const Request &request) {
     Json::Value body(Json::objectValue);body["owner_id"]=request.owner_id;
     body["map_session_id"]=request.map_session_id;body["control_epoch"]=Json::UInt64(request.control_epoch);
     body["x"]=request.x;body["y"]=request.y;body["has_yaw"]=request.has_yaw;body["yaw"]=request.yaw;body["reason"]=request.reason;return body;
   }
   void publish(){std_msgs::msg::String message;auto value=core_.state();value["frame_id"]=frame_;value["adapter_stamp_ns"]=Json::Int64(node_.now().nanoseconds());message.data=codexJson(value);publisher_->publish(message);}
-  rclcpp::Node &node_;std::string frame_;std::function<State()> state_;CodexQueueCore core_;
+  rclcpp::Node &node_;std::string frame_;std::function<State()> state_;CodexQueueCore core_;std::string session_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr publisher_;
+  rclcpp::Publisher<plan_interfaces::msg::ManualStep>::SharedPtr step_publisher_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr bridge_,controller_;
   rclcpp::Service<Submit>::SharedPtr submit_;rclcpp::Service<Query>::SharedPtr query_;
   rclcpp::Service<Cancel>::SharedPtr cancel_;rclcpp::Service<Manage>::SharedPtr manage_,manage_v2_;
+  rclcpp::Service<Step>::SharedPtr manual_step_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr pause_,resume_;
   rclcpp::CallbackGroup::SharedPtr resume_group_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr resume_client_;

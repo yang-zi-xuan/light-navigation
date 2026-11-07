@@ -33,7 +33,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Se2Path.msg"
   "msg/DynamicObstacle.msg"
   "msg/DynamicObstacleArray.msg"
-  
+  "msg/ManualStep.msg"
+  "srv/ManualStep.srv"
+
   DEPENDENCIES
     std_msgs
     geometry_msgs

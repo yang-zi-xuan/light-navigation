@@ -42,6 +42,9 @@ class QueueObservationState:
         'remote_active', 'remote_fresh', 'sdk_status_fresh', 'bridge_reason',
         'waypoint_queue', 'active_goal', 'pending_goal', 'last_goal',
         'execution_enabled', 'sdk_paused', 'protocol',
+        # Restart persistence and manual steps, reported by the native queue.
+        'manual_step', 'restored', 'restore_pending', 'restore_count',
+        'restored_from_session', 'session_lineage',
     )
 
     def __init__(self, clock=time.monotonic):
