@@ -1,4 +1,8 @@
-"""Small, model-independent tool contract shared by MCP and the CLI."""
+"""Small, model-independent tool contract shared by MCP and the CLI.
+
+Format limits live here, in the schema the model receives, so the manual can
+stay about judgement rather than syntax.
+"""
 from __future__ import annotations
 
 import math
@@ -11,9 +15,26 @@ SOURCES = ["map_fused", "phone", "phone_hd", "depth", "color",
            "route", "route_map", "route_screen"]
 ID = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}
 NUMBER = {"type": "number"}
-REASON = {"type": "string", "minLength": 1, "maxLength": 500}
-BINDING = {"request_id": ID, "observation_token": ID, "reason": REASON}
-POINT = {"waypoint_id": ID, "x": NUMBER, "y": NUMBER, "yaw_deg": NUMBER}
+
+
+def described(schema, text):
+    return {**schema, "description": text}
+
+
+REQUEST_ID = described(ID, "本会话唯一的请求 ID；重发同一 ID 只返回原回执，不会重复执行。")
+REASON = {"type": "string", "minLength": 1, "maxLength": 500, "description": "一句关键依据。"}
+TOKEN = described(ID, "robot_status 或 robot_observe 返回的 observation_token；robot_move 必填，米制点工具可省略。")
+BINDING = {"request_id": REQUEST_ID, "observation_token": TOKEN, "reason": REASON}
+WAYPOINT_ID = described(ID, "队列内唯一的点 ID，雷达重启后保持不变。")
+MAP_X = described(NUMBER, "map 绝对坐标 x，米。")
+MAP_Y = described(NUMBER, "map 绝对坐标 y，米。")
+YAW_DEG = described(NUMBER, "可选终点朝向，从 map +X 逆时针的角度；省略则不限制朝向。")
+POINT = {"waypoint_id": WAYPOINT_ID, "x": MAP_X, "y": MAP_Y, "yaw_deg": YAW_DEG}
+
+
+def axis(text):
+    return {"type": "number", "minimum": -1, "maximum": 1, "description": text + "，摇杆量 [-1,1]，死区 0.15，不是米/秒或角度。"}
+
 
 PHONE_POINT = {"type": "object", "properties": {
     "longitude": {"type": "number", "minimum": -180, "maximum": 180},
@@ -31,52 +52,60 @@ def spec(description, properties, required=(), read_only=False):
 TOOLS = {
     "set_phone_navigation_view": spec(
         tool_description("set_phone_navigation_view"),
-        {"request_id": ID, "zoom": {"type": "number", "minimum": .125, "maximum": 8, "default": 1},
-         "offset_east_m": {"type": "number", "minimum": -50000, "maximum": 50000, "default": 0},
-         "offset_north_m": {"type": "number", "minimum": -50000, "maximum": 50000, "default": 0},
-         "source": {"type": "string", "enum": ["route_map", "route_screen"], "default": "route_map"}},
+        {"request_id": REQUEST_ID,
+         "zoom": {"type": "number", "minimum": .125, "maximum": 8, "default": 1, "description": "缩放倍数，1 为基准。"},
+         "offset_east_m": {"type": "number", "minimum": -50000, "maximum": 50000, "default": 0,
+                           "description": "视图向东平移的米数，相对本次 GCJ02 位置，不累计。"},
+         "offset_north_m": {"type": "number", "minimum": -50000, "maximum": 50000, "default": 0,
+                            "description": "视图向北平移的米数，相对本次 GCJ02 位置，不累计。"},
+         "source": {"type": "string", "enum": ["route_map", "route_screen"], "default": "route_map",
+                    "description": "截图来源：地图截图或完整导航界面。"}},
         ["request_id"]),
     "set_phone_navigation_target": spec(
         tool_description("set_phone_navigation_target"),
-        {"request_id": ID, "coordinate_system": {"type": "string", "enum": ["gcj02"]},
-         "destination": PHONE_POINT,
-         "waypoints": {"type": "array", "items": PHONE_POINT, "maxItems": 8},
-         "start_navigation": {"type": "boolean", "default": False}},
+        {"request_id": REQUEST_ID,
+         "coordinate_system": {"type": "string", "enum": ["gcj02"], "description": "只支持 gcj02。"},
+         "destination": {**PHONE_POINT, "description": "目的地的 GCJ02 经纬度，可带名称。"},
+         "waypoints": {"type": "array", "items": PHONE_POINT, "maxItems": 8, "description": "最多 8 个有序途经点。"},
+         "start_navigation": {"type": "boolean", "default": False, "description": "true 发起步行导航，false 只设置目标。"}},
         ["request_id", "coordinate_system", "destination"]),
     "robot_status": spec(
         tool_description("robot_status"),
-        {"detail": {"type": "boolean", "default": False}}, read_only=True),
+        {"detail": {"type": "boolean", "default": False, "description": "附传感器健康状态，不取图。"}}, read_only=True),
     "robot_observe": spec(
         tool_description("robot_observe"),
         {"sources": {"type": "array", "items": {"type": "string", "enum": SOURCES},
-                     "minItems": 1, "maxItems": 3, "uniqueItems": True},
-         "include_state": {"type": "boolean", "default": False}}, ["sources"], True),
+                     "minItems": 1, "maxItems": 3, "uniqueItems": True,
+                     "description": "本次要看的来源，1–3 个；越少越快。"},
+         "include_state": {"type": "boolean", "default": False, "description": "附位姿、队列和进度。"}}, ["sources"], True),
     "robot_move": spec(
         tool_description("robot_move"),
-        {**BINDING, **{k: {"type": "number", "minimum": -1, "maximum": 1} for k in ("lx", "ly", "rx")},
-         "duration_s": {"type": "number", "minimum": 0.1, "maximum": 5}},
+        {**BINDING, "lx": axis("右移"), "ly": axis("前进"), "rx": axis("右转"),
+         "duration_s": {"type": "number", "minimum": 0.1, "maximum": 5, "description": "持续秒数 0.1–5，到时自动归零。"}},
         [*BINDING, "lx", "ly", "rx", "duration_s"]),
     "robot_goal": spec(
         tool_description("robot_goal"),
-        {**BINDING, "x": NUMBER, "y": NUMBER, "yaw_deg": NUMBER}, ["request_id", "reason", "x", "y"]),
+        {**BINDING, "x": MAP_X, "y": MAP_Y, "yaw_deg": YAW_DEG}, ["request_id", "reason", "x", "y"]),
     "robot_set_final": spec(
         tool_description("robot_set_final"),
         {**BINDING, **POINT, "clear_intermediates": {
-            "type": "boolean", "description": "Explicit route choice: true clears prior intermediates; false retains them in order."}},
+            "type": "boolean", "description": "true 清空已有中间点重排路线；false 保留未完成中间点及当前执行。"}},
         ["request_id", "reason", "waypoint_id", "x", "y", "clear_intermediates"]),
     "robot_append_final": spec(
         tool_description("robot_append_final"),
         {**BINDING, **POINT}, ["request_id", "reason", "waypoint_id", "x", "y"]),
     "robot_add_waypoint": spec(
         tool_description("robot_add_waypoint"),
-        {**BINDING, **POINT, "before_id": ID}, ["request_id", "reason", "waypoint_id", "x", "y"]),
+        {**BINDING, **POINT, "before_id": described(ID, "插入到这个未完成中间点之前；省略则追加到末尾。")},
+        ["request_id", "reason", "waypoint_id", "x", "y"]),
     "robot_remove_waypoints": spec(
         tool_description("robot_remove_waypoints"),
         {**BINDING, "ids": {"type": "array", "items": ID, "minItems": 1,
-                             "maxItems": 4, "uniqueItems": True}}, ["request_id", "reason", "ids"]),
+                             "maxItems": 4, "uniqueItems": True, "description": "要删除的未完成中间点 ID，最多 4 个，原子执行。"}},
+        ["request_id", "reason", "ids"]),
     "robot_query": spec(
         tool_description("robot_query"),
-        {"request_id": ID}, ["request_id"], True),
+        {"request_id": described(ID, "原运动、队列或直控请求的 ID。")}, ["request_id"], True),
     "robot_stop": spec(
         tool_description("robot_stop"),
         {"reason": REASON}, ["reason"]),
