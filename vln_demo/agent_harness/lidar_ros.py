@@ -700,6 +700,8 @@ class LidarRosBridge:
         if submitted_ns is not None:
             if op == "manual_step":
                 self._predict_manual_end(payload, result)
+            elif op in POINT_OPS and "x" in payload and "y" in payload and result.get("accepted") is True:
+                self._relative_now(payload, result)
             self._archive_submission(payload, result, submitted_ns, map_session_id, snapshot_factory)
         return self._archive_status(payload, result)
 
@@ -715,6 +717,38 @@ class LidarRosBridge:
             segments.append(segment)
         return segments
 
+    def _relative_now(self, payload, result):
+        """Where the point lies from the robot's pose at dispatch.
+
+        The model computed the point from a pose it read seconds earlier; at
+        about 1 m/s the robot has moved on, and a nearby correction can already
+        be behind it. The receipt states that plainly.
+        """
+        if not isinstance(result, dict) or not hasattr(self, "lock"):
+            return
+        with self.lock:
+            state = copy.deepcopy(self.state_cache)
+            received = self.received.get("state")
+        pose = (state or {}).get("pose")
+        if (received is None or time.monotonic() - received > 1.0 or not isinstance(pose, dict)
+                or not all(isinstance(pose.get(k), (int, float)) and not isinstance(pose.get(k), bool)
+                           for k in ("x", "y", "yaw"))):
+            result["relative_now"] = {"available": False, "reason": "no_current_pose"}
+            return
+        try:
+            dx, dy = float(payload["x"]) - pose["x"], float(payload["y"]) - pose["y"]
+        except (TypeError, ValueError):
+            return
+        c, s = math.cos(pose["yaw"]), math.sin(pose["yaw"])
+        forward, left = c * dx + s * dy, -s * dx + c * dy
+        result["relative_now"] = {"available": True, "forward_m": round(forward, 2), "left_m": round(left, 2),
+                                  "distance_m": round(math.hypot(dx, dy), 2),
+                                  "bearing_deg": round(math.degrees(math.atan2(left, forward)), 1),
+                                  "behind": forward < 0}
+        result["dispatch_pose"] = {"x": round(pose["x"], 3), "y": round(pose["y"], 3),
+                                   "yaw_deg": round(math.degrees(pose["yaw"]), 1),
+                                   "map_session_id": state.get("map_session_id")}
+
     def _predict_manual_end(self, payload, result):
         """Map pose the planned amounts lead to, from the pose at submission."""
         plan = payload.get("plan")
@@ -729,7 +763,8 @@ class LidarRosBridge:
             from .motion_plan import predict_path
             end = predict_path(pose, plan.get("segments", []), samples_per_segment=8)["end"]
             result["start_pose"] = {"x": round(pose["x"], 3), "y": round(pose["y"], 3),
-                                    "yaw_deg": round(math.degrees(pose["yaw"]), 1)}
+                                    "yaw_deg": round(math.degrees(pose["yaw"]), 1),
+                                    "map_session_id": (self.state_cache or {}).get("map_session_id")}
             result["predicted_end"] = {"x": round(end["x"], 3), "y": round(end["y"], 3),
                                        "yaw_deg": round(math.degrees(end["yaw"]), 1)}
         except (TypeError, KeyError, ValueError):

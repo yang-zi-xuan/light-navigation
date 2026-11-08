@@ -159,6 +159,25 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(stopped['ok'], stopped)
         self.assertTrue(stopped['manual_step_cancelled'] or stopped['direct_stop']['ok'])
 
+    async def test_receipts_report_how_stale_the_observation_was_and_how_far_the_robot_moved(self):
+        runtime, fake = self.runtime()
+        original = fake.request
+
+        def moving_robot(payload, timeout_ms=0):
+            reply = original(payload, timeout_ms)
+            if isinstance(payload, dict) and payload.get('op') == 'set_lidar_goal':
+                reply = {**reply, 'dispatch_pose': {'x': 7.0, 'y': 0.0, 'yaw_deg': 180.0, 'map_session_id': 'map-1'},
+                         'relative_now': {'available': True, 'forward_m': -7.0, 'left_m': 0.0, 'behind': True}}
+            return reply
+        runtime.request = moving_robot
+        receipt, _ = await runtime.call('robot_goal', await self.args(runtime))
+        self.assertTrue(receipt['accepted'])
+        self.assertGreaterEqual(receipt['observation_age_s'], 0.0)
+        self.assertEqual(receipt['moved_since_observation_m'], 7.0, 'distance from the observed pose to the dispatch pose')
+        self.assertTrue(receipt['relative_now']['behind'])
+        queried, _ = await runtime.call('robot_query', {'request_id': 'one'})
+        self.assertTrue(queried['found'])
+
     async def test_move_amounts_become_one_continuous_sequence(self):
         runtime, fake = self.runtime()
         args = {**await self.args(runtime, 'robot_move'),

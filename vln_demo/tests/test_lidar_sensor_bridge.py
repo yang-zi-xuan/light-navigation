@@ -168,6 +168,39 @@ class LidarSensorBridgeTests(unittest.TestCase):
         self.assertEqual(with_robot_pose({"ok": True, "stamp_ns": now}, None)["robot_pose"]["reason"],
                          "lidar_backend_disabled")
 
+    def test_point_receipts_say_where_the_point_lies_from_the_pose_at_dispatch(self):
+        class Request:
+            def get_fields_and_field_types(self):
+                return {"owner_id": "string", "goal_id": "string", "x": "double", "y": "double",
+                        "map_session_id": "string"}
+        class Response:
+            accepted = True
+            result_json = json.dumps({"ok": True, "status": "accepted"})
+        class Future:
+            def add_done_callback(self, callback): callback(self)
+            def result(self): return Response()
+        client = Mock()
+        client.wait_for_service.return_value = True
+        client.call_async.return_value = Future()
+        bridge = object.__new__(LidarRosBridge)
+        bridge.lock = threading.Lock()
+        bridge.node = SimpleNamespace(decision_journal=None)
+        bridge.archive = bridge.motion_archive = bridge.deferred = None
+        bridge.layers, bridge.layer_errors, bridge.snapshot_cache = {}, {}, None
+        # The robot walked 7 m west while the model was thinking; it now faces west at (-7, 0).
+        bridge.state_cache = {"map_session_id": "s", "pose": {"x": -7.0, "y": 0.0, "yaw": math.pi}}
+        bridge.received = {"state": time.monotonic()}
+        bridge.clients = {"set_lidar_goal": (client, SimpleNamespace(Request=Request))}
+        result = bridge.request({"op": "set_lidar_goal", "owner_id": "o", "goal_id": "g", "x": 0.0, "y": 3.0})
+        self.assertTrue(result["accepted"])
+        relative = result["relative_now"]
+        self.assertEqual((relative["forward_m"], relative["left_m"], relative["distance_m"], relative["behind"]),
+                         (-7.0, -3.0, 7.62, True))
+        self.assertEqual(result["dispatch_pose"]["map_session_id"], "s")
+        bridge.received["state"] = time.monotonic() - 5
+        stale = bridge.request({"op": "set_lidar_goal", "owner_id": "o", "goal_id": "g2", "x": 0.0, "y": 3.0})
+        self.assertFalse(stale["relative_now"]["available"])
+
     def test_points_are_refused_while_lidar_is_down_but_stops_are_held_and_replayed(self):
         bridge = object.__new__(LidarRosBridge)
         bridge.lock = threading.Lock()

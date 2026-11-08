@@ -142,6 +142,11 @@ class RobotRuntime:
         token = uuid.uuid4().hex
         entry = {session_key: state.get(session_key), "control_epoch": state.get("control_epoch"),
                  "created": self.clock(), "owner": self.owner}
+        pose = state.get("pose")
+        if isinstance(pose, dict) and all(isinstance(pose.get(k), (int, float)) and not isinstance(pose.get(k), bool)
+                                          for k in ("x", "y")):
+            # Where the robot stood when this observation was taken.
+            entry["pose"] = {"x": float(pose["x"]), "y": float(pose["y"])}
         if self.backend == "lidar":
             entry[session_key] = entry[session_key] or ""
             entry["control_epoch"] = entry["control_epoch"] or 0
@@ -431,6 +436,15 @@ class RobotRuntime:
                                  "command_outcome_unknown": bool(uncertain), "waited_for_arrival": False,
                                  "timing": {"observation_to_submit_ms": round(max(0, submitted_at - binding["created"]) * 1000, 2),
                                             "submit_to_receipt_ms": round((self.clock() - submitted_at) * 1000, 2)}}
+            # The model decided from a pose it read earlier; say how stale that
+            # was and how far the robot moved meanwhile.
+            record["receipt"]["observation_age_s"] = round(max(0.0, submitted_at - binding["created"]), 1)
+            seen, now_pose = binding.get("pose"), reply.get("dispatch_pose") or reply.get("start_pose")
+            if (isinstance(seen, dict) and isinstance(now_pose, dict)
+                    and all(isinstance(now_pose.get(k), (int, float)) for k in ("x", "y"))
+                    and now_pose.get("map_session_id") in (None, "", binding.get("map_session_id"))):
+                record["receipt"]["moved_since_observation_m"] = round(
+                    math.hypot(now_pose["x"] - seen["x"], now_pose["y"] - seen["y"]), 2)
             if move_plan is not None:
                 # What the bridge will execute, in the model's own units.
                 record["receipt"]["plan"] = {
