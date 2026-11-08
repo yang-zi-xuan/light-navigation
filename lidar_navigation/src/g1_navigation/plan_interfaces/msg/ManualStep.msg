@@ -3,8 +3,6 @@
 std_msgs/Header header
 string session_id
 string request_id
-float64 lx
-float64 ly
-float64 rx
-float64 duration_s
+# Executed in order without stopping between segments; empty only when cancel=true.
+ManualSegment[] segments
 bool cancel

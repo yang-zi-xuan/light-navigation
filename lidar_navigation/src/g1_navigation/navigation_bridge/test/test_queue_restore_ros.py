@@ -1,7 +1,9 @@
 """Isolated localhost ROS acceptance for queue persistence and manual-step receipts.
 
-Run after sourcing the built workspace with ROS_DOMAIN_ID=228 and
-ROS_LOCALHOST_ONLY=1. No SDK bridge, planner, tracker or physical robot: the
+Run after sourcing the built workspace with ROS_DOMAIN_ID=228,
+ROS_LOCALHOST_ONLY=1 and the robot's RMW_IMPLEMENTATION=rmw_cyclonedds_cpp on
+loopback (see scripts/test_fusion_offline.sh): under Foxy's default FastDDS the
+reader does not see the restarted node after the kill and the test stalls. No SDK bridge, planner, tracker or physical robot: the
 odometry and the actuator bridge state are synthetic and never leave this domain.
 """
 import json
@@ -17,7 +19,7 @@ import rclpy
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, qos_profile_sensor_data
 from nav_msgs.msg import Odometry
 from std_msgs.msg import String
-from plan_interfaces.msg import NavigationGoal, NavigationQueueState, ManualStep
+from plan_interfaces.msg import NavigationGoal, NavigationQueueState, ManualSegment, ManualStep
 from plan_interfaces.srv import (ManageFusionWaypointQueue, QueryNavigationGoal, CancelNavigationGoal,
                                  ManualStep as ManualStepService)
 from ament_index_python.packages import get_package_prefix
@@ -159,15 +161,16 @@ def main():
         checks.append("previous-session coordinates are transformed, current used as-is, unknown rejected")
 
         request = ManualStepService.Request()
-        request.owner_id = "alice"; request.request_id = "step-1"; request.lx = 0.0; request.ly = 0.5; request.rx = 0.0
-        request.duration_s = 1.0; request.reason = "test"
+        request.owner_id = "alice"; request.request_id = "step-1"; request.reason = "test"
+        segment = ManualSegment(); segment.lx = 0.0; segment.ly = 0.5; segment.rx = 0.0; segment.duration_s = 1.0
+        request.segments = [segment]
         response = call(step, request)
         assert not response.accepted and json.loads(response.result_json)["error"] == "sdk_bridge_unavailable"
         bridge_state(); spin(0.3)
         request.request_id = "step-2"
         response = call(step, request); body = json.loads(response.result_json)
         assert response.accepted and body["status"] == "executing" and body["kind"] == "manual_step", response.result_json
-        assert spin(2, lambda: steps and steps[-1].request_id == "step-2" and not steps[-1].cancel and close(steps[-1].ly, 0.5))
+        assert spin(2, lambda: steps and steps[-1].request_id == "step-2" and not steps[-1].cancel and close(steps[-1].segments[0].ly, 0.5))
         assert json.loads(call(step, request).result_json)["status"] == "executing" and len(steps) == 1
         generation = goals[-1].generation
         bridge_state(manual_step=dict(request_id="step-2", active=False, remaining_s=0, reason="duration_elapsed"))

@@ -1,15 +1,11 @@
-# Short open-loop joystick step through the lidar stack's single actuator outlet.
+# Short open-loop joystick sequence through the lidar stack's single actuator outlet.
 # Accepted only while the SDK bridge is running and not paused or taken over.
 string owner_id
 string request_id
 string map_session_id
-# Axes in [-1, 1]; lx right, ly forward, rx turn right. The controller applies its own deadband.
-float64 lx
-float64 ly
-float64 rx
-# Seconds, at least 0.1; the caller chooses the length. Output returns to zero
-# afterwards and the queue replans from the robot's present pose.
-float64 duration_s
+# One to three segments, held back to back. Output returns to zero after the last
+# one and the queue replans from the robot's present pose.
+ManualSegment[] segments
 string reason
 ---
 bool accepted

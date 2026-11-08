@@ -17,6 +17,7 @@ import uuid
 from types import SimpleNamespace
 
 from .codex_tools import validate
+from .motion_plan import MovePlanError, plan_move
 from .decision_journal import DecisionJournal, safe_emit
 
 
@@ -330,6 +331,16 @@ class RobotRuntime:
                 return {**self.records[rid]["receipt"], "replayed": True}
             if any(r["receipt"].get("command_outcome_unknown") for r in self.records.values() if r["owner"] == self.owner):
                 return failure("unresolved_motion: query or stop before a new command")
+            move_plan = wire_segments = None
+            if name == "robot_move":
+                # Amounts become timed joystick segments here; nothing is sent
+                # for a request the planner refuses.
+                try:
+                    move_plan, wire_segments = plan_move(args["segments"])
+                except MovePlanError as exc:
+                    return failure(exc.code, detail=str(exc), dispatched=False)
+                if self.backend == "direct" and len(wire_segments) != 1:
+                    return failure("direct_backend_single_segment", dispatched=False)
             # A manual step is open-loop: it must follow an observation of this owner.
             binding = await (self.check_binding(args.get("observation_token"), strict=True)
                              if name == "robot_move" else self.check_binding(args.get("observation_token")))
@@ -342,11 +353,14 @@ class RobotRuntime:
             if self.backend == "direct":
                 payload = {"op": "direct_step", "owner_id": self.owner, "request_id": wire_id,
                            "bridge_session_id": binding["bridge_session_id"], "control_epoch": binding["control_epoch"],
-                           **{key: float(args[key]) for key in ("lx", "ly", "rx", "duration_s")}}
+                           **{key: float(wire_segments[0][key]) for key in ("lx", "ly", "rx", "duration_s")}}
             elif name == "robot_move":
                 payload = {"op": "lidar_manual_step", "owner_id": self.owner, "request_id": wire_id,
                            "map_session_id": binding.get("map_session_id", ""), "reason": args["reason"],
-                           **{key: float(args[key]) for key in ("lx", "ly", "rx", "duration_s")}}
+                           "segments": [{key: float(segment[key]) for key in ("lx", "ly", "rx", "duration_s")}
+                                        for segment in wire_segments],
+                           "plan": move_plan,
+                           "archive_context": {"task_id": self.task_id, "request_id": rid, "tool": name}}
             else:
                 queue_operation = {"robot_set_final": 2, "robot_append_final": 5, "robot_add_waypoint": 1,
                                    "robot_remove_waypoints": 3}.get(name)
@@ -412,6 +426,17 @@ class RobotRuntime:
                                  "command_outcome_unknown": bool(uncertain), "waited_for_arrival": False,
                                  "timing": {"observation_to_submit_ms": round(max(0, submitted_at - binding["created"]) * 1000, 2),
                                             "submit_to_receipt_ms": round((self.clock() - submitted_at) * 1000, 2)}}
+            if move_plan is not None:
+                # What the bridge will execute, in the model's own units.
+                record["receipt"]["plan"] = {
+                    "segments": [{key: segment[key] for key in
+                                  ("index", "forward_m", "left_m", "turn_deg", "speed", "duration_s", "notes")}
+                                 for segment in move_plan["segments"]],
+                    "total_duration_s": move_plan["total_duration_s"],
+                    "predicted_body_displacement": move_plan["predicted_body_displacement"],
+                    "warnings": move_plan["warnings"]}
+                # The adapter echoes the raw joystick segments; the plan above replaces them.
+                record["receipt"].pop("segments", None)
             if self.backend == "lidar":
                 record["receipt"]["snapshot_id"] = payload.get("archive_context", {}).get(
                     "source_snapshot_id", binding.get("snapshot_id"))
@@ -432,8 +457,10 @@ class RobotRuntime:
                    else {"op": "direct_query", "request_id": record["wire_id"], "owner_id": record["owner"]})
         reply = await self.rpc(payload)
         if reply.get("found") is True:
-            archive = ({"radar_archive": record["receipt"]["radar_archive"]}
-                       if "radar_archive" in record["receipt"] else {})
+            # Facts only the submission knew survive a progress refresh.
+            archive = {key: record["receipt"][key] for key in ("radar_archive", "plan", "predicted_end")
+                       if key in record["receipt"]}
+            reply = {key: value for key, value in reply.items() if key != "segments"}
             record["receipt"] = {**archive, **reply, "request_id": request_id, "command_id": record["wire_id"],
                                  "command_outcome_unknown": bool(reply.get("command_outcome_unknown"))}
             self.save()

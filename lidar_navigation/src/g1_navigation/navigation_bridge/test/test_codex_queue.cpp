@@ -220,12 +220,21 @@ int main() {
   // Manual step receipts: bridge presence, one step at a time, bridge reports,
   // owner-scoped cancellation, takeover interruption and report timeouts.
   Queue step_queue;CodexQueueCore step_core(step_queue,"step-session");
-  std::vector<std::string> published;bool last_cancel=false;int replans=0;
-  step_core.setStepPublisher([&](const std::string &id,double,double,double,double,bool cancel){published.push_back(id);last_cancel=cancel;});
+  std::vector<std::string> published;bool last_cancel=false;int replans=0;Json::Value last_segments;
+  step_core.setStepPublisher([&](const std::string &id,const Json::Value &segments,bool cancel){
+    published.push_back(id);last_cancel=cancel;last_segments=segments;});
   step_core.setReplan([&]{++replans;});
-  const auto step=[](const std::string &id,double ly=0.5,double duration=1.0,double lx=0){
+  const auto segment=[](double ly,double duration,double lx=0,double rx=0){
+    Json::Value value(Json::objectValue);value["lx"]=lx;value["ly"]=ly;value["rx"]=rx;value["duration_s"]=duration;return value;
+  };
+  const auto sequence=[](const std::string &id,const std::vector<Json::Value> &segments){
     Json::Value value(Json::objectValue);value["kind"]="manual_step";value["owner_id"]="alice";value["request_id"]=id;
-    value["map_session_id"]="";value["lx"]=lx;value["ly"]=ly;value["rx"]=0;value["duration_s"]=duration;value["reason"]="test";return value;
+    value["map_session_id"]="";value["segments"]=Json::Value(Json::arrayValue);
+    for(const auto &item:segments)value["segments"].append(item);
+    value["reason"]="test";return value;
+  };
+  const auto step=[&](const std::string &id,double ly=0.5,double duration=1.0,double lx=0){
+    return sequence(id,{segment(ly,duration,lx)});
   };
   check(step_core.manualStep(step("step-1"),1000)["error"]=="sdk_bridge_unavailable","no bridge seen: step rejected");
   step_core.bridgeSeen(false,true,2000);
@@ -234,7 +243,15 @@ int main() {
   check(step_core.manualStep(step("step-3"),3500)["error"]=="sdk_not_ready","bridge not ready rejects");
   step_core.bridgeSeen(true,true,4000);
   check(step_core.manualStep(step("bad-axis",0.5,1.0,2.0),4500)["error"]=="invalid_direct_command","axis above one rejected");
-  check(step_core.manualStep(step("bad-duration",0.5,0.05),4600)["error"]=="invalid_direct_command","duration below 0.1 s rejected");
+  check(step_core.manualStep(step("bad-duration",0.5,0.05),4600)["error"]=="invalid_direct_command","total below 0.1 s rejected");
+  check(step_core.manualStep(sequence("no-segments",{}),4601)["error"]=="invalid_direct_command","empty sequence rejected");
+  check(step_core.manualStep(sequence("four-segments",{segment(0.5,1),segment(0.5,1),segment(0.5,1),segment(0.5,1)}),4602)
+        ["error"]=="invalid_direct_command","more than three segments rejected");
+  check(step_core.manualStep(sequence("short-segment",{segment(0.5,1),segment(0,0.04,0,0.5)}),4603)["error"]==
+        "invalid_direct_command","a segment shorter than 0.05 s rejected");
+  Json::Value missing_axis=segment(0.5,1);missing_axis.removeMember("rx");
+  check(step_core.manualStep(sequence("missing-axis",{missing_axis}),4604)["error"]=="invalid_direct_command",
+        "every segment names every axis");
   const auto accepted=step_core.manualStep(step("step-4"),5000);
   check(accepted["accepted"].asBool()&&accepted["status"]=="executing"&&published.size()==1&&published[0]=="step-4"&&!last_cancel,
         "step accepted and published once");
@@ -270,10 +287,23 @@ int main() {
   check(step_core.query("step-9")["status"]=="interrupted"&&step_core.query("step-9")["reason"]=="bridge_no_report",
         "missing bridge report times out the step");
   step_core.bridgeSeen(true,true,9000);
+  const auto chained=step_core.manualStep(sequence("chain",{segment(0,0.6,0,0.5),segment(0.6,2.0),segment(0,0.4,0,-0.5)}),9500);
+  check(chained["accepted"].asBool()&&chained["segment_count"].asInt()==3&&chained["segment_index"].asInt()==0&&
+        std::abs(chained["duration_s"].asDouble()-3.0)<1e-9&&last_segments.size()==3&&
+        last_segments[1]["ly"].asDouble()==0.6&&last_segments[2]["rx"].asDouble()==-0.5,
+        "a three-segment sequence is one receipt and one publication with every segment in order");
+  Json::Value chain_report(Json::objectValue);chain_report["request_id"]="chain";chain_report["active"]=true;
+  chain_report["remaining_s"]=1.5;chain_report["segment"]=1;step_core.manualStepState(chain_report);
+  check(step_core.query("chain")["segment_index"].asInt()==1&&step_core.state()["manual_step"]["segment_index"].asInt()==1,
+        "bridge reports the segment being executed");
+  chain_report["active"]=false;chain_report["reason"]="duration_elapsed";step_core.manualStepState(chain_report);
+  check(step_core.query("chain")["status"]=="finished","the sequence finishes once, after its last segment");
   check(step_core.manualStep(step("step-10"),10000000000LL)["error"]=="sdk_bridge_unavailable","stale bridge presence rejects");
   step_core.bridgeSeen(true,true,10000000000LL);
   check(step_core.manualStep(step("too-long",0.5,4000.0),10000000001LL)["error"]=="invalid_direct_command",
         "only the numeric sanity bound rejects a duration");
+  check(step_core.manualStep(sequence("too-long-total",{segment(0.5,2000),segment(0.5,2000)}),10000000001LL)["error"]==
+        "invalid_direct_command","the sanity bound applies to the whole sequence");
   check(step_core.manualStep(step("long-step",0.5,600.0),10000000002LL)["accepted"].asBool(),
         "the caller chooses the duration: a 600 s step is accepted");
   std::cout<<"codex_queue checks="<<checks<<"\n";

@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import copy
+import math
 import threading
 import time
 from types import SimpleNamespace
@@ -84,7 +85,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def args(self, runtime, name='robot_goal', rid='one'):
         token = (await runtime.status())['observation_token']
         return {'request_id': rid, 'observation_token': token, 'reason': 'test',
-                **({'lx': 0, 'ly': .3, 'rx': 0, 'duration_s': .2} if name == 'robot_move' else {'x': 2, 'y': 1})}
+                **({'segments': [{'forward_m': .5}]} if name == 'robot_move' else {'x': 2, 'y': 1})}
 
     async def test_compact_state_has_no_image_or_phone_fallback(self):
         runtime, fake = self.runtime()
@@ -107,10 +108,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent['op'], 'lidar_manual_step')
         self.assertEqual(sent['owner_id'], runtime.owner)
         self.assertEqual(sent['map_session_id'], 'map-1')
-        self.assertEqual((sent['lx'], sent['ly'], sent['rx'], sent['duration_s']), (0, .3, 0, .2))
-        self.assertTrue(all(type(sent[k]) is float for k in ('lx', 'ly', 'rx', 'duration_s')),
-                        'integer axes from the model reach ROS as float64')
+        # 0.5 m at the default 0.6 m/s plus the forward startup lag.
+        self.assertEqual(len(sent['segments']), 1)
+        segment = sent['segments'][0]
+        self.assertEqual((segment['lx'], segment['rx']), (0.0, 0.0))
+        self.assertAlmostEqual(segment['ly'], .15 + .85 * .6, places=3)
+        self.assertAlmostEqual(segment['duration_s'], .5 / .6 + .2, places=3)
+        self.assertTrue(all(type(segment[k]) is float for k in ('lx', 'ly', 'rx', 'duration_s')),
+                        'segment values reach ROS as float64')
         self.assertEqual(sent['reason'], 'test')
+        self.assertEqual(sent['archive_context']['request_id'], 'one')
+        self.assertEqual(first['plan']['predicted_body_displacement'],
+                         {'forward_m': .5, 'left_m': 0.0, 'turn_deg': 0.0})
+        self.assertNotIn('segments', first, 'raw joystick values are not echoed to the model')
         again, _ = await runtime.call('robot_move', args)
         self.assertTrue(again['replayed'])
         queried, _ = await runtime.call('robot_query', {'request_id': 'one'})
@@ -120,6 +130,24 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         stopped, _ = await runtime.call('robot_stop', {'reason': 'done'})
         self.assertTrue(stopped['ok'])
         self.assertEqual(fake.calls[-1]['op'], 'cancel_lidar_goal')
+
+    async def test_move_amounts_become_one_continuous_sequence(self):
+        runtime, fake = self.runtime()
+        args = {**await self.args(runtime, 'robot_move'),
+                'segments': [{'turn_deg': -30}, {'forward_m': 2.0, 'speed_m_s': .8}, {'left_m': .3}]}
+        result, _ = await runtime.call('robot_move', args)
+        self.assertTrue(result['accepted'], result)
+        segments = fake.motions()[0]['segments']
+        self.assertEqual(len(segments), 3)
+        self.assertGreater(segments[0]['rx'], 0, 'a right turn is a positive rx')
+        self.assertLess(segments[2]['lx'], 0, 'a move to the left is a negative lx')
+        self.assertAlmostEqual(segments[1]['ly'], .15 + .85 * .8, places=3)
+        plan = result['plan']
+        self.assertEqual([s['index'] for s in plan['segments']], [1, 2, 3])
+        self.assertAlmostEqual(plan['total_duration_s'], sum(s['duration_s'] for s in segments), places=2)
+        moved = plan['predicted_body_displacement']
+        self.assertAlmostEqual(moved['turn_deg'], -30.0)
+        self.assertAlmostEqual(moved['forward_m'], 2 * math.cos(math.radians(30)) + .3 * math.sin(math.radians(30)), places=2)
 
     async def test_lidar_manual_step_needs_an_observation_of_this_owner(self):
         runtime, fake = self.runtime()
@@ -178,7 +206,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(first['waited_for_arrival'])
         second, _ = await runtime.call('robot_move', args)
         self.assertTrue(second['replayed'])
-        conflict, _ = await runtime.call('robot_move', {**args, 'ly': .4})
+        conflict, _ = await runtime.call('robot_move', {**args, 'segments': [{'forward_m': .6}]})
         self.assertEqual(conflict['error'], 'request_id_conflict')
         self.assertEqual(len(fake.motions()), 1)
         self.assertEqual([p['op'] for p in fake.calls], ['status', 'direct_step'])
@@ -450,7 +478,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_schema_rejects_unknown_fields_nonfinite_bool_axes_and_backend(self):
         runtime, fake = self.runtime('direct')
         args = await self.args(runtime, 'robot_move')
-        for changes in [{'lx': True}, {'lx': float('nan')}, {'duration_s': 0}, {'duration_s': .01}, {'extra': 1}]:
+        for changes in [{'segments': [{'forward_m': True}]}, {'segments': [{'forward_m': float('nan')}]},
+                        {'segments': []}, {'segments': [{}]}, {'segments': [{'forward_m': 1, 'lx': .5}]},
+                        {'segments': [{'turn_deg': 10}] * 4}, {'segments': [{'forward_m': 0}]},
+                        {'segments': [{'forward_m': 1}, {'turn_deg': 30}]}, {'extra': 1}]:
             result, _ = await runtime.call('robot_move', {**args, **changes})
             self.assertFalse(result['ok'])
         result, _ = await runtime.call('robot_goal', await self.args(runtime))

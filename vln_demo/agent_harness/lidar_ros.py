@@ -1,6 +1,8 @@
 """ROS Foxy side of the lidar RPC bridge (Python 3.8 compatible)."""
+from collections import deque
 import copy
 import json
+import math
 import threading
 import time
 import uuid
@@ -23,8 +25,10 @@ class LidarRosBridge:
             # Added with the persistent queue; an older installed overlay has no
             # manual-step service and must still serve every other operation.
             from plan_interfaces.srv import ManualStep
+            from plan_interfaces.msg import ManualSegment
         except ImportError:
-            ManualStep = None
+            ManualStep = ManualSegment = None
+        self.manual_segment_type = ManualSegment
         self.node = node
         self.lock = threading.Lock()
         self.state_cache = None
@@ -41,11 +45,21 @@ class LidarRosBridge:
         # calls and never occupies the serial ROS command lane while drawing.
         self.archive = None
         self.archive_error = None
+        # Pose trail for direct-move results and task overviews (about 5 Hz).
+        self.pose_history = deque(maxlen=30000)
+        self.motion_archive = None
         try:
             from .lidar_goal_archive import LidarGoalArchive
             self.archive = LidarGoalArchive()
         except Exception as exc:
             self.archive_error = type(exc).__name__
+        try:
+            from .motion_archive import MotionArchive
+            self.motion_archive = MotionArchive(history=self.history)
+            if self.archive is not None:
+                self.archive.on_saved = self.motion_archive.note_radar
+        except Exception as exc:
+            self.archive_error = self.archive_error or type(exc).__name__
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                          reliability=ReliabilityPolicy.RELIABLE)
         obstacle_qos = QoSProfile(depth=1, durability=DurabilityPolicy.VOLATILE,
@@ -92,7 +106,35 @@ class LidarRosBridge:
                     layer["map_session_id"] = value.get("map_session_id")
             self.state_cache = value
             self.received["state"] = time.monotonic()
+            self._remember_pose(value)
         self._record_state(value)
+
+    def _remember_pose(self, value):
+        """Called under self.lock; keeps who was driving with each pose."""
+        history = getattr(self, "pose_history", None)
+        pose = value.get("pose") if isinstance(value, dict) else None
+        if history is None or not isinstance(pose, dict):
+            return
+        x, y, yaw = pose.get("x"), pose.get("y"), pose.get("yaw")
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in (x, y, yaw)):
+            return
+        now = time.time_ns()
+        if history and now - history[-1]["t"] < 200000000:
+            return
+        step = value.get("manual_step")
+        if isinstance(step, dict) and step.get("active"):
+            mode = "direct"
+        elif value.get("active_id") and value.get("status") not in ("idle", "paused", "manual"):
+            mode = "radar"
+        else:
+            mode = "idle"
+        history.append({"t": now, "session": value.get("map_session_id"), "x": float(x), "y": float(y),
+                        "yaw": float(yaw), "mode": mode})
+
+    def history(self, session, since_ns, until_ns):
+        with self.lock:
+            return [dict(sample) for sample in self.pose_history
+                    if sample["session"] == session and since_ns <= sample["t"] <= until_ns]
 
     def _record_state(self, value):
         """Observe transitions and 1 Hz progress outside the navigation lock."""
@@ -182,11 +224,22 @@ class LidarRosBridge:
         self._update_layer("obstacles", msg, read_obstacles)
 
     def close(self):
-        archive = getattr(self, "archive", None)
-        if archive is not None:
-            archive.close()
+        for name in ("archive", "motion_archive"):
+            archive = getattr(self, name, None)
+            if archive is not None:
+                archive.close()
 
     def _archive_submission(self, payload, result, submitted_ns, map_session_id, snapshot_factory=None):
+        if payload.get("op") == "lidar_manual_step":
+            motion = getattr(self, "motion_archive", None)
+            if motion is not None:
+                try:
+                    result["motion_archive"] = motion.enqueue_move(
+                        payload, result, submitted_ns=submitted_ns, map_session_id=map_session_id,
+                        snapshot_factory=snapshot_factory)
+                except Exception as exc:
+                    result["motion_archive"] = {"status": "error", "error": type(exc).__name__}
+            return
         point_write = (payload.get("op") == "set_lidar_goal" or
                        (payload.get("op") in ("manage_lidar_queue", "manage_lidar_queue_v2")
                         and payload.get("operation") in (1, 2, 5)))
@@ -212,6 +265,13 @@ class LidarRosBridge:
                     result["radar_archive"] = status
             except Exception as exc:
                 result["radar_archive"] = {"status": "error", "error": type(exc).__name__}
+        if payload.get("op") == "query_lidar_goal" and getattr(self, "motion_archive", None) is not None:
+            try:
+                status = self.motion_archive.lookup(payload.get("goal_id", ""))
+                if status is not None:
+                    result["motion_archive"] = status
+            except Exception as exc:
+                result["motion_archive"] = {"status": "error", "error": type(exc).__name__}
         return result
 
     def _freeze_decision_layers(self, payload):
@@ -223,12 +283,16 @@ class LidarRosBridge:
         context = payload.get("archive_context")
         if isinstance(context, dict) and context.get("source_snapshot_id") not in (None, ""):
             return None  # Explicit historical evidence must never be substituted.
-        point_write = (payload.get("op") == "set_lidar_goal" or
-                       (payload.get("op") in ("manage_lidar_queue", "manage_lidar_queue_v2")
-                        and payload.get("operation") in (1, 2, 5)))
-        if (not point_write or "x" not in payload or "y" not in payload
-                or getattr(self, "archive", None) is None):
-            return None
+        if payload.get("op") == "lidar_manual_step":
+            if getattr(self, "motion_archive", None) is None:
+                return None
+        else:
+            point_write = (payload.get("op") == "set_lidar_goal" or
+                           (payload.get("op") in ("manage_lidar_queue", "manage_lidar_queue_v2")
+                            and payload.get("operation") in (1, 2, 5)))
+            if (not point_write or "x" not in payload or "y" not in payload
+                    or getattr(self, "archive", None) is None):
+                return None
         frozen = {"state": copy.deepcopy(self.state_cache),
                   "layers": {key: dict(value) for key, value in self.layers.items()},
                   "layer_errors": dict(self.layer_errors), "received": dict(self.received),
@@ -465,6 +529,8 @@ class LidarRosBridge:
                     # routinely send 0 or 2 for 0.0 or 2.0.
                     if fields[name] in ("double", "float") and type(value) is int:
                         value = float(value)
+                    if name == "segments" and op == "lidar_manual_step":
+                        value = self._manual_segments(value)
                     setattr(request, name, value)
             # Identity here describes the image coordinate frame only. It is
             # never an additional motion permit and needs no state RPC.
@@ -503,5 +569,36 @@ class LidarRosBridge:
                 # Raised while building the request: nothing reached the robot.
                 result.update(accepted=False, dispatched=False)
         if submitted_ns is not None:
+            if op == "lidar_manual_step":
+                self._predict_manual_end(payload, result)
             self._archive_submission(payload, result, submitted_ns, map_session_id, snapshot_factory)
         return self._archive_status(payload, result)
+
+    def _manual_segments(self, values):
+        segment_type = getattr(self, "manual_segment_type", None)
+        if segment_type is None:
+            raise TypeError("ManualSegment interface unavailable; rebuild plan_interfaces")
+        segments = []
+        for value in values:
+            segment = segment_type()
+            for key in ("lx", "ly", "rx", "duration_s"):
+                setattr(segment, key, float(value[key]))
+            segments.append(segment)
+        return segments
+
+    def _predict_manual_end(self, payload, result):
+        """Map pose the planned amounts lead to, from the pose at submission."""
+        plan = payload.get("plan")
+        if not isinstance(plan, dict) or not isinstance(result, dict) or not hasattr(self, "lock"):
+            return
+        with self.lock:
+            pose = copy.deepcopy((self.state_cache or {}).get("pose"))
+        try:
+            from .motion_plan import predict_path
+            end = predict_path(pose, plan.get("segments", []), samples_per_segment=8)["end"]
+            result["start_pose"] = {"x": round(pose["x"], 3), "y": round(pose["y"], 3),
+                                    "yaw_deg": round(math.degrees(pose["yaw"]), 1)}
+            result["predicted_end"] = {"x": round(end["x"], 3), "y": round(end["y"], 3),
+                                       "yaw_deg": round(math.degrees(end["yaw"]), 1)}
+        except (TypeError, KeyError, ValueError):
+            return

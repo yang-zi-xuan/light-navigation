@@ -27,6 +27,10 @@ namespace navigation_bridge::waypoints {
 // chooses the duration, and stopping early is the handheld's, the pause's or
 // robot_stop's job.
 constexpr double kManualStepMaxS=3600.0;
+// Segments in one manual step: the tool layer plans at most this many amounts,
+// and each must hold long enough to reach the controller.
+constexpr unsigned kManualMaxSegments=3;
+constexpr double kManualMinSegmentS=0.05;
 
 inline std::string codexJson(const Json::Value &value) {
   Json::StreamWriterBuilder builder;builder["indentation"]="";
@@ -38,7 +42,8 @@ class CodexQueueCore {
 public:
   using Changed=std::function<void(const std::string&)>;
   // request_id, lx, ly, rx, duration_s, cancel
-  using StepPublisher=std::function<void(const std::string&,double,double,double,double,bool)>;
+  // (request_id, segments [{lx,ly,rx,duration_s}], cancel)
+  using StepPublisher=std::function<void(const std::string&,const Json::Value&,bool)>;
   CodexQueueCore(Queue &queue,std::string session,Changed changed={},std::function<void()> clear={})
     : queue_(queue),session_(std::move(session)),changed_(std::move(changed)),clear_(std::move(clear)) {}
 
@@ -113,7 +118,26 @@ public:
     return query(id);
   }
 
-  // Open-loop joystick step through the bridge. It is a receipt like any other
+  // Normalized segment list, or null when any segment is malformed.
+  static Json::Value manualSegments(const Json::Value &segments,double &total) {
+    total=0;
+    if(!segments.isArray()||segments.empty()||segments.size()>kManualMaxSegments)return Json::nullValue;
+    Json::Value out(Json::arrayValue);
+    for(const auto &segment:segments) {
+      if(!segment.isObject())return Json::nullValue;
+      Json::Value clean(Json::objectValue);
+      for(const char *key:{"lx","ly","rx","duration_s"}) {
+        if(!segment[key].isNumeric()||!std::isfinite(segment[key].asDouble()))return Json::nullValue;
+        clean[key]=segment[key].asDouble();
+      }
+      if(std::abs(clean["lx"].asDouble())>1||std::abs(clean["ly"].asDouble())>1||std::abs(clean["rx"].asDouble())>1||
+         clean["duration_s"].asDouble()<kManualMinSegmentS)return Json::nullValue;
+      total+=clean["duration_s"].asDouble();out.append(clean);
+    }
+    return total<0.1||total>kManualStepMaxS?Json::nullValue:out;
+  }
+
+  // Open-loop joystick sequence through the bridge. It is a receipt like any other
   // request: owner-scoped cancel, idempotent replay and query all apply.
   Json::Value manualStep(const Json::Value &request,std::int64_t now_ns) {
     const std::string id=request["request_id"].asString(),owner=request["owner_id"].asString();
@@ -124,21 +148,18 @@ public:
     if(!bridgeFresh(now_ns)||!bridge_fusion_)return reject(id,request,"sdk_bridge_unavailable");
     if(!bridge_ready_)return reject(id,request,"sdk_not_ready");
     if(!active_step_.empty())return reject(id,request,"manual_step_active");
-    const double lx=request["lx"].asDouble(),ly=request["ly"].asDouble(),rx=request["rx"].asDouble(),
-      duration=request["duration_s"].asDouble();
-    const bool numeric=request["lx"].isNumeric()&&request["ly"].isNumeric()&&request["rx"].isNumeric()&&
-      request["duration_s"].isNumeric();
-    if(!numeric||!std::isfinite(lx)||!std::isfinite(ly)||!std::isfinite(rx)||!std::isfinite(duration)||
-       std::abs(lx)>1||std::abs(ly)>1||std::abs(rx)>1||duration<0.1||duration>kManualStepMaxS)
-      return reject(id,request,"invalid_direct_command");
+    double duration=0;
+    const Json::Value segments=manualSegments(request["segments"],duration);
+    if(segments.isNull())return reject(id,request,"invalid_direct_command");
     Record record;record.request=request;record.result=base(id,owner);
     record.result["accepted"]=true;record.result["kind"]="manual_step";record.result["status"]="executing";
-    record.result["lx"]=lx;record.result["ly"]=ly;record.result["rx"]=rx;record.result["duration_s"]=duration;
+    record.result["segments"]=segments;record.result["segment_count"]=segments.size();
+    record.result["segment_index"]=0;record.result["duration_s"]=duration;
     record.result["remaining_s"]=duration;record.result["reason"]=request["reason"].asString();
     record.result["map_session_id"]=mapSession();record.result["queue_active"]=queue_.active()!=nullptr;
     records_[id]=std::move(record);
     active_step_=id;step_deadline_ns_=now_ns+static_cast<std::int64_t>((duration+1.0)*1e9);
-    if(step_)step_(id,lx,ly,rx,duration,false);
+    if(step_)step_(id,segments,false);
     reason_="manual_step";
     return query(id);
   }
@@ -261,7 +282,7 @@ public:
   void bridgeSeen(bool fusion_mode,bool ready,std::int64_t now_ns) {
     bridge_seen_ns_=now_ns;bridge_fusion_=fusion_mode;bridge_ready_=ready;
   }
-  // Execution report from the bridge: {"request_id","active","remaining_s","reason"}.
+  // Execution report from the bridge: {"request_id","active","remaining_s","segment","reason"}.
   void manualStepState(const Json::Value &report) {
     if(!report.isObject()||!report["request_id"].isString())return;
     const std::string id=report["request_id"].asString();
@@ -269,6 +290,7 @@ public:
     auto &result=records_.at(id).result;
     if(report["active"].asBool()) {
       if(report["remaining_s"].isNumeric())result["remaining_s"]=report["remaining_s"].asDouble();
+      if(report["segment"].isNumeric())result["segment_index"]=report["segment"].asInt();
       return;
     }
     const std::string reason=report["reason"].isString()?report["reason"].asString():"ended";
@@ -447,7 +469,7 @@ private:
     auto &result=records_.at(active_step_).result;
     if(!terminal(result["status"].asString())){result["status"]=status;result["reason"]=reason;result["remaining_s"]=0.;}
     const std::string id=active_step_;active_step_.clear();last_step_=id;
-    if(send_cancel&&step_)step_(id,0,0,0,0,true);
+    if(send_cancel&&step_)step_(id,Json::Value(Json::arrayValue),true);
     if(replan_)replan_();
   }
   Json::Value stepState() const {
@@ -455,7 +477,8 @@ private:
     if(id.empty()||!records_.count(id))return Json::nullValue;
     const auto &result=records_.at(id).result;
     Json::Value out(Json::objectValue);
-    for(const char *key:{"request_id","owner_id","status","reason","lx","ly","rx","duration_s","remaining_s","queue_active"})
+    for(const char *key:{"request_id","owner_id","status","reason","segments","segment_index","segment_count",
+                         "duration_s","remaining_s","queue_active"})
       if(result.isMember(key))out[key]=result[key];
     out["active"]=!active_step_.empty();
     return out;
@@ -570,10 +593,15 @@ public:
     : node_(node),frame_(std::move(frame)),state_(std::move(state)),core_(queue,std::move(session),std::move(changed),std::move(clear)),session_(core_.state()["map_session_id"].asString()) {
     publisher_=node_.create_publisher<std_msgs::msg::String>("/g1/navigation/adapter_state",rclcpp::QoS(1).reliable().transient_local());
     step_publisher_=node_.create_publisher<plan_interfaces::msg::ManualStep>("/g1/navigation/manual_step",rclcpp::QoS(1).reliable());
-    core_.setStepPublisher([this](const std::string &id,double lx,double ly,double rx,double duration,bool cancel){
+    core_.setStepPublisher([this](const std::string &id,const Json::Value &segments,bool cancel){
       plan_interfaces::msg::ManualStep message;message.header.stamp=node_.now();message.header.frame_id=frame_;
-      message.session_id=session_;message.request_id=id;message.lx=lx;message.ly=ly;message.rx=rx;
-      message.duration_s=duration;message.cancel=cancel;step_publisher_->publish(message);
+      message.session_id=session_;message.request_id=id;message.cancel=cancel;
+      for(const auto &segment:segments) {
+        plan_interfaces::msg::ManualSegment item;item.lx=segment["lx"].asDouble();item.ly=segment["ly"].asDouble();
+        item.rx=segment["rx"].asDouble();item.duration_s=segment["duration_s"].asDouble();
+        message.segments.push_back(item);
+      }
+      step_publisher_->publish(message);
     });
     submit_=node_.create_service<Submit>("/g1/navigation/submit",[this](const std::shared_ptr<Submit::Request> request,std::shared_ptr<Submit::Response> response){
       auto body=pointRequest(*request);body["goal_id"]=request->goal_id;body["kind"]="submit";
@@ -598,7 +626,11 @@ public:
     manual_step_=node_.create_service<Step>("/g1/navigation/manual_step",[this](const std::shared_ptr<Step::Request> request,std::shared_ptr<Step::Response> response){
       Json::Value body(Json::objectValue);body["kind"]="manual_step";body["owner_id"]=request->owner_id;
       body["request_id"]=request->request_id;body["map_session_id"]=request->map_session_id;
-      body["lx"]=request->lx;body["ly"]=request->ly;body["rx"]=request->rx;body["duration_s"]=request->duration_s;
+      body["segments"]=Json::Value(Json::arrayValue);
+      for(const auto &segment:request->segments) {
+        Json::Value item(Json::objectValue);item["lx"]=segment.lx;item["ly"]=segment.ly;item["rx"]=segment.rx;
+        item["duration_s"]=segment.duration_s;body["segments"].append(item);
+      }
       body["reason"]=request->reason;
       auto result=core_.manualStep(body,steadyNs());response->accepted=result["accepted"].asBool();
       response->result_json=codexJson(result);publish();

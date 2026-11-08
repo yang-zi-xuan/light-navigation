@@ -2,6 +2,7 @@
 #include "navigation_bridge/ipc_protocol.hpp"
 
 #include <algorithm>
+#include <vector>
 #include <cerrno>
 #include <chrono>
 #include <poll.h>
@@ -254,16 +255,27 @@ private:
     if (step.request_id.empty() || !(age <= manual_stale_s_ && age >= -header_future_tolerance_s_)) {
       report(step.request_id, "rejected_stale"); return;
     }
-    if (!std::isfinite(step.lx) || !std::isfinite(step.ly) || !std::isfinite(step.rx) || !std::isfinite(step.duration_s) ||
-        std::abs(step.lx) > 1 || std::abs(step.ly) > 1 || std::abs(step.rx) > 1 || step.duration_s <= 0 || step.duration_s > 3600.0) {
-      report(step.request_id, "rejected_invalid"); return;
+    std::vector<ManualSegment> segments;
+    double total_s = 0.0;
+    bool valid = !step.segments.empty() && step.segments.size() <= kMaxManualSegments;
+    for (const auto &segment : step.segments) {
+      valid = valid && std::isfinite(segment.lx) && std::isfinite(segment.ly) && std::isfinite(segment.rx) &&
+              std::isfinite(segment.duration_s) && std::abs(segment.lx) <= 1 && std::abs(segment.ly) <= 1 &&
+              std::abs(segment.rx) <= 1 && segment.duration_s > 0;
+      if (!valid) break;
+      total_s += segment.duration_s;
+      // Each segment ends at a cumulative offset so rounding never shortens the sequence.
+      segments.push_back({static_cast<float>(segment.lx), static_cast<float>(segment.ly), static_cast<float>(segment.rx),
+                          static_cast<std::int64_t>(total_s * 1e9)});
     }
+    if (!valid || total_s > 3600.0) {report(step.request_id, "rejected_invalid"); return;}
     if (!control_enabled_) {report(step.request_id, "paused"); return;}
     if (manual_.active) endManual("superseded");
     manual_ = ManualStep{};
     manual_.request_id = step.request_id;
-    manual_.lx = static_cast<float>(step.lx); manual_.ly = static_cast<float>(step.ly); manual_.rx = static_cast<float>(step.rx);
-    manual_.until_ns = steadyNs() + static_cast<std::int64_t>(step.duration_s * 1e9);
+    manual_.segments = std::move(segments);
+    manual_.started_ns = steadyNs();
+    manual_.until_ns = manual_.started_ns + manual_.segments.back().end_offset_ns;
     manual_.active = true; manual_.reason = "executing";
     sendManualAxes();
   }
@@ -280,10 +292,19 @@ private:
     if (steadyNs() >= manual_.until_ns) {endManual("duration_elapsed"); return;}
     sendManualAxes();
   }
+  // Segment active at this instant; segments switch without a neutral packet.
+  std::size_t manualSegmentIndex() const
+  {
+    const auto elapsed = steadyNs() - manual_.started_ns;
+    std::size_t index = 0;
+    while (index + 1 < manual_.segments.size() && elapsed >= manual_.segments[index].end_offset_ns) ++index;
+    return index;
+  }
   void sendManualAxes()
   {
+    const auto &segment = manual_.segments[manualSegmentIndex()];
     IpcCommand packet;
-    packet.lx = manual_.lx; packet.ly = manual_.ly; packet.rx = manual_.rx; packet.ry = 0.0F; packet.keys = 0;
+    packet.lx = segment.lx; packet.ly = segment.ly; packet.rx = segment.rx; packet.ry = 0.0F; packet.keys = 0;
     if (!sender_->send(packet)) {++send_failures_; publishDiagnostics("SDK2 bridge socket unavailable during manual step");}
   }
   void endManual(const char *reason)
@@ -310,7 +331,9 @@ private:
     const double remaining = manual_.active ? std::max(0.0, (manual_.until_ns - now) * 1e-9) : 0.0;
     std::ostringstream out;
     out << "{\"request_id\":\"" << jsonEscape(manual_.request_id) << "\",\"active\":" << (manual_.active ? "true" : "false")
-        << ",\"remaining_s\":" << remaining << ",\"reason\":\"" << manual_.reason << "\"}";
+        << ",\"remaining_s\":" << remaining;
+    if (manual_.active) out << ",\"segment\":" << manualSegmentIndex() << ",\"segments\":" << manual_.segments.size();
+    out << ",\"reason\":\"" << manual_.reason << "\"}";
     return out.str();
   }
 
@@ -387,10 +410,16 @@ private:
   bool fusion_mode_{false}, control_enabled_{true};
   bool clear_applied_{false};
   std::string last_clear_goal_id_;
+  struct ManualSegment {
+    float lx{0.0F}, ly{0.0F}, rx{0.0F};
+    std::int64_t end_offset_ns{0};  // cumulative from the step's start
+  };
+  // Generic sanity bound; the queue adapter enforces the product limit.
+  static constexpr std::size_t kMaxManualSegments = 8;
   struct ManualStep {
     std::string request_id, reason;
-    float lx{0.0F}, ly{0.0F}, rx{0.0F};
-    std::int64_t until_ns{0}, ended_ns{0};
+    std::vector<ManualSegment> segments;
+    std::int64_t started_ns{0}, until_ns{0}, ended_ns{0};
     bool active{false};
   };
   ManualStep manual_;

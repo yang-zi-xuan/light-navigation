@@ -21,7 +21,7 @@ try:
     from ament_index_python.packages import get_package_prefix, get_package_share_directory
     from std_msgs.msg import String
     from std_srvs.srv import Trigger
-    from plan_interfaces.msg import CmdVelOri, NavigationControl, ManualStep
+    from plan_interfaces.msg import CmdVelOri, NavigationControl, ManualSegment, ManualStep
     ROS_READY = True
 except ImportError:
     ROS_READY = False
@@ -65,6 +65,9 @@ class BridgeSimulation(unittest.TestCase):
         self.log = tempfile.TemporaryFile(mode='w+')
         self.start_adapter()
         self.until(lambda: self.command_pub.get_subscription_count() > 0 and self.peer is not None)
+        # Our writer can see the adapter's reader before the adapter has matched
+        # us; a best-effort first command would then be lost.
+        self.spin(.5)
 
     def receive(self):
         while self.running:
@@ -225,14 +228,19 @@ class BridgeSimulation(unittest.TestCase):
         self.send_command()
         self.until(lambda: len(self.commands()) == count + 1)
 
-    def send_step(self, request_id='step-1', ly=.4, duration=.3, cancel=False, age=0.):
+    def send_step(self, request_id='step-1', ly=.4, duration=.3, cancel=False, age=0., segments=None):
         value = ManualStep()
         now = self.node.get_clock().now().nanoseconds - int(age * 1e9)
         value.header.stamp.sec, value.header.stamp.nanosec = divmod(now, 1000000000)
         value.header.frame_id = 'map'
         value.session_id = 'simulated-session'
         value.request_id = request_id
-        value.lx, value.ly, value.rx, value.duration_s, value.cancel = 0., ly, .1, duration, cancel
+        value.cancel = cancel
+        if not cancel:
+            for lx, step_ly, rx, seconds in segments or [(0., ly, .1, duration)]:
+                segment = ManualSegment()
+                segment.lx, segment.ly, segment.rx, segment.duration_s = lx, step_ly, rx, seconds
+                value.segments.append(segment)
         self.step_pub.publish(value)
 
     def manual_step(self):
@@ -277,6 +285,26 @@ class BridgeSimulation(unittest.TestCase):
         self.until(lambda: self.manual_step().get('request_id') == 'step-4' and self.manual_step().get('reason') == 'rejected_stale')
         self.spin(.1)
         self.assertEqual(len(self.commands()), count, 'a stale manual step produced output')
+
+    def test_manual_sequence_switches_segments_without_a_neutral_packet(self):
+        count = len(self.commands())
+        self.send_step('chain', segments=[(0., 0., .5, .3), (0., .6, 0., .3), (-.4, 0., 0., .3)])
+        self.until(lambda: self.manual_step().get('request_id') == 'chain' and self.manual_step().get('segments') == 3)
+        self.until(lambda: not self.manual_step().get('active') and self.manual_step().get('reason') == 'duration_elapsed')
+        packets = [(packet['lx'], packet['ly'], packet['rx']) for packet in self.commands()[count:]]
+        self.assertEqual(packets[-1], (0., 0., 0.), 'sequence did not end with an explicit neutral packet')
+        moving = packets[:-1]
+        self.assertNotIn((0., 0., 0.), moving, 'a neutral packet was sent between segments')
+        order = []
+        for axes in moving:
+            if not order or order[-1] != axes:
+                order.append(axes)
+        expected = [(0., 0., .5), (0., .6, 0.), (-.4, 0., 0.)]
+        self.assertEqual([tuple(round(value, 6) for value in axes) for axes in order], expected,
+                         'segments were not executed once each, in order')
+        self.assertTrue(any(state.get('manual_step', {}) and state['manual_step'].get('segment') == 2
+                            for state in self.states if isinstance(state.get('manual_step'), dict)),
+                        'bridge never reported the last segment')
 
     def test_adapter_restart_needs_no_retired_sender_identity(self):
         self.send_command()

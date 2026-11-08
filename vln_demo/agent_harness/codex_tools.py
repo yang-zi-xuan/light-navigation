@@ -34,8 +34,23 @@ YAW_DEG = described(NUMBER, "可选终点朝向，从 map +X 逆时针的角度�
 POINT = {"waypoint_id": WAYPOINT_ID, "x": MAP_X, "y": MAP_Y, "yaw_deg": YAW_DEG}
 
 
-def axis(text):
-    return {"type": "number", "minimum": -1, "maximum": 1, "description": text + "，摇杆量 [-1,1]，死区 0.15，不是米/秒或角度。"}
+def amount(text):
+    return {"type": "number", "minimum": -100, "maximum": 100, "description": text}
+
+
+MOVE_SEGMENT = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "forward_m": amount("前进米数，负值后退。"),
+        "left_m": amount("向左横移米数，负值向右。"),
+        "turn_deg": {"type": "number", "minimum": -720, "maximum": 720,
+                     "description": "转向度数，正值左转（逆时针）、负值右转，与 yaw_deg 同向。"},
+        "speed_m_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 1.0,
+                      "description": "可选，平移速度 m/s；省略时前进 0.6、后退和横移 0.3。"},
+        "turn_speed_deg_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 90,
+                             "description": "可选，转向速度 °/s；省略时 45° 以内 40°/s，更大 60°/s。"}},
+    "anyOf": [{"required": ["forward_m"]}, {"required": ["left_m"]}, {"required": ["turn_deg"]}],
+    "description": "一段动作。同一段里给的几项同时进行、同时结束：只给一项就是直走、横移或原地转，前进加转向是一段弧线。"}
 
 
 PHONE_POINT = {"type": "object", "properties": {
@@ -92,9 +107,10 @@ def catalogue(camera=None):
              "include_state": {"type": "boolean", "default": False, "description": "附位姿、队列和进度。"}}, ["sources"], True),
         "robot_move": spec(
             describe("robot_move"),
-            {**BINDING, "lx": axis("右移"), "ly": axis("前进"), "rx": axis("右转"),
-             "duration_s": {"type": "number", "minimum": 0.1, "description": "持续秒数，最少 0.1，由你按要走的距离和速度决定；到时自动归零。"}},
-            [*BINDING, "lx", "ly", "rx", "duration_s"]),
+            {**BINDING, "segments": {
+                "type": "array", "minItems": 1, "maxItems": 3, "items": MOVE_SEGMENT,
+                "description": "1–3 段，按顺序连续执行，段与段之间不停；最后一段结束才停下。"}},
+            [*BINDING, "segments"]),
         "robot_goal": spec(
             describe("robot_goal"),
             {**BINDING, "x": MAP_X, "y": MAP_Y, "yaw_deg": YAW_DEG}, ["request_id", "reason", "x", "y"]),
