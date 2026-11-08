@@ -170,14 +170,20 @@ class LidarRosBridge:
             mode = "radar"
         else:
             mode = "idle"
+        stamp = value.get("pose_stamp_ns")
         history.append({"t": now, "session": value.get("map_session_id"), "x": float(x), "y": float(y),
-                        "yaw": float(yaw), "mode": mode})
+                        "yaw": float(yaw), "mode": mode,
+                        # When the pose was measured; state messages arrive in bursts.
+                        "stamp": stamp if isinstance(stamp, int) and not isinstance(stamp, bool) and stamp > 0 else now})
 
-    def localization_jumping(self, session, window_s=3.0, max_speed=1.5):
-        """Poses of this session moved faster than the robot can walk recently.
+    def localization_jumping(self, session, window_s=3.0, span_s=1.0, max_speed=2.0):
+        """The pose of this session moved faster than the robot can walk.
 
-        Localization usually drifts like this for a few seconds before the
-        lidar group restarts; the tracker then follows a wrong position.
+        Localization drifts like this (2-3 m/s for seconds) before the lidar
+        group restarts; the tracker then follows a wrong position. Speeds are
+        measured over at least ``span_s`` of pose time: pose jitter of a few
+        centimetres between closely spaced messages is not a jump. The robot
+        itself walks at most about 1.2 m/s.
         """
         history = getattr(self, "pose_history", None)
         if not history:
@@ -185,10 +191,14 @@ class LidarRosBridge:
         since = time.time_ns() - int(window_s * 1e9)
         with self.lock:
             recent = [s for s in history if s["session"] == session and s["t"] >= since]
-        for a, b in zip(recent, recent[1:]):
-            dt = (b["t"] - a["t"]) / 1e9
-            if dt > 0 and math.hypot(b["x"] - a["x"], b["y"] - a["y"]) / dt > max_speed:
-                return True
+        recent.sort(key=lambda sample: sample.get("stamp", sample["t"]))
+        for index, a in enumerate(recent):
+            for b in recent[index + 1:]:
+                dt = (b.get("stamp", b["t"]) - a.get("stamp", a["t"])) / 1e9
+                if dt >= span_s:
+                    if dt <= 3 * span_s and math.hypot(b["x"] - a["x"], b["y"] - a["y"]) / dt > max_speed:
+                        return True
+                    break
         return False
 
     def history(self, session, since_ns, until_ns):

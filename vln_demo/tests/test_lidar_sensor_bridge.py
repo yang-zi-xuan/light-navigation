@@ -113,6 +113,32 @@ class LidarSensorBridgeTests(unittest.TestCase):
             served = set(re.findall(r'create_service<[^>]*>\("(/g1/control/[^"]+)"', actuator.read_text(encoding="utf8")))
             self.assertLessEqual(control, served)
 
+    def jump_bridge(self, samples):
+        bridge = object.__new__(LidarRosBridge)
+        bridge.lock = threading.Lock()
+        now = time.time_ns()
+        base = now - int(samples[-1][0] * 1e9) - 1
+        bridge.pose_history = [{"t": base + int(t * 1e9), "stamp": base + int(t * 1e9), "session": "s",
+                                "x": x, "y": y, "yaw": 0.0, "mode": "radar"} for t, x, y in samples]
+        return bridge
+
+    def test_pose_jitter_in_message_bursts_is_not_a_localization_jump(self):
+        # Walking at 1 m/s, sampled every 0.2 s, with 0.1 m jitter on messages
+        # 30-60 ms apart: closely spaced pairs look like 2-3 m/s.
+        samples, x = [], 0.0
+        for index in range(15):
+            x += 0.2
+            samples.append((index * 0.2, x, 0.0))
+            samples.append((index * 0.2 + 0.04, x + 0.1, 0.0))
+        self.assertFalse(self.jump_bridge(samples).localization_jumping("s"))
+
+    def test_sustained_drift_faster_than_walking_is_a_localization_jump(self):
+        # Before the 18:26 restart the pose ran away at about 2.5-3 m/s.
+        samples = [(index * 0.2, index * 0.2 * 2.6, 0.0) for index in range(12)]
+        bridge = self.jump_bridge(samples)
+        self.assertTrue(bridge.localization_jumping("s"))
+        self.assertFalse(bridge.localization_jumping("other-session"))
+
     def test_points_are_refused_while_lidar_is_down_but_stops_are_held_and_replayed(self):
         bridge = object.__new__(LidarRosBridge)
         bridge.lock = threading.Lock()
