@@ -57,6 +57,7 @@ def _load_config(context):
         ("phone_camera_node", "phone_camera_node", "phone", False),
         ("phone_gps_node", "phone_gps_node", "phone", False),
         ("pocket3_node", "pocket3_node", "pocket3", False),
+        ("pocket4_node", "pocket4_node", "pocket4", False),
         ("odometry_node", "odometry_node", "odometry", True),
         ("buffer_manager", "buffer_manager", None, True),
         ("lifecycle_node", "lifecycle_node", None, True),
@@ -71,6 +72,7 @@ def _load_config(context):
         "phone_camera_node": {"phone_image", "phone_image_hd"},
         "phone_gps_node": {"phone_gps"},
         "pocket3_node": {"pocket3_image", "pocket3_image_hd", "pocket3_image_low", "pocket3_state"},
+        "pocket4_node": {"pocket4_image_hd", "pocket4_image_low", "pocket4_state"},
         "odometry_node": {"odometry"},
     }
     for name, executable, driver_key, default_required in node_specs:

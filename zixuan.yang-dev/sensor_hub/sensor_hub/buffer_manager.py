@@ -153,7 +153,7 @@ class BufferManager(Node):
             isinstance(msg, NavSatFix) and stream == "phone_gps" and not no_fix
             and not (msg.status.service & NavSatStatus.SERVICE_GPS)
         )
-        invalid_device_state = stream == "pocket3_state" and not bool(getattr(msg, "valid", False))
+        invalid_device_state = stream in ("pocket3_state", "pocket4_state") and not bool(getattr(msg, "valid", False))
         header = getattr(msg, "header", None)
         stamp = getattr(header, "stamp", None)
         zero_stamp = (

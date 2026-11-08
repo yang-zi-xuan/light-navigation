@@ -206,9 +206,10 @@ class RobotRuntime:
                 setattr(self, source, reader)
             return await reader.read()
         command = {"phone": "phone_image", "phone_hd": "phone_image_hd", "pocket3": "pocket3_image",
-                   "pocket3_hd": "pocket3_image_hd", "color": "realsense_color",
+                   "pocket3_hd": "pocket3_image_hd", "pocket4": "pocket4_image", "pocket4_hd": "pocket4_image_hd",
+                   "color": "realsense_color",
                    "route": "phone_navigation", "camera_state": "pocket3_state"}[source]
-        if source.startswith("pocket3") or source == "camera_state":
+        if source.startswith("pocket") or source == "camera_state":
             async with self.camera_lock:
                 data = await self.rpc(command, 1500)
         else:
@@ -509,6 +510,51 @@ class RobotRuntime:
                                         "mime_type": frame.get("mime_type", "image/jpeg")}
                                        for stream, frame in frames.items()]
 
+    async def pocket4_view(self, args):
+        """Move the Pocket 4 gimbal/zoom, wait for arrival, then return a frame taken after it."""
+        from .pocket4_control import validate_view_request
+        image = args.get("image", "low")
+        control = {key: args[key] for key in ("pan_deg", "tilt_deg", "zoom", "relative") if key in args}
+        validate_view_request(control)
+        async with self.camera_lock:
+            rid = args["request_id"]
+            signature = json.dumps(["set_pocket4_view", args], sort_keys=True)
+            if rid in self.records:
+                if self.records[rid]["signature"] != signature:
+                    return failure("request_id_conflict"), []
+                return {**self.records[rid]["receipt"], "replayed": True}, []
+            if len(self.records) >= 4096:
+                return failure("session_receipt_limit"), []
+            record = {"signature": signature, "owner": self.owner, "backend": "camera",
+                      "receipt": failure("camera_outcome_unknown", may_have_applied=True)}
+            self.records[rid] = record
+            self.save()
+            reply = await self.rpc({"op": "pocket4_view", **control}, 6000)
+            receipt = {**reply, "request_id": rid}
+            frames = []
+            if reply.get("accepted") and image != "none":
+                command, source = ("pocket4_image", "pocket4") if image == "low" else ("pocket4_image_hd", "pocket4_hd")
+                after = int(reply.get("settled_at_unix_ns") or reply.get("issued_at_unix_ns") or 0)
+                deadline = self.clock() + 2.5
+                frame = {}
+                while True:
+                    frame = await self.rpc(command, 1500)
+                    if frame.get("ok") and int(frame.get("stamp_ns") or 0) >= after:
+                        break
+                    if self.clock() >= deadline:
+                        break
+                    await asyncio.sleep(0.2)
+                taken_after = bool(frame.get("ok") and int(frame.get("stamp_ns") or 0) >= after)
+                receipt["image"] = {"source": source, "ok": bool(frame.get("ok")), "taken_after_move": taken_after,
+                                    "width": frame.get("jpeg_width"), "height": frame.get("jpeg_height"),
+                                    "error": frame.get("error")}
+                if frame.get("ok") and frame.get("jpeg_base64"):
+                    frames = [{"source": source, "data": frame["jpeg_base64"],
+                               "mime_type": frame.get("mime_type", "image/jpeg")}]
+            record["receipt"] = receipt
+            self.save()
+            return receipt, frames
+
     async def archive_information(self, name, args, data, images, requested_ns, returned_ns):
         """Hand returned camera and map pictures to the persistent bridge worker.
 
@@ -517,7 +563,8 @@ class RobotRuntime:
         """
         selected = [{**frame, "image_index": index} for index, frame in enumerate(images)
                     if isinstance(frame, dict) and frame.get("source") in {
-                        "map_fused", "phone", "phone_hd", "pocket3", "pocket3_hd", "route_map", "route_screen"}
+                        "map_fused", "phone", "phone_hd", "pocket3", "pocket3_hd", "pocket4", "pocket4_hd",
+                        "route_map", "route_screen"}
                     and frame.get("data")]
         if not selected:
             return None
@@ -576,7 +623,7 @@ class RobotRuntime:
         archive_args = None
         try:
             validate(name, args)
-            if name in {"robot_observe", "robot_camera", "set_phone_navigation_view"}:
+            if name in {"robot_observe", "robot_camera", "set_phone_navigation_view", "set_pocket4_view"}:
                 archive_args = copy.deepcopy(args)
             if name == "robot_status":
                 data, images = await self.status(**args), []
@@ -586,6 +633,8 @@ class RobotRuntime:
                 data, images = await self.set_phone_navigation_target(args), []
             elif name == "set_phone_navigation_view":
                 data, images = await self.set_phone_navigation_view(args)
+            elif name == "set_pocket4_view":
+                data, images = await self.pocket4_view(args)
             elif name in ("robot_move", "robot_goal", "robot_set_final", "robot_append_final",
                           "robot_add_waypoint", "robot_remove_waypoints"):
                 data, images = await self.motion(name, args), []

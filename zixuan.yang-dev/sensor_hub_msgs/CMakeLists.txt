@@ -10,8 +10,10 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/SystemCommand.msg"
   "msg/SystemObservation.msg"
   "msg/Pocket3State.msg"
+  "msg/Pocket4State.msg"
   "srv/GetBuffer.srv"
   "srv/SetPocket3Control.srv"
+  "srv/SetPocket4View.srv"
   DEPENDENCIES std_msgs
 )
 

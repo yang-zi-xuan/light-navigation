@@ -1,0 +1,15 @@
+# Absolute view targets for the DJI Osmo Pocket 4, in the convention of
+# Pocket4State. NaN leaves that axis unchanged. Targets outside the reported
+# range are clamped and reported in the response.
+float64 pan_deg
+float64 tilt_deg
+float64 zoom_ratio
+---
+# success means the camera accepted the commands, not that the gimbal arrived.
+bool success
+string message
+# Targets actually sent, after clamping and quantization; NaN when unchanged.
+float64 pan_deg
+float64 tilt_deg
+float64 zoom_ratio
+bool clamped

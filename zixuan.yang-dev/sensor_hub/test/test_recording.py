@@ -60,7 +60,7 @@ def test_unknown_selection_is_rejected(selected):
 
 def test_all_uses_only_known_project_topics_and_includes_auxiliaries():
     selected, topics = recording.select_topics(recording.STREAM_TOPICS)
-    assert len(selected) == 15
+    assert len(selected) == 18
     assert "/sensors/phone/camera_info" in topics
     assert "/sensors/phone/gps/status" in topics
     assert all(topic.startswith("/sensors/") for topic in topics)

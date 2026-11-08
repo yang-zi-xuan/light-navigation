@@ -11,7 +11,7 @@ from jsonschema import Draft202012Validator
 from .navigation_manual import tool_description
 
 
-SOURCES = ["map_fused", "phone", "phone_hd", "depth", "color",
+SOURCES = ["map_fused", "phone", "phone_hd", "pocket4", "pocket4_hd", "depth", "color",
            "route", "route_map", "route_screen"]
 ID = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}
 NUMBER = {"type": "number"}
@@ -60,6 +60,17 @@ TOOLS = {
                             "description": "视图向北平移的米数，相对手机当前位置，不累计。"},
          "source": {"type": "string", "enum": ["route_map", "route_screen"], "default": "route_map",
                     "description": "截图来源：地图截图或完整导航界面。"}},
+        ["request_id"]),
+    "set_pocket4_view": spec(
+        tool_description("set_pocket4_view"),
+        {"request_id": REQUEST_ID,
+         "pan_deg": described(NUMBER, "云台水平角，度：正值向左、负值向右，0 为机身正前方；relative=true 时为增量。"),
+         "tilt_deg": described(NUMBER, "云台俯仰角，度：正值抬头、负值低头，0 为水平；relative=true 时为增量。"),
+         "zoom": {"type": "number", "exclusiveMinimum": 0,
+                  "description": "变焦倍数，1 为最广，最大见 range.zoom；relative=true 时为乘数（2 放大一倍，0.5 缩回一半）。"},
+         "relative": {"type": "boolean", "default": False, "description": "true 时以当前视角为基准调整，适合追踪。"},
+         "image": {"type": "string", "enum": ["low", "hd", "none"], "default": "low",
+                   "description": "到位后返回的画面：low 为 640×360，hd 为 1920×1080，none 不取图。"}},
         ["request_id"]),
     "set_phone_navigation_target": spec(
         tool_description("set_phone_navigation_target"),

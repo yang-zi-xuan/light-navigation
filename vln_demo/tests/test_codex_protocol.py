@@ -322,7 +322,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 async with ClientSession(read, write) as client:
                     initialized = await client.initialize()
                     self.assertIn('结合手机相机', initialized.instructions)
-                    self.assertNotIn('Pocket', initialized.instructions)
+                    self.assertNotIn('Pocket 3', initialized.instructions)
+                    self.assertIn('1.55 米', initialized.instructions)
                     self.assertIn('尽量远的可靠目标', initialized.instructions)
                     self.assertIn('1.05 米', initialized.instructions)
                     self.assertIn('以直接视觉为主导', initialized.instructions)
@@ -333,12 +334,13 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('手柄接管、急停和显式暂停优先', initialized.instructions)
                     self.assertEqual(initialized.instructions, (ROOT / 'CODEX.md').read_text(encoding='utf-8'))
                     listed = await client.list_tools()
-                    self.assertEqual(len(listed.tools), 12)
+                    self.assertEqual(len(listed.tools), 13)
                     self.assertEqual({t.name for t in listed.tools}, {'robot_status', 'robot_observe', 'robot_move',
                                                                     'robot_goal', 'robot_query',
                                                                     'robot_stop', 'robot_set_final', 'robot_append_final',
                                                                     'robot_add_waypoint', 'robot_remove_waypoints',
-                                                                    'set_phone_navigation_target', 'set_phone_navigation_view'})
+                                                                    'set_phone_navigation_target', 'set_phone_navigation_view',
+                                                                    'set_pocket4_view'})
                     final_schema = next(tool for tool in listed.tools if tool.name == 'robot_set_final').model_dump(
                         by_alias=True)['inputSchema']
                     self.assertIn('clear_intermediates', final_schema['required'])

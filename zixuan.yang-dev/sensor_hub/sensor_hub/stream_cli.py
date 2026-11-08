@@ -25,6 +25,9 @@ STREAM_NODES: Dict[str, tuple[str, ...]] = {
     "pocket3_image_hd": ("pocket3_node",),
     "pocket3_image_low": ("pocket3_node",),
     "pocket3_state": ("pocket3_node",),
+    "pocket4_image_hd": ("pocket4_node",),
+    "pocket4_image_low": ("pocket4_node",),
+    "pocket4_state": ("pocket4_node",),
     "phone_image": ("phone_camera_node",),
     "phone_image_hd": ("phone_camera_node",),
     "phone_gps": ("phone_gps_node",),
@@ -39,6 +42,7 @@ STREAM_NODES: Dict[str, tuple[str, ...]] = {
 }
 ROS_NODE_NAMES = {
     "pocket3_node": "pocket3_node",
+    "pocket4_node": "pocket4_node",
     "phone_camera_node": "phone_camera_node",
     "phone_gps_node": "phone_gps_node",
     "g1_node": "g1_sensor_node",
@@ -267,6 +271,9 @@ read_pocket3_image = _read_entry("pocket3_image")
 read_pocket3_image_hd = _read_entry("pocket3_image_hd")
 read_pocket3_image_low = _read_entry("pocket3_image_low")
 read_pocket3_state = _read_entry("pocket3_state")
+read_pocket4_image_hd = _read_entry("pocket4_image_hd")
+read_pocket4_image_low = _read_entry("pocket4_image_low")
+read_pocket4_state = _read_entry("pocket4_state")
 read_phone_image_hd = _read_entry("phone_image_hd")
 read_phone_gps = _read_entry("phone_gps")
 read_g1_joint_states = _read_entry("g1_joint_states")

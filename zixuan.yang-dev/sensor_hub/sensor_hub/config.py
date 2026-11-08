@@ -115,6 +115,7 @@ def validate_config(config: Dict[str, Any]) -> None:
             raise ValueError("driver %s command must be a string or list" % name)
     timing_fields = {
         "pocket3": ("startup_timeout_sec", "frame_timeout_sec", "state_timeout_sec", "reconnect_seconds", "capture_fps", "publish_fps", "hd_publish_fps", "low_publish_fps", "status_poll_hz"),
+        "pocket4": ("startup_timeout_sec", "frame_timeout_sec", "state_timeout_sec", "reconnect_seconds", "capture_fps", "hd_publish_fps", "low_publish_fps", "status_poll_hz", "hfov_deg", "zoom_raw_per_ratio", "digital_zoom_max"),
         "buffer_manager": ("stale_after_sec",),
         "phone_camera": ("startup_timeout_sec", "frame_timeout_sec"),
         "phone_gps": ("max_age_seconds", "retry_initial_seconds", "retry_max_seconds",
@@ -163,6 +164,17 @@ def validate_config(config: Dict[str, Any]) -> None:
         if field in pocket and (not isinstance(pocket[field], str) or not pocket[field].strip()):
             raise ValueError("pocket3.%s must be a nonempty string" % field)
     for name in ("pocket3_image", "pocket3_image_hd", "pocket3_image_low"):
+        if name in active_streams(config) and get_section(streams[name], "buffer").get("enabled", True) is not False:
+            raise ValueError("%s is direct-only: buffer.enabled must be false" % name)
+    pocket4 = get_section(config, "pocket4")
+    for field in ("capture_width", "capture_height", "hd_width", "hd_height", "low_width", "low_height"):
+        number = pocket4.get(field)
+        if number is not None and (isinstance(number, bool) or not isinstance(number, int) or number <= 0):
+            raise ValueError("pocket4.%s must be a positive integer" % field)
+    for field in ("pan_sign", "tilt_sign"):
+        if field in pocket4 and pocket4[field] not in (1, -1):
+            raise ValueError("pocket4.%s must be 1 or -1" % field)
+    for name in ("pocket4_image_hd", "pocket4_image_low"):
         if name in active_streams(config) and get_section(streams[name], "buffer").get("enabled", True) is not False:
             raise ValueError("%s is direct-only: buffer.enabled must be false" % name)
 

@@ -9,6 +9,7 @@ import zmq
 from .config import Settings
 from .decision_journal import safe_emit
 from .pocket3_control import Pocket3Controller
+from .pocket4_control import Pocket4Controller
 from .ros_subscribers import RosSensorNode, ROS_AVAILABLE, SingleThreadedExecutor, rclpy
 
 ENDPOINT = os.getenv("VLN_SENSOR_BRIDGE_ENDPOINT", "ipc:///tmp/vln_sensor_bridge.sock")
@@ -20,6 +21,7 @@ MOTION_WRITES = frozenset({
 CACHE_READS = frozenset({
     "snapshot", "realsense_color", "phone_image", "phone_image_hd", "pocket3_image",
     "pocket3_image_hd", "pocket3_state", "phone_gps", "phone_navigation",
+    "pocket4_image", "pocket4_image_hd", "pocket4_state",
 })
 CACHE_READ_OPS = frozenset({"capabilities", "lidar_state", "observe_lidar", "status", "archive_information"})
 
@@ -136,6 +138,15 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
         return node.pocket3_hd_frame()
     if request == "pocket3_state":
         return pocket3.state()
+    if request in ("pocket4_image", "pocket4_image_hd"):
+        frame = node.pocket4_frame() if request == "pocket4_image" else node.pocket4_hd_frame()
+        pocket4 = getattr(node, "pocket4", None)
+        if pocket4 is not None:
+            frame["gimbal"] = pocket4.state()
+        return frame
+    if request == "pocket4_state":
+        pocket4 = getattr(node, "pocket4", None)
+        return pocket4.state() if pocket4 is not None else {"ok": False, "error": "pocket4_unavailable"}
     if request == "phone_gps":
         return node.gps_fix()
     if request == "phone_navigation":
@@ -174,6 +185,11 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
         if op in {"lidar_state", "observe_lidar", "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2",
                   "query_lidar_goal", "cancel_lidar_goal", "lidar_manual_step"}:
             return lidar.request(payload) if lidar else {"ok": False, "error": "lidar_backend_disabled"}
+        if op == "pocket4_view":
+            pocket4 = getattr(node, "pocket4", None)
+            if pocket4 is None:
+                return {"ok": False, "accepted": False, "error": "pocket4_unavailable", "outcome": "not_sent"}
+            return pocket4.set_view({key: value for key, value in payload.items() if key != "op"})
         if op == "pocket3_control":
             return pocket3.set_control({key: value for key, value in payload.items() if key != "op"})
         if op == "step":
@@ -310,6 +326,12 @@ def main():
         pocket3_image_hd_max_width=cfg.pocket3_image_hd_max_width,
         pocket3_image_hd_jpeg_quality=cfg.pocket3_image_hd_jpeg_quality,
         pocket3_image_hd_freshness_ms=cfg.pocket3_image_hd_freshness_ms,
+        pocket4_image_topic=cfg.pocket4_image_topic,
+        pocket4_image_jpeg_quality=cfg.pocket4_image_jpeg_quality,
+        pocket4_image_freshness_ms=cfg.pocket4_image_freshness_ms,
+        pocket4_image_hd_topic=cfg.pocket4_image_hd_topic,
+        pocket4_image_hd_jpeg_quality=cfg.pocket4_image_hd_jpeg_quality,
+        pocket4_image_hd_freshness_ms=cfg.pocket4_image_hd_freshness_ms,
     )
     # Separate from the motion backend so direct-mode observations are also
     # archived. Initialization failure affects only archive metadata.
@@ -333,6 +355,7 @@ def main():
         from .lidar_ros import LidarRosBridge
         lidar = LidarRosBridge(node)
     pocket3 = Pocket3Controller(node, cfg)
+    node.pocket4 = Pocket4Controller(node, cfg)
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     spin_thread = threading.Thread(target=executor.spin, daemon=True)

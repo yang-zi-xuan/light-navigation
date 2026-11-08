@@ -31,6 +31,41 @@ drivers:
     startup_timeout_sec: 20
   pocket3:
     enabled: false
+  pocket4:
+    enabled: true
+    required: false
+    command: []
+    startup_timeout_sec: 20
+pocket4:
+  # DJI Osmo Pocket 4 in Webcam (UVC) mode. "auto" finds it by its UVC card name.
+  device: auto
+  fourcc: MJPG
+  capture_width: 1920
+  capture_height: 1080
+  capture_fps: 30
+  hd_width: 1920
+  hd_height: 1080
+  hd_publish_fps: 1.0
+  low_width: 640
+  low_height: 360
+  low_publish_fps: 2.0
+  status_poll_hz: 5
+  # Robot-facing convention: pan > 0 looks left, tilt > 0 looks up, 0/0 = mounted forward.
+  # UVC pan grows to the right (verified on this robot's Pocket 3); confirm with scripts/pocket4_probe.py.
+  pan_sign: -1
+  tilt_sign: 1
+  pan_zero_deg: 0.0
+  tilt_zero_deg: 0.0
+  zoom_raw_per_ratio: 100.0
+  # Horizontal FOV at 1x for the 16:9 webcam image (20 mm equivalent lens); refine on the robot.
+  hfov_deg: 80.0
+  digital_zoom_max: 4.0
+  frame_id: pocket4_camera_optical_frame
+  state_frame_id: pocket4_device_frame
+  reconnect_seconds: 2.0
+  startup_timeout_sec: 15.0
+  frame_timeout_sec: 3.0
+  state_timeout_sec: 2.0
 phone_camera:
   serial: ''
   facing: back
@@ -103,6 +138,36 @@ odometry:
     reliability: best_effort
     depth: 20
 streams:
+  pocket4_image_hd:
+    enabled: true
+    driver: pocket4
+    input_topic: /sensors/pocket4/image_hd_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: header
+    required: false
+    stale_after_sec: 5.0
+    buffer: {enabled: false, capacity: 1, sample_hz: 0.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 2}
+  pocket4_image_low:
+    enabled: true
+    driver: pocket4
+    input_topic: /sensors/pocket4/image_low_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: header
+    required: false
+    stale_after_sec: 5.0
+    buffer: {enabled: false, capacity: 1, sample_hz: 0.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 2}
+  pocket4_state:
+    enabled: true
+    driver: pocket4
+    input_topic: /sensors/pocket4/state
+    message_type: sensor_hub_msgs/msg/Pocket4State
+    timestamp_source: header
+    required: false
+    stale_after_sec: 2.0
+    buffer: {capacity: 50, sample_hz: 5.0, retention_seconds: 10.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 10}
   phone_image:
     enabled: true
     driver: phone

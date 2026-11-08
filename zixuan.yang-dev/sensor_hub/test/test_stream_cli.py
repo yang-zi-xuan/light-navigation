@@ -18,7 +18,8 @@ def full_profile_for_node_ownership_tests(monkeypatch):
 
 
 @pytest.mark.parametrize("standalone", [False, True])
-@pytest.mark.parametrize("stream", [name for name in stream_cli.STREAM_NODES if name not in {"phone_image_hd", "pocket3_image", "pocket3_image_hd", "pocket3_image_low", "pocket3_state"}])
+@pytest.mark.parametrize("stream", [name for name in stream_cli.STREAM_NODES if name not in {"phone_image_hd", "pocket3_image", "pocket3_image_hd", "pocket3_image_low", "pocket3_state",
+                                                                                    "pocket4_image_hd", "pocket4_image_low", "pocket4_state"}])
 def test_existing_launch_and_standalone_nodes_are_reused(monkeypatch, stream, standalone):
     executables = list(stream_cli.STREAM_NODES[stream]) + ["buffer_manager"]
     names = {

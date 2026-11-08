@@ -21,7 +21,8 @@ from .archive_directories import task_directories
 from .lidar_goal_archive import _atomic_write, _safe_name, default_archive_dir
 
 
-SOURCES = frozenset({"phone", "phone_hd", "pocket3", "pocket3_hd", "route_map", "route_screen", "map_fused"})
+SOURCES = frozenset({"phone", "phone_hd", "pocket3", "pocket3_hd", "pocket4", "pocket4_hd",
+                     "route_map", "route_screen", "map_fused"})
 FORMATS = {"image/png": ("PNG", ".png"), "image/jpeg": ("JPEG", ".jpg")}
 
 

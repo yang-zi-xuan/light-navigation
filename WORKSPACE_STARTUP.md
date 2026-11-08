@@ -46,6 +46,21 @@ adb install -r /home/unitree/astra-navigation/releases/phone-gps-helper-latest.a
 
 在手机上完成安装确认、允许精确定位，并在应用设置中填写高德 Web 配置。使用时保持手机解锁、导航助手在前台。没有设置目的地时 `idle` 正常；无卫星定位时 GPS 返回无定位。
 
+## 准备 Pocket 4 云台相机
+
+Pocket 4 装在机身上，镜头离地约 1.55 米，云台归零时朝正前方。用 USB-C 线接到机器人，开机后在相机屏幕上选择“网络摄像头（Webcam）”。只连线不选模式时，它会以存储模式出现几秒后断开，采集程序找不到它。
+
+`robot_stack.sh start` 会同时启动 Pocket 4 采集，它是可选设备：没插或没进摄像头模式时只记录等待，不影响其他采集和导航。模型通过 `robot_observe` 的 `pocket4` / `pocket4_hd` 取图，用 `set_pocket4_view` 转动云台和变焦。
+
+首次安装或换了安装方式后，校准一次云台方向和视场。先停止采集，让相机对着有纹理的场景，再运行：
+
+```bash
+systemctl --user stop astra-sensors
+python3 /home/unitree/astra-navigation/zixuan.yang-dev/sensor_hub/scripts/pocket4_probe.py --calibrate
+```
+
+把输出的 `pan_sign`、`tilt_sign`、`hfov_deg` 填入 `zixuan.yang-dev/sensor_hub/config/sensors_g1_15_navigation.yaml` 的 `pocket4` 段，再执行 `bash robot_stack.sh start`。如果云台归零后没有正对前方，把偏差填入同一段的 `pan_zero_deg` / `tilt_zero_deg`。
+
 ## 启动采集与观察
 
 ```bash

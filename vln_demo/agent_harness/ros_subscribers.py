@@ -133,6 +133,15 @@ def _pocket3_image_observation(record, sensor_key: str, topic: str, freshness_ms
     return result
 
 
+def _pocket4_image_observation(record, sensor_key: str, topic: str, freshness_ms: float, has_jpeg: bool) -> dict:
+    """Pocket 4 frames: both the bridge cache age and the source stamp must be fresh."""
+    result = _pocket3_image_observation(record, sensor_key, topic, freshness_ms, has_jpeg)
+    result["device"] = "dji_osmo_pocket_4"
+    if "error" in result:
+        result["error"] = result["error"].replace("Pocket 3", "Pocket 4")
+    return result
+
+
 def _cloud_values(msg, max_points: int = 256):
     fields = list(msg.fields)
     names = [field.name for field in fields]
@@ -284,7 +293,7 @@ def _encode_bgr_jpeg(image, max_width: int, quality: int) -> tuple[bytes, int, i
 
 
 class RosSensorNode(Node if ROS_AVAILABLE else object):
-    def __init__(self, cloud_topic: str, imu_topic: str, joystick_topic: str, color_topic: str = "/sensors/realsense/color/image_raw", color_max_width: int = 640, color_jpeg_quality: int = 80, phone_topic: str = "/sensors/phone/image_raw", phone_freshness_ms: float = 2500.0, color_zmq_addr: str = "tcp://127.0.0.1:5558", phone_image_hd_topic: str = "/sensors/phone/image_hd_raw", phone_image_hd_max_width: int = 0, phone_image_hd_jpeg_quality: int = 95, phone_image_hd_freshness_ms: float = 2500.0, phone_gps_topic: str = "/sensors/phone/gps/fix", phone_gps_freshness_ms: float = 5000.0, phone_navigation_topic: str = "/sensors/phone/navigation", phone_navigation_freshness_ms: float = 5000.0, pocket3_image_topic: str = "/sensors/pocket3/image_low_raw", pocket3_image_max_width: int = 0, pocket3_image_jpeg_quality: int = 90, pocket3_image_freshness_ms: float = 2500.0, pocket3_image_hd_topic: str = "/sensors/pocket3/image_hd_raw", pocket3_image_hd_max_width: int = 0, pocket3_image_hd_jpeg_quality: int = 95, pocket3_image_hd_freshness_ms: float = 2500.0):
+    def __init__(self, cloud_topic: str, imu_topic: str, joystick_topic: str, color_topic: str = "/sensors/realsense/color/image_raw", color_max_width: int = 640, color_jpeg_quality: int = 80, phone_topic: str = "/sensors/phone/image_raw", phone_freshness_ms: float = 2500.0, color_zmq_addr: str = "tcp://127.0.0.1:5558", phone_image_hd_topic: str = "/sensors/phone/image_hd_raw", phone_image_hd_max_width: int = 0, phone_image_hd_jpeg_quality: int = 95, phone_image_hd_freshness_ms: float = 2500.0, phone_gps_topic: str = "/sensors/phone/gps/fix", phone_gps_freshness_ms: float = 5000.0, phone_navigation_topic: str = "/sensors/phone/navigation", phone_navigation_freshness_ms: float = 5000.0, pocket3_image_topic: str = "/sensors/pocket3/image_low_raw", pocket3_image_max_width: int = 0, pocket3_image_jpeg_quality: int = 90, pocket3_image_freshness_ms: float = 2500.0, pocket3_image_hd_topic: str = "/sensors/pocket3/image_hd_raw", pocket3_image_hd_max_width: int = 0, pocket3_image_hd_jpeg_quality: int = 95, pocket3_image_hd_freshness_ms: float = 2500.0, pocket4_image_topic: str = "/sensors/pocket4/image_low_raw", pocket4_image_jpeg_quality: int = 85, pocket4_image_freshness_ms: float = 2500.0, pocket4_image_hd_topic: str = "/sensors/pocket4/image_hd_raw", pocket4_image_hd_jpeg_quality: int = 90, pocket4_image_hd_freshness_ms: float = 3000.0):
         if not ROS_AVAILABLE:
             raise RuntimeError("ROS2 dependencies unavailable; source the hiking_deploy_g1 ROS setup first")
         super().__init__("vln_sensor_bridge")
@@ -308,6 +317,12 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
         self.pocket3_image_hd_max_width = pocket3_image_hd_max_width
         self.pocket3_image_hd_jpeg_quality = pocket3_image_hd_jpeg_quality
         self.pocket3_image_hd_freshness_ms = pocket3_image_hd_freshness_ms
+        self.pocket4_image_topic = pocket4_image_topic
+        self.pocket4_image_jpeg_quality = pocket4_image_jpeg_quality
+        self.pocket4_image_freshness_ms = pocket4_image_freshness_ms
+        self.pocket4_image_hd_topic = pocket4_image_hd_topic
+        self.pocket4_image_hd_jpeg_quality = pocket4_image_hd_jpeg_quality
+        self.pocket4_image_hd_freshness_ms = pocket4_image_hd_freshness_ms
         self.color_max_width = color_max_width
         self.color_jpeg_quality = color_jpeg_quality
         self._lock = threading.Lock()
@@ -318,7 +333,9 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
         self._phone_hd_jpeg: bytes | None = None
         self._pocket3_jpeg: bytes | None = None
         self._pocket3_hd_jpeg: bytes | None = None
-        self._sensors = {"livox_cloud": None, "livox_imu": None, "joystick": None, "realsense_color": None, "phone_image": None, "phone_image_hd": None, "phone_gps": None, "phone_navigation": None, "pocket3_image": None, "pocket3_image_hd": None}
+        self._pocket4_jpeg: bytes | None = None
+        self._pocket4_hd_jpeg: bytes | None = None
+        self._sensors = {"livox_cloud": None, "livox_imu": None, "joystick": None, "realsense_color": None, "phone_image": None, "phone_image_hd": None, "phone_gps": None, "phone_navigation": None, "pocket3_image": None, "pocket3_image_hd": None, "pocket4_image": None, "pocket4_image_hd": None}
         # Existing phone deployments publish BEST_EFFORT; the Codex profile
         # publishes RELIABLE. A BEST_EFFORT reader matches both, whereas a
         # RELIABLE reader never receives images from the former. Keep only the
@@ -339,6 +356,8 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
             self.create_subscription(Image, phone_image_hd_topic, self._phone_hd_cb, phone_image_qos),
             self.create_subscription(Image, pocket3_image_topic, self._pocket3_cb, camera_image_qos),
             self.create_subscription(Image, pocket3_image_hd_topic, self._pocket3_hd_cb, camera_image_qos),
+            self.create_subscription(Image, pocket4_image_topic, self._pocket4_cb, camera_image_qos),
+            self.create_subscription(Image, pocket4_image_hd_topic, self._pocket4_hd_cb, camera_image_qos),
             self.create_subscription(NavSatFix, phone_gps_topic, self._gps_cb, qos_profile_sensor_data),
             self.create_subscription(String, phone_navigation_topic, self._phone_navigation_cb, 10),
         ]
@@ -428,7 +447,7 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
 
     def _store_image(self, sensor_key: str, topic: str, jpeg_attr: str, msg, max_width=None, quality=None):
         now = time.monotonic_ns()
-        pocket3 = sensor_key in {"pocket3_image", "pocket3_image_hd"}
+        pocket3 = sensor_key in {"pocket3_image", "pocket3_image_hd", "pocket4_image", "pocket4_image_hd"}
         try:
             jpeg, jpeg_width, jpeg_height = jpeg_from_ros_image(
                 int(msg.width), int(msg.height), str(msg.encoding), int(msg.step), msg.data,
@@ -439,7 +458,7 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
                       "encoding": str(msg.encoding), "jpeg_width": jpeg_width, "jpeg_height": jpeg_height,
                       "age_ms": age_ms(now)}
             if pocket3:
-                record["device"] = "dji_osmo_pocket_3"
+                record["device"] = "dji_osmo_pocket_4" if sensor_key.startswith("pocket4") else "dji_osmo_pocket_3"
                 record["header"] = {"frame_id": str(msg.header.frame_id),
                                     "stamp": {"sec": int(msg.header.stamp.sec), "nanosec": int(msg.header.stamp.nanosec)}}
         except Exception as exc:
@@ -473,6 +492,14 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
         self._store_image(
             "pocket3_image_hd", self.pocket3_image_hd_topic, "_pocket3_hd_jpeg", msg,
             max_width=self.pocket3_image_hd_max_width, quality=self.pocket3_image_hd_jpeg_quality)
+
+    def _pocket4_cb(self, msg):
+        self._store_image("pocket4_image", self.pocket4_image_topic, "_pocket4_jpeg", msg,
+                          max_width=0, quality=self.pocket4_image_jpeg_quality)
+
+    def _pocket4_hd_cb(self, msg):
+        self._store_image("pocket4_image_hd", self.pocket4_image_hd_topic, "_pocket4_hd_jpeg", msg,
+                          max_width=0, quality=self.pocket4_image_hd_jpeg_quality)
 
     def _image_frame(self, sensor_key: str, topic: str, jpeg_attr: str, freshness_ms: float):
         now = time.monotonic_ns()
@@ -557,12 +584,33 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
     def pocket3_hd_frame(self):
         return self._pocket3_image_frame("pocket3_image_hd", self.pocket3_image_hd_topic, "_pocket3_hd_jpeg", self.pocket3_image_hd_freshness_ms)
 
+    def _pocket4_image_frame(self, sensor_key: str, topic: str, jpeg_attr: str, freshness_ms: float):
+        with self._lock:
+            item = self._sensors.get(sensor_key)
+            jpeg = getattr(self, jpeg_attr)
+            record = None if item is None else dict(item)
+        result = _pocket4_image_observation(record, sensor_key, topic, freshness_ms, jpeg is not None)
+        if result["ok"]:
+            result["jpeg_base64"] = base64.b64encode(jpeg).decode("ascii")
+            result["mime_type"] = "image/jpeg"
+        return result
+
+    def pocket4_frame(self):
+        return self._pocket4_image_frame("pocket4_image", self.pocket4_image_topic, "_pocket4_jpeg",
+                                         self.pocket4_image_freshness_ms)
+
+    def pocket4_hd_frame(self):
+        return self._pocket4_image_frame("pocket4_image_hd", self.pocket4_image_hd_topic, "_pocket4_hd_jpeg",
+                                         self.pocket4_image_hd_freshness_ms)
+
     def snapshot(self):
         now = time.monotonic_ns()
         with self._lock:
             data = {name: None if item is None else dict(item) for name, item in self._sensors.items()}
             pocket3_cached = getattr(self, "_pocket3_jpeg", None) is not None
             pocket3_hd_cached = getattr(self, "_pocket3_hd_jpeg", None) is not None
+            pocket4_cached = getattr(self, "_pocket4_jpeg", None) is not None
+            pocket4_hd_cached = getattr(self, "_pocket4_hd_jpeg", None) is not None
         data["phone_gps"] = gps_observation(data.get("phone_gps"), self.phone_gps_topic, self.phone_gps_freshness_ms)
         if "phone_navigation" in data:
             data["phone_navigation"] = navigation_observation(data["phone_navigation"], self.phone_navigation_topic, self.phone_navigation_freshness_ms)
@@ -581,6 +629,11 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
             data["pocket3_image_hd"] = _pocket3_image_observation(
                 data["pocket3_image_hd"], "pocket3_image_hd", self.pocket3_image_hd_topic,
                 self.pocket3_image_hd_freshness_ms, pocket3_hd_cached)
+        for key, topic, freshness, cached in (
+                ("pocket4_image", getattr(self, "pocket4_image_topic", ""), getattr(self, "pocket4_image_freshness_ms", 2500.0), pocket4_cached),
+                ("pocket4_image_hd", getattr(self, "pocket4_image_hd_topic", ""), getattr(self, "pocket4_image_hd_freshness_ms", 3000.0), pocket4_hd_cached)):
+            if key in data:
+                data[key] = _pocket4_image_observation(data[key], key, topic, freshness, cached)
         return {"ok": True, "receive_time_ns": now, "sensors": data}
 
     def _publish_stick(self, lx, ly, rx):
