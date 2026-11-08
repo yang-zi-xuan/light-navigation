@@ -201,6 +201,34 @@ class LidarRosBridge:
                     break
         return False
 
+    def pose_at(self, stamp_ns, max_offset_s=1.0):
+        """Robot pose nearest to a sensor timestamp, for tagging pictures.
+
+        Pictures give direction; distances come from the radar map, so the
+        model needs the pose a picture was taken from. Poses and pictures are
+        sampled separately; the nearest pose within a second is close enough.
+        """
+        if isinstance(stamp_ns, bool) or not isinstance(stamp_ns, int) or stamp_ns <= 0:
+            return {"available": False, "reason": "image_stamp_missing"}
+        with self.lock:
+            samples = list(getattr(self, "pose_history", ()))
+            state = copy.deepcopy(self.state_cache)
+        latest = (state or {}).get("pose")
+        if isinstance(latest, dict) and all(isinstance(latest.get(k), (int, float)) for k in ("x", "y", "yaw")):
+            stamp = state.get("pose_stamp_ns")
+            samples.append({"stamp": stamp if isinstance(stamp, int) and stamp > 0 else time.time_ns(),
+                            "session": state.get("map_session_id"), "x": latest["x"], "y": latest["y"],
+                            "yaw": latest["yaw"]})
+        if not samples:
+            return {"available": False, "reason": "no_lidar_pose"}
+        best = min(samples, key=lambda s: abs(s.get("stamp", s.get("t", 0)) - stamp_ns))
+        offset_ms = (best.get("stamp", best.get("t", 0)) - stamp_ns) / 1e6
+        if abs(offset_ms) > max_offset_s * 1000:
+            return {"available": False, "reason": "no_pose_near_image_time", "nearest_offset_ms": round(offset_ms)}
+        return {"available": True, "x": round(best["x"], 3), "y": round(best["y"], 3), "yaw": round(best["yaw"], 4),
+                "yaw_deg": round(math.degrees(best["yaw"]), 1), "map_session_id": best.get("session"),
+                "offset_from_image_ms": round(offset_ms)}
+
     def history(self, session, since_ns, until_ns):
         with self.lock:
             return [dict(sample) for sample in self.pose_history

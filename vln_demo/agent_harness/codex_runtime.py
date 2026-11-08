@@ -555,6 +555,12 @@ class RobotRuntime:
             observer = Pocket3Observer()
             metadata, frames = await observer.observe(
                 {key: value for key, value in args.items() if key != "request_id"}, self.rpc)
+            # Where the returned picture was taken from, at the top of the receipt.
+            for frame in frames.values():
+                for key in ("robot_pose", "gimbal", "view_heading"):
+                    if key in frame:
+                        metadata.setdefault(key, frame[key])
+                break
             record["receipt"] = {**metadata, "request_id": rid}
             self.save()
             return record["receipt"], [{"source": "pocket3" if stream == "low" else "pocket3_hd", "data": frame["jpeg_base64"],

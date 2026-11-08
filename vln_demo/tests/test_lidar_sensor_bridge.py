@@ -3,6 +3,7 @@ import ast
 import copy
 from pathlib import Path
 import json
+import math
 import os
 import re
 import threading
@@ -138,6 +139,34 @@ class LidarSensorBridgeTests(unittest.TestCase):
         bridge = self.jump_bridge(samples)
         self.assertTrue(bridge.localization_jumping("s"))
         self.assertFalse(bridge.localization_jumping("other-session"))
+
+    def test_pictures_are_tagged_with_the_pose_and_heading_they_were_taken_from(self):
+        from agent_harness.ros_sensor_bridge import with_robot_pose
+        bridge = object.__new__(LidarRosBridge)
+        bridge.lock = threading.Lock()
+        now = time.time_ns()
+        bridge.pose_history = [{"t": now - 3000000000, "stamp": now - 3000000000, "session": "s", "x": 0.0, "y": 0.0, "yaw": 0.0, "mode": "radar"},
+                               {"t": now - 1000000000, "stamp": now - 1000000000, "session": "s", "x": 2.0, "y": 0.0, "yaw": math.pi / 2, "mode": "radar"}]
+        bridge.state_cache = {"map_session_id": "s", "pose": {"x": 3.0, "y": 0.0, "yaw": math.pi},
+                              "pose_stamp_ns": now}
+        bridge.received = {"state": time.monotonic()}
+        nearest = bridge.pose_at(now - 1100000000)
+        self.assertTrue(nearest["available"])
+        self.assertEqual((nearest["x"], nearest["yaw_deg"], nearest["offset_from_image_ms"]), (2.0, 90.0, 100))
+        self.assertEqual(bridge.pose_at(now)["x"], 3.0, "the latest state pose counts too")
+        self.assertFalse(bridge.pose_at(now - 9000000000)["available"])
+        self.assertEqual(bridge.pose_at(None)["reason"], "image_stamp_missing")
+        phone = with_robot_pose({"ok": True, "stamp_ns": now - 1000000000}, bridge)
+        self.assertEqual(phone["view_heading"], {"body_bearing_deg": 0.0, "map_yaw_deg": 90.0})
+        pocket = SimpleNamespace(state=lambda: {"ok": True, "zoom_ratio": 2.0, "age_ms": 30,
+                                                "controls": {"pan_deg": {"value": 30.0}, "tilt_deg": {"value": -5.0}}})
+        frame = with_robot_pose({"ok": True, "stamp_ns": now - 1000000000}, bridge, pocket)
+        self.assertEqual(frame["gimbal"]["pan_deg"], 30.0)
+        # Device pan is positive to the right; the body frame is positive to the left.
+        self.assertEqual(frame["view_heading"], {"body_bearing_deg": -30.0, "map_yaw_deg": 60.0})
+        self.assertNotIn("robot_pose", with_robot_pose({"ok": False, "error": "stale"}, bridge))
+        self.assertEqual(with_robot_pose({"ok": True, "stamp_ns": now}, None)["robot_pose"]["reason"],
+                         "lidar_backend_disabled")
 
     def test_points_are_refused_while_lidar_is_down_but_stops_are_held_and_replayed(self):
         bridge = object.__new__(LidarRosBridge)

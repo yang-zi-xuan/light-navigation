@@ -121,6 +121,51 @@ def _with_full_map_sources(payload, lidar):
     return value
 
 
+def _wrap_deg(angle):
+    return (angle + 180.0) % 360.0 - 180.0
+
+
+def with_robot_pose(frame, lidar, pocket3=None):
+    """Tag a camera frame with where the robot stood and which way it looked.
+
+    Pictures give direction; distances come from the radar map, so a picture
+    without its pose cannot be turned into a target. Phone frames look straight
+    ahead; Pocket 3 frames carry the gimbal angles, and ``view_heading`` is the
+    picture centre's bearing in the body frame and on the map.
+    """
+    stamp = frame.get("stamp_ns") if isinstance(frame, dict) else None
+    if not frame.get("ok") or isinstance(stamp, bool) or not isinstance(stamp, int) or stamp <= 0:
+        return frame  # Nothing to locate without a capture time.
+    if lidar is None:
+        pose = {"available": False, "reason": "lidar_backend_disabled"}
+    else:
+        try:
+            pose = lidar.pose_at(frame.get("stamp_ns"))
+        except Exception as exc:
+            pose = {"available": False, "reason": "pose_lookup_failed", "exception": type(exc).__name__}
+    frame["robot_pose"] = pose
+    pan = tilt = None
+    if pocket3 is not None:
+        try:
+            state = pocket3.state()
+        except Exception as exc:
+            state = {"ok": False, "error": type(exc).__name__}
+        controls = state.get("controls") if isinstance(state.get("controls"), dict) else {}
+        pan = (controls.get("pan_deg") or {}).get("value")
+        tilt = (controls.get("tilt_deg") or {}).get("value")
+        frame["gimbal"] = {"ok": bool(state.get("ok")), "pan_deg": pan, "tilt_deg": tilt,
+                           "zoom_ratio": state.get("zoom_ratio"), "age_ms": state.get("age_ms")}
+        if not isinstance(pan, (int, float)):
+            return frame
+    else:
+        pan = 0.0
+    heading = {"body_bearing_deg": round(-pan, 1)}
+    if pose.get("available"):
+        heading["map_yaw_deg"] = round(_wrap_deg(pose["yaw_deg"] - pan), 1)
+    frame["view_heading"] = heading
+    return frame
+
+
 def dispatch_request(request, node, lidar, pocket3, cfg):
     if request == "snapshot":
         response = node.snapshot()
@@ -129,13 +174,13 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
     if request == "realsense_color":
         return node.color_frame()
     if request == "phone_image":
-        return node.phone_frame()
+        return with_robot_pose(node.phone_frame(), lidar)
     if request == "phone_image_hd":
-        return node.phone_hd_frame()
+        return with_robot_pose(node.phone_hd_frame(), lidar)
     if request == "pocket3_image":
-        return node.pocket3_frame()
+        return with_robot_pose(node.pocket3_frame(), lidar, pocket3)
     if request == "pocket3_image_hd":
-        return node.pocket3_hd_frame()
+        return with_robot_pose(node.pocket3_hd_frame(), lidar, pocket3)
     if request == "pocket3_state":
         return pocket3.state()
     if request in ("pocket4_image", "pocket4_image_hd"):

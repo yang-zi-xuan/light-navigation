@@ -103,13 +103,17 @@ class PocketPolicyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_internal_aim_returns_both_images_without_rereading(self):
         runtime, backend = self.runtime()
-        frames = {stream: {'jpeg_base64': backend.image} for stream in ('low', 'hd')}
+        heading = {'body_bearing_deg': -30.0, 'map_yaw_deg': 60.0}
+        frames = {stream: {'jpeg_base64': backend.image, 'view_heading': heading,
+                           'robot_pose': {'available': True, 'x': 1.0}} for stream in ('low', 'hd')}
         observer = AsyncMock(return_value=({'ok': True, 'resolution': 'both'}, frames))
         args = {'request_id': 'look', 'pan_deg': 0, 'tilt_deg': 0, 'resolution': 'both'}
         with patch('agent_harness.pocket3_observation.Pocket3Observer.observe', observer):
             result, images = await runtime.camera(args)
             replay, duplicate_images = await runtime.camera(args)
         self.assertTrue(result['ok'], result)
+        self.assertEqual(result['view_heading'], heading, 'the receipt says which way the picture looked')
+        self.assertEqual(result['robot_pose']['x'], 1.0)
         self.assertTrue(replay['replayed'])
         self.assertEqual(duplicate_images, [])
         self.assertEqual([frame['source'] for frame in images], ['pocket3', 'pocket3_hd'])
