@@ -16,7 +16,7 @@ ENDPOINT = os.getenv("VLN_SENSOR_BRIDGE_ENDPOINT", "ipc:///tmp/vln_sensor_bridge
 
 MOTION_WRITES = frozenset({
     "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "cancel_lidar_goal",
-    "lidar_manual_step", "step", "direct_step", "direct_cancel", "stop",
+    "manual_step", "cancel_manual_step", "step", "direct_step", "direct_cancel", "stop",
 })
 CACHE_READS = frozenset({
     "snapshot", "realsense_color", "phone_image", "phone_image_hd", "pocket3_image",
@@ -166,7 +166,7 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                     "direct_protocol": 1 if lidar is None else None,
                     "direct_duration_min_s": 0.1,
                     "direct_duration_max_s": 3600.0,
-                    "lidar_manual_step": lidar is not None,
+                    "manual_step": lidar is not None,
                     "deferred_writes": getattr(lidar, "deferred", None) is not None}
         if op == "archive_information":
             archive = getattr(node, "information_archive", None)
@@ -183,7 +183,8 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
             return {"ok": description.get("status") in {"queued", "saved", "skipped"},
                     "information_archive": description}
         if op in {"lidar_state", "observe_lidar", "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2",
-                  "query_lidar_goal", "cancel_lidar_goal", "lidar_manual_step"}:
+                  "query_lidar_goal", "cancel_lidar_goal", "manual_step", "query_manual_step",
+                  "cancel_manual_step"}:
             return lidar.request(payload) if lidar else {"ok": False, "error": "lidar_backend_disabled"}
         if op == "pocket4_view":
             pocket4 = getattr(node, "pocket4", None)

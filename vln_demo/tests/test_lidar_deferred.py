@@ -42,9 +42,9 @@ class DeferredWritesTests(unittest.TestCase):
         full = self.deferred.offer(write("d"), "s")
         self.assertEqual(full["error"], "deferral_capacity")
         self.assertFalse(full["accepted"])
-        self.assertEqual(self.deferred.offer({"op": "lidar_manual_step", "request_id": "m"}, "s")["error"],
+        self.assertEqual(self.deferred.offer({"op": "manual_step", "request_id": "m"}, "s")["error"],
                          "unknown_navigation_operation")
-        self.assertNotIn("lidar_manual_step", WRITE_OPS)
+        self.assertNotIn("manual_step", WRITE_OPS)
         self.assertEqual(request_key({"goal_id": "g", "request_id": "r"}), "g")
 
     def test_replay_records_the_lidar_answer_and_queries_then_fall_through(self):

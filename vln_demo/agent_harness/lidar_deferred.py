@@ -1,13 +1,14 @@
-"""Queue writes received while the lidar group restarts, replayed in order afterwards.
+"""Hold writes received while the lidar group restarts and replay them afterwards.
 
 The lidar navigation group restarts as a whole on a localization fault. Its
 services vanish for a few seconds and the queue node then waits for the first
-pose of the new map session before it restores the persisted route. Writes
-that arrive in that window are held here, answered with ``status=deferred``,
-and replayed in arrival order once the queue reports it is ready. Every held
-payload keeps the map session the caller computed its coordinates against, so
-the queue can carry them into the new session. No ROS here: the bridge owns
-the transport and decides when a replay may run.
+pose of the new map session before it restores the persisted route. The bridge
+currently offers only stops here: a stop answered with ``status=deferred`` is
+replayed once the queue is back, so a restored route cannot start walking after
+the model stopped it. New points are refused while the group is down, because
+direct moves keep working meanwhile and a late point would target a position
+computed before the robot moved. No ROS here: the bridge owns the transport and
+decides when a replay may run.
 """
 import copy
 import time

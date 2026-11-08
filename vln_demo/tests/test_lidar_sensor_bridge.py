@@ -91,6 +91,7 @@ class LidarSensorBridgeTests(unittest.TestCase):
     def test_ros_client_service_names_match_actual_manager_services(self):
         root = Path(__file__).resolve().parents[2]
         adapter = root / "lidar_navigation/src/g1_navigation/navigation_bridge/include/navigation_bridge/codex_queue_adapter.hpp"
+        actuator = root / "lidar_navigation/src/g1_navigation/navigation_bridge/src/navigation_bridge_node.cpp"
         def service_names(source, function):
             tree = ast.parse(source)
             return {node.args[1].value for node in ast.walk(tree)
@@ -98,15 +99,21 @@ class LidarSensorBridgeTests(unittest.TestCase):
                     and node.func.attr == function and len(node.args) > 1
                     and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)}
         clients = service_names(Path(__import__("agent_harness.lidar_ros", fromlist=["x"]).__file__).read_text(encoding="utf8"), "create_client")
-        self.assertEqual(clients, {"/g1/navigation/submit", "/g1/navigation/query", "/g1/navigation/cancel",
-                                   "/g1/navigation/manage_queue", "/g1/navigation/manage_queue_v2",
-                                   "/g1/navigation/manual_step"})
+        lidar = {"/g1/navigation/submit", "/g1/navigation/query", "/g1/navigation/cancel",
+                 "/g1/navigation/manage_queue", "/g1/navigation/manage_queue_v2"}
+        # Direct moves are served by the actuator bridge, outside the lidar group.
+        control = {"/g1/control/manual_step", "/g1/control/query", "/g1/control/cancel"}
+        self.assertEqual(clients, lidar | control)
         if adapter.exists():
             # The native C++ queue adapter is the only process serving these names.
             served = set(re.findall(r'create_service<[^>]*>\("(/g1/navigation/[^"]+)"', adapter.read_text(encoding="utf8")))
-            self.assertLessEqual(clients, served)
+            self.assertLessEqual(lidar, served)
+            self.assertNotIn("/g1/navigation/manual_step", served)
+        if actuator.exists():
+            served = set(re.findall(r'create_service<[^>]*>\("(/g1/control/[^"]+)"', actuator.read_text(encoding="utf8")))
+            self.assertLessEqual(control, served)
 
-    def test_writes_during_restart_are_deferred_tagged_and_replayed_in_order(self):
+    def test_points_are_refused_while_lidar_is_down_but_stops_are_held_and_replayed(self):
         bridge = object.__new__(LidarRosBridge)
         bridge.lock = threading.Lock()
         bridge.node = SimpleNamespace(decision_journal=None)
@@ -120,43 +127,27 @@ class LidarSensorBridgeTests(unittest.TestCase):
         client.wait_for_service.return_value = False
         bridge.clients = {op: (client, Mock()) for op in (
             "set_lidar_goal", "manage_lidar_queue_v2", "cancel_lidar_goal", "query_lidar_goal")}
-        first = bridge.request({"op": "manage_lidar_queue_v2", "owner_id": "o", "request_id": "r1",
+        # Direct moves keep working while the group restarts, so a point held
+        # now would later target a position computed before the robot moved.
+        point = bridge.request({"op": "manage_lidar_queue_v2", "owner_id": "o", "request_id": "r1",
                                 "operation": 1, "x": 1.0, "y": 0.0})
-        second = bridge.request({"op": "set_lidar_goal", "owner_id": "o", "goal_id": "r2", "x": 3.0, "y": 0.0,
-                                 "map_session_id": "session-0"})
-        self.assertEqual((first["status"], second["status"]), ("deferred", "deferred"))
-        self.assertTrue(first["accepted"] and first["deferred"])
-        self.assertEqual(first["map_session_id"], "session-1", "untagged writes take the session the model last saw")
-        self.assertEqual(bridge.deferred.pending()[1]["payload"]["map_session_id"], "session-0",
-                         "an explicit session identity is kept")
+        goal = bridge.request({"op": "set_lidar_goal", "owner_id": "o", "goal_id": "r2", "x": 3.0, "y": 0.0})
+        for refused in (point, goal):
+            self.assertFalse(refused["accepted"])
+            self.assertEqual(refused["error"], "lidar_unavailable")
+            self.assertFalse(refused["dispatched"])
+        stop = bridge.request({"op": "cancel_lidar_goal", "owner_id": "o", "goal_id": "", "reason": "stop"})
+        self.assertTrue(stop["ok"] and stop["deferred"], stop)
         client.call_async.assert_not_called()
-        held = bridge.request({"op": "query_lidar_goal", "goal_id": "r1"})
-        self.assertEqual((held["status"], held["found"]), ("deferred", True))
-        # The group is back but still waits for its first pose: keep holding.
+        # Back and restored: the held stop is replayed so a restored route cannot start.
         client.wait_for_service.return_value = True
-        bridge.state_cache = {"map_session_id": "session-2", "restore_pending": True}
-        bridge.received["state"] = time.monotonic()
-        self.assertEqual(bridge.replay(), 0)
-        third = bridge.request({"op": "manage_lidar_queue_v2", "owner_id": "o", "request_id": "r3",
-                                "operation": 5, "x": 5.0, "y": 0.0})
-        self.assertEqual(third["status"], "deferred")
-        # Restored: replay in arrival order through the normal dispatch path.
         bridge.state_cache = {"map_session_id": "session-2", "restore_pending": False}
         bridge.received["state"] = time.monotonic()
         sent = []
-        def dispatch(payload):
-            sent.append(dict(payload))
-            return {"ok": True, "accepted": True, "status": "queued", "coordinates_transformed_from": "session-1"}
-        bridge._dispatch = dispatch
-        self.assertEqual(bridge.replay(), 3)
-        self.assertEqual([p.get("request_id") or p.get("goal_id") for p in sent], ["r1", "r2", "r3"])
-        self.assertEqual([p["map_session_id"] for p in sent], ["session-1", "session-0", "session-2"])
+        bridge._dispatch = lambda payload: (sent.append(dict(payload)), {"ok": True, "cancelled": True})[1]
+        self.assertEqual(bridge.replay(), 1)
+        self.assertEqual([p["op"] for p in sent], ["cancel_lidar_goal"])
         self.assertFalse(bridge.deferred.has_pending())
-        live = bridge.request({"op": "query_lidar_goal", "goal_id": "r1"})
-        self.assertEqual(live["status"], "queued")
-        self.assertTrue(live["replayed_after_restart"])
-        self.assertEqual(live["original_map_session_id"], "session-1")
-        self.assertEqual(bridge.observe()["deferred_writes"]["replayed"], 3)
 
     def test_integer_values_reach_float_fields_and_build_errors_are_definitive(self):
         class StrictRequest:
@@ -177,16 +168,16 @@ class LidarSensorBridgeTests(unittest.TestCase):
         client.wait_for_service.return_value = True
         client.call_async.side_effect = lambda request: (sent.append(request), Future())[1]
         bridge = object.__new__(LidarRosBridge)
-        bridge.clients = {"lidar_manual_step": (client, SimpleNamespace(Request=StrictRequest))}
-        result = bridge.request({"op": "lidar_manual_step", "owner_id": "o", "lx": 0, "duration_s": 2})
+        bridge.clients = {"manual_step": (client, SimpleNamespace(Request=StrictRequest))}
+        result = bridge.request({"op": "manual_step", "owner_id": "o", "lx": 0, "duration_s": 2})
         self.assertTrue(result["accepted"])
         self.assertEqual((sent[0].lx, sent[0].duration_s), (0.0, 2.0))
 
         class BrokenRequest(StrictRequest):
             def __setattr__(self, name, value):
                 raise ValueError("bad field")
-        bridge.clients = {"lidar_manual_step": (client, SimpleNamespace(Request=BrokenRequest))}
-        broken = bridge.request({"op": "lidar_manual_step", "owner_id": "o", "lx": 0.5, "duration_s": 1.0})
+        bridge.clients = {"manual_step": (client, SimpleNamespace(Request=BrokenRequest))}
+        broken = bridge.request({"op": "manual_step", "owner_id": "o", "lx": 0.5, "duration_s": 1.0})
         self.assertFalse(broken["accepted"])
         self.assertFalse(broken["dispatched"])
         self.assertEqual(len(sent), 1, "a request that could not be built is never sent")
@@ -203,7 +194,7 @@ class LidarSensorBridgeTests(unittest.TestCase):
         client.wait_for_service.return_value = False
         bridge.clients = {"set_lidar_goal": (client, Mock())}
         result = bridge.request({"op": "set_lidar_goal", "owner_id": "o", "goal_id": "g", "x": 0.0, "y": 0.0})
-        self.assertEqual(result["error"], "navigation_service_unavailable")
+        self.assertEqual(result["error"], "lidar_unavailable")
         self.assertFalse(result["accepted"])
         self.assertFalse(bridge.deferred.has_pending())
 

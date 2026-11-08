@@ -12,6 +12,10 @@ from .lidar_deferred import WRITE_OPS, DeferredWrites, request_key
 from .lidar_fused import (ESDF_TOPIC, OBSTACLES_TOPIC, InvalidFusedMap,
                           fused_observation, read_esdf, read_obstacles)
 
+# Served by the actuator bridge, not the lidar group.
+MANUAL_OPS = frozenset({"manual_step", "query_manual_step", "cancel_manual_step"})
+POINT_OPS = frozenset({"set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2"})
+
 
 class LidarRosBridge:
     def __init__(self, node):
@@ -67,7 +71,10 @@ class LidarRosBridge:
         self.subscriptions = [
             node.create_subscription(String, "/g1/navigation/state", lambda msg: self.update("state", msg), qos),
             node.create_subscription(OccupancyGrid, ESDF_TOPIC, self.update_esdf, qos),
-            node.create_subscription(PointCloud2, OBSTACLES_TOPIC, self.update_obstacles, obstacle_qos)]
+            node.create_subscription(PointCloud2, OBSTACLES_TOPIC, self.update_obstacles, obstacle_qos),
+            # The actuator bridge publishes its own state, independent of the lidar group.
+            node.create_subscription(String, "/g1/navigation/bridge_state", self.update_control, qos)]
+        self.control_cache = None
         self.clients = {
             "set_lidar_goal": (node.create_client(SubmitNavigationGoal, "/g1/navigation/submit"), SubmitNavigationGoal),
             "query_lidar_goal": (node.create_client(QueryNavigationGoal, "/g1/navigation/query"), QueryNavigationGoal),
@@ -75,7 +82,42 @@ class LidarRosBridge:
             "manage_lidar_queue_v2": (node.create_client(ManageFusionWaypointQueue, "/g1/navigation/manage_queue_v2"), ManageFusionWaypointQueue),
             "cancel_lidar_goal": (node.create_client(CancelNavigationGoal, "/g1/navigation/cancel"), CancelNavigationGoal)}
         if ManualStep is not None:
-            self.clients["lidar_manual_step"] = (node.create_client(ManualStep, "/g1/navigation/manual_step"), ManualStep)
+            # Direct moves are served by the actuator bridge, which runs outside
+            # the lidar group and keeps working while it restarts.
+            self.clients["manual_step"] = (node.create_client(ManualStep, "/g1/control/manual_step"), ManualStep)
+        self.clients["query_manual_step"] = (
+            node.create_client(QueryNavigationGoal, "/g1/control/query"), QueryNavigationGoal)
+        self.clients["cancel_manual_step"] = (
+            node.create_client(CancelNavigationGoal, "/g1/control/cancel"), CancelNavigationGoal)
+
+    def update_control(self, msg):
+        try:
+            value = json.loads(msg.data)
+        except (ValueError, TypeError):
+            return
+        if isinstance(value, dict):
+            with self.lock:
+                self.control_cache = value
+                self.received["control"] = time.monotonic()
+
+    def control_status(self):
+        """Direct-move outlet state; works whether or not the lidar group is up."""
+        with self.lock:
+            value = copy.deepcopy(getattr(self, "control_cache", None))
+            received = self.received.get("control")
+        if value is None or received is None:
+            return {"available": False, "reason": "actuator_bridge_not_seen"}
+        age = time.monotonic() - received
+        available = bool(age <= 1.0 and value.get("sdk_status_fresh") and value.get("ready")
+                         and not value.get("manual_latched") and not value.get("remote_active")
+                         and not value.get("sdk_paused") and value.get("control_enabled", True))
+        result = {"available": available, "age_s": round(age, 2), "manual_step": value.get("manual_step")}
+        if not available:
+            result["reason"] = ("actuator_bridge_stale" if age > 1.0 else
+                                "manual_takeover" if value.get("manual_latched") or value.get("remote_active") else
+                                "paused" if value.get("sdk_paused") or not value.get("control_enabled", True) else
+                                "sdk_not_ready")
+        return result
 
     def update(self, key, msg):
         if key != "state":
@@ -121,7 +163,7 @@ class LidarRosBridge:
         now = time.time_ns()
         if history and now - history[-1]["t"] < 200000000:
             return
-        step = value.get("manual_step")
+        step = (getattr(self, "control_cache", None) or {}).get("manual_step")
         if isinstance(step, dict) and step.get("active"):
             mode = "direct"
         elif value.get("active_id") and value.get("status") not in ("idle", "paused", "manual"):
@@ -130,6 +172,24 @@ class LidarRosBridge:
             mode = "idle"
         history.append({"t": now, "session": value.get("map_session_id"), "x": float(x), "y": float(y),
                         "yaw": float(yaw), "mode": mode})
+
+    def localization_jumping(self, session, window_s=3.0, max_speed=1.5):
+        """Poses of this session moved faster than the robot can walk recently.
+
+        Localization usually drifts like this for a few seconds before the
+        lidar group restarts; the tracker then follows a wrong position.
+        """
+        history = getattr(self, "pose_history", None)
+        if not history:
+            return False
+        since = time.time_ns() - int(window_s * 1e9)
+        with self.lock:
+            recent = [s for s in history if s["session"] == session and s["t"] >= since]
+        for a, b in zip(recent, recent[1:]):
+            dt = (b["t"] - a["t"]) / 1e9
+            if dt > 0 and math.hypot(b["x"] - a["x"], b["y"] - a["y"]) / dt > max_speed:
+                return True
+        return False
 
     def history(self, session, since_ns, until_ns):
         with self.lock:
@@ -230,7 +290,7 @@ class LidarRosBridge:
                 archive.close()
 
     def _archive_submission(self, payload, result, submitted_ns, map_session_id, snapshot_factory=None):
-        if payload.get("op") == "lidar_manual_step":
+        if payload.get("op") == "manual_step":
             motion = getattr(self, "motion_archive", None)
             if motion is not None:
                 try:
@@ -283,7 +343,7 @@ class LidarRosBridge:
         context = payload.get("archive_context")
         if isinstance(context, dict) and context.get("source_snapshot_id") not in (None, ""):
             return None  # Explicit historical evidence must never be substituted.
-        if payload.get("op") == "lidar_manual_step":
+        if payload.get("op") == "manual_step":
             if getattr(self, "motion_archive", None) is None:
                 return None
         else:
@@ -325,9 +385,14 @@ class LidarRosBridge:
             obstacles = _frozen["layers"].get("obstacles")
             errors = _frozen["layer_errors"]
             now_ns, now_mono = _frozen["captured_ns"], _frozen["captured_monotonic"]
+        control = self.control_status() if _frozen is None and hasattr(self, "lock") else None
         if value is None:
-            return {"ok": False, "error": "navigation_not_received",
-                    "deferred_writes": self._deferred_summary()}
+            result = {"ok": False, "error": "navigation_not_received", "lidar_available": False,
+                      "lidar_reason": "lidar_navigation_not_running",
+                      "deferred_writes": self._deferred_summary()}
+            if control is not None:
+                result["control"] = control
+            return result
         value["bridge_age_s"] = max(0, now_mono - received)
         value.pop("images", None)
         value["deferred_writes"] = self._deferred_summary()
@@ -338,6 +403,26 @@ class LidarRosBridge:
         value["ok"] = value["bridge_age_s"] <= 3.0
         if not value["ok"]:
             value["error"] = "navigation_state_stale"
+        # Can a radar goal start now? A restarting group goes silent, then waits
+        # for its first pose before it accepts or restores points.
+        if not value["ok"]:
+            value.update(lidar_available=False, lidar_reason="lidar_restarting_or_stopped")
+        elif value.get("restore_pending"):
+            value.update(lidar_available=False, lidar_reason="lidar_restarting")
+        elif (value.get("operator_paused") or value.get("manual_latched") or value.get("sdk_paused")
+              or value.get("remote_active")):
+            value.update(lidar_available=False, lidar_reason="paused_or_takeover")
+        elif not value.get("fresh"):
+            value.update(lidar_available=False, lidar_reason="localization_not_ready")
+        elif _frozen is None and self.localization_jumping(value.get("map_session_id")):
+            value.update(lidar_available=False, lidar_reason="localization_jumping")
+        else:
+            value["lidar_available"] = True
+        if control is not None:
+            value["control"] = control
+            # The queue mirrors the bridge's report only while it runs; the
+            # bridge's own report is the authority for direct moves.
+            value["manual_step"] = control.get("manual_step")
         if not include_image:
             return value
         value.update(navigation_state_ok=value["ok"], state_bridge_age_s=value["bridge_age_s"],
@@ -429,7 +514,11 @@ class LidarRosBridge:
         return session if isinstance(session, str) else ""
 
     def _should_defer(self, op, service_ready):
-        if op not in WRITE_OPS or getattr(self, "deferred", None) is None:
+        # Only a stop is held across a restart, so a restored route cannot start
+        # walking after the model stopped it. A new point while the lidar group
+        # is down is refused: the robot may move directly meanwhile, and a late
+        # replay would send it to a goal computed for another position.
+        if op != "cancel_lidar_goal" or getattr(self, "deferred", None) is None:
             return False
         state, recent = self._recent_state(getattr(self, "restart_window_s", 30.0))
         if not recent:
@@ -498,8 +587,10 @@ class LidarRosBridge:
         if not service_ready:
             # No request was sent: callers need not reconcile a nonexistent
             # dispatch. A timeout after call_async remains an unknown outcome.
-            result = {"ok": False, "error": "navigation_service_unavailable", "dispatched": False}
-            if op in {"set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "lidar_manual_step"}:
+            unavailable = ("actuator_bridge_unavailable" if op in MANUAL_OPS else
+                           "lidar_unavailable" if op in POINT_OPS else "navigation_service_unavailable")
+            result = {"ok": False, "error": unavailable, "dispatched": False}
+            if op in {"set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "manual_step"}:
                 result["accepted"] = False
             return result
         result = self._dispatch(payload)
@@ -529,7 +620,7 @@ class LidarRosBridge:
                     # routinely send 0 or 2 for 0.0 or 2.0.
                     if fields[name] in ("double", "float") and type(value) is int:
                         value = float(value)
-                    if name == "segments" and op == "lidar_manual_step":
+                    if name == "segments" and op == "manual_step":
                         value = self._manual_segments(value)
                     setattr(request, name, value)
             # Identity here describes the image coordinate frame only. It is
@@ -569,7 +660,7 @@ class LidarRosBridge:
                 # Raised while building the request: nothing reached the robot.
                 result.update(accepted=False, dispatched=False)
         if submitted_ns is not None:
-            if op == "lidar_manual_step":
+            if op == "manual_step":
                 self._predict_manual_end(payload, result)
             self._archive_submission(payload, result, submitted_ns, map_session_id, snapshot_factory)
         return self._archive_status(payload, result)
@@ -593,6 +684,9 @@ class LidarRosBridge:
             return
         with self.lock:
             pose = copy.deepcopy((self.state_cache or {}).get("pose"))
+            received = self.received.get("state")
+        if received is None or time.monotonic() - received > 1.0:
+            return  # Lidar down or restarting: no current map pose to predict from.
         try:
             from .motion_plan import predict_path
             end = predict_path(pose, plan.get("segments", []), samples_per_segment=8)["end"]

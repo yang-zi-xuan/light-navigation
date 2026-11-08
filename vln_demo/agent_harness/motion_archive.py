@@ -301,7 +301,8 @@ def _yaw_text(yaw):
     return "{:.0f}°".format(math.degrees(yaw)) if _finite(yaw) else "未知"
 
 
-def render_move_view(png, geometry, start, plan, predicted, *, title_time, reason, status, request_id, actual=None):
+def render_move_view(png, geometry, start, plan, predicted, *, title_time, reason, status, request_id, actual=None,
+                     body_frame=False):
     points = [(p[0], p[1]) for p in predicted["points"]]
     if actual:
         points.extend((p["x"], p["y"]) for p in actual["samples"])
@@ -320,8 +321,12 @@ def render_move_view(png, geometry, start, plan, predicted, *, title_time, reaso
                   avoid=[(start["x"], start["y"])])
     canvas.scale_bar()
     net = plan["predicted_body_displacement"]
-    lines = ["起点 ({:.2f}, {:.2f})，朝向 {}  →  预计到 ({:.2f}, {:.2f})，朝向 {}".format(
-                start["x"], start["y"], _yaw_text(start["yaw"]), end["x"], end["y"], _yaw_text(end["yaw"])),
+    if body_frame:
+        first = "雷达未运行，无地图位姿；按机身坐标画出（起点朝右，格子 1 m）"
+    else:
+        first = "起点 ({:.2f}, {:.2f})，朝向 {}  →  预计到 ({:.2f}, {:.2f})，朝向 {}".format(
+            start["x"], start["y"], _yaw_text(start["yaw"]), end["x"], end["y"], _yaw_text(end["yaw"]))
+    lines = [first,
              "分段：" + describe_segments(plan["segments"]),
              "合计：前 {:.2f} m，左 {:.2f} m，转 {:+.0f}°，用时 {:.1f} s；开环执行，不避障".format(
                 net["forward_m"], net["left_m"], net["turn_deg"], plan["total_duration_s"])]
@@ -333,9 +338,33 @@ def render_move_view(png, geometry, start, plan, predicted, *, title_time, reaso
     lines.append("回执：{}　请求：{}".format(status, request_id))
     lines.append("图例：蓝圆为起点（约机身大小）和朝向，橙线为预计路径（数字是各段终点）"
                  + ("，紫线为实际轨迹" if actual else "，执行后另存实际轨迹图"))
-    title = "直控 · {} · {}".format("执行结果" if actual else "下发", title_time)
+    title = "直控 · {} · {}{}".format("执行结果" if actual else "下发", title_time, " · 无雷达" if body_frame else "")
     return _compose(canvas, title, lines, ACTUAL if actual else DIRECT), {
         "viewport_m": canvas.viewport_m, "metres_per_pixel": canvas.metres_per_pixel}
+
+
+def body_frame_base(plan, margin_m=1.5):
+    """Blank 1 m grid in the robot's own frame for moves made without a lidar map."""
+    path = predict_path({"x": 0.0, "y": 0.0, "yaw": 0.0}, plan.get("segments", []))
+    xs = [p[0] for p in path["points"]]
+    ys = [p[1] for p in path["points"]]
+    xmin, xmax = math.floor(min(xs) - margin_m - 3), math.ceil(max(xs) + margin_m + 3)
+    ymin, ymax = math.floor(min(ys) - margin_m - 3), math.ceil(max(ys) + margin_m + 3)
+    scale = 20
+    width, height = int((xmax - xmin) * scale), int((ymax - ymin) * scale)
+    image = Image.new("RGB", (width, height), (250, 250, 250))
+    draw = ImageDraw.Draw(image)
+    for x in range(int(xmin), int(xmax) + 1):
+        u = (x - xmin) * scale
+        draw.line((u, 0, u, height), fill=(150, 150, 150) if x == 0 else (222, 222, 222), width=1)
+    for y in range(int(ymin), int(ymax) + 1):
+        v = (ymax - y) * scale
+        draw.line((0, v, width, v), fill=(150, 150, 150) if y == 0 else (222, 222, 222), width=1)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    geometry = {"xmin": float(xmin), "xmax": float(xmax), "ymin": float(ymin), "ymax": float(ymax),
+                "plot_rect": [0, 0, width - 1, height - 1]}
+    return buffer.getvalue(), geometry
 
 
 def render_overview(png, geometry, samples, entries, *, title, lines):
@@ -528,35 +557,45 @@ class MotionArchive:
         if start is None and not error:
             error = "snapshot_pose_missing"
         status = _status_text(receipt)
-        if error:
+        if error and not plan.get("segments"):
             record["archive"] = dict(description, status="error", error=error)
             _atomic_write(Path(description["record_path"]),
                           json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8"))
             self._finish(job, status="error", error=error)
             return
+        frame = "map"
+        if error:
+            # No lidar map (not running or restarting): draw the planned moves in
+            # the robot's own frame so the decision is still readable.
+            frame, record["map_unavailable"] = "body", error
+            start = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+            png, geometry = body_frame_base(plan)
+        else:
+            png, geometry = snapshot_base(snapshot)
         if start["yaw"] is None:
             start["yaw"] = 0.0
         predicted = predict_path(start, plan.get("segments", []))
-        png, geometry = snapshot_base(snapshot)
         image, details = render_move_view(png, geometry, start, plan, predicted,
                                           title_time=_clock(job["submitted_ns"]), reason=payload.get("reason"),
-                                          status=status, request_id=job["request_id"])
+                                          status=status, request_id=job["request_id"],
+                                          body_frame=frame == "body")
         _atomic_write(Path(description["view_path"]), image)
         self._directories.persist(job["task_id"], _atomic_write)
         end = predicted["end"]
-        record.update(start=start, predicted_end={"x": end["x"], "y": end["y"], "yaw": end["yaw"]},
+        record.update(frame=frame, start=start, predicted_end={"x": end["x"], "y": end["y"], "yaw": end["yaw"]},
                       predicted_path=[[round(p[0], 3), round(p[1], 3)] for p in predicted["points"]],
-                      source_snapshot_id=snapshot.get("snapshot_id"), view=details,
-                      archive=dict(description, status="saved"))
+                      source_snapshot_id=(snapshot or {}).get("snapshot_id") if frame == "map" else None,
+                      view=details, archive=dict(description, status="saved"))
         _atomic_write(Path(description["record_path"]),
                       json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8"))
         self._finish(job, status="saved")
         entry = {"key": description["command_id"], "source": "direct", "kind": "move", "time_ns": job["submitted_ns"],
-                 "request_id": job["request_id"], "session": job["map_session_id"], "start": start,
+                 "request_id": job["request_id"], "session": job["map_session_id"] if frame == "map" else None,
+                 "frame": frame, "start": start,
                  "goal": {"x": end["x"], "y": end["y"], "yaw": end["yaw"]}, "reason": payload.get("reason"),
                  "status": status, "view": Path(description["view_path"]).name, "plan": plan}
-        self._register(job["task_id"], entry, base=(png, geometry))
-        if receipt.get("accepted") is True and self.history is not None:
+        self._register(job["task_id"], entry, base=(png, geometry) if frame == "map" else None)
+        if receipt.get("accepted") is True and self.history is not None and frame == "map":
             delay = max(0.0, (job["submitted_ns"] - time.time_ns()) / 1e9) + plan.get("total_duration_s", 0) \
                 + self.result_delay_s
             follow = {"type": "move_result", "job": job, "record": record, "predicted": predicted,
@@ -681,7 +720,8 @@ def _index(entries, overview_names):
              "|---|---|---|---|---|---|---|---|"]
     for entry in entries:
         start = entry["start"]
-        origin = "({:.2f}, {:.2f}, {})".format(start["x"], start["y"], _yaw_text(start["yaw"]))
+        origin = ("雷达未运行，无地图位姿" if entry.get("frame") == "body" else
+                  "({:.2f}, {:.2f}, {})".format(start["x"], start["y"], _yaw_text(start["yaw"])))
         goal = entry.get("goal") or {}
         if entry["source"] == "radar":
             relative = entry.get("relative") or {}
@@ -690,8 +730,9 @@ def _index(entries, overview_names):
                 goal.get("x", 0), goal.get("y", 0), relative.get("forward_m", 0), relative.get("left_m", 0))
             outcome = entry.get("status")
         else:
-            target = "预计到 ({:.2f}, {:.2f})；{}".format(goal.get("x", 0), goal.get("y", 0),
-                                                       describe_segments(entry["plan"].get("segments", [])))
+            moves = describe_segments(entry["plan"].get("segments", []))
+            target = (moves if entry.get("frame") == "body" else
+                      "预计到 ({:.2f}, {:.2f})；{}".format(goal.get("x", 0), goal.get("y", 0), moves))
             result = entry.get("result") or {}
             if result.get("status") == "saved":
                 actual = result["actual_body_displacement"]

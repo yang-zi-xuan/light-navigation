@@ -54,7 +54,7 @@ def compact_state(state):
             "esdf_reused", "esdf_age_s", "obstacles_age_s", "source_received_ages_s",
             "synchronized", "esdf_snapshot_reused", "freshness_basis",
             "manual_step", "restored", "restore_pending", "restore_count", "restored_from_session",
-            "session_lineage", "deferred_writes")
+            "session_lineage", "deferred_writes", "lidar_available", "lidar_reason", "control")
     result = {key: state[key] for key in keys if key in state}
     for key in ("active_goal", "pending_goal", "last_goal"):
         if isinstance(state.get(key), dict):
@@ -133,7 +133,9 @@ class RobotRuntime:
 
     def bind(self, state, view=None):
         session_key = "map_session_id" if self.backend == "lidar" else "bridge_session_id"
-        if not state.get("ok"):
+        # With the lidar group down, the actuator bridge still answers: a direct
+        # move only needs proof that this owner looked before moving.
+        if not state.get("ok") and not (self.backend == "lidar" and isinstance(state.get("control"), dict)):
             return None
         if self.backend == "direct" and (not state.get(session_key) or "control_epoch" not in state):
             return None
@@ -355,7 +357,7 @@ class RobotRuntime:
                            "bridge_session_id": binding["bridge_session_id"], "control_epoch": binding["control_epoch"],
                            **{key: float(wire_segments[0][key]) for key in ("lx", "ly", "rx", "duration_s")}}
             elif name == "robot_move":
-                payload = {"op": "lidar_manual_step", "owner_id": self.owner, "request_id": wire_id,
+                payload = {"op": "manual_step", "owner_id": self.owner, "request_id": wire_id,
                            "map_session_id": binding.get("map_session_id", ""), "reason": args["reason"],
                            "segments": [{key: float(segment[key]) for key in ("lx", "ly", "rx", "duration_s")}
                                         for segment in wire_segments],
@@ -398,6 +400,9 @@ class RobotRuntime:
             receipt = failure("receipt_pending", command_outcome_unknown=True, request_id=rid, command_id=wire_id)
             record = {"signature": signature, "wire_id": wire_id, "owner": self.owner,
                       "backend": self.backend, "receipt": receipt}
+            if name == "robot_move" and self.backend == "lidar":
+                # Served by the actuator bridge, which outlives lidar restarts.
+                record["channel"] = "control"
             self.records[rid] = record
             self.dispatched = True
             self.save()  # write-ahead: a killed CLI must never blindly resubmit
@@ -414,7 +419,7 @@ class RobotRuntime:
                 # An older running bridge must not silently drop the new
                 # clear/retain choice or receive a fallback motion request.
                 reply = failure("navigation_queue_choice_unsupported", dispatched=False)
-            elif payload["op"] == "lidar_manual_step" and reply.get("error") in {
+            elif payload["op"] == "manual_step" and reply.get("error") in {
                     "unknown request", "unknown_navigation_operation", "lidar_backend_disabled"}:
                 # A bridge without the manual-step op never started anything.
                 reply = failure("manual_step_unsupported", dispatched=False)
@@ -453,8 +458,12 @@ class RobotRuntime:
             return record["receipt"]
         if record["backend"] == "camera":
             return dict(record["receipt"])
-        payload = ({"op": "query_lidar_goal", "goal_id": record["wire_id"]} if record["backend"] == "lidar"
-                   else {"op": "direct_query", "request_id": record["wire_id"], "owner_id": record["owner"]})
+        if record.get("channel") == "control":
+            payload = {"op": "query_manual_step", "goal_id": record["wire_id"]}
+        elif record["backend"] == "lidar":
+            payload = {"op": "query_lidar_goal", "goal_id": record["wire_id"]}
+        else:
+            payload = {"op": "direct_query", "request_id": record["wire_id"], "owner_id": record["owner"]}
         reply = await self.rpc(payload)
         if reply.get("found") is True:
             # Facts only the submission knew survive a progress refresh.
@@ -482,12 +491,27 @@ class RobotRuntime:
                 for record in self.records.values():
                     if (record.get("owner") == self.owner and record.get("backend") == "lidar"
                             and record.get("receipt", {}).get("command_outcome_unknown")):
-                        cancelled = await self.rpc({"op": "cancel_lidar_goal", "goal_id": record["wire_id"],
+                        op = "cancel_manual_step" if record.get("channel") == "control" else "cancel_lidar_goal"
+                        cancelled = await self.rpc({"op": op, "goal_id": record["wire_id"],
                                                     "owner_id": self.owner, "reason": reason})
+                        if cancelled.get("dispatched") is False and op == "cancel_manual_step":
+                            # No actuator bridge: nothing of this request can be moving.
+                            cancelled = {**cancelled, "ok": True}
                         fences.append({"command_id": record["wire_id"], **cancelled})
             payload = ({"op": "cancel_lidar_goal", "goal_id": "", "owner_id": self.owner, "reason": reason}
                        if self.backend == "lidar" else {"op": "direct_cancel", "owner_id": self.owner, "reason": reason})
             reply = await self.rpc(payload)
+            if self.backend == "lidar" and any(record.get("channel") == "control" and record["owner"] == self.owner
+                                               for record in self.records.values()):
+                # Stop both ways of moving. A component that is not running has
+                # nothing to stop; its refusal to receive is not a failed stop.
+                direct = await self.rpc({"op": "cancel_manual_step", "goal_id": "", "owner_id": self.owner,
+                                         "reason": reason})
+                lidar_ok = bool(reply.get("ok")) or reply.get("dispatched") is False
+                direct_ok = bool(direct.get("ok")) or direct.get("dispatched") is False
+                reply = {**reply, "ok": lidar_ok and direct_ok, "lidar_stop": dict(reply),
+                         "direct_stop": direct,
+                         "manual_step_cancelled": bool(direct.get("manual_step_cancelled"))}
             if fences:
                 reply = {**reply, "unresolved_cancellations": fences}
                 if not all(fence.get("ok") for fence in fences):

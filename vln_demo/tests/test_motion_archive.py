@@ -85,7 +85,7 @@ class MotionArchiveTests(unittest.TestCase):
             for i in range(12):
                 self.samples.append({"t": submitted + i * 100000000, "session": "map-1",
                                      "x": 1.0 + i * .08, "y": 2.0, "yaw": 0.0, "mode": "direct"})
-        payload = {"op": "lidar_manual_step", "request_id": "wire-1", "owner_id": "owner", "reason": "过门",
+        payload = {"op": "manual_step", "request_id": "wire-1", "owner_id": "owner", "reason": "过门",
                    "segments": wire, "plan": plan, "archive_context": {"task_id": "task-a", "request_id": "move-1"}}
         receipt = {"ok": True, "accepted": True, "status": "executing"}
         description = self.archive.enqueue_move(payload, receipt, submitted_ns=submitted, map_session_id="map-1",
@@ -126,17 +126,31 @@ class MotionArchiveTests(unittest.TestCase):
         self.assertIn("雷达", index)
         self.assertIn("前 5.00 左 0.00", index)
 
-    def test_rejected_or_snapshotless_moves_record_without_a_result(self):
-        plan, wire = plan_move([{"turn_deg": 20}])
-        payload = {"op": "lidar_manual_step", "request_id": "wire-2", "plan": plan, "segments": wire,
-                   "archive_context": {"task_id": "task-c", "request_id": "m2"}}
+    def test_moves_without_a_lidar_map_are_drawn_in_the_robot_frame(self):
+        plan, wire = plan_move([{"turn_deg": 20}, {"forward_m": 1.5}])
+        payload = {"op": "manual_step", "request_id": "wire-2", "plan": plan, "segments": wire,
+                   "reason": "雷达重启中", "archive_context": {"task_id": "task-c", "request_id": "m2"}}
+        description = self.archive.enqueue_move(payload, {"accepted": True, "status": "executing"},
+                                                submitted_ns=time.time_ns(), map_session_id="",
+                                                snapshot_factory=lambda: {"ok": False, "error": "navigation_not_received"})
+        self.assertTrue(wait_for(lambda: (self.archive.lookup("wire-2") or {}).get("status") == "saved"))
+        record = json.loads(Path(description["record_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(record["frame"], "body")
+        self.assertEqual(record["map_unavailable"], "navigation_not_received")
+        self.assertTrue(Path(description["view_path"]).exists())
+        self.assertFalse(Path(description["result_path"]).exists(), "no lidar trail, so no result picture")
+        task = Path(description["record_path"]).parent.parent
+        self.assertTrue(wait_for(lambda: (task / "决策索引.md").exists()))
+        self.assertIn("雷达未运行", (task / "决策索引.md").read_text(encoding="utf-8"))
+
+    def test_a_move_without_a_plan_or_map_records_the_error(self):
+        payload = {"op": "manual_step", "request_id": "wire-3", "archive_context": {"task_id": "task-d"}}
         description = self.archive.enqueue_move(payload, {"accepted": False, "error": "manual_takeover"},
                                                 submitted_ns=time.time_ns(), map_session_id="map-1",
                                                 snapshot_factory=lambda: {"ok": False, "error": "no_map"})
-        self.assertTrue(wait_for(lambda: (self.archive.lookup("wire-2") or {}).get("status") == "error"))
+        self.assertTrue(wait_for(lambda: (self.archive.lookup("wire-3") or {}).get("status") == "error"))
         record = json.loads(Path(description["record_path"]).read_text(encoding="utf-8"))
         self.assertEqual(record["archive"]["error"], "no_map")
-        self.assertFalse(Path(description["result_path"]).exists())
 
 
 if __name__ == "__main__":

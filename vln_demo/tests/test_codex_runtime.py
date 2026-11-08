@@ -46,7 +46,7 @@ class Backend:
         if op == 'archive_information':
             return {'ok': True, 'information_archive': {'status': 'queued',
                     'observation_id': payload['observation_id']}}
-        if op in {'set_lidar_goal', 'manage_lidar_queue', 'manage_lidar_queue_v2', 'direct_step', 'lidar_manual_step'}:
+        if op in {'set_lidar_goal', 'manage_lidar_queue', 'manage_lidar_queue_v2', 'direct_step', 'manual_step'}:
             key = 'bridge_session_id' if op == 'direct_step' else 'map_session_id'
             if op == 'direct_step' and (payload.get(key) != self.state[key] or payload['control_epoch'] != self.state['control_epoch']):
                 return {'ok': False, 'accepted': False, 'error': 'control_changed'}
@@ -55,25 +55,25 @@ class Backend:
             rid = payload.get('goal_id', payload.get('request_id'))
             reply = {'ok': not self.unknown, 'accepted': not self.unknown, 'status': 'executing',
                      'command_outcome_unknown': self.unknown}
-            if op == 'lidar_manual_step':
+            if op == 'manual_step':
                 reply['kind'] = 'manual_step'
-            if self.deferred and op != 'lidar_manual_step':
+            if self.deferred and op != 'manual_step':
                 reply = {'ok': True, 'accepted': True, 'status': 'deferred', 'deferred': True,
                          'reason': 'navigation_restarting'}
             self.receipts[rid] = reply
             if self.lose_receipt:
                 return {'ok': False, 'error': 'bridge_unavailable', 'transport_unknown': True}
             return reply
-        if op in {'query_lidar_goal', 'direct_query'}:
+        if op in {'query_lidar_goal', 'direct_query', 'query_manual_step'}:
             rid = payload.get('goal_id', payload.get('request_id'))
             return {**self.receipts.get(rid, {}), 'found': rid in self.receipts}
-        if op in {'cancel_lidar_goal', 'direct_cancel'}:
+        if op in {'cancel_lidar_goal', 'direct_cancel', 'cancel_manual_step'}:
             return {'ok': True, 'cancelled': True}
         return {'ok': False, 'error': 'unexpected_request'}
 
     def motions(self):
         return [x for x in self.calls if isinstance(x, dict) and x['op'] in {
-            'set_lidar_goal', 'manage_lidar_queue', 'manage_lidar_queue_v2', 'direct_step', 'lidar_manual_step'}]
+            'set_lidar_goal', 'manage_lidar_queue', 'manage_lidar_queue_v2', 'direct_step', 'manual_step'}]
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -96,7 +96,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.calls, [{'op': 'lidar_state'}])
         self.assertLess(len(str(data)), 1000)
 
-    async def test_lidar_backend_runs_manual_step_through_the_navigation_bridge(self):
+    async def test_lidar_backend_runs_manual_step_through_the_actuator_bridge(self):
         runtime, fake = self.runtime()
         args = await self.args(runtime, 'robot_move')
         first, _ = await runtime.call('robot_move', args)
@@ -105,7 +105,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first['kind'], 'manual_step')
         self.assertFalse(first['command_outcome_unknown'])
         sent = fake.motions()[0]
-        self.assertEqual(sent['op'], 'lidar_manual_step')
+        self.assertEqual(sent['op'], 'manual_step')
         self.assertEqual(sent['owner_id'], runtime.owner)
         self.assertEqual(sent['map_session_id'], 'map-1')
         # 0.5 m at the default 0.6 m/s plus the forward startup lag.
@@ -125,11 +125,39 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(again['replayed'])
         queried, _ = await runtime.call('robot_query', {'request_id': 'one'})
         self.assertTrue(queried['found'])
+        # Queried and stopped at the actuator bridge, which outlives lidar restarts.
         self.assertEqual([p['op'] for p in fake.calls if p['op'] != 'lidar_state'],
-                         ['lidar_manual_step', 'query_lidar_goal'])
+                         ['manual_step', 'query_manual_step'])
         stopped, _ = await runtime.call('robot_stop', {'reason': 'done'})
         self.assertTrue(stopped['ok'])
-        self.assertEqual(fake.calls[-1]['op'], 'cancel_lidar_goal')
+        self.assertEqual([p['op'] for p in fake.calls[-2:]], ['cancel_lidar_goal', 'cancel_manual_step'])
+        self.assertTrue(all(p['owner_id'] == fake.calls[-1]['owner_id'] for p in fake.calls[-2:]))
+
+    async def test_direct_move_works_without_lidar_and_stop_tolerates_absent_parts(self):
+        runtime, fake = self.runtime()
+        # Lidar group down: the bridge still reports the actuator outlet.
+        fake.state = {'ok': False, 'error': 'navigation_not_received', 'lidar_available': False,
+                      'lidar_reason': 'lidar_navigation_not_running',
+                      'control': {'available': True, 'manual_step': None}}
+        status, _ = await runtime.call('robot_status', {})
+        self.assertFalse(status['state']['lidar_available'])
+        self.assertTrue(status['state']['control']['available'])
+        self.assertTrue(status['observation_token'], 'no token without lidar: direct moves would be impossible')
+        moved, _ = await runtime.call('robot_move', {'request_id': 'blind', 'reason': 'lidar down',
+                                                    'observation_token': status['observation_token'],
+                                                    'segments': [{'forward_m': 1.0}]})
+        self.assertTrue(moved['accepted'], moved)
+        self.assertEqual(fake.motions()[-1]['map_session_id'], '')
+        original = fake.request
+
+        def lidar_absent(payload, timeout_ms=0):
+            if isinstance(payload, dict) and payload.get('op') == 'cancel_lidar_goal':
+                return {'ok': False, 'error': 'navigation_service_unavailable', 'dispatched': False}
+            return original(payload, timeout_ms)
+        runtime.request = lidar_absent
+        stopped, _ = await runtime.call('robot_stop', {'reason': 'done'})
+        self.assertTrue(stopped['ok'], stopped)
+        self.assertTrue(stopped['manual_step_cancelled'] or stopped['direct_stop']['ok'])
 
     async def test_move_amounts_become_one_continuous_sequence(self):
         runtime, fake = self.runtime()
@@ -161,7 +189,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_manual_step_unsupported_by_an_old_bridge_is_definitive(self):
         fake = Backend()
         def request(payload, timeout_ms=0):
-            if isinstance(payload, dict) and payload['op'] == 'lidar_manual_step':
+            if isinstance(payload, dict) and payload['op'] == 'manual_step':
                 return {'ok': False, 'error': 'unknown request'}
             return fake.request(payload, timeout_ms)
         runtime = RobotRuntime('lidar', request=request)
