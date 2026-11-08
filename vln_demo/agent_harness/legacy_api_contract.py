@@ -8,7 +8,7 @@ from .navigation_manual import tool_description as native_tool_description
 
 
 _TOOL_DESCRIPTIONS = {
-    # Retained internal Pocket contracts; model catalogues exclude these tools.
+    # Retained internal Pocket contracts; legacy catalogues exclude these tools.
     'robot_camera': '绝对 pan_deg、tilt_deg 转向并取新图；resolution=low/hd/both。',
     'set_pocket3_control': '设置单个 pan_deg、tilt_deg、zoom_ratio 或 zoom_raw 参数，按实时范围和步长控制。',
 

@@ -1,4 +1,4 @@
-"""Models cannot access Pocket; retained internal controls remain usable."""
+"""Models use Pocket 3 through the native catalogue; Pocket 4 stays internal."""
 import asyncio
 import copy
 import unittest
@@ -22,13 +22,15 @@ class PocketPolicyTests(unittest.IsolatedAsyncioTestCase):
 
         return RobotRuntime(request=rpc), backend
 
-    def test_catalogue_hides_pocket_and_keeps_metric_goals(self):
-        self.assertFalse({'pocket3', 'pocket3_hd', 'camera_state'} & set(SOURCES))
+    def test_catalogue_offers_pocket3_hides_pocket4_and_keeps_metric_goals(self):
+        self.assertTrue({'pocket3', 'pocket3_hd', 'camera_state'} <= set(SOURCES))
+        self.assertFalse({'pocket4', 'pocket4_hd'} & set(SOURCES))
         self.assertIn('map_fused', SOURCES)
         self.assertFalse({'map_grid', 'gps'} & set(SOURCES))
         self.assertNotIn('robot_goal_pixel', TOOLS)
-        self.assertNotIn('set_pocket3_control', TOOLS)
-        self.assertNotIn('robot_camera', TOOLS)
+        self.assertIn('set_pocket3_control', TOOLS)
+        self.assertIn('robot_camera', TOOLS)
+        self.assertNotIn('set_pocket4_view', TOOLS)
         for name in ('robot_set_final', 'robot_append_final', 'robot_add_waypoint'):
             schema = TOOLS[name]['inputSchema']
             self.assertTrue({'x', 'y'} <= set(schema['required']))
@@ -50,13 +52,28 @@ class PocketPolicyTests(unittest.IsolatedAsyncioTestCase):
         await runtime.close()
         self.assertEqual(len(backend.calls), 4, 'Camera-only calls must not create motion to cancel')
 
-    async def test_forged_model_calls_never_reach_bridge(self):
+    async def test_model_pocket3_calls_reach_the_bridge(self):
         runtime, backend = self.runtime()
-        attempts = [
-            ('robot_camera', {'request_id': 'aim', 'pan_deg': 0, 'tilt_deg': 0, 'resolution': 'low'}),
-            ('set_pocket3_control', {'request_id': 'control', 'control': 'pan_deg', 'value': 0}),
-        ]
-        for source in ('pocket3', 'pocket3_hd', 'camera_state'):
+        control, _ = await runtime.call('set_pocket3_control', {'request_id': 'zoom', 'control': 'zoom_ratio', 'value': 2})
+        self.assertTrue(control['ok'], control)
+        self.assertEqual(backend.calls[-1], {'op': 'pocket3_control', 'control': 'zoom_ratio', 'value': 2, 'request_id': 'zoom'})
+        observed, images = await runtime.call('robot_observe', {'sources': ['pocket3', 'camera_state']})
+        self.assertEqual([item['source'] for item in observed['observations']], ['pocket3', 'camera_state'])
+        self.assertEqual([image['source'] for image in images], ['pocket3'])
+        self.assertIn('pocket3_image', backend.calls)
+        self.assertIn('pocket3_state', backend.calls)
+        frames = {'low': {'jpeg_base64': backend.image}}
+        with patch('agent_harness.pocket3_observation.Pocket3Observer.observe',
+                   AsyncMock(return_value=({'ok': True, 'resolution': 'low'}, frames))):
+            aimed, aimed_images = await runtime.call('robot_camera', {'request_id': 'aim', 'pan_deg': -20,
+                                                                      'tilt_deg': 5, 'resolution': 'low'})
+        self.assertTrue(aimed['ok'], aimed)
+        self.assertEqual([image['source'] for image in aimed_images], ['pocket3'])
+
+    async def test_pocket4_model_calls_never_reach_bridge(self):
+        runtime, backend = self.runtime()
+        attempts = [('set_pocket4_view', {'request_id': 'aim', 'pan_deg': 0})]
+        for source in ('pocket4', 'pocket4_hd'):
             attempts.append(('robot_observe', {'sources': [source]}))
             attempts.append(('robot_observe', {'sources': ['phone', source], 'include_state': True}))
         for name, arguments in attempts:

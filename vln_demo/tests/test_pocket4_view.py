@@ -1,4 +1,4 @@
-"""Pocket 4 view tool: validation, relative targets, arrival wait and post-move image."""
+"""Retained Pocket 4 view path (not in the model catalogue): validation, arrival wait, post-move image."""
 import asyncio
 import base64
 import copy
@@ -168,7 +168,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_view_tool_returns_only_a_frame_taken_after_the_move(self):
         backend = Backend()
         runtime = RobotRuntime("lidar", request=backend.request)
-        data, images = await runtime.call("set_pocket4_view", {"request_id": "look-left", "pan_deg": 30})
+        data, images = await runtime.pocket4_view({"request_id": "look-left", "pan_deg": 30})
         self.assertTrue(data["accepted"] and data["arrived"], data)
         self.assertTrue(data["image"]["taken_after_move"])
         self.assertEqual(len(images), 1)
@@ -176,42 +176,36 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(base64.b64decode(images[0]["data"]), b"frame2")
         sent = next(call for call in backend.calls if isinstance(call, dict) and call.get("op") == "pocket4_view")
         self.assertEqual(sent, {"op": "pocket4_view", "pan_deg": 30})
-        replay, replay_images = await runtime.call("set_pocket4_view", {"request_id": "look-left", "pan_deg": 30})
+        replay, replay_images = await runtime.pocket4_view({"request_id": "look-left", "pan_deg": 30})
         self.assertTrue(replay["replayed"])
         self.assertEqual(replay_images, [])
-        conflict, _ = await runtime.call("set_pocket4_view", {"request_id": "look-left", "pan_deg": 31})
+        conflict, _ = await runtime.pocket4_view({"request_id": "look-left", "pan_deg": 31})
         self.assertEqual(conflict["error"], "request_id_conflict")
         self.assertEqual(sum(isinstance(c, dict) and c.get("op") == "pocket4_view" for c in backend.calls), 1)
 
     async def test_hd_none_and_invalid_requests(self):
         backend = Backend()
         runtime = RobotRuntime("lidar", request=backend.request)
-        data, images = await runtime.call("set_pocket4_view", {"request_id": "zoom", "zoom": 2, "relative": True,
-                                                               "image": "none"})
+        data, images = await runtime.pocket4_view({"request_id": "zoom", "zoom": 2, "relative": True, "image": "none"})
         self.assertTrue(data["accepted"])
         self.assertEqual(images, [])
         self.assertNotIn("image", data)
-        bad, _ = await runtime.call("set_pocket4_view", {"request_id": "nothing"})
-        self.assertFalse(bad["ok"])
-        self.assertIn("at least one", bad["error"])
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            await runtime.pocket4_view({"request_id": "nothing"})
 
     async def test_observe_sources_return_image_and_gimbal(self):
         backend = Backend()
         runtime = RobotRuntime("lidar", request=backend.request)
-        data, images = await runtime.call("robot_observe", {"sources": ["pocket4_hd"]})
-        observation = data["observations"][0]
+        observation, images = await runtime.observation("pocket4_hd")
         self.assertEqual(observation["source"], "pocket4_hd")
         self.assertEqual(observation["gimbal"]["pan_deg"], 30.0)
         self.assertEqual(images[0]["source"], "pocket4_hd")
-        self.assertIn("pocket4", SOURCES)
-        self.assertIn("pocket4_hd", SOURCES)
+        self.assertFalse({"pocket4", "pocket4_hd"} & set(SOURCES), "Pocket 4 is not offered to the model")
 
-    def test_schema_and_projection(self):
-        validate("set_pocket4_view", {"request_id": "a", "pan_deg": -20, "tilt_deg": 10, "zoom": 2, "image": "hd"})
-        for bad in ({"request_id": "a", "zoom": 0}, {"request_id": "a", "image": "4k"}, {"request_id": "a", "x": 1}):
-            with self.assertRaises(Exception):
-                validate("set_pocket4_view", bad)
-        self.assertIn("pan_deg", TOOLS["set_pocket4_view"]["inputSchema"]["properties"])
+    def test_tool_is_withheld_from_the_model_catalogue(self):
+        self.assertNotIn("set_pocket4_view", TOOLS)
+        with self.assertRaises(ValueError):
+            validate("set_pocket4_view", {"request_id": "a", "pan_deg": 1})
         result = compact_codex_result("set_pocket4_view", {"ok": True, "state": {"pan_deg": 3}})
         self.assertEqual(result["state"]["pan_deg"], 3)
 

@@ -37,13 +37,13 @@ class NavigationManualTests(unittest.IsolatedAsyncioTestCase):
                 names.add(tool.name)
         for obsolete in ("image_context", "reuse_image_ids", "memory_overview", "memory_read",
                          "reference_id", "兼容入口", "参考图预理解", "finish_navigation",
-                         "Pocket 3", "pocket3", "camera_state", "robot_camera"):
+                         "Pocket 4", "pocket4", "set_pocket4_view"):
             self.assertNotIn(obsolete, read_manual())
         self.assertIn("雷达底图", section("参考与归档"))
         self.assertNotIn("camera_state", names)  # This is a source, not a tool.
-        self.assertNotIn("robot_camera", names)
-        self.assertNotIn("set_pocket3_control", names)
-        self.assertFalse(any("pocket3" in name for name in names))
+        self.assertIn("robot_camera", names)
+        self.assertIn("set_pocket3_control", names)
+        self.assertFalse(any("pocket4" in name for name in names))
         self.assertNotIn("robot_goal_pixel", names)
         self.assertNotIn("observe_phone_gps", names)
 

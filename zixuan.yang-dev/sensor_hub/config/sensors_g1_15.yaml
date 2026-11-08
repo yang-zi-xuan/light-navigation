@@ -29,12 +29,39 @@ drivers:
     command: []
     startup_timeout_sec: 20
   pocket3:
-    enabled: false
-  pocket4:
     enabled: true
     required: false
     command: []
     startup_timeout_sec: 20
+  pocket4:
+    enabled: false
+    required: false
+    command: []
+    startup_timeout_sec: 20
+pocket3:
+  # DJI Osmo Pocket 3 in Webcam (UVC) mode; the roll helper is optional.
+  roll_helper_path: /dev/pocket3_roll
+  device: /dev/v4l/by-id/usb-DJI_DJIPocket3_123456789ABCDEF-video-index0
+  fourcc: MJPG
+  capture_width: 1280
+  capture_height: 720
+  capture_fps: 30
+  width: 1280
+  height: 720
+  publish_fps: 30
+  hd_width: 1280
+  hd_height: 720
+  hd_publish_fps: 1.0
+  low_width: 640
+  low_height: 360
+  low_publish_fps: 1.0
+  status_poll_hz: 10
+  frame_id: pocket3_camera_optical_frame
+  state_frame_id: pocket3_device_frame
+  reconnect_seconds: 2.0
+  startup_timeout_sec: 10.0
+  frame_timeout_sec: 2.0
+  state_timeout_sec: 2.0
 pocket4:
   # DJI Osmo Pocket 4 in Webcam (UVC) mode. "auto" finds it by its UVC card name.
   device: auto
@@ -137,6 +164,46 @@ odometry:
     reliability: best_effort
     depth: 20
 streams:
+  pocket3_image:
+    enabled: false
+    driver: pocket3
+    input_topic: /sensors/pocket3/image_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: header
+    required: false
+    stale_after_sec: 2.0
+    buffer: {enabled: false, capacity: 1, sample_hz: 0.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 2}
+  pocket3_image_hd:
+    enabled: true
+    driver: pocket3
+    input_topic: /sensors/pocket3/image_hd_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: header
+    required: false
+    stale_after_sec: 5.0
+    buffer: {enabled: false, capacity: 1, sample_hz: 0.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 2}
+  pocket3_image_low:
+    enabled: true
+    driver: pocket3
+    input_topic: /sensors/pocket3/image_low_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: header
+    required: false
+    stale_after_sec: 5.0
+    buffer: {enabled: false, capacity: 1, sample_hz: 0.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 2}
+  pocket3_state:
+    enabled: true
+    driver: pocket3
+    input_topic: /sensors/pocket3/state
+    message_type: sensor_hub_msgs/msg/Pocket3State
+    timestamp_source: header
+    required: false
+    stale_after_sec: 2.0
+    buffer: {capacity: 200, sample_hz: 10.0, retention_seconds: 20.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 10}
   pocket4_image_hd:
     enabled: true
     driver: pocket4

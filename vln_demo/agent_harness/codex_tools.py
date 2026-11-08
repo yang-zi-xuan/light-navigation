@@ -9,10 +9,12 @@ import math
 from jsonschema import Draft202012Validator
 
 from .navigation_manual import tool_description
+from .pocket_camera import active_pocket_camera
 
 
-SOURCES = ["map_fused", "phone", "phone_hd", "pocket4", "pocket4_hd", "depth", "color",
-           "route", "route_map", "route_screen"]
+BASE_SOURCES = ["map_fused", "phone", "phone_hd", "depth", "color", "route", "route_map", "route_screen"]
+# Only the active Pocket camera's sources and tools are offered (see pocket_camera).
+POCKET_SOURCES = {"pocket3": ["pocket3", "pocket3_hd", "camera_state"], "none": []}
 ID = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}
 NUMBER = {"type": "number"}
 
@@ -49,78 +51,100 @@ def spec(description, properties, required=(), read_only=False):
                             "required": list(required), "additionalProperties": False}}
 
 
-TOOLS = {
-    "set_phone_navigation_view": spec(
-        tool_description("set_phone_navigation_view"),
-        {"request_id": REQUEST_ID,
-         "zoom": {"type": "number", "minimum": .125, "maximum": 8, "default": 1, "description": "缩放倍数，1 为基准。"},
-         "offset_east_m": {"type": "number", "minimum": -50000, "maximum": 50000, "default": 0,
-                           "description": "视图向东平移的米数，相对手机当前位置，不累计。"},
-         "offset_north_m": {"type": "number", "minimum": -50000, "maximum": 50000, "default": 0,
-                            "description": "视图向北平移的米数，相对手机当前位置，不累计。"},
-         "source": {"type": "string", "enum": ["route_map", "route_screen"], "default": "route_map",
-                    "description": "截图来源：地图截图或完整导航界面。"}},
-        ["request_id"]),
-    "set_pocket4_view": spec(
-        tool_description("set_pocket4_view"),
-        {"request_id": REQUEST_ID,
-         "pan_deg": described(NUMBER, "云台水平角，度：正值向左、负值向右，0 为机身正前方；relative=true 时为增量。"),
-         "tilt_deg": described(NUMBER, "云台俯仰角，度：正值抬头、负值低头，0 为水平；relative=true 时为增量。"),
-         "zoom": {"type": "number", "exclusiveMinimum": 0,
-                  "description": "变焦倍数，1 为最广，最大见 range.zoom；relative=true 时为乘数（2 放大一倍，0.5 缩回一半）。"},
-         "relative": {"type": "boolean", "default": False, "description": "true 时以当前视角为基准调整，适合追踪。"},
-         "image": {"type": "string", "enum": ["low", "hd", "none"], "default": "low",
-                   "description": "到位后返回的画面：low 为 640×360，hd 为 1920×1080，none 不取图。"}},
-        ["request_id"]),
-    "set_phone_navigation_target": spec(
-        tool_description("set_phone_navigation_target"),
-        {"request_id": REQUEST_ID,
-         "coordinate_system": {"type": "string", "enum": ["gcj02"], "description": "只支持 gcj02。"},
-         "destination": {**PHONE_POINT, "description": "目的地的 GCJ02 经纬度，可带名称。"},
-         "waypoints": {"type": "array", "items": PHONE_POINT, "maxItems": 8, "description": "最多 8 个有序途经点。"},
-         "start_navigation": {"type": "boolean", "default": False, "description": "true 发起步行导航，false 只设置目标。"}},
-        ["request_id", "coordinate_system", "destination"]),
-    "robot_status": spec(
-        tool_description("robot_status"),
-        {"detail": {"type": "boolean", "default": False, "description": "附传感器健康状态，不取图。"}}, read_only=True),
-    "robot_observe": spec(
-        tool_description("robot_observe"),
-        {"sources": {"type": "array", "items": {"type": "string", "enum": SOURCES},
-                     "minItems": 1, "maxItems": 3, "uniqueItems": True,
-                     "description": "本次要看的来源，1–3 个；越少越快。"},
-         "include_state": {"type": "boolean", "default": False, "description": "附位姿、队列和进度。"}}, ["sources"], True),
-    "robot_move": spec(
-        tool_description("robot_move"),
-        {**BINDING, "lx": axis("右移"), "ly": axis("前进"), "rx": axis("右转"),
-         "duration_s": {"type": "number", "minimum": 0.1, "description": "持续秒数，最少 0.1，由你按要走的距离和速度决定；到时自动归零。"}},
-        [*BINDING, "lx", "ly", "rx", "duration_s"]),
-    "robot_goal": spec(
-        tool_description("robot_goal"),
-        {**BINDING, "x": MAP_X, "y": MAP_Y, "yaw_deg": YAW_DEG}, ["request_id", "reason", "x", "y"]),
-    "robot_set_final": spec(
-        tool_description("robot_set_final"),
-        {**BINDING, **POINT, "clear_intermediates": {
-            "type": "boolean", "description": "true 清空已有中间点重排路线；false 保留未完成中间点及当前执行。"}},
-        ["request_id", "reason", "waypoint_id", "x", "y", "clear_intermediates"]),
-    "robot_append_final": spec(
-        tool_description("robot_append_final"),
-        {**BINDING, **POINT}, ["request_id", "reason", "waypoint_id", "x", "y"]),
-    "robot_add_waypoint": spec(
-        tool_description("robot_add_waypoint"),
-        {**BINDING, **POINT, "before_id": described(ID, "插入到这个未完成中间点之前；省略则追加到末尾。")},
-        ["request_id", "reason", "waypoint_id", "x", "y"]),
-    "robot_remove_waypoints": spec(
-        tool_description("robot_remove_waypoints"),
-        {**BINDING, "ids": {"type": "array", "items": ID, "minItems": 1,
-                             "maxItems": 4, "uniqueItems": True, "description": "要删除的未完成中间点 ID，最多 4 个，原子执行。"}},
-        ["request_id", "reason", "ids"]),
-    "robot_query": spec(
-        tool_description("robot_query"),
-        {"request_id": described(ID, "原运动、队列或直控请求的 ID。")}, ["request_id"], True),
-    "robot_stop": spec(
-        tool_description("robot_stop"),
-        {"reason": REASON}, ["reason"]),
-}
+def catalogue(camera=None):
+    """Sources and tool specs offered to the model for one Pocket camera setting."""
+    camera = camera or active_pocket_camera()
+    if camera not in POCKET_SOURCES:
+        raise ValueError("unknown Pocket camera: " + str(camera))
+    sources = BASE_SOURCES[:3] + POCKET_SOURCES[camera] + BASE_SOURCES[3:]
+
+    def describe(name):
+        return tool_description(name, camera)
+
+    tools = {
+        "set_phone_navigation_view": spec(
+            describe("set_phone_navigation_view"),
+            {"request_id": REQUEST_ID,
+             "zoom": {"type": "number", "minimum": .125, "maximum": 8, "default": 1, "description": "缩放倍数，1 为基准。"},
+             "offset_east_m": {"type": "number", "minimum": -50000, "maximum": 50000, "default": 0,
+                               "description": "视图向东平移的米数，相对手机当前位置，不累计。"},
+             "offset_north_m": {"type": "number", "minimum": -50000, "maximum": 50000, "default": 0,
+                                "description": "视图向北平移的米数，相对手机当前位置，不累计。"},
+             "source": {"type": "string", "enum": ["route_map", "route_screen"], "default": "route_map",
+                        "description": "截图来源：地图截图或完整导航界面。"}},
+            ["request_id"]),
+        "set_phone_navigation_target": spec(
+            describe("set_phone_navigation_target"),
+            {"request_id": REQUEST_ID,
+             "coordinate_system": {"type": "string", "enum": ["gcj02"], "description": "只支持 gcj02。"},
+             "destination": {**PHONE_POINT, "description": "目的地的 GCJ02 经纬度，可带名称。"},
+             "waypoints": {"type": "array", "items": PHONE_POINT, "maxItems": 8, "description": "最多 8 个有序途经点。"},
+             "start_navigation": {"type": "boolean", "default": False, "description": "true 发起步行导航，false 只设置目标。"}},
+            ["request_id", "coordinate_system", "destination"]),
+        "robot_status": spec(
+            describe("robot_status"),
+            {"detail": {"type": "boolean", "default": False, "description": "附传感器健康状态，不取图。"}}, read_only=True),
+        "robot_observe": spec(
+            describe("robot_observe"),
+            {"sources": {"type": "array", "items": {"type": "string", "enum": sources},
+                         "minItems": 1, "maxItems": 3, "uniqueItems": True,
+                         "description": "本次要看的来源，1–3 个；越少越快。"},
+             "include_state": {"type": "boolean", "default": False, "description": "附位姿、队列和进度。"}}, ["sources"], True),
+        "robot_move": spec(
+            describe("robot_move"),
+            {**BINDING, "lx": axis("右移"), "ly": axis("前进"), "rx": axis("右转"),
+             "duration_s": {"type": "number", "minimum": 0.1, "description": "持续秒数，最少 0.1，由你按要走的距离和速度决定；到时自动归零。"}},
+            [*BINDING, "lx", "ly", "rx", "duration_s"]),
+        "robot_goal": spec(
+            describe("robot_goal"),
+            {**BINDING, "x": MAP_X, "y": MAP_Y, "yaw_deg": YAW_DEG}, ["request_id", "reason", "x", "y"]),
+        "robot_set_final": spec(
+            describe("robot_set_final"),
+            {**BINDING, **POINT, "clear_intermediates": {
+                "type": "boolean", "description": "true 清空已有中间点重排路线；false 保留未完成中间点及当前执行。"}},
+            ["request_id", "reason", "waypoint_id", "x", "y", "clear_intermediates"]),
+        "robot_append_final": spec(
+            describe("robot_append_final"),
+            {**BINDING, **POINT}, ["request_id", "reason", "waypoint_id", "x", "y"]),
+        "robot_add_waypoint": spec(
+            describe("robot_add_waypoint"),
+            {**BINDING, **POINT, "before_id": described(ID, "插入到这个未完成中间点之前；省略则追加到末尾。")},
+            ["request_id", "reason", "waypoint_id", "x", "y"]),
+        "robot_remove_waypoints": spec(
+            describe("robot_remove_waypoints"),
+            {**BINDING, "ids": {"type": "array", "items": ID, "minItems": 1,
+                                 "maxItems": 4, "uniqueItems": True, "description": "要删除的未完成中间点 ID，最多 4 个，原子执行。"}},
+            ["request_id", "reason", "ids"]),
+        "robot_query": spec(
+            describe("robot_query"),
+            {"request_id": described(ID, "原运动、队列或直控请求的 ID。")}, ["request_id"], True),
+        "robot_stop": spec(
+            describe("robot_stop"),
+            {"reason": REASON}, ["reason"]),
+    }
+    if camera == "pocket3":
+        tools.update({
+            "robot_camera": spec(
+                describe("robot_camera"),
+                {"request_id": REQUEST_ID,
+                 "pan_deg": described(NUMBER, "Pocket 3 云台水平角，度，绝对值：正值向右、负值向左，0 为机身正前方；范围见 camera_state。"),
+                 "tilt_deg": described(NUMBER, "Pocket 3 云台俯仰角，度，绝对值：正值抬头、负值低头，0 为水平。"),
+                 "resolution": {"type": "string", "enum": ["low", "hd", "both"],
+                                "description": "到位后返回的画面：low 为 640×360，hd 为 1280×720，both 同方向各一张。"}},
+                ["request_id", "pan_deg", "tilt_deg", "resolution"]),
+            "set_pocket3_control": spec(
+                describe("set_pocket3_control"),
+                {"request_id": REQUEST_ID,
+                 "control": {"type": "string", "enum": ["pan_deg", "tilt_deg", "zoom_ratio", "zoom_raw"],
+                             "description": "一次只设一项：水平角、俯仰角、变焦倍数或变焦原始值。"},
+                 "value": described(NUMBER, "目标值：角度用度，zoom_ratio 为 1–4 倍，zoom_raw 为整数（倍数×100）；须在 camera_state 给出的范围内，超出直接拒绝。")},
+                ["request_id", "control", "value"]),
+        })
+    return sources, tools
+
+
+ACTIVE_POCKET_CAMERA = active_pocket_camera()
+SOURCES, TOOLS = catalogue(ACTIVE_POCKET_CAMERA)
 
 
 def validate(name, arguments):

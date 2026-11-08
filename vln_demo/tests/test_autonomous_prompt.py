@@ -16,11 +16,11 @@ class AutonomousPromptTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             instructions_for_backend('unknown')
 
-    def test_observation_contract_omits_pocket_and_keeps_camera_limits(self):
+    def test_observation_contract_omits_pocket4_and_keeps_camera_limits(self):
         devices = section('设备与观测')
         for term in ('1.05', '640×360', '1280×720', 'center_m'):
             self.assertIn(term, devices)
-        for removed in ("Pocket 3", "pocket3", "camera_state", "robot_camera", "set_pocket3_control", "暂时禁用", "用户明确恢复前", "雷达广视角", "observe_phone_gps"):
+        for removed in ("Pocket 4", "pocket4", "set_pocket4_view", "暂时禁用", "用户明确恢复前", "雷达广视角", "observe_phone_gps"):
             self.assertNotIn(removed, NAV_INSTRUCTIONS)
 
 

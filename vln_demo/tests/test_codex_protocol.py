@@ -94,18 +94,18 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     sources = observe.input_schema['properties']['sources']['items']['enum']
                     self.assertEqual(observe.description, TOOLS['robot_observe']['description'])
                     self.assertNotIn('robot_goal_pixel', {tool.name for tool in listed.tools})
-                    self.assertNotIn('set_pocket3_control', {tool.name for tool in listed.tools})
-                    self.assertNotIn('robot_camera', {tool.name for tool in listed.tools})
+                    self.assertIn('set_pocket3_control', {tool.name for tool in listed.tools})
+                    self.assertIn('robot_camera', {tool.name for tool in listed.tools})
+                    self.assertNotIn('set_pocket4_view', {tool.name for tool in listed.tools})
                     self.assertIn('map_fused', sources)
-                    for source in ('map_grid', 'gps', 'pocket3', 'pocket3_hd', 'camera_state'):
+                    self.assertTrue({'pocket3', 'pocket3_hd', 'camera_state'} <= set(sources))
+                    for source in ('map_grid', 'gps', 'pocket4', 'pocket4_hd'):
                         self.assertNotIn(source, sources)
                         result = await client.call_tool('robot_observe', {'sources': [source]})
                         self.assertTrue(result.is_error, result)
                         self.assertFalse(any(item.type == 'image' for item in result.content))
-                    for tool, args in (('robot_camera', {'request_id': 'look', 'pan_deg': 0, 'tilt_deg': 0, 'resolution': 'low'}),
-                                       ('set_pocket3_control', {'request_id': 'aim', 'control': 'pan_deg', 'value': 0})):
-                        result = await client.call_tool(tool, args)
-                        self.assertTrue(result.is_error, result)
+                    result = await client.call_tool('set_pocket4_view', {'request_id': 'gone', 'pan_deg': 0})
+                    self.assertTrue(result.is_error, result)
                     result = await client.call_tool('robot_goal_pixel', {
                         'request_id': 'disabled', 'reason': 'reject obsolete tool',
                         'observation_token': 'old-map-token', 'u': 80, 'v': 70})
@@ -322,7 +322,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 async with ClientSession(read, write) as client:
                     initialized = await client.initialize()
                     self.assertIn('结合手机相机', initialized.instructions)
-                    self.assertNotIn('Pocket 3', initialized.instructions)
+                    self.assertIn('Pocket 3', initialized.instructions)
+                    self.assertNotIn('Pocket 4', initialized.instructions)
                     self.assertIn('1.55 米', initialized.instructions)
                     self.assertIn('尽量远的可靠目标', initialized.instructions)
                     self.assertIn('1.05 米', initialized.instructions)
@@ -334,13 +335,13 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('手柄接管、急停和显式暂停优先', initialized.instructions)
                     self.assertEqual(initialized.instructions, (ROOT / 'CODEX.md').read_text(encoding='utf-8'))
                     listed = await client.list_tools()
-                    self.assertEqual(len(listed.tools), 13)
+                    self.assertEqual(len(listed.tools), 14)
                     self.assertEqual({t.name for t in listed.tools}, {'robot_status', 'robot_observe', 'robot_move',
                                                                     'robot_goal', 'robot_query',
                                                                     'robot_stop', 'robot_set_final', 'robot_append_final',
                                                                     'robot_add_waypoint', 'robot_remove_waypoints',
                                                                     'set_phone_navigation_target', 'set_phone_navigation_view',
-                                                                    'set_pocket4_view'})
+                                                                    'robot_camera', 'set_pocket3_control'})
                     final_schema = next(tool for tool in listed.tools if tool.name == 'robot_set_final').model_dump(
                         by_alias=True)['inputSchema']
                     self.assertIn('clear_intermediates', final_schema['required'])

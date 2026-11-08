@@ -1,0 +1,121 @@
+"""The model may select Pocket 3 or no Pocket camera, never Pocket 4."""
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from agent_harness.codex_tools import catalogue
+from agent_harness.navigation_manual import read_manual
+from agent_harness.pocket_camera import active_pocket_camera, camera_from_sensor_config, drivers_enabled
+
+
+class PocketCameraTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config_path = Path(directory.name) / 'sensors.yaml'
+
+    def write_config(self, text):
+        self.config_path.write_text(text, encoding='utf-8')
+        return self.config_path
+
+    def test_driver_selection_only_allows_enabled_pocket3(self):
+        for pocket3, pocket4, expected in (
+            ('true', 'false', 'pocket3'),
+            ('true', 'true', 'pocket3'),
+            ('false', 'true', 'none'),
+            ('false', 'false', 'none'),
+        ):
+            with self.subTest(pocket3=pocket3, pocket4=pocket4):
+                path = self.write_config(
+                    'drivers:\n'
+                    '  pocket3:\n'
+                    f'    enabled: {pocket3}\n'
+                    '  pocket4:\n'
+                    f'    enabled: {pocket4}\n')
+                self.assertEqual(camera_from_sensor_config(path), expected)
+
+    def test_only_pocket4_config_disables_model_pocket_camera(self):
+        path = self.write_config('drivers:\n  pocket4:\n    enabled: true\n')
+        self.assertEqual(camera_from_sensor_config(path), 'none')
+
+    def test_missing_config_or_pocket_driver_is_unspecified(self):
+        self.assertIsNone(camera_from_sensor_config(self.config_path))
+        for text in ('', 'drivers:\n  phone:\n    enabled: true\n',
+                     'pocket3:\n  enabled: true\n'):
+            with self.subTest(text=text):
+                self.assertIsNone(camera_from_sensor_config(self.write_config(text)))
+
+    def test_driver_parser_ignores_comments_and_non_driver_settings(self):
+        text = ('# Config comment\ndrivers:\n'
+                '  pocket3:\n    enabled: false # Explicitly disabled\n'
+                '  pocket4:\n    enabled: false\n'
+                'pocket3:\n  enabled: true\n'
+                'streams:\n  pocket3_image:\n    enabled: true\n')
+        self.assertEqual(drivers_enabled(text), {'pocket3': False, 'pocket4': False})
+        self.assertEqual(camera_from_sensor_config(self.write_config(text)), 'none')
+
+    def test_both_default_g1_profiles_enable_only_pocket3(self):
+        config_dir = Path(__file__).resolve().parents[2] / 'zixuan.yang-dev/sensor_hub/config'
+        for name in ('sensors_g1_15.yaml', 'sensors_g1_15_navigation.yaml'):
+            with self.subTest(profile=name):
+                path = config_dir / name
+                flags = drivers_enabled(path.read_text(encoding='utf-8'))
+                self.assertTrue(flags['pocket3'])
+                self.assertFalse(flags['pocket4'])
+                self.assertEqual(camera_from_sensor_config(path), 'pocket3')
+
+    def test_default_camera_comes_from_navigation_profile(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(active_pocket_camera(), 'pocket3')
+
+    def test_explicit_none_disables_pocket3_profile(self):
+        with patch.dict(os.environ, {'LONGAN_POCKET_CAMERA': 'none'}, clear=True):
+            self.assertEqual(active_pocket_camera(), 'none')
+
+    def test_pocket3_override_can_enable_a_disabled_profile(self):
+        path = self.write_config('drivers:\n  pocket3:\n    enabled: false\n')
+        env = {'G1_SENSOR_CONFIG': str(path), 'LONGAN_POCKET_CAMERA': 'pocket3'}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(active_pocket_camera(), 'pocket3')
+
+    def test_pocket4_and_invalid_overrides_are_rejected(self):
+        for override in ('pocket4', 'POCKET4', 'other'):
+            with self.subTest(override=override), patch.dict(
+                    os.environ, {'LONGAN_POCKET_CAMERA': override}, clear=True):
+                with self.assertRaises(ValueError):
+                    active_pocket_camera()
+
+    def test_pocket4_only_profile_does_not_fall_back_to_pocket3(self):
+        path = self.write_config('drivers:\n  pocket4:\n    enabled: true\n')
+        with patch.dict(os.environ, {'G1_SENSOR_CONFIG': str(path)}, clear=True):
+            self.assertEqual(active_pocket_camera(), 'none')
+
+    def test_none_catalogue_contains_no_pocket_sources_or_controls(self):
+        sources, tools = catalogue('none')
+        self.assertFalse({'pocket3', 'pocket3_hd', 'camera_state', 'pocket4', 'pocket4_hd'} & set(sources))
+        self.assertFalse({'robot_camera', 'set_pocket3_control', 'set_pocket4_view'} & set(tools))
+        self.assertEqual(tools['robot_observe']['inputSchema']['properties']['sources']['items']['enum'], sources)
+        self.assertIn('phone', sources)
+        self.assertIn('map_fused', sources)
+        self.assertIn('robot_set_final', tools)
+
+    def test_catalogue_rejects_pocket4(self):
+        with self.assertRaises(ValueError):
+            catalogue('pocket4')
+
+    def test_none_manual_hides_pocket_sources_controls_and_section(self):
+        manual = read_manual('none')
+        for text in ('Pocket 3', 'pocket3', 'camera_state', 'robot_camera',
+                     'set_pocket3_control', 'Pocket 4', 'pocket4', 'set_pocket4_view'):
+            with self.subTest(text=text):
+                self.assertNotIn(text, manual)
+        self.assertIn('## 雷达图说明', manual)
+        self.assertIn('`robot_observe`', manual)
+        with self.assertRaises(ValueError):
+            read_manual('pocket4')
+
+
+if __name__ == '__main__':
+    unittest.main()

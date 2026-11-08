@@ -6,7 +6,6 @@ import io
 import json
 from pathlib import Path
 import tempfile
-import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -88,7 +87,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls, [])
 
     async def test_retired_map_sources_are_rejected_before_reading_or_archiving(self):
-        for source in ("map_local", "map_overview", "map_grid", "gps", "pocket3", "pocket3_hd", "camera_state"):
+        for source in ("map_local", "map_overview", "map_grid", "gps", "pocket4", "pocket4_hd"):
             runtime, calls = self.runtime()
             runtime.observe = AsyncMock()
             result, frames = await runtime.call("robot_observe", {"sources": [source]})
@@ -259,13 +258,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 runtime = RobotRuntime(request=request, task_id="same-task")
                 results = []
                 for sources in (["phone", "pocket3"], ["pocket3_hd"]):
-                    # Internal camera access remains available to operator code;
-                    # the model-facing schema no longer accepts these sources.
-                    requested_ns = time.time_ns()
-                    data, frames = await runtime.observe(sources)
-                    data["information_archive"] = await runtime.archive_information(
-                        "robot_observe", {"sources": sources}, data, frames,
-                        requested_ns, time.time_ns())
+                    data, frames = await runtime.call("robot_observe", {"sources": sources})
                     self.assertTrue(data["ok"])
                     self.assertEqual([frame["source"] for frame in frames], sources)
                     self.assertEqual(data["information_archive"]["status"], "queued")
@@ -322,9 +315,13 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
              "hd": {"jpeg_base64": "aGQ=", "mime_type": "image/png"}})))
         args = {"request_id": "camera-one", "pan_deg": 5, "tilt_deg": -10, "resolution": "both"}
         with patch("agent_harness.pocket3_observation.Pocket3Observer", return_value=observer):
-            data, frames = await runtime.camera(args)
-        await runtime.archive_information("robot_camera", args, data, frames, 1, 2)
+            data, frames = await runtime.call("robot_camera", args)
+            replay, replay_frames = await runtime.call("robot_camera", args)
         self.assertTrue(data["ok"])
+        self.assertEqual(data["information_archive"]["status"], "queued")
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay_frames, [])
+        self.assertNotIn("information_archive", replay)
         self.assertEqual([frame["source"] for frame in frames], ["pocket3", "pocket3_hd"])
         self.assertEqual([frame["data"] for frame in frames], ["bG93", "aGQ="])
         observer.observe.assert_awaited_once()
