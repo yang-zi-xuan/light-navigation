@@ -111,7 +111,7 @@ class PhoneGpsTests(unittest.TestCase):
     def test_navigation_does_not_offer_direct_gps_reads(self):
         prompt = NavigationSession(goal="前往门口").prompt()
         self.assertNotIn("observe_phone_gps", prompt)
-        self.assertNotIn("定位精度", prompt)
+        self.assertIn("经纬度经常会飘", prompt)
 
     def test_trace_keeps_gps_in_the_text_results(self):
         record = gps_record_from_message(gps_message(), self.buffer.phone_gps_topic)

@@ -303,7 +303,7 @@ class NativeModelProjectionTests(unittest.TestCase):
 
 
 
-class GeolocationHiddenTests(unittest.TestCase):
+class GeolocationExposureTests(unittest.TestCase):
     ROUTE = {"ok": True, "source": "route", "state": "navigating", "navigable": True, "fresh": True,
              "location": {"longitude": 116.1, "latitude": 39.1, "coordinate_system": "wgs84",
                           "accuracy_m": 35.0, "age_ms": 900, "provider": "gps", "is_mock": False},
@@ -319,8 +319,21 @@ class GeolocationHiddenTests(unittest.TestCase):
         "center": {"longitude": 1, "latitude": 2, "coordinate_system": "gcj02"},
         "bounds": {"west": 1, "south": 2, "east": 3, "north": 4}}}
 
-    def test_route_and_map_view_reach_the_model_without_any_geographic_position(self):
+    def test_positions_reach_the_model_by_default(self):
         observed = compact_codex_result("robot_observe", {"ok": True, "observations": [copy.deepcopy(self.ROUTE)]})
+        route = observed["observations"][0]
+        self.assertEqual(route["location"]["accuracy_m"], 35.0)
+        self.assertEqual(route["map_location"]["coordinate_system"], "gcj02")
+        self.assertIn("next_waypoint", route["navigation"])
+        view = compact_codex_result("set_phone_navigation_view", copy.deepcopy(self.VIEW))
+        self.assertIn("center", view["map_viewport"])
+
+    def test_route_and_map_view_reach_the_model_without_any_geographic_position(self):
+        import os
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"LONGAN_MODEL_GEOLOCATION": "0"}):
+            observed = compact_codex_result("robot_observe", {"ok": True, "observations": [copy.deepcopy(self.ROUTE)]})
+            view = compact_codex_result("set_phone_navigation_view", copy.deepcopy(self.VIEW))
         route = observed["observations"][0]
         for key in ("location", "map_location", "destination", "coarse_location", "effective_location_age_seconds"):
             self.assertNotIn(key, route)
@@ -331,13 +344,15 @@ class GeolocationHiddenTests(unittest.TestCase):
         text = json.dumps(observed, ensure_ascii=False)
         for word in ("longitude", "latitude", "wgs84", "gcj02"):
             self.assertNotIn(word, text)
-        view = compact_codex_result("set_phone_navigation_view", copy.deepcopy(self.VIEW))
         self.assertEqual(view["map_viewport"], {"status": "applied", "request_id": "v", "zoom_level": 17})
 
     def test_failed_route_is_filtered_too_and_the_input_is_not_mutated(self):
+        import os
+        from unittest.mock import patch
         failed = {**copy.deepcopy(self.ROUTE), "ok": False, "error": "Phone navigation is stale", "navigation": None}
         original = copy.deepcopy(failed)
-        result = compact_codex_result("robot_observe", {"ok": False, "observations": [failed]})
+        with patch.dict(os.environ, {"LONGAN_MODEL_GEOLOCATION": "0"}):
+            result = compact_codex_result("robot_observe", {"ok": False, "observations": [failed]})
         self.assertNotIn("location", result["observations"][0])
         self.assertEqual(failed, original)
 
@@ -346,13 +361,6 @@ class GeolocationHiddenTests(unittest.TestCase):
         self.assertEqual(compact_codex_result("set_phone_navigation_target", copy.deepcopy(receipt)), receipt)
         status = {"ok": False, "state": {"ok": False, "pose": {"x": 1, "y": 2, "yaw": 0}}}
         self.assertEqual(compact_codex_result("robot_status", copy.deepcopy(status)), status)
-
-    def test_operator_can_expose_positions_again(self):
-        import os
-        from unittest.mock import patch
-        with patch.dict(os.environ, {"LONGAN_MODEL_GEOLOCATION": "1"}):
-            observed = compact_codex_result("robot_observe", {"ok": True, "observations": [copy.deepcopy(self.ROUTE)]})
-        self.assertIn("location", observed["observations"][0])
 
 
 if __name__ == "__main__":

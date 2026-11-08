@@ -491,9 +491,9 @@ def _codex_observation(value):
     return result
 
 
-# Phone GPS / geographic coordinates currently drift too much to help a decision,
-# so they never reach the model. Archives and journals keep the original data.
-# Set LONGAN_MODEL_GEOLOCATION=1 to expose them again.
+# Phone GPS / geographic coordinates reach the model as long-distance context; the
+# manual states they drift and are not a basis for motion. Set
+# LONGAN_MODEL_GEOLOCATION=0 to withhold them again. Archives always keep them.
 _GEO_KEYS = frozenset({"location", "map_location", "coarse_location", "next_waypoint", "destination",
                        "target_waypoints", "origin", "center", "bounds", "anchor_source",
                        "effective_location_age_seconds", "effective_map_location_age_seconds"})
@@ -501,7 +501,7 @@ _GEO_KEYS = frozenset({"location", "map_location", "coarse_location", "next_wayp
 
 def _geolocation_exposed():
     import os
-    return os.getenv("LONGAN_MODEL_GEOLOCATION", "").strip().lower() in {"1", "true", "yes"}
+    return os.getenv("LONGAN_MODEL_GEOLOCATION", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
 def _is_coordinate(value):
