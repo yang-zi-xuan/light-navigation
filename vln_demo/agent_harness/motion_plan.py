@@ -26,8 +26,10 @@ CALIBRATION = {
     "max": {"forward_m_s": 1.0, "backward_m_s": 0.6, "lateral_m_s": 0.5, "turn_deg_s": math.degrees(1.57)},
     # Below these the policy answers weakly or not at all (rx 0.3-0.35 barely turned).
     "min_reliable": {"linear_m_s": 0.2, "lateral_m_s": 0.15, "turn_deg_s": 30.0},
-    "default": {"forward_m_s": 0.6, "backward_m_s": 0.3, "lateral_m_s": 0.3,
-                "turn_deg_s": 60.0, "small_turn_deg_s": 40.0, "small_turn_limit_deg": 45.0},
+    # Unspecified speeds run at each axis's limit; the model asks for less when
+    # it wants a short move or a small turn to land more precisely.
+    "default": {"forward_m_s": 1.0, "backward_m_s": 0.6, "lateral_m_s": 0.5,
+                "turn_deg_s": math.degrees(1.57)},
     "startup_lag_s": {"forward": 0.2, "lateral": 0.3, "turn": 0.22},
 }
 MAX_SEGMENTS = 3
@@ -123,8 +125,7 @@ def plan_move(segments):
                 if rate <= 0:
                     raise MovePlanError("invalid_move_speed", "turn_speed_deg_s must be positive")
             else:
-                rate = (default["small_turn_deg_s"] if abs(turn) <= default["small_turn_limit_deg"]
-                        else default["turn_deg_s"])
+                rate = default["turn_deg_s"]
             if rate > maximum["turn_deg_s"]:
                 notes.append("turn_speed_limited")
                 rate = maximum["turn_deg_s"]

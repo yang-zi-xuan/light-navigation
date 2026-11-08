@@ -111,7 +111,13 @@ class Pocket3ObservationTests(unittest.IsolatedAsyncioTestCase):
 
     async def observe(self, **changes):
         arguments = {"pan_deg": 30.0, "tilt_deg": -15.0, "resolution": "low", **changes}
-        return await self.observer.observe(arguments, self.bridge)
+        # The arrival tests below use a tight 5 deg tolerance; the default is checked separately.
+        return await self.observer.observe(arguments, self.bridge, angle_tolerance_deg=5.0)
+
+    async def test_default_tolerance_accepts_a_gimbal_settling_a_few_degrees_off(self):
+        from agent_harness.pocket3_observation import DEFAULT_ANGLE_TOLERANCE_DEG
+        self.assertEqual(DEFAULT_ANGLE_TOLERANCE_DEG, 10.0)
+        self.assertLessEqual(TOTAL_TIMEOUT_S, 6.0)
 
     async def test_invalid_arguments_never_call_bridge(self):
         for arguments in [{}, {"pan_deg": 1, "tilt_deg": 0},

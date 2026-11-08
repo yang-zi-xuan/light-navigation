@@ -45,7 +45,7 @@ class Settings:
     pocket3_state_freshness_ms: float = float(os.getenv("POCKET3_STATE_FRESHNESS_MS", "1500"))
     pocket3_control_service: str = os.getenv("POCKET3_CONTROL_SERVICE", "/sensors/pocket3/set_control")
     pocket3_control_timeout_ms: float = float(os.getenv("POCKET3_CONTROL_TIMEOUT_MS", "1500"))
-    pocket3_angle_tolerance_deg: float = float(os.getenv("POCKET3_ANGLE_TOLERANCE_DEG", "5"))
+    pocket3_angle_tolerance_deg: float = float(os.getenv("POCKET3_ANGLE_TOLERANCE_DEG", "10"))
     pocket4_image_topic: str = os.getenv("POCKET4_IMAGE_TOPIC", "/sensors/pocket4/image_low_raw")
     pocket4_image_jpeg_quality: int = int(os.getenv("POCKET4_IMAGE_JPEG_QUALITY", "85"))
     pocket4_image_freshness_ms: float = float(os.getenv("POCKET4_IMAGE_FRESHNESS_MS", "2500"))

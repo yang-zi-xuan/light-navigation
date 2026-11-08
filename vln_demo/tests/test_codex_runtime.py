@@ -108,12 +108,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent['op'], 'manual_step')
         self.assertEqual(sent['owner_id'], runtime.owner)
         self.assertEqual(sent['map_session_id'], 'map-1')
-        # 0.5 m at the default 0.6 m/s plus the forward startup lag.
+        # 0.5 m at the default full forward speed (1.0 m/s) plus the startup lag.
         self.assertEqual(len(sent['segments']), 1)
         segment = sent['segments'][0]
         self.assertEqual((segment['lx'], segment['rx']), (0.0, 0.0))
-        self.assertAlmostEqual(segment['ly'], .15 + .85 * .6, places=3)
-        self.assertAlmostEqual(segment['duration_s'], .5 / .6 + .2, places=3)
+        self.assertAlmostEqual(segment['ly'], 1.0, places=3)
+        self.assertAlmostEqual(segment['duration_s'], .5 / 1.0 + .2, places=3)
         self.assertTrue(all(type(segment[k]) is float for k in ('lx', 'ly', 'rx', 'duration_s')),
                         'segment values reach ROS as float64')
         self.assertEqual(sent['reason'], 'test')

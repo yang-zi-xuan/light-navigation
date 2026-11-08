@@ -24,21 +24,32 @@ class MovePlanTests(unittest.TestCase):
     def test_each_segment_pays_the_startup_lag_once_and_continuing_axes_do_not(self):
         plan, wire = plan_move([{"forward_m": 1.2}, {"forward_m": 1.2, "turn_deg": 5}])
         lag = CALIBRATION["startup_lag_s"]
-        self.assertAlmostEqual(wire[0]["duration_s"], 1.2 / .6 + lag["forward"], places=3)
+        self.assertAlmostEqual(wire[0]["duration_s"], 1.2 / 1.0 + lag["forward"], places=3)
         self.assertAlmostEqual(plan["segments"][1]["startup_lag_s"], lag["turn"], places=3,
                                msg="only the newly started turn pays a lag")
         alone, _ = plan_move([{"turn_deg": -15}])
-        self.assertAlmostEqual(alone["segments"][0]["duration_s"], 15 / 40 + lag["turn"], places=3)
+        self.assertAlmostEqual(alone["segments"][0]["duration_s"], 15 / math.degrees(1.57) + lag["turn"], places=3)
+
+    def test_unspecified_speeds_run_at_each_axis_limit(self):
+        plan, wire = plan_move([{"forward_m": 2.0}, {"forward_m": -1.0}, {"left_m": 1.0}])
+        speeds = [segment["speed"] for segment in plan["segments"]]
+        self.assertEqual((speeds[0]["forward_m_s"], speeds[1]["forward_m_s"], speeds[2]["left_m_s"]), (1.0, -.6, .5))
+        self.assertEqual((wire[0]["ly"], wire[1]["ly"], wire[2]["lx"]), (1.0, -1.0, -1.0), "full stick")
+        turned, turn_wire = plan_move([{"turn_deg": 90}])
+        self.assertAlmostEqual(abs(turned["segments"][0]["speed"]["turn_deg_s"]), math.degrees(1.57), places=1)
+        self.assertEqual(abs(turn_wire[0]["rx"]), 1.0)
+        self.assertEqual(turned["warnings"], [])
+        slower, slow_wire = plan_move([{"turn_deg": 10, "turn_speed_deg_s": 30}])
+        self.assertAlmostEqual(slower["segments"][0]["speed"]["turn_deg_s"], 30, places=1)
 
     def test_combined_amounts_finish_together_as_an_arc(self):
         plan, wire = plan_move([{"forward_m": 2.0, "turn_deg": 90}])
         segment = plan["segments"][0]
-        # The slower axis sets the time: 2 m at 0.6 m/s; the turn is spread over it.
-        self.assertAlmostEqual(segment["motion_s"], 2.0 / .6, places=3)
-        self.assertAlmostEqual(segment["speed"]["turn_deg_s"], 90 / (2.0 / .6), places=1)
-        self.assertIn("low_speed_turn", segment["notes"])
-        fast, _ = plan_move([{"forward_m": 2.0, "turn_deg": 90, "speed_m_s": 1.0}])
-        self.assertAlmostEqual(fast["segments"][0]["motion_s"], 2.0, places=3)
+        # The slower axis sets the time: 2 m at 1.0 m/s; the turn is spread over it.
+        self.assertAlmostEqual(segment["motion_s"], 2.0, places=3)
+        self.assertAlmostEqual(segment["speed"]["turn_deg_s"], 45.0, places=1)
+        gentle, _ = plan_move([{"forward_m": 2.0, "turn_deg": 90, "speed_m_s": .5}])
+        self.assertAlmostEqual(gentle["segments"][0]["motion_s"], 4.0, places=3)
         end = plan["predicted_body_displacement"]
         radius = 2.0 / (math.pi / 2)
         self.assertAlmostEqual(end["forward_m"], radius, places=2)

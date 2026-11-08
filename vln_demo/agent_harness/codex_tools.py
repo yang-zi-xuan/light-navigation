@@ -46,9 +46,9 @@ MOVE_SEGMENT = {
         "turn_deg": {"type": "number", "minimum": -720, "maximum": 720,
                      "description": "转向度数，正值左转（逆时针）、负值右转，与 yaw_deg 同向。"},
         "speed_m_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 1.0,
-                      "description": "可选，平移速度 m/s；省略时前进 0.6、后退和横移 0.3。"},
+                      "description": "可选，平移速度 m/s；省略时按上限：前进 1.0、后退 0.6、横移 0.5。"},
         "turn_speed_deg_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 90,
-                             "description": "可选，转向速度 °/s；省略时 45° 以内 40°/s，更大 60°/s。"}},
+                             "description": "可选，转向速度 °/s；省略时按上限约 90°/s。"}},
     "anyOf": [{"required": ["forward_m"]}, {"required": ["left_m"]}, {"required": ["turn_deg"]}],
     "description": "一段动作。同一段里给的几项同时进行、同时结束：只给一项就是直走、横移或原地转，前进加转向是一段弧线。"}
 

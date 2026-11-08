@@ -7,10 +7,13 @@ import time
 import uuid
 
 
-TOTAL_TIMEOUT_S = 12.0
+# A miss costs the model this long; while walking the gimbal often settles
+# 8-11 deg off target, so the default tolerance allows that and still centres
+# the target within about 1/8 of the 85 deg frame.
+TOTAL_TIMEOUT_S = 6.0
 STABLE_S = 0.5
 POLL_S = 0.1
-DEFAULT_ANGLE_TOLERANCE_DEG = 5.0
+DEFAULT_ANGLE_TOLERANCE_DEG = 10.0
 STABLE_READBACK_SPAN_DEG = 1.0
 _AXES = ("pan_deg", "tilt_deg")
 _STREAMS = {"low": "pocket3_image", "hd": "pocket3_image_hd"}
