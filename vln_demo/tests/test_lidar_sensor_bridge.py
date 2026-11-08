@@ -158,6 +158,39 @@ class LidarSensorBridgeTests(unittest.TestCase):
         self.assertEqual(live["original_map_session_id"], "session-1")
         self.assertEqual(bridge.observe()["deferred_writes"]["replayed"], 3)
 
+    def test_integer_values_reach_float_fields_and_build_errors_are_definitive(self):
+        class StrictRequest:
+            def get_fields_and_field_types(self):
+                return {"owner_id": "string", "lx": "double", "duration_s": "double"}
+            def __setattr__(self, name, value):
+                if name in ("lx", "duration_s") and not isinstance(value, float):
+                    raise AssertionError("The '%s' field must be of type 'float'" % name)
+                object.__setattr__(self, name, value)
+        sent = []
+        class Response:
+            accepted = True
+            result_json = json.dumps({"ok": True, "status": "executing"})
+        class Future:
+            def add_done_callback(self, callback): callback(self)
+            def result(self): return Response()
+        client = Mock()
+        client.wait_for_service.return_value = True
+        client.call_async.side_effect = lambda request: (sent.append(request), Future())[1]
+        bridge = object.__new__(LidarRosBridge)
+        bridge.clients = {"lidar_manual_step": (client, SimpleNamespace(Request=StrictRequest))}
+        result = bridge.request({"op": "lidar_manual_step", "owner_id": "o", "lx": 0, "duration_s": 2})
+        self.assertTrue(result["accepted"])
+        self.assertEqual((sent[0].lx, sent[0].duration_s), (0.0, 2.0))
+
+        class BrokenRequest(StrictRequest):
+            def __setattr__(self, name, value):
+                raise ValueError("bad field")
+        bridge.clients = {"lidar_manual_step": (client, SimpleNamespace(Request=BrokenRequest))}
+        broken = bridge.request({"op": "lidar_manual_step", "owner_id": "o", "lx": 0.5, "duration_s": 1.0})
+        self.assertFalse(broken["accepted"])
+        self.assertFalse(broken["dispatched"])
+        self.assertEqual(len(sent), 1, "a request that could not be built is never sent")
+
     def test_long_absent_navigation_is_unavailable_not_deferred(self):
         bridge = object.__new__(LidarRosBridge)
         bridge.lock = threading.Lock()

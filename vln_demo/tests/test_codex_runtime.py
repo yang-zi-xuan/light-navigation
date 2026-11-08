@@ -108,6 +108,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent['owner_id'], runtime.owner)
         self.assertEqual(sent['map_session_id'], 'map-1')
         self.assertEqual((sent['lx'], sent['ly'], sent['rx'], sent['duration_s']), (0, .3, 0, .2))
+        self.assertTrue(all(type(sent[k]) is float for k in ('lx', 'ly', 'rx', 'duration_s')),
+                        'integer axes from the model reach ROS as float64')
         self.assertEqual(sent['reason'], 'test')
         again, _ = await runtime.call('robot_move', args)
         self.assertTrue(again['replayed'])

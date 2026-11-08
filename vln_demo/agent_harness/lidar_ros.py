@@ -460,7 +460,12 @@ class LidarRosBridge:
             fields = request.get_fields_and_field_types()
             for name in fields:
                 if name in payload:
-                    setattr(request, name, payload[name])
+                    value = payload[name]
+                    # rclpy rejects a Python int for float64 fields; JSON clients
+                    # routinely send 0 or 2 for 0.0 or 2.0.
+                    if fields[name] in ("double", "float") and type(value) is int:
+                        value = float(value)
+                    setattr(request, name, value)
             # Identity here describes the image coordinate frame only. It is
             # never an additional motion permit and needs no state RPC.
             if hasattr(self, "lock"):
@@ -494,6 +499,9 @@ class LidarRosBridge:
                     result["cancelled"] = bool(response.cancelled)
         except Exception as exc:
             result = {"ok": False, "error": type(exc).__name__ + ": " + str(exc)}
+            if submitted_ns is None:
+                # Raised while building the request: nothing reached the robot.
+                result.update(accepted=False, dispatched=False)
         if submitted_ns is not None:
             self._archive_submission(payload, result, submitted_ns, map_session_id, snapshot_factory)
         return self._archive_status(payload, result)

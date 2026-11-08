@@ -341,11 +341,11 @@ class RobotRuntime:
             if self.backend == "direct":
                 payload = {"op": "direct_step", "owner_id": self.owner, "request_id": wire_id,
                            "bridge_session_id": binding["bridge_session_id"], "control_epoch": binding["control_epoch"],
-                           **{key: args[key] for key in ("lx", "ly", "rx", "duration_s")}}
+                           **{key: float(args[key]) for key in ("lx", "ly", "rx", "duration_s")}}
             elif name == "robot_move":
                 payload = {"op": "lidar_manual_step", "owner_id": self.owner, "request_id": wire_id,
                            "map_session_id": binding.get("map_session_id", ""), "reason": args["reason"],
-                           **{key: args[key] for key in ("lx", "ly", "rx", "duration_s")}}
+                           **{key: float(args[key]) for key in ("lx", "ly", "rx", "duration_s")}}
             else:
                 queue_operation = {"robot_set_final": 2, "robot_append_final": 5, "robot_add_waypoint": 1,
                                    "robot_remove_waypoints": 3}.get(name)
