@@ -23,6 +23,9 @@ MAX_IMAGE = 24 * 1024 * 1024
 IMAGE_TYPES = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp',
                'image/gif': '.gif'}
 SAFE_ID = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
+IMAGE_NAME = re.compile(
+    r'^(?:(?:\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.\d{6}|undated)_(\d+)_)?'
+    r'([0-9a-f]{64})\.(?:png|jpe?g|webp|gif)$')
 
 
 def stamp(value):
@@ -118,6 +121,7 @@ class Archive:
         os.chmod(str(self.root / '.index.sqlite3'), 0o600)
         self.dirty = set()
         self.errors = []
+        self.image_catalogs = {}
 
     def close(self):
         self.db.close()
@@ -211,7 +215,33 @@ class Archive:
         self.db.execute('UPDATE sessions SET revision=revision+1 WHERE provider=? AND sid=?',
                         (session['provider'], session['sid']))
 
-    def images(self, content, session):
+    def save_image(self, directory, data, extension, when):
+        """Name new images by event time; reuse both dated and legacy hash names."""
+        if directory not in self.image_catalogs:
+            files, sequence = {}, 0
+            for path in sorted(directory.iterdir()):
+                match = IMAGE_NAME.fullmatch(path.name)
+                if match and path.is_file():
+                    files.setdefault(match[2], path.name)
+                    sequence = max(sequence, int(match[1] or 0))
+            self.image_catalogs[directory] = [files, max(sequence, len(files))]
+        catalog = self.image_catalogs[directory]
+        files = catalog[0]
+        checksum = hashlib.sha256(data).hexdigest()
+        filename = files.get(checksum)
+        if filename is None:
+            moment = stamp(when)
+            prefix = moment.astimezone(BEIJING).strftime('%Y-%m-%d_%H-%M-%S.%f') if moment else 'undated'
+            filename = '{}_{:06d}_{}{}'.format(prefix, catalog[1] + 1, checksum, extension)
+        destination = directory / filename
+        if not destination.exists():
+            atomic(destination, data)
+        if checksum not in files:
+            files[checksum] = filename
+            catalog[1] += 1
+        return filename, checksum
+
+    def images(self, content, session, when=''):
         """Copy explicit public image blocks. Never fetch URLs or scan arbitrary text paths."""
         found = []
         directory = self.root / session['folder'] / 'images'
@@ -244,11 +274,7 @@ class Archive:
                         if media in IMAGE_TYPES and len(encoded) <= MAX_IMAGE * 4 // 3 + 4:
                             data = base64.b64decode(encoded, validate=True)
                         if data and len(data) <= MAX_IMAGE:
-                            checksum = hashlib.sha256(data).hexdigest()
-                            filename = checksum + IMAGE_TYPES[media]
-                            destination = directory / filename
-                            if not destination.exists():
-                                atomic(destination, data)
+                            filename, checksum = self.save_image(directory, data, IMAGE_TYPES[media], when)
                             found.append({'path': 'images/' + filename, 'sha256': checksum,
                                           'source': 'transcript_image', 'bytes': len(data)})
                         else:
@@ -259,22 +285,22 @@ class Archive:
                 # Explicit archive metadata refers to a saved frame, not a live screenshot.
                 for key, child in value.items():
                     if key in ('information_archive', 'radar_archive') and isinstance(child, dict):
-                        self.archive_images(child, directory, found)
+                        self.archive_images(child, directory, found, when=when)
                     elif key in ('content', 'output', 'result', 'structuredContent'):
                         visit(child, depth + 1)
         visit(content)
         unique = {json_text(item): item for item in found}
         return list(unique.values())
 
-    def archive_images(self, value, directory, found, depth=0):
+    def archive_images(self, value, directory, found, depth=0, when=''):
         if depth > 8:
             return
         if isinstance(value, dict):
             for child in value.values():
-                self.archive_images(child, directory, found, depth + 1)
+                self.archive_images(child, directory, found, depth + 1, when)
         elif isinstance(value, list):
             for child in value:
-                self.archive_images(child, directory, found, depth + 1)
+                self.archive_images(child, directory, found, depth + 1, when)
         elif isinstance(value, str) and Path(value).suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp', '.gif'):
             path = Path(value)
             if not path.is_absolute():
@@ -286,11 +312,7 @@ class Archive:
                 if path.stat().st_size > MAX_IMAGE:
                     raise ValueError('oversized image')
                 data = path.read_bytes()
-                checksum = hashlib.sha256(data).hexdigest()
-                filename = checksum + path.suffix.lower()
-                destination = directory / filename
-                if not destination.exists():
-                    atomic(destination, data)
+                filename, checksum = self.save_image(directory, data, path.suffix.lower(), when)
                 found.append({'path': 'images/' + filename, 'sha256': checksum,
                               'source': 'saved_archive', 'original_path': str(path), 'bytes': len(data)})
             except (OSError, ValueError):
@@ -326,7 +348,7 @@ class Archive:
             text = text_blocks(content)
             category = 'user' if item['role'] == 'user' else ('public_note' if phase == 'commentary' else 'answer')
             key = 'message:' + str(item.get('id') or digest(json_text([when, category, content])))
-            self.add_event(session, key, when, category, text, self.images(content, session))
+            self.add_event(session, key, when, category, text, self.images(content, session, when))
         elif kind in ('function_call', 'custom_tool_call'):
             name = str(item.get('name', 'tool'))
             reason = ''
@@ -345,7 +367,7 @@ class Archive:
                     output = json.loads(output)
                 except ValueError:
                     return
-            pictures = self.images(output, session)
+            pictures = self.images(output, session, when)
             if pictures:
                 key = 'result:' + str(item.get('call_id') or item.get('id') or digest(json_text(output)))
                 self.add_event(session, key, when, 'image', '工具返回图片；调用标识：' + str(item.get('call_id', '')), pictures)
@@ -382,7 +404,7 @@ class Archive:
                                '\n\n调用标识：' + str(block.get('id', '未提供')) +
                                ('\n\n公开理由：' + reason if isinstance(reason, str) else ''))
             elif category in ('image', 'tool_result'):
-                pictures = self.images(block, session)
+                pictures = self.images(block, session, when)
                 if pictures:
                     self.add_event(session, key, when, 'image', '用户或工具提供的图片；调用标识：' +
                                    str(block.get('tool_use_id', '')), pictures)

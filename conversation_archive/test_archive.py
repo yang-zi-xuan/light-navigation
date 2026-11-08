@@ -5,18 +5,29 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
+import zlib
 
 SPEC = importlib.util.spec_from_file_location('conversation_archive_tested', Path(__file__).with_name('archive.py'))
 module = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(module)
 PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j4N8AAAAASUVORK5CYII=')
 IMAGE = 'data:image/png;base64,' + base64.b64encode(PNG).decode()
+
+
+def picture(value):
+    """A valid one-pixel grayscale PNG with distinct bytes for ordering checks."""
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    data = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 0, 0, 0, 0)) +
+            chunk(b'IDAT', zlib.compress(bytes([0, value]))) + chunk(b'IEND', b''))
+    return data, {'type': 'input_image', 'image_url': 'data:image/png;base64,' + base64.b64encode(data).decode()}
 
 
 class ArchiveTests(unittest.TestCase):
@@ -181,6 +192,85 @@ class ArchiveTests(unittest.TestCase):
         self.writer.sync()
         self.assertEqual(self.md('codex').count('![调用图片]'), 2)
         self.assertEqual(len(list((self.output / session['folder'] / 'images').iterdir())), 1)
+
+    def test_image_names_sort_by_beijing_event_time_and_same_event_order(self):
+        later_data, later = picture(0)
+        earlier_data, earlier = picture(64)
+        saved_data, _ = picture(128)
+        saved = self.workspace / 'frame.png'
+        saved.write_bytes(saved_data)
+        one = self.response(type='message', role='user', id='later', content=[later])
+        one['timestamp'] = '2026-11-05T16:00:00.000001Z'
+        two = self.response(type='function_call_output', call_id='earlier', output=[earlier,
+                            {'information_archive': {'images': [{'path': str(saved)}]}}])
+        two['timestamp'] = '2026-11-05T23:59:59.999999+08:00'
+        self.write(self.codex / 'sessions/one.jsonl', [self.codex_meta(), one, two])
+        self.writer.sync()
+        folder = self.output / self.session('codex')['folder']
+        files = sorted((folder / 'images').iterdir())
+        self.assertEqual([path.read_bytes() for path in files], [earlier_data, saved_data, later_data])
+        self.assertTrue(files[0].name.startswith('2026-11-05_23-59-59.999999_000002_'))
+        self.assertTrue(files[1].name.startswith('2026-11-05_23-59-59.999999_000003_'))
+        self.assertTrue(files[2].name.startswith('2026-11-06_00-00-00.000001_000001_'))
+        events = [json.loads(line) for line in (folder / '公开事件.jsonl').read_text().splitlines()]
+        for event in events:
+            for image in event['images']:
+                self.assertTrue((folder / image['path']).is_file())
+                self.assertIn('](' + image['path'] + ')', self.md('codex'))
+                self.assertEqual(module.hashlib.sha256((folder / image['path']).read_bytes()).hexdigest(), image['sha256'])
+
+    def test_dated_image_names_and_dedup_survive_restart_and_source_replay(self):
+        path = self.codex / 'sessions/one.jsonl'
+        first_data, first = picture(0)
+        second_data, second = picture(64)
+        one = self.response(type='message', role='user', id='one', content=[first])
+        self.write(path, [self.codex_meta(), one])
+        self.writer.sync()
+        folder = self.output / self.session('codex')['folder']
+        original = next((folder / 'images').iterdir())
+        self.writer.close()
+        self.writer = module.Archive(self.output, self.workspace, self.claude, self.codex)
+        two = self.response(type='message', role='user', id='two', content=[second])
+        repeated = self.response(type='message', role='user', id='repeat', content=[first])
+        repeated['timestamp'] = '2026-11-07T02:04:00Z'
+        path.unlink()
+        self.write(path, [self.codex_meta(), one, two, repeated])
+        self.writer.sync()
+        files = sorted((folder / 'images').iterdir())
+        self.assertEqual(files[0], original)
+        self.assertEqual([p.read_bytes() for p in files], [first_data, second_data])
+        self.assertTrue(files[1].name.startswith('2026-11-06_10-04-00.000000_000002_'))
+        self.assertEqual(self.md('codex').count('](images/' + original.name + ')'), 2)
+        self.assertEqual(self.writer.sync()['updated_sessions'], 0)
+
+    def test_legacy_image_paths_remain_valid_when_new_images_get_dates(self):
+        session = self.writer.session('codex', 'codex-one', '2026-11-06T02:03:04Z')
+        folder = self.output / session['folder']
+        legacy = folder / 'images' / (module.hashlib.sha256(PNG).hexdigest() + '.png')
+        legacy.write_bytes(PNG)
+        pictures = self.writer.images({'type': 'input_image', 'image_url': IMAGE}, session, '2026-11-08T02:00:00Z')
+        self.assertEqual(pictures[0]['path'], 'images/' + legacy.name)
+        self.writer.add_event(session, 'old', '', 'image', images=pictures)
+        data, block = picture(64)
+        new = self.writer.images(block, session, '2026-11-08T02:00:00Z')
+        self.writer.add_event(session, 'new', '2026-11-08T02:00:00Z', 'image', images=new)
+        self.writer.sync()
+        self.assertEqual(legacy.read_bytes(), PNG)
+        self.assertIn('](images/' + legacy.name + ')', self.md('codex'))
+        self.assertTrue(Path(new[0]['path']).name.startswith('2026-11-08_10-00-00.000000_000002_'))
+        self.assertEqual((folder / new[0]['path']).read_bytes(), data)
+
+    def test_claude_image_event_time_and_missing_time_are_explicit(self):
+        self.write(self.claude_file(), [self.claude_row(content=[
+            {'type': 'tool_result', 'content': [{'type': 'image', 'source': {
+                'type': 'base64', 'media_type': 'image/png', 'data': base64.b64encode(PNG).decode()}}]}])])
+        self.writer.sync()
+        session = self.session('claude')
+        files = list((self.output / session['folder'] / 'images').iterdir())
+        self.assertTrue(files[0].name.startswith('2026-11-06_10-03-04.123000_000001_'))
+        _, block = picture(64)
+        unknown = self.writer.images(block, session, 'invalid timestamp')
+        self.assertTrue(Path(unknown[0]['path']).name.startswith('undated_000002_'))
 
     def test_quota_snapshot_is_not_invented_or_confused_with_token_usage(self):
         self.write(self.codex / 'sessions/one.jsonl', [self.codex_meta(),
