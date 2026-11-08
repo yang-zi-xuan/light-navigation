@@ -11,6 +11,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from legacy_agent import skip_module_without_agents
+
+skip_module_without_agents()
 from agent_harness.memory_store import MemoryStore
 from agent_harness.task_references import import_references
 from agent_harness.vln_stick import accept_step

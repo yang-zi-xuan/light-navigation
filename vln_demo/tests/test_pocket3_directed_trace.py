@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from PIL import Image
 
+from legacy_agent import requires_agents
 from agent_harness.trace_recorder import (
     IMAGE_SLOTS, TraceRecorder, _caption, _image_call_status, _make_timing_hooks, _pocket_details,
     _pocket_diagnostic_text,
@@ -163,6 +164,7 @@ class Pocket3DirectedTraceTests(unittest.TestCase):
             self.assertNotIn("base64", json.dumps(rounds))
 
 
+@requires_agents
 class Pocket3HookEventTests(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_event_and_legacy_log_identify_stage_angles_and_pending_streams(self):
         for stage, axis, label, pending, reason in (

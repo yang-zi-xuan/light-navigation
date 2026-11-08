@@ -7,6 +7,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from legacy_agent import skip_module_without_agents
+
+skip_module_without_agents()
 from agent_harness import agent as app
 from agent_harness.memory_store import MemoryStore
 from test_phone_prefetch_navigation import picture

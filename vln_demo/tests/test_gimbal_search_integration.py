@@ -4,6 +4,9 @@ import time
 import unittest
 from types import SimpleNamespace as NS
 
+from legacy_agent import skip_module_without_agents
+
+skip_module_without_agents()
 from agent_harness import agent as app
 from agent_harness.trace_recorder import build_frame
 from test_phone_prefetch_navigation import NavigationHarness, finish_call, model_call, step_call, tool_result

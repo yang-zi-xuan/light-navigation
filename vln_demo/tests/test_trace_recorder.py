@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from legacy_agent import requires_agents
 from agent_harness.trace_recorder import (
     PLACEHOLDER,
     IMAGE_SLOTS,
@@ -229,6 +230,7 @@ class TraceRecorderTests(unittest.TestCase):
             frame = build_frame(SimpleNamespace(name="VLN Navigator"), "目标：测试", _result(), None)
             self.assertEqual(_center(saved, 0, frame), (255, 0, 0))
 
+    @requires_agents
     def test_wrapper_records_failure_and_reraises(self):
         class Boom(Exception):
             pass
@@ -264,6 +266,7 @@ class TraceRecorderTests(unittest.TestCase):
             failure = next(row for row in rows if row["event"] == "run_error")
             self.assertEqual(failure["error_type"], "Boom")
 
+    @requires_agents
     def test_waiting_is_logged_live_and_cancellation_saves_completed_images(self):
         async def scenario(recorder):
             ready = asyncio.Event()
@@ -316,6 +319,7 @@ class TraceRecorderTests(unittest.TestCase):
             cancelled = next(row for row in rows if row["event"] == "run_cancelled")
             self.assertEqual(cancelled["error_type"], "CancelledError")
 
+    @requires_agents
     def test_cancelling_the_first_model_request_still_writes_a_trace(self):
         class Dummy:
             @classmethod
@@ -421,6 +425,7 @@ class TraceRecorderTests(unittest.TestCase):
         frame=build_frame(SimpleNamespace(name="VLN Agent"),"分辨率",result)
         self.assertEqual(_image_dimensions(frame.images['observe_phone_image_hd']),'原图 1280×720 · 返回图 640×360')
 
+    @requires_agents
     def test_full_prompt_and_mcp_times(self):
         prompt = "用户任务：走到办公桌前方1米\n锁定的参照：左侧办公桌\n这一圈先观察再决定。"
         calls = [

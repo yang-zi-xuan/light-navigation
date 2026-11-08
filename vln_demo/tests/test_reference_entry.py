@@ -5,6 +5,9 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from legacy_agent import skip_module_without_agents
+
+skip_module_without_agents()
 from agent_harness import agent as app
 from test_phone_prefetch_navigation import FakeServer, finish_call, picture, step_call
 from test_unified_entry import UnifiedHarness, answer_call

@@ -8,6 +8,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from legacy_agent import skip_module_without_agents
+
+skip_module_without_agents()
 from agent_harness.memory_store import MemoryStore
 from test_phone_prefetch_navigation import picture
 import test_autonomous_runtime as support

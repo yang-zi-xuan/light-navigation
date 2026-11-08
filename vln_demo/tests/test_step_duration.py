@@ -4,6 +4,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from legacy_agent import skip_module_without_agents
+
+skip_module_without_agents()
 from agent_harness.autonomous import remaining_wait
 from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS
 from agent_harness.navigation_manual import read_manual

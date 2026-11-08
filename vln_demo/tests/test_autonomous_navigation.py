@@ -4,6 +4,9 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from legacy_agent import skip_module_without_agents
+
+skip_module_without_agents()
 from agent_harness import agent as app
 from test_phone_prefetch_navigation import (
     FakeResult, NavigationHarness, finish_call, model_call, step_call, tool_result,

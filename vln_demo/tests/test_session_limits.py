@@ -11,6 +11,9 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
+from legacy_agent import skip_module_without_agents
+
+skip_module_without_agents()
 from agent_harness import agent as app
 from agent_harness import autonomous as core
 from agent_harness import config

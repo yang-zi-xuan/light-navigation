@@ -256,11 +256,20 @@ class GimbalSearchNavigationTests(unittest.TestCase):
         self.assertNotIn("USB\n", action.summary)
         self.assertLess(len(session.search_records[0]), 250)
 
-    def test_model_prompt_omits_pocket_tools_and_gimbal_guidance(self):
-        prompt = NavigationSession(goal="走到门口").prompt()
-        for removed in ('Pocket', 'pocket3', 'robot_camera', 'set_pocket3_control',
-                        '云台搜索记录', '独立云台', 'pan 看左右', 'tilt 抬头'):
-            self.assertNotIn(removed, prompt)
+    def test_model_prompt_follows_the_pocket_switch_without_old_gimbal_guidance(self):
+        # Pocket 3 text reaches the model only while Pocket 3 is enabled.
+        with patch.dict('os.environ', {'LONGAN_POCKET_CAMERA': 'pocket3'}):
+            enabled = NavigationSession(goal="走到门口").prompt()
+        for present in ('Pocket 3', 'robot_camera', 'set_pocket3_control'):
+            self.assertIn(present, enabled)
+        with patch.dict('os.environ', {'LONGAN_POCKET_CAMERA': 'none'}):
+            disabled = NavigationSession(goal="走到门口").prompt()
+        for removed in ('Pocket', 'pocket3', 'robot_camera', 'set_pocket3_control'):
+            self.assertNotIn(removed, disabled)
+        # The retired gimbal-search loop stays out of both.
+        for prompt in (enabled, disabled):
+            for removed in ('云台搜索记录', '独立云台', 'pan 看左右', 'tilt 抬头'):
+                self.assertNotIn(removed, prompt)
 
 
 if __name__ == "__main__":

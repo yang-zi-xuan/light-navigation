@@ -4,6 +4,9 @@ import json
 import unittest
 from pathlib import Path
 
+from legacy_agent import skip_module_without_agents
+
+skip_module_without_agents()
 from agent_harness.image_context import mark_image_request_failed
 import test_autonomous_runtime as support
 import test_image_context_runtime as visual_support

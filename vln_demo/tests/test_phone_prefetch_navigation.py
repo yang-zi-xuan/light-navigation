@@ -14,6 +14,9 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 from mcp.types import CallToolResult, ImageContent, TextContent
+from legacy_agent import skip_module_without_agents
+
+skip_module_without_agents()
 from agent_harness import agent as app
 from agent_harness import autonomous as core
 

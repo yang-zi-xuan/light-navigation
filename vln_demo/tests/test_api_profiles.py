@@ -10,6 +10,9 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from legacy_agent import skip_module_without_agents
+
+skip_module_without_agents()
 from agents import ModelSettings
 from openai.types.shared import Reasoning
 
