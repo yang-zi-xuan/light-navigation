@@ -31,7 +31,7 @@ class LidarCatalogueTests(unittest.IsolatedAsyncioTestCase):
         goal = next(tool for tool in tools if tool.name == "set_lidar_goal")
         self.assertEqual(goal.description, tool_description("set_lidar_goal"))
         instructions = read_manual()
-        for required in ("手机", "雷达负责底层规划、避障和跟踪",
+        for required in ("手机", "雷达负责规划、避障和跟踪",
                          "机身相对米制位移", "同一位姿"):
             self.assertIn(required, instructions)
         schema = getattr(goal, "input_schema", None)

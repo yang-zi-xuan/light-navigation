@@ -75,4 +75,4 @@ class GimbalSearchIntegrationTests(unittest.IsolatedAsyncioTestCase):
         from agent_harness.legacy_api_contract import tool_description
         self.assertEqual(instructions, read_manual())
         self.assertIn('1–60', tool_description('step'))
-        self.assertIn('时长由你定', tool_description('robot_move'))
+        self.assertIn('段间不停', tool_description('robot_move'))
