@@ -65,7 +65,7 @@ class OwnedLifecycleTests(unittest.TestCase):
                 patch.object(lifecycle, 'stop_owned_children') as cleanup, \
                 patch.object(lifecycle, 'send_signal') as send:
             lifecycle.shutdown_owned('/work')
-        cleanup.assert_called_once_with(state)
+        cleanup.assert_called_once_with(state, token=state["token"])
         send.assert_not_called()
 
 

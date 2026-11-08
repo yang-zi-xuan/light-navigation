@@ -1,4 +1,4 @@
-"""Isolated localhost ROS acceptance for queue persistence and manual-step receipts.
+"""Isolated localhost ROS acceptance for queue persistence, replans after direct moves and the restore fence.
 
 Run after sourcing the built workspace with ROS_DOMAIN_ID=228,
 ROS_LOCALHOST_ONLY=1 and the robot's RMW_IMPLEMENTATION=rmw_cyclonedds_cpp on
@@ -19,9 +19,8 @@ import rclpy
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, qos_profile_sensor_data
 from nav_msgs.msg import Odometry
 from std_msgs.msg import String
-from plan_interfaces.msg import NavigationGoal, NavigationQueueState, ManualSegment, ManualStep
-from plan_interfaces.srv import (ManageFusionWaypointQueue, QueryNavigationGoal, CancelNavigationGoal,
-                                 ManualStep as ManualStepService)
+from plan_interfaces.msg import NavigationGoal, NavigationQueueState
+from plan_interfaces.srv import ManageFusionWaypointQueue, QueryNavigationGoal, CancelNavigationGoal
 from ament_index_python.packages import get_package_prefix
 
 
@@ -31,18 +30,15 @@ def main():
     rclpy.init()
     node = rclpy.create_node("queue_restore_acceptance")
     latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-    goals, adapter, steps = [], [], []
+    goals, adapter = [], []
     node.create_subscription(NavigationGoal, "/g1/navigation/active_goal", goals.append, latched)
     node.create_subscription(NavigationQueueState, "/g1/navigation/queue_state", lambda _: None, latched)
     node.create_subscription(String, "/g1/navigation/adapter_state", lambda m: adapter.append(json.loads(m.data)), latched)
-    node.create_subscription(ManualStep, "/g1/navigation/manual_step", steps.append,
-                             QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
     odom = node.create_publisher(Odometry, "/Odometry_to_base_link", qos_profile_sensor_data)
     bridge = node.create_publisher(String, "/g1/navigation/bridge_state", latched)
     manage = node.create_client(ManageFusionWaypointQueue, "/g1/navigation/manage_queue_v2")
     query = node.create_client(QueryNavigationGoal, "/g1/navigation/query")
     cancel = node.create_client(CancelNavigationGoal, "/g1/navigation/cancel")
-    step = node.create_client(ManualStepService, "/g1/navigation/manual_step")
     children, logs, checks = [], [], []
     store = Path(tempfile.mkdtemp(prefix="queue_restore_")) / "goal_queue.json"
     pose = {"x": 1.0, "y": 0.0, "yaw": 0.0}
@@ -160,38 +156,47 @@ def main():
         assert current.accepted and close(json.loads(current.result_json)["x"], 11.0)
         checks.append("previous-session coordinates are transformed, current used as-is, unknown rejected")
 
-        request = ManualStepService.Request()
-        request.owner_id = "alice"; request.request_id = "step-1"; request.reason = "test"
-        segment = ManualSegment(); segment.lx = 0.0; segment.ly = 0.5; segment.rx = 0.0; segment.duration_s = 1.0
-        request.segments = [segment]
-        response = call(step, request)
-        assert not response.accepted and json.loads(response.result_json)["error"] == "sdk_bridge_unavailable"
-        bridge_state(); spin(0.3)
-        request.request_id = "step-2"
-        response = call(step, request); body = json.loads(response.result_json)
-        assert response.accepted and body["status"] == "executing" and body["kind"] == "manual_step", response.result_json
-        assert spin(2, lambda: steps and steps[-1].request_id == "step-2" and not steps[-1].cancel and close(steps[-1].segments[0].ly, 0.5))
-        assert json.loads(call(step, request).result_json)["status"] == "executing" and len(steps) == 1
+        # Direct moves run in the actuator bridge outside this group; the queue
+        # only replans once a step the bridge reports has ended.
         generation = goals[-1].generation
-        bridge_state(manual_step=dict(request_id="step-2", active=False, remaining_s=0, reason="duration_elapsed"))
+        bridge_state(manual_step=dict(request_id="step-2", active=True, status="executing"))
+        spin(0.3)
+        assert goals[-1].generation == generation, "a running direct move must not replan"
+        bridge_state(manual_step=dict(request_id="step-2", active=False, status="finished", reason="duration_elapsed"))
         assert spin(2, lambda: goals[-1].generation > generation and goals[-1].active and goals[-1].waypoint_id == "mid"), \
             "finished step did not renew the active goal for a replan"
-        assert receipt("step-2")["status"] == "finished"
-        assert latest()["manual_step"]["request_id"] == "step-2" and not latest()["manual_step"]["active"]
-        checks.append("manual step needs the actuator bridge, publishes once, replays idempotently and replans when it ends")
+        assert "/g1/navigation/manual_step" not in dict(node.get_service_names_and_types()), \
+            "the lidar queue must not offer direct moves"
+        checks.append("a direct move reported by the actuator bridge replans the route once when it ends")
 
-        request.request_id = "step-3"
-        assert call(step, request).accepted
         stop_request = CancelNavigationGoal.Request(); stop_request.owner_id = "alice"; stop_request.goal_id = ""; stop_request.reason = "stop"
-        response = call(cancel, stop_request); body = json.loads(response.result_json)
-        assert response.cancelled and body["manual_step_cancelled"], response.result_json
-        assert spin(2, lambda: steps[-1].cancel and steps[-1].request_id == "step-3")
+        response = call(cancel, stop_request)
+        assert response.cancelled, response.result_json
         assert spin(2, lambda: not goals[-1].active and not latest()["waypoint_queue"]["has_final"])
-        assert receipt("step-3")["status"] == "cancelled"
         spin(0.5)
         saved = json.loads(store.read_text(encoding="utf-8"))
         assert saved["final"] is None and not saved["intermediates"] and saved["previous_session"] == session_a
-        checks.append("owner stop cancels the running step and the route, and persists the empty route")
+        checks.append("owner stop cancels the route and persists the empty route")
+
+        # A direct move, stop or takeover during a restart fences the saved route:
+        # the offsets assume the robot stood still while localization restarted.
+        assert edit(2, "req-fenced", "fenced", 15.0, 10.0).accepted
+        assert spin(2, lambda: goals[-1].active and goals[-1].waypoint_id == "fenced")
+        spin(0.5)
+        assert json.loads(store.read_text(encoding="utf-8"))["final"]["id"] == "fenced"
+        stop(second); goals.clear(); adapter.clear()
+        bridge_state(queue_barrier_wall_ns=time.time_ns())
+        fenced = start()
+        assert manage.wait_for_service(timeout_sec=10)
+        pose.update(x=0.0, y=0.0, yaw=0.0)
+        assert spin(3, lambda: adapter and not latest()["restore_pending"])
+        spin(0.5)
+        assert not goals or not goals[-1].active, "a route saved before a direct move was restored"
+        assert not latest()["restored"] and json.loads(store.read_text(encoding="utf-8"))["final"] is None
+        checks.append("a direct move, stop or takeover after the save discards the persisted route")
+        second = fenced
+        bridge_state()
+        saved = json.loads(store.read_text(encoding="utf-8"))
 
         stop(second); goals.clear(); adapter.clear()
         saved["saved_wall_ns"] -= 60_000_000_000

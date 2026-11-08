@@ -1,4 +1,9 @@
-"""Native jiarun queue/planner/tracker with the original Codex interface."""
+"""Native jiarun queue/planner/tracker with the original Codex interface.
+
+The actuator bridge (SDK outlet and direct moves) is not part of this tree:
+fusion_control.sh runs it as a separately supervised companion, so it keeps
+working while this tree restarts after a localization fault.
+"""
 import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -13,11 +18,11 @@ from launch_ros.actions import Node
 
 def generate_launch_description():
     share = get_package_share_directory('g1_navigation_bringup')
-    bridge = get_package_share_directory('navigation_bridge')
     manager = Node(package='lidar_fusion', executable='navigation_manager', output='screen')
     # The Python process only observes. The native C++ queue owns all goals.
     return LaunchDescription([
-        DeclareLaunchArgument('actuate', default_value='false', description='Explicitly enable SDK motor-command bridge'),
+        # Accepted for the operator entry's command line; the bridge itself is the companion tree.
+        DeclareLaunchArgument('actuate', default_value='false', description='Recorded only; see fusion_control.sh'),
         DeclareLaunchArgument('localization', default_value='true', description='Start this workspace LIO'),
         DeclareLaunchArgument('console', default_value='false', description='Start jiarun console through the managed shell entry'),
         ExecuteProcess(cmd=['bash', EnvironmentVariable('G1_CONSOLE_LAUNCHER', default_value='')],
@@ -31,8 +36,4 @@ def generate_launch_description():
         manager,
         RegisterEventHandler(OnProcessExit(target_action=manager, on_exit=[EmitEvent(event=Shutdown(
             reason='Codex observation adapter exited'))])),
-        IncludeLaunchDescription(PythonLaunchDescriptionSource(os.path.join(bridge, 'launch', 'navigation_bridge.launch.py')),
-                                 # The SDK flag retains handheld priority; it does not select the planner.
-                                 launch_arguments={'fusion_mode': 'true'}.items(),
-                                 condition=IfCondition(LaunchConfiguration('actuate'))),
     ])

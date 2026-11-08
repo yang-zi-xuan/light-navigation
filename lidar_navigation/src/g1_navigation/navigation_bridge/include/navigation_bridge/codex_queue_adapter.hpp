@@ -9,12 +9,10 @@
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <plan_interfaces/msg/navigation_queue_state.hpp>
-#include <plan_interfaces/msg/manual_step.hpp>
 #include <plan_interfaces/srv/submit_navigation_goal.hpp>
 #include <plan_interfaces/srv/query_navigation_goal.hpp>
 #include <plan_interfaces/srv/cancel_navigation_goal.hpp>
 #include <plan_interfaces/srv/manage_fusion_waypoint_queue.hpp>
-#include <plan_interfaces/srv/manual_step.hpp>
 #include <functional>
 #include <chrono>
 #include <future>
@@ -22,15 +20,6 @@
 #include <utility>
 
 namespace navigation_bridge::waypoints {
-
-// Longest manual step accepted, seconds. A numeric sanity bound only: the caller
-// chooses the duration, and stopping early is the handheld's, the pause's or
-// robot_stop's job.
-constexpr double kManualStepMaxS=3600.0;
-// Segments in one manual step: the tool layer plans at most this many amounts,
-// and each must hold long enough to reach the controller.
-constexpr unsigned kManualMaxSegments=3;
-constexpr double kManualMinSegmentS=0.05;
 
 inline std::string codexJson(const Json::Value &value) {
   Json::StreamWriterBuilder builder;builder["indentation"]="";
@@ -41,9 +30,6 @@ inline std::string codexJson(const Json::Value &value) {
 class CodexQueueCore {
 public:
   using Changed=std::function<void(const std::string&)>;
-  // request_id, lx, ly, rx, duration_s, cancel
-  // (request_id, segments [{lx,ly,rx,duration_s}], cancel)
-  using StepPublisher=std::function<void(const std::string&,const Json::Value&,bool)>;
   CodexQueueCore(Queue &queue,std::string session,Changed changed={},std::function<void()> clear={})
     : queue_(queue),session_(std::move(session)),changed_(std::move(changed)),clear_(std::move(clear)) {}
 
@@ -118,52 +104,6 @@ public:
     return query(id);
   }
 
-  // Normalized segment list, or null when any segment is malformed.
-  static Json::Value manualSegments(const Json::Value &segments,double &total) {
-    total=0;
-    if(!segments.isArray()||segments.empty()||segments.size()>kManualMaxSegments)return Json::nullValue;
-    Json::Value out(Json::arrayValue);
-    for(const auto &segment:segments) {
-      if(!segment.isObject())return Json::nullValue;
-      Json::Value clean(Json::objectValue);
-      for(const char *key:{"lx","ly","rx","duration_s"}) {
-        if(!segment[key].isNumeric()||!std::isfinite(segment[key].asDouble()))return Json::nullValue;
-        clean[key]=segment[key].asDouble();
-      }
-      if(std::abs(clean["lx"].asDouble())>1||std::abs(clean["ly"].asDouble())>1||std::abs(clean["rx"].asDouble())>1||
-         clean["duration_s"].asDouble()<kManualMinSegmentS)return Json::nullValue;
-      total+=clean["duration_s"].asDouble();out.append(clean);
-    }
-    return total<0.1||total>kManualStepMaxS?Json::nullValue:out;
-  }
-
-  // Open-loop joystick sequence through the bridge. It is a receipt like any other
-  // request: owner-scoped cancel, idempotent replay and query all apply.
-  Json::Value manualStep(const Json::Value &request,std::int64_t now_ns) {
-    const std::string id=request["request_id"].asString(),owner=request["owner_id"].asString();
-    Json::Value duplicate;
-    if(!begin(id,owner,request,duplicate))return duplicate;
-    if(restore_pending_)return transient(id,owner,"restore_pending");
-    if(blocked())return reject(id,request,barrier());
-    if(!bridgeFresh(now_ns)||!bridge_fusion_)return reject(id,request,"sdk_bridge_unavailable");
-    if(!bridge_ready_)return reject(id,request,"sdk_not_ready");
-    if(!active_step_.empty())return reject(id,request,"manual_step_active");
-    double duration=0;
-    const Json::Value segments=manualSegments(request["segments"],duration);
-    if(segments.isNull())return reject(id,request,"invalid_direct_command");
-    Record record;record.request=request;record.result=base(id,owner);
-    record.result["accepted"]=true;record.result["kind"]="manual_step";record.result["status"]="executing";
-    record.result["segments"]=segments;record.result["segment_count"]=segments.size();
-    record.result["segment_index"]=0;record.result["duration_s"]=duration;
-    record.result["remaining_s"]=duration;record.result["reason"]=request["reason"].asString();
-    record.result["map_session_id"]=mapSession();record.result["queue_active"]=queue_.active()!=nullptr;
-    records_[id]=std::move(record);
-    active_step_=id;step_deadline_ns_=now_ns+static_cast<std::int64_t>((duration+1.0)*1e9);
-    if(step_)step_(id,segments,false);
-    reason_="manual_step";
-    return query(id);
-  }
-
   Json::Value cancel(const std::string &owner,const std::string &id,const std::string &reason) {
     Json::Value result=base(id,owner);result["cancelled"]=false;
     if(owner.empty()){result["ok"]=false;result["error"]="invalid_owner";return result;}
@@ -173,11 +113,6 @@ public:
       record.result["accepted"]=false;record.result["status"]="cancelled";
       record.result["reason"]="cancelled_before_acceptance";records_[id]=std::move(record);
       result["reason"]="cancelled_before_acceptance";
-    }
-    if(!active_step_.empty()&&(id.empty()||id==active_step_)&&
-       records_.at(active_step_).result["owner_id"].asString()==owner) {
-      endStep("cancelled",reason.empty()?"cancelled":reason,true);
-      result["cancelled"]=true;result["manual_step_cancelled"]=true;
     }
     auto ids=ownedIds(owner,id);
     if(!ids.empty()) {
@@ -273,41 +208,22 @@ public:
     const bool was=manual_latched_||remote_active_||sdk_paused_;
     manual_latched_=manual_latched;remote_active_=remote_active;sdk_paused_=sdk_paused;
     if((manual_latched_||remote_active_||sdk_paused_)&&!was) {
-      if(!active_step_.empty())endStep("interrupted",barrier(),false);
       clearQueue();finishChange(barrier());
     }
   }
-  // Presence of the actuator-facing bridge (fusion mode) decides whether a manual
-  // step can execute at all; --no-actuate launches have no bridge.
-  void bridgeSeen(bool fusion_mode,bool ready,std::int64_t now_ns) {
-    bridge_seen_ns_=now_ns;bridge_fusion_=fusion_mode;bridge_ready_=ready;
+  // Direct moves are owned by the actuator bridge, outside the lidar group. The
+  // queue only watches its report: when a step ends the robot is off its old
+  // trajectory, so the route is planned again from the present pose.
+  void manualStepObserved(const Json::Value &report) {
+    const bool active=report.isObject()&&report["active"].isBool()&&report["active"].asBool();
+    if(step_active_&&!active&&replan_)replan_();
+    step_active_=active;
   }
-  // Execution report from the bridge: {"request_id","active","remaining_s","segment","reason"}.
-  void manualStepState(const Json::Value &report) {
-    if(!report.isObject()||!report["request_id"].isString())return;
-    const std::string id=report["request_id"].asString();
-    if(id.empty()||id!=active_step_)return;
-    auto &result=records_.at(id).result;
-    if(report["active"].asBool()) {
-      if(report["remaining_s"].isNumeric())result["remaining_s"]=report["remaining_s"].asDouble();
-      if(report["segment"].isNumeric())result["segment_index"]=report["segment"].asInt();
-      return;
-    }
-    const std::string reason=report["reason"].isString()?report["reason"].asString():"ended";
-    const std::string status=reason=="duration_elapsed"?"finished":(reason=="cancelled"?"cancelled":"interrupted");
-    endStep(status,reason,false);
-  }
-  // Bridge reports can be lost; an executing step must not stay open forever.
-  void tick(std::int64_t now_ns) {
-    if(!active_step_.empty()&&now_ns>=step_deadline_ns_)endStep("interrupted","bridge_no_report",false);
-  }
-  void setStepPublisher(StepPublisher publisher){step_=std::move(publisher);}
   // Called whenever an executing step ends; the queue decides whether to replan.
   void setReplan(std::function<void()> replan){replan_=std::move(replan);}
 
   void pause() {
     paused_=true;
-    if(!active_step_.empty())endStep("interrupted","operator_pause",true);
     clearQueue();finishChange("operator_pause");
   }
   bool resume() {
@@ -419,7 +335,6 @@ public:
     result["active_id"]=last_active_request_.empty()?Json::Value(Json::nullValue):Json::Value(last_active_request_);
     result["pending_id"]=Json::nullValue;
     result["last_goal"]=last_request_.empty()?Json::Value(Json::nullValue):records_.at(last_request_).result;
-    result["manual_step"]=stepState();
     result["restored"]=restore_count_>0&&!restored_from_.empty();
     result["restore_pending"]=restore_pending_;
     result["restore_count"]=Json::UInt64(restore_count_);
@@ -460,28 +375,6 @@ private:
       point=transformBetweenSessions(point,previous_pose_,anchor_pose_);transformed_from=previous_session_;return true;
     }
     return false;
-  }
-  bool bridgeFresh(std::int64_t now_ns) const {
-    return bridge_seen_ns_>0&&now_ns>=bridge_seen_ns_&&now_ns-bridge_seen_ns_<=1000000000LL;
-  }
-  void endStep(const std::string &status,const std::string &reason,bool send_cancel) {
-    if(active_step_.empty())return;
-    auto &result=records_.at(active_step_).result;
-    if(!terminal(result["status"].asString())){result["status"]=status;result["reason"]=reason;result["remaining_s"]=0.;}
-    const std::string id=active_step_;active_step_.clear();last_step_=id;
-    if(send_cancel&&step_)step_(id,Json::Value(Json::arrayValue),true);
-    if(replan_)replan_();
-  }
-  Json::Value stepState() const {
-    const std::string id=!active_step_.empty()?active_step_:last_step_;
-    if(id.empty()||!records_.count(id))return Json::nullValue;
-    const auto &result=records_.at(id).result;
-    Json::Value out(Json::objectValue);
-    for(const char *key:{"request_id","owner_id","status","reason","segments","segment_index","segment_count",
-                         "duration_s","remaining_s","queue_active"})
-      if(result.isMember(key))out[key]=result[key];
-    out["active"]=!active_step_.empty();
-    return out;
   }
   bool begin(const std::string &id,const std::string &owner,const Json::Value &request,Json::Value &answer) {
     if(id.empty()||(request.isMember("request_id")&&id.size()>256)||owner.empty()) {
@@ -575,12 +468,10 @@ private:
   void clearQueue(){if(clear_)clear_();else queue_.clear();}
   void finishChange(const std::string &reason){onChanged(reason);if(changed_)changed_(reason);}
   Queue &queue_;std::string session_;Changed changed_;std::function<void()> clear_;
-  StepPublisher step_;std::function<void()> replan_;
+  std::function<void()> replan_;bool step_active_{false};
   std::map<std::string,Record> records_;std::map<std::string,std::string> bindings_;
   std::string last_active_request_,last_request_,reason_{"ready"};std::uint64_t last_generation_{},map_epoch_{},point_sequence_{};
   bool manual_latched_{false},remote_active_{false},sdk_paused_{false},paused_{false};
-  std::string active_step_,last_step_;std::int64_t step_deadline_ns_{};
-  std::int64_t bridge_seen_ns_{};bool bridge_fusion_{false},bridge_ready_{false};
   Pose pose_,previous_pose_,anchor_pose_;std::string previous_session_,restored_from_;
   bool lineage_valid_{false},restore_pending_{false};std::uint64_t restore_count_{};
 };
@@ -592,17 +483,6 @@ public:
       CodexQueueCore::Changed changed,std::function<State()> state,std::function<void()> clear)
     : node_(node),frame_(std::move(frame)),state_(std::move(state)),core_(queue,std::move(session),std::move(changed),std::move(clear)),session_(core_.state()["map_session_id"].asString()) {
     publisher_=node_.create_publisher<std_msgs::msg::String>("/g1/navigation/adapter_state",rclcpp::QoS(1).reliable().transient_local());
-    step_publisher_=node_.create_publisher<plan_interfaces::msg::ManualStep>("/g1/navigation/manual_step",rclcpp::QoS(1).reliable());
-    core_.setStepPublisher([this](const std::string &id,const Json::Value &segments,bool cancel){
-      plan_interfaces::msg::ManualStep message;message.header.stamp=node_.now();message.header.frame_id=frame_;
-      message.session_id=session_;message.request_id=id;message.cancel=cancel;
-      for(const auto &segment:segments) {
-        plan_interfaces::msg::ManualSegment item;item.lx=segment["lx"].asDouble();item.ly=segment["ly"].asDouble();
-        item.rx=segment["rx"].asDouble();item.duration_s=segment["duration_s"].asDouble();
-        message.segments.push_back(item);
-      }
-      step_publisher_->publish(message);
-    });
     submit_=node_.create_service<Submit>("/g1/navigation/submit",[this](const std::shared_ptr<Submit::Request> request,std::shared_ptr<Submit::Response> response){
       auto body=pointRequest(*request);body["goal_id"]=request->goal_id;body["kind"]="submit";
       auto result=core_.submit(body);response->accepted=result["accepted"].asBool();response->result_json=codexJson(result);publish();
@@ -623,18 +503,6 @@ public:
     };
     manage_=node_.create_service<Manage>("/g1/navigation/manage_queue",manage);
     manage_v2_=node_.create_service<Manage>("/g1/navigation/manage_queue_v2",manage);
-    manual_step_=node_.create_service<Step>("/g1/navigation/manual_step",[this](const std::shared_ptr<Step::Request> request,std::shared_ptr<Step::Response> response){
-      Json::Value body(Json::objectValue);body["kind"]="manual_step";body["owner_id"]=request->owner_id;
-      body["request_id"]=request->request_id;body["map_session_id"]=request->map_session_id;
-      body["segments"]=Json::Value(Json::arrayValue);
-      for(const auto &segment:request->segments) {
-        Json::Value item(Json::objectValue);item["lx"]=segment.lx;item["ly"]=segment.ly;item["rx"]=segment.rx;
-        item["duration_s"]=segment.duration_s;body["segments"].append(item);
-      }
-      body["reason"]=request->reason;
-      auto result=core_.manualStep(body,steadyNs());response->accepted=result["accepted"].asBool();
-      response->result_json=codexJson(result);publish();
-    });
     bridge_=node_.create_subscription<std_msgs::msg::String>("/g1/navigation/bridge_state",10,
       [this](std_msgs::msg::String::ConstSharedPtr message){
         Json::CharReaderBuilder builder;Json::Value value;std::string error;
@@ -642,9 +510,8 @@ public:
         if(!reader->parse(message->data.data(),message->data.data()+message->data.size(),&value,&error)||!value.isObject()||
            !value["manual_latched"].isBool()||!value["remote_active"].isBool()||!value["sdk_paused"].isBool())return;
         // reason/freshness strings are historical diagnostics, never a latch.
-        core_.bridgeSeen(value["fusion_mode"].asBool(),value["ready"].asBool(),steadyNs());
         core_.bridgeState(value["manual_latched"].asBool(),value["remote_active"].asBool(),value["sdk_paused"].asBool());
-        if(value["manual_step"].isObject())core_.manualStepState(value["manual_step"]);
+        core_.manualStepObserved(value["manual_step"]);
         publish();
       });
     controller_=node_.create_subscription<std_msgs::msg::String>("/g1/controller/status",10,
@@ -677,7 +544,7 @@ public:
         if(sdk->success){core_.confirmedResume();publish();}
       }catch(const std::exception &error){response->message=std::string("SDK resume failed: ")+error.what();}
     });
-    timer_=node_.create_wall_timer(std::chrono::milliseconds(200),[this]{core_.tick(steadyNs());publish();});
+    timer_=node_.create_wall_timer(std::chrono::milliseconds(200),[this]{publish();});
     onChanged();
   }
   void onChanged(){core_.onChanged(state_().reason);publish();}
@@ -695,7 +562,6 @@ private:
   using Query=plan_interfaces::srv::QueryNavigationGoal;
   using Cancel=plan_interfaces::srv::CancelNavigationGoal;
   using Manage=plan_interfaces::srv::ManageFusionWaypointQueue;
-  using Step=plan_interfaces::srv::ManualStep;
   static std::int64_t steadyNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
   }
@@ -707,11 +573,9 @@ private:
   void publish(){std_msgs::msg::String message;auto value=core_.state();value["frame_id"]=frame_;value["adapter_stamp_ns"]=Json::Int64(node_.now().nanoseconds());message.data=codexJson(value);publisher_->publish(message);}
   rclcpp::Node &node_;std::string frame_;std::function<State()> state_;CodexQueueCore core_;std::string session_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr publisher_;
-  rclcpp::Publisher<plan_interfaces::msg::ManualStep>::SharedPtr step_publisher_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr bridge_,controller_;
   rclcpp::Service<Submit>::SharedPtr submit_;rclcpp::Service<Query>::SharedPtr query_;
   rclcpp::Service<Cancel>::SharedPtr cancel_;rclcpp::Service<Manage>::SharedPtr manage_,manage_v2_;
-  rclcpp::Service<Step>::SharedPtr manual_step_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr pause_,resume_;
   rclcpp::CallbackGroup::SharedPtr resume_group_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr resume_client_;

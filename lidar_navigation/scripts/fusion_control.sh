@@ -123,11 +123,28 @@ PY
     mkdir -p "$ROOT/runtime"
     rm -f "$ROOT/runtime/goal_queue.json" "$ROOT/runtime/goal_queue.json.tmp"
     export G1_QUEUE_STORE="$ROOT/runtime/goal_queue.json"
-    exec /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --startup-lock-fd 7 --run-owned "$ROOT" \
+    # The actuator bridge is a companion tree of the same owner: it starts first
+    # and is not restarted when localization/planning restart, so direct moves
+    # keep working while the lidar group comes back.
+    companion=()
+    if [[ "$actuate" == true ]]; then
+      companion=(--companion "ros2 launch navigation_bridge navigation_bridge.launch.py fusion_mode:=true")
+    fi
+    exec /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --startup-lock-fd 7 "${companion[@]}" --run-owned "$ROOT" \
       -- ros2 launch g1_navigation_bringup fusion.launch.py "actuate:=$actuate" console:=true
     ;;
-  pause|stop) exec ros2 service call /g1/navigation/pause std_srvs/srv/Trigger '{}' ;;
-  resume) exec ros2 service call /g1/navigation/resume std_srvs/srv/Trigger '{}' ;;
+  pause|stop)
+    # Pause the actuator bridge (works without the lidar group) and the lidar queue.
+    status=1
+    timeout 5 ros2 service call /g1/control/pause std_srvs/srv/Trigger '{}' && status=0
+    timeout 5 ros2 service call /g1/navigation/pause std_srvs/srv/Trigger '{}' && status=0
+    exit "$status"
+    ;;
+  resume)
+    # The lidar queue resumes itself and the bridge; without it, resume the bridge directly.
+    timeout 5 ros2 service call /g1/navigation/resume std_srvs/srv/Trigger '{}' ||
+      exec timeout 5 ros2 service call /g1/navigation/bridge_resume std_srvs/srv/Trigger '{}'
+    ;;
   status) exec ros2 topic echo /g1/navigation/state ;;
   *) echo "用法：$0 {build|start [--actuate|--no-actuate]|restart [--actuate|--no-actuate]|shutdown|lifecycle-status|pause|stop|resume|status}" >&2; exit 2 ;;
 esac

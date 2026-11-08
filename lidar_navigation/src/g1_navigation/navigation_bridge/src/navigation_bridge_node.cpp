@@ -1,5 +1,6 @@
 #include "navigation_bridge/command_converter.hpp"
 #include "navigation_bridge/ipc_protocol.hpp"
+#include "navigation_bridge/manual_step_core.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -28,7 +29,9 @@
 #include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "plan_interfaces/msg/navigation_control.hpp"
-#include "plan_interfaces/msg/manual_step.hpp"
+#include "plan_interfaces/srv/cancel_navigation_goal.hpp"
+#include "plan_interfaces/srv/manual_step.hpp"
+#include "plan_interfaces/srv/query_navigation_goal.hpp"
 
 namespace navigation_bridge
 {
@@ -37,6 +40,11 @@ static std::int64_t steadyNs()
 {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
     std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static std::int64_t wallNs()
+{
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();
 }
 static std::uint64_t nonce()
 {
@@ -110,8 +118,7 @@ public:
     fusion_mode_ = declare_parameter<bool>("fusion_mode", false);
     input_header_max_age_s_ = declare_parameter<double>("input_header_max_age_s", 0.25);
     header_future_tolerance_s_ = declare_parameter<double>("header_future_tolerance_s", 0.05);
-    manual_stale_s_ = declare_parameter<double>("manual_step.stale_s", 0.5);
-    manual_report_hold_s_ = declare_parameter<double>("manual_step.report_hold_s", 3.0);
+    status_fresh_s_ = declare_parameter<double>("manual_step.status_fresh_s", 0.5);
     config_.deadband = declare_parameter<double>("encoder.deadband", 0.15);
     config_.forward_speed_mps = declare_parameter<double>("encoder.forward_speed_mps", 0.8);
     config_.backward_speed_mps = declare_parameter<double>("encoder.backward_speed_mps", 0.8);
@@ -175,9 +182,56 @@ public:
         }
         reply->message = "resume outcome unknown; query bridge_state before retrying";
       });
-    manual_sub_ = create_subscription<plan_interfaces::msg::ManualStep>(
-      "/g1/navigation/manual_step", rclcpp::QoS(1).reliable(),
-      [this](const plan_interfaces::msg::ManualStep::SharedPtr step) {onManualStep(*step);});
+    // Direct moves live here, outside the lidar group: they keep working while
+    // localization, planning and the waypoint queue restart.
+    manual_service_ = create_service<plan_interfaces::srv::ManualStep>("/g1/control/manual_step",
+      [this](const std::shared_ptr<plan_interfaces::srv::ManualStep::Request> request,
+             std::shared_ptr<plan_interfaces::srv::ManualStep::Response> reply) {
+        pollStatus();
+        Json::Value body(Json::objectValue);
+        body["owner_id"] = request->owner_id; body["request_id"] = request->request_id;
+        body["reason"] = request->reason; body["segments"] = Json::Value(Json::arrayValue);
+        for (const auto &segment : request->segments) {
+          Json::Value item(Json::objectValue);
+          item["lx"] = segment.lx; item["ly"] = segment.ly; item["rx"] = segment.rx;
+          item["duration_s"] = segment.duration_s; body["segments"].append(item);
+        }
+        const bool was_active = manual_.active();
+        auto result = manual_.submit(body, outlet(), steadyNs(), wallNs());
+        if (!was_active && manual_.active()) manualTick();  // first packet without waiting for the timer
+        reply->accepted = result["accepted"].asBool();
+        reply->result_json = manual::compactJson(result);
+        publishBridgeState();
+      });
+    manual_query_ = create_service<plan_interfaces::srv::QueryNavigationGoal>("/g1/control/query",
+      [this](const std::shared_ptr<plan_interfaces::srv::QueryNavigationGoal::Request> request,
+             std::shared_ptr<plan_interfaces::srv::QueryNavigationGoal::Response> reply) {
+        reply->result_json = manual::compactJson(manual_.query(request->goal_id));
+      });
+    manual_cancel_ = create_service<plan_interfaces::srv::CancelNavigationGoal>("/g1/control/cancel",
+      [this](const std::shared_ptr<plan_interfaces::srv::CancelNavigationGoal::Request> request,
+             std::shared_ptr<plan_interfaces::srv::CancelNavigationGoal::Response> reply) {
+        const bool was_active = manual_.active();
+        auto result = manual_.cancel(request->owner_id, request->goal_id, request->reason, wallNs());
+        if (was_active && !manual_.active()) sendNeutral();
+        reply->cancelled = result["cancelled"].asBool();
+        reply->result_json = manual::compactJson(result);
+        publishBridgeState();
+      });
+    // Operator pause that works with or without the lidar group: the SDK gate
+    // holds zero output until bridge_resume.
+    pause_ = create_service<std_srvs::srv::Trigger>("/g1/control/pause",
+      [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+             std::shared_ptr<std_srvs::srv::Trigger::Response> reply) {
+        control_enabled_ = false;
+        IpcCommand pause; pause.kind = IpcKind::Pause;
+        reply->success = sender_->send(pause);
+        manualTick();
+        manual_.noteBarrier(wallNs());
+        reply->message = reply->success ? "paused; resume with /g1/navigation/resume or /g1/navigation/bridge_resume" :
+          "SDK socket unavailable; output is not confirmed paused";
+        publishBridgeState();
+      });
     timer_ = create_wall_timer(std::chrono::milliseconds(50), [this]() {
       pollStatus();
       manualTick();
@@ -220,7 +274,7 @@ private:
       return;
     }
     if (!control_enabled_) return;  // Explicit pause/stop only; initially enabled.
-    if (manual_.active) {++preempted_; return;}  // A manual step owns the outlet until it ends.
+    if (manual_.active()) {++preempted_; return;}  // A manual step owns the outlet until it ends.
     const auto converted = convert(*message, config_);
     if (!converted) {
       ++rejected_invalid_;
@@ -244,74 +298,38 @@ private:
     ++accepted_;
   }
 
-  // ---- manual step: the queue-owned open-loop joystick command ----
-  void onManualStep(const plan_interfaces::msg::ManualStep &step)
+  // ---- direct moves: the control group's open-loop joystick sequences ----
+  manual::Outlet outlet() const
   {
-    if (step.cancel) {
-      if (manual_.active && manual_.request_id == step.request_id) endManual("cancelled");
-      return;
-    }
-    const double age = (get_clock()->now() - rclcpp::Time(step.header.stamp)).seconds();
-    if (step.request_id.empty() || !(age <= manual_stale_s_ && age >= -header_future_tolerance_s_)) {
-      report(step.request_id, "rejected_stale"); return;
-    }
-    std::vector<ManualSegment> segments;
-    double total_s = 0.0;
-    bool valid = !step.segments.empty() && step.segments.size() <= kMaxManualSegments;
-    for (const auto &segment : step.segments) {
-      valid = valid && std::isfinite(segment.lx) && std::isfinite(segment.ly) && std::isfinite(segment.rx) &&
-              std::isfinite(segment.duration_s) && std::abs(segment.lx) <= 1 && std::abs(segment.ly) <= 1 &&
-              std::abs(segment.rx) <= 1 && segment.duration_s > 0;
-      if (!valid) break;
-      total_s += segment.duration_s;
-      // Each segment ends at a cumulative offset so rounding never shortens the sequence.
-      segments.push_back({static_cast<float>(segment.lx), static_cast<float>(segment.ly), static_cast<float>(segment.rx),
-                          static_cast<std::int64_t>(total_s * 1e9)});
-    }
-    if (!valid || total_s > 3600.0) {report(step.request_id, "rejected_invalid"); return;}
-    if (!control_enabled_) {report(step.request_id, "paused"); return;}
-    if (manual_.active) endManual("superseded");
-    manual_ = ManualStep{};
-    manual_.request_id = step.request_id;
-    manual_.segments = std::move(segments);
-    manual_.started_ns = steadyNs();
-    manual_.until_ns = manual_.started_ns + manual_.segments.back().end_offset_ns;
-    manual_.active = true; manual_.reason = "executing";
-    sendManualAxes();
-  }
-  void report(const std::string &request_id, const char *reason)
-  {
-    manual_ = ManualStep{}; manual_.request_id = request_id; manual_.reason = reason; manual_.ended_ns = steadyNs();
+    manual::Outlet value;
+    value.seen = status_received_ns_ != 0;
+    value.fresh = value.seen && steadyNs() - status_received_ns_ <= static_cast<std::int64_t>(status_fresh_s_ * 1e9);
+    value.ready = value.seen && (status_.flags & Ready);
+    value.takeover = value.seen && (status_.flags & (ManualLatched | RemoteActive));
+    value.paused = !control_enabled_ || (value.seen && (status_.flags & Paused));
+    return value;
   }
   void manualTick()
   {
-    if (!manual_.active) return;
-    if (!control_enabled_) {endManual("paused"); return;}
-    if (status_received_ns_ && (status_.flags & (ManualLatched | RemoteActive))) {endManual("manual_takeover"); return;}
-    if (status_received_ns_ && (status_.flags & Paused)) {endManual("paused"); return;}
-    if (steadyNs() >= manual_.until_ns) {endManual("duration_elapsed"); return;}
-    sendManualAxes();
+    const auto state = outlet();
+    // A takeover or pause seen here also fences a queue restore across a lidar restart.
+    const bool held = state.takeover || state.paused;
+    if (held && !held_) manual_.noteBarrier(wallNs());
+    held_ = held;
+    std::string ended;
+    const auto axes = manual_.tick(state, steadyNs(), wallNs(), &ended);
+    if (axes) {
+      IpcCommand packet;
+      packet.lx = axes->lx; packet.ly = axes->ly; packet.rx = axes->rx; packet.ry = 0.0F; packet.keys = 0;
+      if (!sender_->send(packet)) {++send_failures_; publishDiagnostics("SDK2 bridge socket unavailable during manual step");}
+    } else if (!ended.empty()) {
+      sendNeutral();
+    }
   }
-  // Segment active at this instant; segments switch without a neutral packet.
-  std::size_t manualSegmentIndex() const
-  {
-    const auto elapsed = steadyNs() - manual_.started_ns;
-    std::size_t index = 0;
-    while (index + 1 < manual_.segments.size() && elapsed >= manual_.segments[index].end_offset_ns) ++index;
-    return index;
-  }
-  void sendManualAxes()
-  {
-    const auto &segment = manual_.segments[manualSegmentIndex()];
-    IpcCommand packet;
-    packet.lx = segment.lx; packet.ly = segment.ly; packet.rx = segment.rx; packet.ry = 0.0F; packet.keys = 0;
-    if (!sender_->send(packet)) {++send_failures_; publishDiagnostics("SDK2 bridge socket unavailable during manual step");}
-  }
-  void endManual(const char *reason)
+  void sendNeutral()
   {
     // An explicit neutral packet: the outlet must not wait for its 0.2 s watchdog.
     IpcCommand zero; sender_->send(zero);
-    manual_.active = false; manual_.reason = reason; manual_.ended_ns = steadyNs();
   }
   static std::string jsonEscape(const std::string &text)
   {
@@ -325,16 +343,8 @@ private:
   }
   std::string manualStepJson() const
   {
-    if (manual_.request_id.empty()) return "null";
-    const auto now = steadyNs();
-    if (!manual_.active && now - manual_.ended_ns > static_cast<std::int64_t>(manual_report_hold_s_ * 1e9)) return "null";
-    const double remaining = manual_.active ? std::max(0.0, (manual_.until_ns - now) * 1e-9) : 0.0;
-    std::ostringstream out;
-    out << "{\"request_id\":\"" << jsonEscape(manual_.request_id) << "\",\"active\":" << (manual_.active ? "true" : "false")
-        << ",\"remaining_s\":" << remaining;
-    if (manual_.active) out << ",\"segment\":" << manualSegmentIndex() << ",\"segments\":" << manual_.segments.size();
-    out << ",\"reason\":\"" << manual_.reason << "\"}";
-    return out.str();
+    const auto report = manual_.report();
+    return report.isNull() ? "null" : manual::compactJson(report);
   }
 
   void acceptStatus(const IpcStatus &value)
@@ -369,6 +379,7 @@ private:
          << ",\"fusion_mode\":" << (fusion_mode_ ? "true" : "false")
          << ",\"sdk_monotonic_ns\":" << status_.monotonic_ns
          << ",\"manual_step\":" << manualStepJson()
+         << ",\"queue_barrier_wall_ns\":" << manual_.barrierWallNs()
          << ",\"preempted_commands\":" << preempted_
          << ",\"reason\":\"" << (!seen ? "sdk_status_unseen" : gateReasonName(status_.reason)) << "\"}";
     output.data = json.str(); bridge_state_->publish(output);
@@ -410,22 +421,14 @@ private:
   bool fusion_mode_{false}, control_enabled_{true};
   bool clear_applied_{false};
   std::string last_clear_goal_id_;
-  struct ManualSegment {
-    float lx{0.0F}, ly{0.0F}, rx{0.0F};
-    std::int64_t end_offset_ns{0};  // cumulative from the step's start
-  };
-  // Generic sanity bound; the queue adapter enforces the product limit.
-  static constexpr std::size_t kMaxManualSegments = 8;
-  struct ManualStep {
-    std::string request_id, reason;
-    std::vector<ManualSegment> segments;
-    std::int64_t started_ns{0}, until_ns{0}, ended_ns{0};
-    bool active{false};
-  };
-  ManualStep manual_;
-  double manual_stale_s_{0.5}, manual_report_hold_s_{3.0};
+  manual::ManualStepCore manual_{wallNs()};
+  double status_fresh_s_{0.5};
+  bool held_{false};
   uint64_t preempted_{0};
-  rclcpp::Subscription<plan_interfaces::msg::ManualStep>::SharedPtr manual_sub_;
+  rclcpp::Service<plan_interfaces::srv::ManualStep>::SharedPtr manual_service_;
+  rclcpp::Service<plan_interfaces::srv::QueryNavigationGoal>::SharedPtr manual_query_;
+  rclcpp::Service<plan_interfaces::srv::CancelNavigationGoal>::SharedPtr manual_cancel_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr pause_;
   IpcStatus status_;
   bool status_this_poll_{false};
   std::int64_t status_received_ns_{0};

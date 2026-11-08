@@ -217,94 +217,19 @@ int main() {
   check(restored_core.cancel("alice","","stop")["cancelled"].asBool()&&!restored_queue.hasFinal(),
         "restored points keep their owner for cancellation");
 
-  // Manual step receipts: bridge presence, one step at a time, bridge reports,
-  // owner-scoped cancellation, takeover interruption and report timeouts.
-  Queue step_queue;CodexQueueCore step_core(step_queue,"step-session");
-  std::vector<std::string> published;bool last_cancel=false;int replans=0;Json::Value last_segments;
-  step_core.setStepPublisher([&](const std::string &id,const Json::Value &segments,bool cancel){
-    published.push_back(id);last_cancel=cancel;last_segments=segments;});
+  // Direct moves belong to the actuator bridge; the queue only replans once a
+  // reported step ends, and never on repeated or idle reports.
+  Queue step_queue;CodexQueueCore step_core(step_queue,"step-session");int replans=0;
   step_core.setReplan([&]{++replans;});
-  const auto segment=[](double ly,double duration,double lx=0,double rx=0){
-    Json::Value value(Json::objectValue);value["lx"]=lx;value["ly"]=ly;value["rx"]=rx;value["duration_s"]=duration;return value;
-  };
-  const auto sequence=[](const std::string &id,const std::vector<Json::Value> &segments){
-    Json::Value value(Json::objectValue);value["kind"]="manual_step";value["owner_id"]="alice";value["request_id"]=id;
-    value["map_session_id"]="";value["segments"]=Json::Value(Json::arrayValue);
-    for(const auto &item:segments)value["segments"].append(item);
-    value["reason"]="test";return value;
-  };
-  const auto step=[&](const std::string &id,double ly=0.5,double duration=1.0,double lx=0){
-    return sequence(id,{segment(ly,duration,lx)});
-  };
-  check(step_core.manualStep(step("step-1"),1000)["error"]=="sdk_bridge_unavailable","no bridge seen: step rejected");
-  step_core.bridgeSeen(false,true,2000);
-  check(step_core.manualStep(step("step-2"),2500)["error"]=="sdk_bridge_unavailable","bridge outside fusion mode rejects");
-  step_core.bridgeSeen(true,false,3000);
-  check(step_core.manualStep(step("step-3"),3500)["error"]=="sdk_not_ready","bridge not ready rejects");
-  step_core.bridgeSeen(true,true,4000);
-  check(step_core.manualStep(step("bad-axis",0.5,1.0,2.0),4500)["error"]=="invalid_direct_command","axis above one rejected");
-  check(step_core.manualStep(step("bad-duration",0.5,0.05),4600)["error"]=="invalid_direct_command","total below 0.1 s rejected");
-  check(step_core.manualStep(sequence("no-segments",{}),4601)["error"]=="invalid_direct_command","empty sequence rejected");
-  check(step_core.manualStep(sequence("four-segments",{segment(0.5,1),segment(0.5,1),segment(0.5,1),segment(0.5,1)}),4602)
-        ["error"]=="invalid_direct_command","more than three segments rejected");
-  check(step_core.manualStep(sequence("short-segment",{segment(0.5,1),segment(0,0.04,0,0.5)}),4603)["error"]==
-        "invalid_direct_command","a segment shorter than 0.05 s rejected");
-  Json::Value missing_axis=segment(0.5,1);missing_axis.removeMember("rx");
-  check(step_core.manualStep(sequence("missing-axis",{missing_axis}),4604)["error"]=="invalid_direct_command",
-        "every segment names every axis");
-  const auto accepted=step_core.manualStep(step("step-4"),5000);
-  check(accepted["accepted"].asBool()&&accepted["status"]=="executing"&&published.size()==1&&published[0]=="step-4"&&!last_cancel,
-        "step accepted and published once");
-  check(step_core.manualStep(step("step-5"),5001)["error"]=="manual_step_active","second concurrent step rejected");
-  check(step_core.manualStep(step("step-4"),5002)["status"]=="executing"&&published.size()==1,
-        "replay returns the executing receipt without republishing");
-  check(step_core.state()["manual_step"]["active"].asBool()&&step_core.state()["manual_step"]["request_id"]=="step-4",
-        "state exposes the executing step");
-  Json::Value report(Json::objectValue);report["request_id"]="step-4";report["active"]=true;report["remaining_s"]=0.4;
-  step_core.manualStepState(report);
-  check(step_core.query("step-4")["remaining_s"].asDouble()==0.4,"progress report updates remaining time");
-  report["active"]=false;report["reason"]="duration_elapsed";
-  step_core.manualStepState(report);
-  check(step_core.query("step-4")["status"]=="finished"&&replans==1&&!step_core.state()["manual_step"]["active"].asBool(),
-        "elapsed report finishes the step and requests one replan");
-  step_core.manualStepState(report);
-  check(replans==1,"repeated terminal report is ignored");
-  check(step_core.manualStep(step("step-6"),6000)["accepted"].asBool(),"next step accepted after the previous finished");
-  check(!step_core.cancel("bob","","other owner").isMember("manual_step_cancelled")&&step_core.query("step-6")["status"]=="executing",
-        "another owner cannot cancel the step");
-  check(step_core.cancel("alice","","stop")["manual_step_cancelled"].asBool()&&last_cancel&&published.back()=="step-6"&&
-        step_core.query("step-6")["status"]=="cancelled"&&replans==2,"owner stop cancels the step and publishes the cancel");
-  check(step_core.manualStep(step("step-7"),7000)["accepted"].asBool(),"step after cancel accepted");
-  step_core.bridgeState(true,false,false);
-  check(step_core.query("step-7")["status"]=="interrupted"&&step_core.query("step-7")["reason"]=="manual_takeover",
-        "handheld takeover interrupts the step");
-  check(step_core.manualStep(step("step-8"),7500)["error"]=="manual_takeover","latched takeover rejects new steps");
-  step_core.bridgeState(false,false,false);
-  check(step_core.manualStep(step("step-9"),8000)["accepted"].asBool(),"step accepted after release");
-  step_core.tick(8000+1900000000LL);
-  check(step_core.query("step-9")["status"]=="executing","within duration plus grace the step stays open");
-  step_core.tick(8000+2000000001LL);
-  check(step_core.query("step-9")["status"]=="interrupted"&&step_core.query("step-9")["reason"]=="bridge_no_report",
-        "missing bridge report times out the step");
-  step_core.bridgeSeen(true,true,9000);
-  const auto chained=step_core.manualStep(sequence("chain",{segment(0,0.6,0,0.5),segment(0.6,2.0),segment(0,0.4,0,-0.5)}),9500);
-  check(chained["accepted"].asBool()&&chained["segment_count"].asInt()==3&&chained["segment_index"].asInt()==0&&
-        std::abs(chained["duration_s"].asDouble()-3.0)<1e-9&&last_segments.size()==3&&
-        last_segments[1]["ly"].asDouble()==0.6&&last_segments[2]["rx"].asDouble()==-0.5,
-        "a three-segment sequence is one receipt and one publication with every segment in order");
-  Json::Value chain_report(Json::objectValue);chain_report["request_id"]="chain";chain_report["active"]=true;
-  chain_report["remaining_s"]=1.5;chain_report["segment"]=1;step_core.manualStepState(chain_report);
-  check(step_core.query("chain")["segment_index"].asInt()==1&&step_core.state()["manual_step"]["segment_index"].asInt()==1,
-        "bridge reports the segment being executed");
-  chain_report["active"]=false;chain_report["reason"]="duration_elapsed";step_core.manualStepState(chain_report);
-  check(step_core.query("chain")["status"]=="finished","the sequence finishes once, after its last segment");
-  check(step_core.manualStep(step("step-10"),10000000000LL)["error"]=="sdk_bridge_unavailable","stale bridge presence rejects");
-  step_core.bridgeSeen(true,true,10000000000LL);
-  check(step_core.manualStep(step("too-long",0.5,4000.0),10000000001LL)["error"]=="invalid_direct_command",
-        "only the numeric sanity bound rejects a duration");
-  check(step_core.manualStep(sequence("too-long-total",{segment(0.5,2000),segment(0.5,2000)}),10000000001LL)["error"]==
-        "invalid_direct_command","the sanity bound applies to the whole sequence");
-  check(step_core.manualStep(step("long-step",0.5,600.0),10000000002LL)["accepted"].asBool(),
-        "the caller chooses the duration: a 600 s step is accepted");
+  Json::Value report(Json::objectValue);report["request_id"]="step-1";report["active"]=true;
+  step_core.manualStepObserved(Json::nullValue);
+  step_core.manualStepObserved(report);step_core.manualStepObserved(report);
+  check(replans==0,"a running step does not replan");
+  report["active"]=false;report["status"]="finished";
+  step_core.manualStepObserved(report);
+  check(replans==1,"a finished step replans once");
+  step_core.manualStepObserved(report);step_core.manualStepObserved(Json::nullValue);
+  check(replans==1,"repeated terminal reports do not replan again");
+  check(!step_core.state().isMember("manual_step"),"queue state no longer carries direct-move receipts");
   std::cout<<"codex_queue checks="<<checks<<"\n";
 }

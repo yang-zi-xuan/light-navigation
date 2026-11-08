@@ -11,6 +11,7 @@
 #include <plan_interfaces/srv/manage_waypoint_queue.hpp>
 #include <plan_interfaces/srv/preview_navigation_segment.hpp>
 #include <point_lio_enhance/msg/lio_info.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <chrono>
 #include <random>
 #include <sstream>
@@ -121,6 +122,17 @@ public:
     }
     odom_=create_subscription<nav_msgs::msg::Odometry>("/Odometry_to_base_link",rclcpp::SensorDataQoS(),
       [this](nav_msgs::msg::Odometry::ConstSharedPtr m){onOdom(*m);});
+    // The actuator bridge runs outside this group and survives its restarts. Its
+    // fence is the last time the robot was moved directly, stopped, paused or
+    // taken over: a route saved before that no longer describes where to go.
+    control_=create_subscription<std_msgs::msg::String>("/g1/navigation/bridge_state",
+      rclcpp::QoS(1).reliable().transient_local(),[this](std_msgs::msg::String::ConstSharedPtr m){
+        Json::CharReaderBuilder builder;Json::Value value;std::string error;
+        std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+        if(reader->parse(m->data.data(),m->data.data()+m->data.size(),&value,&error)&&value.isObject()&&
+           value["queue_barrier_wall_ns"].isIntegral())
+          control_barrier_wall_ns_=std::max<std::int64_t>(control_barrier_wall_ns_,value["queue_barrier_wall_ns"].asInt64());
+      });
   }
 private:
   static std::int64_t wallNs() {
@@ -199,6 +211,16 @@ private:
   }
   void restore() {
     const wp::Pose anchor=pose_;
+    if((pending_restore_||pending_lineage_)&&control_barrier_wall_ns_>restore_.saved_wall_ns) {
+      // Offsets and old-session coordinates assume the robot stood still while
+      // localization restarted; a direct move, stop or takeover broke that.
+      RCLCPP_WARN(get_logger(),"Persisted queue from session %s discarded: the robot was moved directly, stopped or "
+        "taken over after it was saved",restore_.session.c_str());
+      pending_restore_=false;pending_lineage_=false;
+      if(codex_adapter_)codex_adapter_->setRestorePending(false);
+      persist(true);
+      return;
+    }
     if(pending_lineage_) {
       previous_session_=restore_.session;previous_pose_=restore_.last_pose;pending_lineage_=false;
       if(codex_adapter_)codex_adapter_->setSessionLineage(previous_session_,previous_pose_,anchor);
@@ -295,7 +317,8 @@ private:
   std::vector<plan_interfaces::msg::NavigationSegmentPreview> cache_;
   std::string store_path_,body_frame_,previous_session_;double restore_max_age_s_{30},persist_period_s_{.2},max_speed_{1.5};
   wp::Pose pose_,previous_pose_;wp::Snapshot restore_;bool pending_restore_{false},pending_lineage_{false};
-  std::uint64_t restore_count_{},implausible_poses_{};
+  std::uint64_t restore_count_{},implausible_poses_{};std::int64_t control_barrier_wall_ns_{};
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr control_;
   std::chrono::steady_clock::time_point last_persist_;
   rclcpp::Publisher<Goal>::SharedPtr goal_pub_;rclcpp::Publisher<State>::SharedPtr state_pub_;
   rclcpp::Service<Manage>::SharedPtr service_;rclcpp::Client<Preview>::SharedPtr preview_;

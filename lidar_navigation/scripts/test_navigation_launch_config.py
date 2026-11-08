@@ -77,9 +77,11 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         includes = [dict(action.launch_arguments) for action in launch.entities
                     if isinstance(action, self.fusion.IncludeLaunchDescription)]
         self.assertIn({'codex_adapter': 'true', 'navigation_backend': 'classic'}, includes)
-        # The SDK switch enables its original handheld subscription/latch. It
-        # does not select a planner/tracker or add a manager heartbeat lease.
-        self.assertIn({'fusion_mode': 'true'}, includes)
+        # The actuator bridge is no longer part of this tree: it runs as the
+        # owner's companion so it survives localization restarts.
+        self.assertNotIn({'fusion_mode': 'true'}, includes)
+        entry = (Path(__file__).with_name('fusion_control.sh')).read_text()
+        self.assertIn('--companion "ros2 launch navigation_bridge navigation_bridge.launch.py fusion_mode:=true"', entry)
 
     def test_duplicate_bridge_pair_does_not_acquire_same_launch_socket(self):
         with tempfile.TemporaryDirectory() as directory:

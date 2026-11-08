@@ -51,6 +51,12 @@ echo guard >> "$TEST_EVENTS"
 import os, signal, sys, time
 from pathlib import Path
 with open(os.environ['TEST_EVENTS'], 'a') as log: log.write('ros2 '+' '.join(sys.argv[1:])+' store='+os.environ.get('G1_QUEUE_STORE', '')+'\\n')
+if sys.argv[1] == 'launch' and sys.argv[2] == 'navigation_bridge':
+  # Actuator bridge companion: record its PID and run until stopped.
+  with open(os.environ['TEST_BRIDGE'], 'a') as log: log.write(str(os.getpid())+' ')
+  signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+  signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+  while True: time.sleep(.05)
 if sys.argv[1] == 'launch':
   try: os.fstat(9)
   except OSError: pass
@@ -72,8 +78,9 @@ if sys.argv[1] == 'launch':
         self.events = self.root/'events'
         self.release = self.root/'release'
         self.launched = self.root/'launched'
+        self.bridge = self.root/'bridge'
         self.env = dict(os.environ, HOME=str(self.root), TEST_ROOT=str(self.root), TEST_BIN=str(binaries), TEST_EVENTS=str(self.events),
-                        TEST_LAUNCHED=str(self.launched), TEST_RELEASE=str(self.release),
+                        TEST_LAUNCHED=str(self.launched), TEST_RELEASE=str(self.release), TEST_BRIDGE=str(self.bridge),
                         G1_DDS_SETUP=str(self.root/'dds.bash'), G1_ROS_DOMAIN_ID='185')
         self.child = None
 
@@ -139,7 +146,45 @@ if sys.argv[1] == 'launch':
         self.assertEqual(self.run_entry('shutdown').returncode, 0)
         self.assertEqual(self.child.wait(timeout=5), 0)
         self.assertFalse((self.root/'runtime/process_owner.json').exists())
-        self.assertEqual(sum(line.startswith('ros2 launch') for line in self.events.read_text().splitlines()), 2)
+        self.assertEqual(sum(line.startswith('ros2 launch g1_navigation_bringup') for line in self.events.read_text().splitlines()), 2)
+
+    def bridge_pids(self):
+        return [int(line) for line in self.bridge.read_text().split()] if self.bridge.exists() else []
+
+    def test_actuator_bridge_survives_lidar_restart_and_stops_with_the_owner(self):
+        first = self.launch('--actuate')
+        deadline = time.monotonic()+5
+        while not self.bridge_pids() and time.monotonic()<deadline:
+            time.sleep(.02)
+        bridge = self.bridge_pids()
+        self.assertEqual(len(bridge), 1, 'the actuator bridge was not started as a companion')
+        self.assertIn('ros2 launch navigation_bridge navigation_bridge.launch.py fusion_mode:=true', self.events.read_text())
+        os.kill(first, signal.SIGKILL)
+        deadline = time.monotonic()+6
+        while int(self.launched.read_text()) == first and time.monotonic()<deadline:
+            time.sleep(.02)
+        self.assertNotEqual(int(self.launched.read_text()), first, 'the lidar tree was not restarted')
+        self.assertEqual(self.bridge_pids(), bridge, 'a lidar restart restarted the actuator bridge')
+        self.assertTrue((Path('/proc')/str(bridge[0])).exists(), 'the actuator bridge died with the lidar tree')
+        # The companion is restarted on its own when it exits.
+        os.kill(bridge[0], signal.SIGKILL)
+        deadline = time.monotonic()+6
+        while len(self.bridge_pids()) < 2 and time.monotonic()<deadline:
+            time.sleep(.02)
+        self.assertEqual(len(self.bridge_pids()), 2, 'a crashed actuator bridge was not restarted')
+        self.assertEqual(int(self.launched.read_text()), int(self.launched.read_text()))
+        self.assertEqual(self.run_entry('shutdown').returncode, 0)
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        for pid in self.bridge_pids():
+            stat = Path('/proc')/str(pid)/'stat'
+            self.assertTrue(not stat.exists() or stat.read_text().rpartition(')')[2].split()[0] == 'Z',
+                            'shutdown left the actuator bridge running')
+
+    def test_observation_mode_starts_no_actuator_bridge(self):
+        self.launch('--no-actuate')
+        time.sleep(.5)
+        self.assertEqual(self.bridge_pids(), [])
+        self.assertNotIn('navigation_bridge.launch.py', self.events.read_text())
 
     def test_start_discards_persisted_route_but_automatic_relaunch_keeps_it(self):
         store = self.root/'runtime/goal_queue.json'
@@ -219,7 +264,7 @@ if sys.argv[1] == 'launch':
         result = self.run_entry('start', TEST_EXIT_CODE='73')
         self.assertEqual(result.returncode, 73, result.stderr)
         self.assertIn('automatic retry cancelled', result.stdout)
-        self.assertEqual(sum(line.startswith('ros2 launch') for line in self.events.read_text().splitlines()), 1)
+        self.assertEqual(sum(line.startswith('ros2 launch g1_navigation_bringup') for line in self.events.read_text().splitlines()), 1)
         self.assertFalse((self.root/'runtime/process_owner.json').exists())
 
     def test_invalid_restart_keeps_existing_owner_running(self):

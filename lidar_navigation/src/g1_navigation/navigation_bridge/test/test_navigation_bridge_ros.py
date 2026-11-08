@@ -21,7 +21,8 @@ try:
     from ament_index_python.packages import get_package_prefix, get_package_share_directory
     from std_msgs.msg import String
     from std_srvs.srv import Trigger
-    from plan_interfaces.msg import CmdVelOri, NavigationControl, ManualSegment, ManualStep
+    from plan_interfaces.msg import CmdVelOri, NavigationControl, ManualSegment
+    from plan_interfaces.srv import CancelNavigationGoal, ManualStep as ManualStepService
     ROS_READY = True
 except ImportError:
     ROS_READY = False
@@ -46,6 +47,8 @@ class BridgeSimulation(unittest.TestCase):
         self.receiver.settimeout(.02)
         self.packets, self.states = [], []
         self.reply_to_resume = False
+        # None: the fake SDK never answers status queries; otherwise these flags.
+        self.status_flags = None
         self.peer = None
         self.running = True
         self.worker = threading.Thread(target=self.receive, daemon=True)
@@ -56,8 +59,9 @@ class BridgeSimulation(unittest.TestCase):
         self.command_pub = self.node.create_publisher(CmdVelOri, '/g1/cmd_vel_ori', qos_profile_sensor_data)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.control_pub = self.node.create_publisher(NavigationControl, '/g1/navigation/control', latched)
-        self.step_pub = self.node.create_publisher(ManualStep, '/g1/navigation/manual_step',
-                                                   QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
+        self.step_client = self.node.create_client(ManualStepService, '/g1/control/manual_step')
+        self.cancel_client = self.node.create_client(CancelNavigationGoal, '/g1/control/cancel')
+        self.pause_client = self.node.create_client(Trigger, '/g1/control/pause')
         self.node.create_subscription(String, '/g1/navigation/bridge_state',
                                       lambda value: self.states.append(json.loads(value.data)), 10)
         self.resume_client = self.node.create_client(Trigger, '/g1/navigation/bridge_resume')
@@ -82,6 +86,9 @@ class BridgeSimulation(unittest.TestCase):
                 self.peer = peer
                 self.packets.append(dict(version=fields[1], kind=fields[2], size=fields[3],
                                          sequence=fields[5], lx=fields[6], ly=fields[7], rx=fields[8]))
+                if fields[2] == 2 and self.status_flags is not None:
+                    self.receiver.sendto(STATUS.pack(0x47314E42, 3, STATUS.size, 111, 222, fields[5],
+                                                     self.status_flags, 0, 0, 1), peer)
                 if fields[2] == 3 and self.reply_to_resume:
                     # Resume acknowledgment has no Fusion flag or matching epoch.
                     self.receiver.sendto(STATUS.pack(0x47314E42, 3, STATUS.size, 111, 222,
@@ -228,29 +235,59 @@ class BridgeSimulation(unittest.TestCase):
         self.send_command()
         self.until(lambda: len(self.commands()) == count + 1)
 
-    def send_step(self, request_id='step-1', ly=.4, duration=.3, cancel=False, age=0., segments=None):
-        value = ManualStep()
-        now = self.node.get_clock().now().nanoseconds - int(age * 1e9)
-        value.header.stamp.sec, value.header.stamp.nanosec = divmod(now, 1000000000)
-        value.header.frame_id = 'map'
-        value.session_id = 'simulated-session'
-        value.request_id = request_id
-        value.cancel = cancel
-        if not cancel:
-            for lx, step_ly, rx, seconds in segments or [(0., ly, .1, duration)]:
-                segment = ManualSegment()
-                segment.lx, segment.ly, segment.rx, segment.duration_s = lx, step_ly, rx, seconds
-                value.segments.append(segment)
-        self.step_pub.publish(value)
+    def call(self, client, request):
+        self.until(client.service_is_ready)
+        future = client.call_async(request)
+        self.until(future.done)
+        return future.result()
+
+    def send_step(self, request_id='step-1', ly=.4, duration=.3, segments=None, owner='alice'):
+        request = ManualStepService.Request()
+        request.owner_id, request.request_id, request.reason = owner, request_id, 'test'
+        for lx, step_ly, rx, seconds in segments or [(0., ly, .1, duration)]:
+            segment = ManualSegment()
+            segment.lx, segment.ly, segment.rx, segment.duration_s = lx, step_ly, rx, seconds
+            request.segments.append(segment)
+        response = self.call(self.step_client, request)
+        return response.accepted, json.loads(response.result_json)
+
+    def cancel_step(self, owner='alice', goal_id=''):
+        request = CancelNavigationGoal.Request()
+        request.owner_id, request.goal_id, request.reason = owner, goal_id, 'stop'
+        response = self.call(self.cancel_client, request)
+        return response.cancelled, json.loads(response.result_json)
 
     def manual_step(self):
         return (self.states[-1].get('manual_step') if self.states else None) or {}
 
+    def sdk_ready(self, flags=16 | 1):
+        self.status_flags = flags
+        self.until(lambda: self.states and self.states[-1].get('ready') is (bool(flags & 16)) and
+                   self.states[-1].get('manual_latched') is bool(flags & 2) and
+                   self.states[-1].get('sdk_status_seen'))
+
+    def test_manual_step_needs_a_live_sdk_and_is_refused_without_output(self):
+        count = len(self.commands())
+        accepted, body = self.send_step('blind')
+        self.assertFalse(accepted)
+        self.assertEqual(body['error'], 'sdk_bridge_unavailable')
+        self.sdk_ready(flags=1)
+        accepted, body = self.send_step('not-ready')
+        self.assertEqual(body['error'], 'sdk_not_ready')
+        self.sdk_ready(flags=16 | 1 | 2)
+        accepted, body = self.send_step('held')
+        self.assertEqual(body['error'], 'manual_takeover')
+        self.spin(.1)
+        self.assertEqual(len(self.commands()), count, 'a refused direct move produced output')
+
     def test_manual_step_preempts_tracker_output_then_releases_and_reports(self):
+        self.sdk_ready()
         self.send_command()
         self.until(lambda: len(self.commands()) == 1)
         count = len(self.commands())
-        self.send_step('step-1', ly=.4, duration=.3)
+        accepted, body = self.send_step('step-1', ly=.4, duration=.3)
+        self.assertTrue(accepted, body)
+        self.assertEqual(body['status'], 'executing')
         self.until(lambda: len(self.commands()) > count and abs(self.commands()[-1]['ly'] - .4) < 1e-6)
         self.until(lambda: self.manual_step().get('active') and self.manual_step()['request_id'] == 'step-1')
         self.send_command(vx=.9)
@@ -258,39 +295,57 @@ class BridgeSimulation(unittest.TestCase):
         self.assertTrue(all(abs(packet['ly'] - .4) < 1e-6 for packet in self.commands()[count:]),
                         'tracker command leaked through during the manual step')
         self.until(lambda: not self.manual_step().get('active') and self.manual_step().get('reason') == 'duration_elapsed')
+        self.assertEqual(self.manual_step()['status'], 'finished')
         self.assertGreaterEqual(len(self.commands()) - count, 4, 'manual axes were not refreshed at the timer rate')
         self.assertEqual((self.commands()[-1]['lx'], self.commands()[-1]['ly'], self.commands()[-1]['rx']), (0., 0., 0.),
                          'step did not end with an explicit neutral packet')
         self.assertGreater(self.states[-1]['preempted_commands'], 0)
+        replay_accepted, replay = self.send_step('step-1', ly=.4, duration=.3)
+        self.assertTrue(replay['replayed'] and replay['status'] == 'finished', 'a retried ID must not move again')
         count = len(self.commands())
         self.send_command()
         self.until(lambda: len(self.commands()) == count + 1)
         self.assertAlmostEqual(self.commands()[-1]['ly'], .575, places=5)
 
-        self.send_step('step-2', duration=2.)
+        self.assertTrue(self.send_step('step-2', duration=2.)[0])
         self.until(lambda: self.manual_step().get('active') and self.manual_step()['request_id'] == 'step-2')
-        self.send_step('step-2', cancel=True)
-        self.until(lambda: not self.manual_step().get('active') and self.manual_step().get('reason') == 'cancelled')
-        self.assertEqual(self.commands()[-1]['ly'], 0.)
+        self.assertFalse(self.cancel_step(owner='bob')[0], 'another owner stopped the step')
+        barrier = self.states[-1]['queue_barrier_wall_ns']
+        cancelled, body = self.cancel_step()
+        self.assertTrue(cancelled and body['manual_step_cancelled'], body)
+        self.until(lambda: not self.manual_step().get('active') and self.manual_step().get('status') == 'cancelled')
+        self.until(lambda: self.commands()[-1]['ly'] == 0.)
+        self.assertGreaterEqual(self.states[-1]['queue_barrier_wall_ns'], barrier)
 
-        self.send_step('step-3', duration=2.)
+        self.assertTrue(self.send_step('step-3', duration=2.)[0])
         self.until(lambda: self.manual_step().get('active') and self.manual_step()['request_id'] == 'step-3')
-        self.send_control(False)
-        self.until(lambda: not self.manual_step().get('active') and self.manual_step().get('reason') == 'paused')
-        self.send_control(True)
-        self.until(lambda: any(packet['kind'] == 5 for packet in self.packets))
+        self.status_flags = 16 | 1 | 2
+        self.until(lambda: not self.manual_step().get('active') and self.manual_step().get('reason') == 'manual_takeover')
+        self.assertEqual(self.manual_step()['status'], 'interrupted')
+        self.sdk_ready()
 
-        count = len(self.commands())
-        self.send_step('step-4', duration=1., age=1.)
-        self.until(lambda: self.manual_step().get('request_id') == 'step-4' and self.manual_step().get('reason') == 'rejected_stale')
-        self.spin(.1)
-        self.assertEqual(len(self.commands()), count, 'a stale manual step produced output')
+        accepted, body = self.send_step('step-4', duration=2.)
+        self.assertTrue(accepted, body)
+        self.until(lambda: self.manual_step().get('active') and self.manual_step()['request_id'] == 'step-4')
+        response = self.call(self.pause_client, Trigger.Request())
+        self.assertTrue(response.success, response.message)
+        self.until(lambda: not self.manual_step().get('active') and self.manual_step().get('reason') == 'paused')
+        self.until(lambda: any(packet['kind'] == 4 for packet in self.packets))  # pause forwarded to the SDK
+        self.assertFalse(self.send_step('step-5')[0], 'a paused bridge accepted a direct move')
 
     def test_manual_sequence_switches_segments_without_a_neutral_packet(self):
+        self.sdk_ready()
         count = len(self.commands())
-        self.send_step('chain', segments=[(0., 0., .5, .3), (0., .6, 0., .3), (-.4, 0., 0., .3)])
-        self.until(lambda: self.manual_step().get('request_id') == 'chain' and self.manual_step().get('segments') == 3)
-        self.until(lambda: not self.manual_step().get('active') and self.manual_step().get('reason') == 'duration_elapsed')
+        accepted, body = self.send_step('chain', segments=[(0., 0., .5, .3), (0., .6, 0., .3), (-.4, 0., 0., .3)])
+        self.assertTrue(accepted, body)
+        self.until(lambda: self.manual_step().get('request_id') == 'chain' and self.manual_step().get('segment_count') == 3)
+        seen = set()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not (self.manual_step().get('status') == 'finished'):
+            if self.manual_step().get('active'):
+                seen.add(self.manual_step().get('segment_index'))
+            self.spin(.02)
+        self.assertEqual(self.manual_step().get('reason'), 'duration_elapsed')
         packets = [(packet['lx'], packet['ly'], packet['rx']) for packet in self.commands()[count:]]
         self.assertEqual(packets[-1], (0., 0., 0.), 'sequence did not end with an explicit neutral packet')
         moving = packets[:-1]
@@ -302,9 +357,7 @@ class BridgeSimulation(unittest.TestCase):
         expected = [(0., 0., .5), (0., .6, 0.), (-.4, 0., 0.)]
         self.assertEqual([tuple(round(value, 6) for value in axes) for axes in order], expected,
                          'segments were not executed once each, in order')
-        self.assertTrue(any(state.get('manual_step', {}) and state['manual_step'].get('segment') == 2
-                            for state in self.states if isinstance(state.get('manual_step'), dict)),
-                        'bridge never reported the last segment')
+        self.assertIn(2, seen, 'bridge never reported the last segment')
 
     def test_adapter_restart_needs_no_retired_sender_identity(self):
         self.send_command()
