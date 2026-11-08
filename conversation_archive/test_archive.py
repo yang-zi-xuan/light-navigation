@@ -114,6 +114,140 @@ class ArchiveTests(unittest.TestCase):
         event_texts = '\n'.join(row[0] for row in self.writer.db.execute('SELECT text FROM events'))
         self.assertNotIn('SECRET_', event_texts)
 
+    def test_wrapped_tool_and_image_have_readable_names_and_folded_call_ids(self):
+        name = 'mcp__longan_robot__robot_observe'
+        script = ('const r = await tools.' + name +
+                  '({sources:["pocket3_hd","camera_state","map_fused"],'
+                  'include_state:true,reason:"确认门前环境",api_key:"SECRET_KEY"});'
+                  'for (const c of r.content) if(c.type==="image") image(c);')
+        self.write(self.codex / 'sessions/one.jsonl', [self.codex_meta(),
+            self.response(type='custom_tool_call', call_id='visible-call', name='exec', input=script),
+            self.response(type='custom_tool_call_output', call_id='visible-call',
+                          output=[{'type': 'input_image', 'image_url': IMAGE}])])
+        self.assertFalse(self.writer.sync()['errors'])
+        result = self.md('codex')
+        self.assertIn('观察周围环境', result)
+        self.assertIn('Pocket 3', result)
+        self.assertIn('确认门前环境', result)
+        self.assertNotIn('SECRET_KEY', result)
+        self.assertNotIn('const r =', result)
+        events = [json.loads(line) for line in self.md('codex', '公开事件.jsonl').splitlines()]
+        self.assertEqual(len(events), 2)
+        for event in events:
+            self.assertEqual(event['tool']['call_id'], 'visible-call')
+            self.assertEqual(event['tool']['name'], 'exec')
+            self.assertEqual(event['tool']['calls'][0]['name'], name)
+            self.assertIn(name, event['text'])
+        self.assertEqual(events[1]['tool']['role'], 'result')
+        without_details = module.re.sub(r'<details>.*?</details>', '', result, flags=module.re.S)
+        self.assertNotIn('visible-call', without_details)
+        self.assertEqual(result.count('visible-call'), 2)
+
+    def test_result_links_survive_restart_late_calls_and_reused_ids_in_other_sessions(self):
+        one = self.codex / 'sessions/one.jsonl'
+        two = self.codex / 'sessions/two.jsonl'
+        output = self.response(type='function_call_output', call_id='shared-id',
+                               output=[{'type': 'input_image', 'image_url': IMAGE}])
+        self.write(one, [self.codex_meta('codex-one'), output])
+        self.write(two, [self.codex_meta('codex-two'),
+            self.response(type='function_call', call_id='shared-id', name='robot_status', arguments='{}'), output])
+        self.writer.sync()
+        self.writer.close()
+        self.writer = module.Archive(self.output, self.workspace, self.claude, self.codex)
+        self.write(one, [self.response(type='function_call', call_id='shared-id',
+                                     name='robot_observe', arguments='{}')], 'a')
+        self.assertFalse(self.writer.sync()['errors'])
+        for sid, expected, unwanted in [('codex-one', 'robot_observe', 'robot_status'),
+                                        ('codex-two', 'robot_status', 'robot_observe')]:
+            session = self.writer.db.execute('SELECT * FROM sessions WHERE sid=?', (sid,)).fetchone()
+            directory = self.output / session['folder']
+            events = [json.loads(line) for line in (directory / '公开事件.jsonl').read_text().splitlines()]
+            image = next(event for event in events if event['kind'] == 'image')
+            self.assertEqual(image['tool']['calls'][0]['name'], expected)
+            self.assertIn(expected, image['text'])
+            self.assertNotIn(unwanted, (directory / '对话记录.md').read_text())
+            self.assertEqual(len(events), 2)
+        self.assertEqual(self.writer.sync()['updated_sessions'], 0)
+
+    def test_old_schema_backfills_tool_metadata_without_reprocessing_images_or_usage(self):
+        path = self.codex / 'sessions/one.jsonl'
+        script = 'await tools.mcp__longan_robot__robot_observe({sources:["pocket3_hd"]});'
+        self.write(path, [self.codex_meta(),
+            self.response(type='message', role='user', id='old-user',
+                          content=[{'type': 'input_text', 'text': '旧消息保留'}]),
+            self.response(type='custom_tool_call', call_id='old-call', name='exec', input=script),
+            self.response(type='custom_tool_call_output', call_id='old-call',
+                          output=[{'type': 'input_image', 'image_url': IMAGE}]),
+            {'type': 'event_msg', 'timestamp': '2026-11-06T02:04:00Z', 'payload': {
+                'type': 'token_count', 'info': {'total_token_usage': {'total_tokens': 999}}}}])
+        folder = '2026-11-06_10-03-04.123000_codex'
+        directory = self.output / folder
+        (directory / 'images').mkdir(parents=True)
+        checksum = module.hashlib.sha256(PNG).hexdigest()
+        image_path = 'images/' + checksum + '.png'
+        (directory / image_path).write_bytes(PNG)
+        image_time = (directory / image_path).stat().st_mtime_ns
+        pictures = [{'path': image_path, 'sha256': checksum,
+                     'source': 'transcript_image', 'bytes': len(PNG)}]
+        self.writer.close()
+        db = sqlite3.connect(str(self.output / '.index.sqlite3'))
+        db.executescript('''
+            DROP TABLE sources;
+            DROP TABLE events;
+            CREATE TABLE sources(path TEXT PRIMARY KEY, device INTEGER, inode INTEGER,
+                                 offset INTEGER, provider TEXT, sid TEXT);
+            CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT,
+                sid TEXT, event_key TEXT, stamp TEXT, kind TEXT, text TEXT, images TEXT,
+                UNIQUE(provider,sid,event_key));
+        ''')
+        db.execute('INSERT INTO sessions VALUES (?,?,?,?,?,?)',
+                   ('codex', 'codex-one', '2026-11-06T02:03:04.123Z', folder, 3, 3))
+        stat = path.stat()
+        db.execute('INSERT INTO sources VALUES (?,?,?,?,?,?)',
+                   (str(path), stat.st_dev, stat.st_ino, stat.st_size, 'codex', 'codex-one'))
+        for key, kind, text, images in [
+                ('message:old-user', 'user', '旧消息保留', []),
+                ('call:old-call', 'tool', 'exec\n\n调用标识：old-call', []),
+                ('result:old-call', 'image', '工具返回图片；调用标识：old-call', pictures)]:
+            db.execute('INSERT INTO events(provider,sid,event_key,stamp,kind,text,images) VALUES (?,?,?,?,?,?,?)',
+                       ('codex', 'codex-one', key, '2026-11-06T02:04:00Z', kind, text, json.dumps(images)))
+        usage = json.dumps({'tokens': {'total_tokens': 123}, 'source': 'client_snapshot'})
+        db.execute('INSERT INTO usage VALUES (?,?,?,?,?)',
+                   ('codex', 'codex-one', 'codex_latest', '2026-11-06T02:04:00Z', usage))
+        db.commit()
+        db.close()
+        self.writer = module.Archive(self.output, self.workspace, self.claude, self.codex)
+        with mock.patch.object(self.writer, 'images', side_effect=AssertionError('old images must not be reread')):
+            self.assertFalse(self.writer.sync()['errors'])
+        self.assertIn('robot_observe', self.md('codex'))
+        self.assertEqual(self.md('codex').count('旧消息保留'), 1)
+        self.assertEqual(self.writer.db.execute('SELECT COUNT(*) FROM events').fetchone()[0], 3)
+        self.assertEqual(self.writer.db.execute('SELECT data FROM usage').fetchone()[0], usage)
+        self.assertEqual((directory / image_path).read_bytes(), PNG)
+        self.assertEqual((directory / image_path).stat().st_mtime_ns, image_time)
+        self.assertEqual(len(list((directory / 'images').iterdir())), 1)
+        events = [json.loads(line) for line in self.md('codex', '公开事件.jsonl').splitlines()]
+        self.assertEqual(events[-1]['images'], pictures)
+        self.assertEqual(events[-1]['tool']['calls'][0]['name'], 'mcp__longan_robot__robot_observe')
+        markdown_time = (directory / '对话记录.md').stat().st_mtime_ns
+        with mock.patch.object(self.writer, 'codex', side_effect=AssertionError('completed backfill must not replay')):
+            self.assertEqual(self.writer.sync()['updated_sessions'], 0)
+        self.assertEqual((directory / '对话记录.md').stat().st_mtime_ns, markdown_time)
+
+    def test_claude_tool_images_link_to_named_call(self):
+        self.write(self.claude_file(), [self.claude_row(content=[
+            {'type': 'tool_use', 'id': 'claude-image', 'name': 'Read', 'input': {'file_path': 'frame.png'}},
+            {'type': 'tool_result', 'tool_use_id': 'claude-image', 'content': [
+                {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png',
+                                           'data': base64.b64encode(PNG).decode()}}]}])])
+        self.assertFalse(self.writer.sync()['errors'])
+        events = [json.loads(line) for line in self.md('claude', '公开事件.jsonl').splitlines()]
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[-1]['tool']['call_id'], 'claude-image')
+        self.assertEqual(events[-1]['tool']['calls'][0]['name'], 'Read')
+        self.assertIn('读取文件', events[-1]['text'])
+        self.assertEqual(self.md('claude').count('claude-image'), 2)
+
     def test_claude_thinking_and_tool_images_exclude_signature_and_redaction(self):
         rows = [self.claude_row(content=[
             {'type': 'thinking', 'thinking': '可见思考', 'signature': 'SECRET_SIGNATURE'},

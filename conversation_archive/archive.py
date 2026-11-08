@@ -5,6 +5,7 @@ import base64
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+import html
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,8 @@ import sys
 import tempfile
 import time
 
+from tool_labels import call_text, describe_call
+
 
 WORKSPACE = Path(__file__).resolve().parents[1]
 BEIJING = timezone(timedelta(hours=8))
@@ -23,6 +26,7 @@ MAX_IMAGE = 24 * 1024 * 1024
 IMAGE_TYPES = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp',
                'image/gif': '.gif'}
 SAFE_ID = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
+TOOL_FORMAT_VERSION = 1
 IMAGE_NAME = re.compile(
     r'^(?:(?:\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.\d{6}|undated)_(\d+)_)?'
     r'([0-9a-f]{64})\.(?:png|jpe?g|webp|gif)$')
@@ -91,6 +95,42 @@ def public_limits(value):
     return result or None
 
 
+def event_tool(event):
+    """Recover the old name/ID when a source is no longer available for backfill."""
+    tool = json.loads(event['tool'])
+    if tool:
+        return tool
+    match = re.search(r'调用标识：([^\n]+)', event['text'])
+    if not match:
+        return {}
+    if event['kind'] == 'tool':
+        tool = describe_call(event['text'].splitlines()[0])
+        reason = re.search(r'公开理由：(.*)', event['text'], re.S)
+        if reason and tool.get('calls'):
+            tool['calls'][0]['reason'] = reason[1]
+    elif event['kind'] == 'image':
+        tool = {'role': 'result'}
+    else:
+        return {}
+    tool['call_id'] = match[1].strip()
+    return tool
+
+
+def tool_summary(tool):
+    labels = list(dict.fromkeys(call['label'] for call in tool.get('calls', [])))
+    return '、'.join(labels) if labels else ('执行脚本' if tool.get('name') in ('exec', 'functions.exec') else '工具调用')
+
+
+def call_details(tool):
+    if not tool.get('call_id'):
+        return ''
+    # IDs are for tracing; keep them out of the main narrative.
+    details = '调用标识：<code>{}</code>'.format(html.escape(tool['call_id']))
+    if tool.get('name'):
+        details += '\n\n调用入口：<code>{}</code>'.format(html.escape(tool['name']))
+    return '<details>\n<summary>调用信息（用于追溯）</summary>\n\n' + details + '\n\n</details>\n\n'
+
+
 class Archive:
     def __init__(self, root, workspace=WORKSPACE, claude_home=None, codex_home=None):
         self.root = Path(root).absolute()
@@ -108,15 +148,25 @@ class Archive:
                 PRIMARY KEY(provider,sid));
             CREATE TABLE IF NOT EXISTS sources (
                 path TEXT PRIMARY KEY, device INTEGER, inode INTEGER, offset INTEGER,
-                provider TEXT, sid TEXT);
+                provider TEXT, sid TEXT, tool_version INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS events (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT, sid TEXT,
                 event_key TEXT, stamp TEXT, kind TEXT, text TEXT, images TEXT,
+                tool TEXT NOT NULL DEFAULT '{}',
                 UNIQUE(provider,sid,event_key));
             CREATE TABLE IF NOT EXISTS usage (
                 provider TEXT, sid TEXT, usage_key TEXT, stamp TEXT, data TEXT,
                 PRIMARY KEY(provider,sid,usage_key));
         ''')
+        upgraded = False
+        for table, column, declaration in (
+                ('events', 'tool', "TEXT NOT NULL DEFAULT '{}'"),
+                ('sources', 'tool_version', 'INTEGER NOT NULL DEFAULT 0')):
+            if column not in {row['name'] for row in self.db.execute('PRAGMA table_info(' + table + ')')}:
+                self.db.execute('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' ' + declaration)
+                upgraded = True
+        if upgraded:
+            self.db.execute('UPDATE sessions SET rendered_revision=-1')
         self.db.commit()
         os.chmod(str(self.root / '.index.sqlite3'), 0o600)
         self.dirty = set()
@@ -189,20 +239,29 @@ class Archive:
             return self.session(provider, sid, started)
         return None
 
-    def add_event(self, session, key, when, kind, text='', images=None):
+    def add_event(self, session, key, when, kind, text='', images=None, tool=None):
         images = images or []
         if not text and not images:
             return
-        values = (when or '', kind, text, json_text(images))
+        values = (when or '', kind, text, json_text(images), json_text(tool or {}))
         identity = (session['provider'], session['sid'], key)
-        previous = self.db.execute('SELECT stamp,kind,text,images FROM events WHERE provider=? AND sid=? AND event_key=?', identity).fetchone()
+        previous = self.db.execute('SELECT stamp,kind,text,images,tool FROM events WHERE provider=? AND sid=? AND event_key=?', identity).fetchone()
         if previous and tuple(previous) == values:
             return
-        self.db.execute('''INSERT INTO events(provider,sid,event_key,stamp,kind,text,images)
-            VALUES (?,?,?,?,?,?,?) ON CONFLICT(provider,sid,event_key) DO UPDATE SET
-            stamp=excluded.stamp,kind=excluded.kind,text=excluded.text,images=excluded.images''', identity + values)
+        self.db.execute('''INSERT INTO events(provider,sid,event_key,stamp,kind,text,images,tool)
+            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(provider,sid,event_key) DO UPDATE SET
+            stamp=excluded.stamp,kind=excluded.kind,text=excluded.text,images=excluded.images,
+            tool=excluded.tool''', identity + values)
         self.dirty.add(identity[:2])
         self.db.execute('UPDATE sessions SET revision=revision+1 WHERE provider=? AND sid=?', identity[:2])
+
+    def tag_image_result(self, session, key, call_id):
+        """Enrich an old result without rereading, renaming or recopying its images."""
+        event = self.db.execute('SELECT * FROM events WHERE provider=? AND sid=? AND event_key=?',
+                                (session['provider'], session['sid'], key)).fetchone()
+        if event:
+            self.add_event(session, key, event['stamp'], event['kind'], event['text'],
+                           json.loads(event['images']), {'call_id': call_id, 'role': 'result'})
 
     def usage(self, session, key, when, data):
         previous = self.db.execute('SELECT stamp FROM usage WHERE provider=? AND sid=? AND usage_key=?',
@@ -319,12 +378,14 @@ class Archive:
                 found.append({'missing': True, 'reason': '原存档图片不存在、超限或不在工作区',
                               'original_path': value})
 
-    def codex(self, session, row):
+    def codex(self, session, row, tools_only=False):
         item = row.get('payload', {})
         if not isinstance(item, dict):
             return
         when = row.get('timestamp', '')
         if row.get('type') == 'event_msg' and item.get('type') == 'token_count':
+            if tools_only:
+                return
             info = item.get('info') or {}
             data = {'tokens': safe_numbers(info.get('total_token_usage')) if isinstance(info, dict) else {},
                     'rate_limits': public_limits(item.get('rate_limits')),
@@ -337,6 +398,9 @@ class Archive:
         if row.get('type') != 'response_item':
             return
         kind = item.get('type')
+        if tools_only and kind not in ('function_call', 'custom_tool_call',
+                                       'function_call_output', 'custom_tool_call_output'):
+            return
         # Never inspect/export reasoning, encrypted content, or private analysis channels.
         if kind == 'message' and item.get('role') in ('user', 'assistant'):
             if item.get('channel') not in (None, 'commentary', 'final'):
@@ -351,17 +415,21 @@ class Archive:
             self.add_event(session, key, when, category, text, self.images(content, session, when))
         elif kind in ('function_call', 'custom_tool_call'):
             name = str(item.get('name', 'tool'))
-            reason = ''
             try:
                 args = json.loads(item.get('arguments', '{}'))
-                if isinstance(args, dict) and isinstance(args.get('reason'), str):
-                    reason = '\n\n公开理由：' + args['reason']
             except (TypeError, ValueError):
-                pass
+                args = {}
             key = 'call:' + str(item.get('call_id') or item.get('id') or digest(json_text(item)))
-            self.add_event(session, key, when, 'tool', name + '\n\n调用标识：' + key[5:] + reason)
+            tool = describe_call(name, args, item.get('input'))
+            tool['call_id'] = key[5:]
+            self.add_event(session, key, when, 'tool', call_text(tool), tool=tool)
         elif kind in ('function_call_output', 'custom_tool_call_output'):
             output = item.get('output')
+            if tools_only:
+                identifier = item.get('call_id') or item.get('id')
+                if identifier:
+                    self.tag_image_result(session, 'result:' + str(identifier), str(identifier))
+                return
             if isinstance(output, str):
                 try:
                     output = json.loads(output)
@@ -370,9 +438,10 @@ class Archive:
             pictures = self.images(output, session, when)
             if pictures:
                 key = 'result:' + str(item.get('call_id') or item.get('id') or digest(json_text(output)))
-                self.add_event(session, key, when, 'image', '工具返回图片；调用标识：' + str(item.get('call_id', '')), pictures)
+                self.add_event(session, key, when, 'image', '工具返回图片。', pictures,
+                               {'call_id': str(item.get('call_id') or item.get('id') or ''), 'role': 'result'})
 
-    def claude(self, session, row):
+    def claude(self, session, row, tools_only=False):
         if row.get('isSidechain') or row.get('sessionId') not in (None, session['sid']):
             return
         kind = row.get('type')
@@ -393,22 +462,28 @@ class Archive:
                 continue
             key = identity + ':' + str(index)
             category = block.get('type')
+            if tools_only and category not in ('tool_use', 'tool_result'):
+                continue
             if category == 'thinking' and kind == 'assistant' and isinstance(block.get('thinking'), str):
                 self.add_event(session, key, when, 'thinking', block['thinking'])
             elif category == 'text' and isinstance(block.get('text'), str):
                 self.add_event(session, key, when, 'user' if kind == 'user' else 'answer', block['text'])
             elif category == 'tool_use':
                 args = block.get('input', {})
-                reason = args.get('reason') if isinstance(args, dict) else None
-                self.add_event(session, key, when, 'tool', str(block.get('name', 'tool')) +
-                               '\n\n调用标识：' + str(block.get('id', '未提供')) +
-                               ('\n\n公开理由：' + reason if isinstance(reason, str) else ''))
+                tool = describe_call(str(block.get('name', 'tool')), args)
+                tool['call_id'] = str(block.get('id') or '')
+                self.add_event(session, key, when, 'tool', call_text(tool), tool=tool)
             elif category in ('image', 'tool_result'):
+                call_id = str(block.get('tool_use_id') or '')
+                if tools_only:
+                    self.tag_image_result(session, key, call_id)
+                    continue
                 pictures = self.images(block, session, when)
                 if pictures:
-                    self.add_event(session, key, when, 'image', '用户或工具提供的图片；调用标识：' +
-                                   str(block.get('tool_use_id', '')), pictures)
-        if kind == 'assistant' and isinstance(msg.get('usage'), dict):
+                    tool = {'call_id': call_id, 'role': 'result'} if category == 'tool_result' else None
+                    self.add_event(session, key, when, 'image', '工具返回图片。' if tool else '用户提供的图片。',
+                                   pictures, tool)
+        if not tools_only and kind == 'assistant' and isinstance(msg.get('usage'), dict):
             self.usage(session, str(msg.get('id') or identity), when,
                        {'tokens': safe_numbers(msg['usage']), 'rate_limits': None,
                         'source': 'client_snapshot', 'live_account_query': False})
@@ -418,7 +493,9 @@ class Archive:
             return
         info = path.stat()
         source = self.db.execute('SELECT * FROM sources WHERE path=?', (str(path),)).fetchone()
-        if source and source['device'] == info.st_dev and source['inode'] == info.st_ino and source['offset'] == info.st_size:
+        same_file = source and source['device'] == info.st_dev and source['inode'] == info.st_ino
+        backfill = source and source['tool_version'] < TOOL_FORMAT_VERSION
+        if same_file and source['offset'] == info.st_size and not backfill:
             return
         if source:
             session = self.db.execute('SELECT * FROM sessions WHERE provider=? AND sid=?',
@@ -427,7 +504,8 @@ class Archive:
             session = self.identify(provider, path)
         if not session:
             return
-        offset = source['offset'] if source and source['device'] == info.st_dev and source['inode'] == info.st_ino and source['offset'] <= info.st_size else 0
+        previous_offset = source['offset'] if same_file and source['offset'] <= info.st_size else 0
+        offset = 0 if backfill else previous_offset
         with path.open('rb') as stream:
             stream.seek(offset)
             while True:
@@ -448,17 +526,21 @@ class Archive:
                                    '原始会话文件有一条无法解析的记录，已跳过。文件：{}，字节位置：{}。'.format(path.name, offset))
                     continue
                 if isinstance(row, dict):
-                    (self.codex if provider == 'codex' else self.claude)(session, row)
-        self.db.execute('INSERT OR REPLACE INTO sources VALUES (?,?,?,?,?,?)',
-                        (str(path), info.st_dev, info.st_ino, offset, provider, session['sid']))
+                    (self.codex if provider == 'codex' else self.claude)(
+                        session, row, tools_only=bool(backfill and offset <= previous_offset))
+        self.db.execute('INSERT OR REPLACE INTO sources(path,device,inode,offset,provider,sid,tool_version) VALUES (?,?,?,?,?,?,?)',
+                        (str(path), info.st_dev, info.st_ino, offset, provider, session['sid'], TOOL_FORMAT_VERSION))
         if source is None:
             self.db.execute('UPDATE sessions SET revision=revision+1 WHERE provider=? AND sid=?',
                             (provider, session['sid']))
 
     def render(self, session):
         directory = self.root / session['folder']
-        events = self.db.execute('SELECT * FROM events WHERE provider=? AND sid=? ORDER BY seq',
-                                 (session['provider'], session['sid'])).fetchall()
+        rows = self.db.execute('SELECT * FROM events WHERE provider=? AND sid=? ORDER BY seq',
+                               (session['provider'], session['sid'])).fetchall()
+        events = [dict(row, images=json.loads(row['images']), tool=event_tool(row)) for row in rows]
+        calls = {event['tool']['call_id']: event['tool'] for event in events
+                 if event['kind'] == 'tool' and event['tool'].get('call_id')}
         when = stamp(session['started']).astimezone(BEIJING).strftime('%Y-%m-%d %H:%M:%S %z')
         header = '# {} 对话记录\n\n开始时间：{}（北京时间）\n\n会话 ID：`{}`\n\n'.format(session['provider'], when, session['sid'])
         header += '本文件由本地程序持续更新，不调用模型。图片保存在同目录 images/。\n\n'
@@ -472,15 +554,36 @@ class Archive:
         for number, event in enumerate(events, 1):
             moment = stamp(event['stamp'])
             label = moment.astimezone(BEIJING).strftime('%Y-%m-%d %H:%M:%S') if moment else '时间未提供'
-            section = '## {}. {} · {}\n\n{}\n\n'.format(number, label, labels.get(event['kind'], event['kind']), event['text'])
-            for picture in json.loads(event['images']):
+            title = labels.get(event['kind'], event['kind'])
+            tool = event['tool']
+            if event['kind'] == 'tool' and tool:
+                title += '：' + tool_summary(tool)
+                event['text'] = call_text(tool)
+            elif event['kind'] == 'image' and tool.get('role') == 'result':
+                source = calls.get(tool.get('call_id'))
+                if source:
+                    tool = event['tool'] = dict(source, role='result')
+                    title += '：' + tool_summary(tool)
+                    names = list(dict.fromkeys('{}（`{}`）'.format(call['label'], call['name'])
+                                               for call in tool.get('calls', [])))
+                    if not names:
+                        names = ['执行脚本（`{}`）'.format(tool['name'])]
+                    event['text'] = '对应工具：' + '、'.join(names) + '。'
+                    if len(tool.get('calls', [])) > 1:
+                        event['text'] += '\n\n这些图片来自同一批调用的返回，原始记录未逐张标注对应工具。'
+                    event['text'] += '\n\n返回图片：{} 张。'.format(len(event['images']))
+                else:
+                    event['text'] = '工具返回图片；原始记录缺少对应的调用信息，无法确认工具名。'
+            section = '## {}. {} · {}\n\n{}\n\n'.format(number, label, title, event['text'])
+            for picture in event['images']:
                 if picture.get('path'):
                     section += '![调用图片]({})\n\n'.format(picture['path'])
                 else:
                     section += '> 图片缺失：{}\n\n'.format(picture.get('reason', '未提供原图'))
+            section += call_details(tool)
             body.append(section)
         atomic(directory / '对话记录.md', ''.join(body))
-        atomic(directory / '公开事件.jsonl', ''.join(json_text(dict(event, images=json.loads(event['images']))) + '\n' for event in events))
+        atomic(directory / '公开事件.jsonl', ''.join(json_text(event) + '\n' for event in events))
         sources = [row[0] for row in self.db.execute('SELECT path FROM sources WHERE provider=? AND sid=?', (session['provider'], session['sid']))]
         metadata = dict(session, timezone='Asia/Shanghai', sources=sources, event_count=len(events))
         atomic(directory / 'session.json', json.dumps(metadata, ensure_ascii=False, indent=2) + '\n')
