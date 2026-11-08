@@ -92,6 +92,9 @@ class LidarGoalArchive:
         if isinstance(max_pending, bool) or not isinstance(max_pending, int) or max_pending < 1:
             raise ValueError("max_pending must be a positive integer")
         self.max_pending = max_pending
+        # Optional observer called on the worker after each saved decision with
+        # (record, snapshot). It draws the shared decision view and overview.
+        self.on_saved = None
         self.root = Path(root if root is not None else default_archive_dir()).expanduser().absolute()
         self._directories = task_directories(self.root)
         self._condition = threading.Condition()
@@ -322,6 +325,16 @@ class LidarGoalArchive:
         if error:
             description["error"] = error
         record.update(archive=description, completed_ns=time.time_ns())
+        observer = self.on_saved
+        if observer is not None and snapshot is not None:
+            try:
+                view = observer(record, snapshot)
+                if isinstance(view, dict):
+                    record["decision_view"] = view
+                    if view.get("path"):
+                        description["view_path"] = view["path"]
+            except Exception as exc:
+                record["decision_view"] = {"status": "error", "error": type(exc).__name__}
         try:
             _atomic_write(Path(description["record_path"]), json.dumps(
                 record, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8"))
