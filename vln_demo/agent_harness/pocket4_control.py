@@ -193,7 +193,9 @@ class Pocket4Controller:
         result.update(ok=True, arrived=arrived(sent, state) and state["ok"], state=state,
                       settled_at_unix_ns=time.time_ns())
         if not result["arrived"]:
-            result["warning"] = "gimbal readback did not reach the target before the settle timeout"
+            result["unreached"] = [name for name in sent if not arrived({name: sent[name]}, state)]
+            result["warning"] = ("camera accepted the target but these axes did not reach it: "
+                                 + ", ".join(result["unreached"]))
         return result
 
     def close(self):

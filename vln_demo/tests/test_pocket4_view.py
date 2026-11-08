@@ -113,6 +113,23 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(math.isnan(pocket._client.requests[-1].tilt_deg), "untouched axes are sent as NaN")
         self.assertGreaterEqual(result["settled_at_unix_ns"], result["issued_at_unix_ns"])
 
+    def test_set_view_names_axes_that_did_not_move(self):
+        pocket = self.controller()
+        pocket._state_cb(FakeState(pan_deg=0.0))
+        if control.SetPocket4View is None:
+            control.SetPocket4View = SimpleNamespace(Request=lambda: SimpleNamespace(pan_deg=0.0, tilt_deg=0.0, zoom_ratio=0.0))
+
+        def stuck_pan(request):
+            # The camera accepts pan but the gimbal stays at 0 while tilt arrives.
+            threading.Timer(0.1, lambda: pocket._state_cb(FakeState(pan_deg=0.0, tilt_deg=request.tilt_deg))).start()
+            return FakeFuture(SimpleNamespace(success=True, message="accepted", clamped=False, pan_deg=request.pan_deg,
+                                              tilt_deg=request.tilt_deg, zoom_ratio=request.zoom_ratio))
+        pocket._client.call_async = stuck_pan
+        result = pocket.set_view({"pan_deg": 20, "tilt_deg": 10, "settle_timeout_s": 0.5})
+        self.assertTrue(result["accepted"])
+        self.assertFalse(result["arrived"])
+        self.assertEqual(result["unreached"], ["pan_deg"])
+
     def test_set_view_refuses_without_a_fresh_state(self):
         pocket = self.controller()
         result = pocket.set_view({"pan_deg": 20})

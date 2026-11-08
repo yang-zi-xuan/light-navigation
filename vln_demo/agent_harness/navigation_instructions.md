@@ -65,7 +65,7 @@ y_goal = pose.y + dx*sin(pose.yaw) + dy*cos(pose.yaw)
 | `robot_query` | 查回执和进度；`deferred` 表示雷达重启中由桥代收，`finished` / `interrupted` 是直控的结果。 |
 | `robot_stop` | 取消本会话的运动、队列和直控；不解除接管、急停或暂停。 |
 | `robot_move` | 开环直控：底层步态能适应各种地形，但没有绕障能力，不会自己避开或停在障碍前，适合台阶、坡道、窄口和精确对正。摇杆值扣掉死区后线性放大：ly 0.3 约 0.18 m/s、0.5 约 0.41、0.7 约 0.65、1.0 约 1.0 m/s，横移和转向同理；运控自带限速和加速度限幅，直控数值不必再留余量。时长由你定：一条指令到时就停，取图和思考期间机器人也停着，所以先看清整段路，把速度和时长给足，一次走到下一处能安全停留的地方；台阶和坡道中途没有安全停点。需要本会话的 `observation_token`；队列保留并在直控结束后从当前位置重新规划继续；手柄或暂停会打断（`interrupted`），观察模式下不可用。 |
-| `set_pocket4_view` | 转动 Pocket 4 云台或变焦，等云台到位后返回新画面和 `gimbal` 读数；`relative=true` 以当前视角为基准调整，适合追踪；超出范围时转到最近的边界并标 `clamped`。只动相机，不移动机器人。 |
+| `set_pocket4_view` | 转动 Pocket 4 云台或变焦，等云台到位后返回新画面和 `gimbal` 读数；`relative=true` 以当前视角为基准调整，适合追踪；超出范围时转到最近的边界并标 `clamped`；没转到位时 `arrived=false`，`unreached` 列出没到位的轴，这时画面朝向以 `gimbal` 读数为准。只动相机，不移动机器人。 |
 | `set_phone_navigation_target` | 设置手机导航目的地和可选的有序途经点，坐标系为 gcj02；`start_navigation=true` 才发起步行导航。 |
 | `set_phone_navigation_view` | 调整手机地图的缩放与平移并返回截图；偏移相对当前位置、不累计，不影响目标和机器人。 |
 
