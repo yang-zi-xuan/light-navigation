@@ -11,7 +11,7 @@ WORKSPACE = Path(__file__).resolve().parents[1]
 
 
 class SensorCpuEntryTests(unittest.TestCase):
-    def run_entry(self, name, scheduler_status=0):
+    def run_entry(self, name, scheduler_status=0, args=()):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             entry = root / name
@@ -30,10 +30,12 @@ class SensorCpuEntryTests(unittest.TestCase):
                 'python() { echo "acquire:$6" >> "$TEST_EVENTS"; }\n')
             hub = root / 'zixuan.yang-dev/sensor_hub/scripts/start_sensor_hub.sh'
             hub.parent.mkdir(parents=True)
-            hub.write_text('echo "hub:$$" >> "$TEST_EVENTS"\n')
+            hub.write_text(
+                'echo "hub:$$" >> "$TEST_EVENTS"\n'
+                'printf \'%s\\0\' "$@"\n')
             events = root / 'events'
             process = subprocess.Popen(
-                ['bash', str(entry)], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ['bash', str(entry), *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=dict(os.environ, TEST_EVENTS=str(events), TEST_SCHEDULER_RESULT=str(scheduler_status)))
             stdout, stderr = process.communicate(timeout=5)
             return process.returncode, process.pid, events.read_text().splitlines(), stdout, stderr
@@ -49,10 +51,29 @@ class SensorCpuEntryTests(unittest.TestCase):
                 expected.append('hub:{}'.format(pid))
                 self.assertEqual(events, expected)
 
+    def test_phone_profiles_forward_launch_arguments_without_camera_acquisition(self):
+        launch_args = ('use_sim_time:=false', 'label:=phone and Pocket 3',
+                       'literal:=$(must_not_run)')
+        for profile_args, config_name in (((), 'sensors_phone.yaml'),
+                                          (('--pocket3',), 'sensors_codex.yaml')):
+            with self.subTest(args=profile_args):
+                code, pid, events, stdout, stderr = self.run_entry(
+                    'run_phone_sensors.sh', args=profile_args + launch_args)
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual(events, ['cpu:phone', 'setup', 'hub:{}'.format(pid)])
+                forwarded = stdout.split('\0')
+                self.assertEqual(forwarded[-1], '')
+                self.assertEqual(forwarded[1:-1], list(launch_args))
+                self.assertTrue(forwarded[0].startswith('config:=/'), forwarded[0])
+                self.assertTrue(forwarded[0].endswith(
+                    '/zixuan.yang-dev/sensor_hub/config/' + config_name), forwarded[0])
+
     def test_failed_scheduler_prevents_collection_replacement_and_camera_acquisition(self):
-        for name in ('run_phone_sensors.sh', 'run_g1_15_sensors.sh'):
-            with self.subTest(entry=name):
-                code, _, events, _, _ = self.run_entry(name, scheduler_status=71)
+        for name, args in (('run_phone_sensors.sh', ()),
+                           ('run_phone_sensors.sh', ('--pocket3',)),
+                           ('run_g1_15_sensors.sh', ())):
+            with self.subTest(entry=name, args=args):
+                code, _, events, _, _ = self.run_entry(name, scheduler_status=71, args=args)
                 self.assertEqual(code, 71)
                 self.assertEqual(events, ['cpu:phone'])
 

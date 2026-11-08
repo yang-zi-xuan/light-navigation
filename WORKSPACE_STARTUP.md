@@ -74,7 +74,17 @@ cd /home/unitree/astra-navigation
 bash run_phone_sensors.sh
 ```
 
-此入口只采集手机图像、GPS 和导航；在原终端按 `Ctrl+C` 退出。需要恢复联合采集时，退出手机单独采集后再执行 `bash robot_stack.sh start`。
+此入口默认只采集手机图像、GPS 和导航；在原终端按 `Ctrl+C` 退出。
+
+只需要手机与 Pocket 3 时，先将 Pocket 3 设为网络摄像头模式，再使用：
+
+```bash
+bash /home/unitree/astra-navigation/run_phone_sensors.sh --pocket3
+```
+
+此模式加载 `sensors_codex.yaml`，保留相同的旧采集检测与替换流程，不启动 D435 共享采集，也不依赖雷达里程计。完整导航采集配置 `sensors_g1_15_navigation.yaml` 将深度和里程计列为必需数据，启动超时或持续过期会关闭整组采集，因此不用于仅启动手机与 Pocket 3。
+
+需要恢复完整联合采集时，退出上述前台采集后再执行 `bash robot_stack.sh start`；若前台雷达运动模式仍在运行，不要执行该联合启动命令，见下文。
 
 ## 启用实机行走
 
