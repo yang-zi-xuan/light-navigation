@@ -77,10 +77,15 @@ def generate_launch_description():
         rog_parameters = yaml.safe_load(stream)["/**"]["ros__parameters"]
     bridge["cloud_bridge"]["image_path"] = os.path.join(share, "maps", bridge["cloud_bridge"]["image_filename"])
     bridge["cloud_bridge"]["prior_free_map_path"] = ""
+    # 去地面过滤器：把 /cloud_registered 逐帧去地面后交给 ROG-Map，参数见 ground_filter_param.yaml。
+    with open(os.path.join(share, "config", "ground_filter_param.yaml"), encoding="utf-8") as stream:
+        ground_parameters = yaml.safe_load(stream)["/**"]["ros__parameters"]
     container = ComposableNodeContainer(
         name="g1_map_components", namespace="", package="rclcpp_components",
         executable="component_container_mt", output="both",
         composable_node_descriptions=[
+            ComposableNode(package="map_bridge", plugin="Component_Ground_Filter", name="g1_ground_filter",
+                           parameters=[ground_parameters]),
             ComposableNode(package="rog_map", plugin="rog_map::Component_ROGMap", name="g1_rog_map",
                            parameters=[rog_parameters, {"fusion_grid_enabled": ParameterValue(
                                LaunchConfiguration("codex_adapter"), value_type=bool)}]),

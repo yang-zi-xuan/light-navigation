@@ -41,6 +41,7 @@ endif()
 
 ament_auto_add_library(${PROJECT_NAME} SHARED
   src/bridge_node.cpp
+  src/ground_filter_node.cpp
 )
 
 ament_target_dependencies(${PROJECT_NAME}
@@ -65,6 +66,9 @@ include_directories(
 rclcpp_components_register_nodes(${PROJECT_NAME}
   PLUGIN Component_Map_Bridge
   # EXECUTABLE ${PROJECT_NAME}_node
+)
+rclcpp_components_register_nodes(${PROJECT_NAME}
+  PLUGIN Component_Ground_Filter
 )
 
 # # Export runtime dependency for generated messages
@@ -101,6 +105,14 @@ if(BUILD_TESTING)
   add_test(NAME g1_rolling_map COMMAND test_rolling_map)
   set_tests_properties(g1_rolling_map PROPERTIES
     TIMEOUT 20 ENVIRONMENT "ROS_DOMAIN_ID=187;ROS_LOCALHOST_ONLY=1")
+  add_executable(test_ground_segmentation test/test_ground_segmentation.cpp)
+  target_include_directories(test_ground_segmentation PRIVATE include)
+  add_test(NAME g1_ground_segmentation COMMAND test_ground_segmentation)
+  ament_auto_add_executable(test_ground_filter_node test/test_ground_filter_node.cpp)
+  target_link_libraries(test_ground_filter_node ${PROJECT_NAME} ${PCL_LIBRARIES})
+  add_test(NAME g1_ground_filter_node COMMAND test_ground_filter_node)
+  set_tests_properties(g1_ground_filter_node PROPERTIES
+    TIMEOUT 60 ENVIRONMENT "ROS_DOMAIN_ID=189;ROS_LOCALHOST_ONLY=1")
 endif()
 
 ament_auto_package()

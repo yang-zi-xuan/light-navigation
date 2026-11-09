@@ -1,0 +1,31 @@
+/**:
+  ros__parameters:
+    ground_filter:
+      enabled: true # false 时节点把 /cloud_registered 原样转发到输出话题，等同没有地面过滤，用于回退；改后重启地图节点生效
+      cloud_topic: "/cloud_registered" # 输入点云，map 系，SensorDataQoS，要求 float32 的 x y z 字段
+      odom_topic: "/odometry/primary_lidar" # 雷达原点里程计，map 系，位置是雷达原点，用于方位格和名义地面高度
+      output_topic: "/cloud_registered_nonground" # 去掉地面点后的点云，header 与字段布局同输入；rog_map_param.yaml 的 cloud_topic 指向它
+      odom_timeout_s: 0.5 # 点云与里程计时间戳相差超过此值整帧放行，单位 s
+      min_points: 200 # 点数少于此值整帧放行
+      stats_period_s: 5.0 # 状态日志周期，单位 s；每行含处理帧数、放行帧数、去除比例和单帧耗时
+      nominal_drop_m: 1.27 # 雷达到平地地面的名义距离，等于站高 0.97 加雷达高 0.30，单位 m；站姿变化大时需重测
+      bin_deg: 3.0 # 方位格宽度，单位 deg
+      seed_r_m: 3.5 # 种子面拟合半径，单位 m
+      seed_min_r_m: 0.6 # 种子面最小半径，排除机体自身回波，单位 m
+      seed_gate_m: 0.45 # 种子点离名义地面的最大偏差，单位 m
+      seed_min_points: 30 # 种子点少于此数则无种子面，整帧放行
+      tol0_m: 0.07 # 距离 0 处的地面高度容差，单位 m；越大越容易把低矮障碍当地面
+      tol_per_m: 0.012 # 地面容差随距离的增长，单位 m/m
+      max_slope_deg: 20.0 # 仍算地面的最大坡度，单位 deg；楼梯与更陡的面保持为障碍
+      gap_gain_m_per_m: 0.12 # 无地面点缺口内的容差增长，单位 m/m
+      gap_cap_m: 0.10 # 缺口容差增长上限，单位 m；放大会让墙在地面缺口后被当作地面
+      max_extrap_m: 1.0 # 斜率外推的最大距离，单位 m
+      below_m: 0.30 # 比地面轨迹低于此值的点不被当作地面，单位 m
+      track_gain: 0.5 # 轨迹高度更新平滑系数
+      slope_gain: 0.3 # 轨迹斜率更新平滑系数
+      min_dr_m: 0.25 # 轨迹前进的最小距离步长，单位 m
+      nbr_bins: 3 # 第二遍每侧参与的相邻方位格数，0 关闭第二遍
+      nbr_min: 2 # 第二遍至少要多少个相邻格的地面剖面同意才判为地面
+      nbr_gap_m: 0.8 # 相邻格剖面在最后一次前进之外仍有效的距离，单位 m
+      nbr_extra_m: 0.05 # 第二遍因方位偏移增加的容差，单位 m
+      max_range_m: 40.0 # 超过此水平距离的点不参与分割，保持原样，单位 m

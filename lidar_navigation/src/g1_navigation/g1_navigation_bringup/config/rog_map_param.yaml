@@ -42,7 +42,7 @@
 
           ros_callback:
             enable: true # 通过 ROS 订阅更新点云和里程计
-            cloud_topic: "/cloud_registered" # 注册点云输入
+            cloud_topic: "/cloud_registered_nonground" # 去地面后的注册点云，由 g1_ground_filter 从 /cloud_registered 逐帧得到；回退时改回 /cloud_registered 或把 ground_filter.enabled 设为 false
             odom_topic: "/Odometry_to_base_link" # 机体里程计输入
             odom_lidar_topic: "/odometry/primary_lidar" # 雷达原点里程计，射线起点与点云原点一致
             # cloud_topic: "/sim_lio/pointcloud"
