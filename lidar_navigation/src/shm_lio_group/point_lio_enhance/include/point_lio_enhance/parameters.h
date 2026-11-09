@@ -87,6 +87,11 @@ extern std::vector<double> pre_build_map_T;
 extern std::vector<double> initial_base_link_T;
 extern double pre_build_map_yaw;
 extern int frames_skip_before_mapping;
+// 运动启动（ImuProcess::movingStart）时的初始标准差，仅 initializeG1Pose 使用。
+extern double init_moving_velocity_std_m_s;
+extern double init_moving_attitude_std_rad;
+extern double init_moving_gyro_bias_std_rad_s;
+extern double init_moving_accel_bias_std_m_s2;
 
 extern MeasureGroup Measures;
 

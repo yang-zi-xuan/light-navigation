@@ -67,6 +67,10 @@ std::vector<double> pre_build_map_T(3, 0.0);
 std::vector<double> initial_base_link_T;
 double pre_build_map_yaw = 0.0;
 int frames_skip_before_mapping = 0;
+double init_moving_velocity_std_m_s = 1.0;
+double init_moving_attitude_std_rad = 0.03;
+double init_moving_gyro_bias_std_rad_s = 0.05;
+double init_moving_accel_bias_std_m_s2 = 0.1;
 
 MeasureGroup Measures;
 
@@ -87,6 +91,12 @@ void readParameters(shared_ptr<rclcpp::Node> &nh)
     p_imu->stationary_duration_s = nh->declare_parameter<double>("init.stationary_duration_s", 0.5);
     p_imu->stationary_gyro_rad_s = nh->declare_parameter<double>("init.stationary_gyro_rad_s", 1.5);
     p_imu->stationary_accel_ratio = nh->declare_parameter<double>("init.stationary_accel_ratio", 0.5);
+    p_imu->moving_gyro_rad_s = nh->declare_parameter<double>("init.moving_gyro_rad_s", 0.04);
+    p_imu->moving_accel_dev_m_s2 = nh->declare_parameter<double>("init.moving_accel_dev_m_s2", 0.3);
+    init_moving_velocity_std_m_s = nh->declare_parameter<double>("init.moving_velocity_std_m_s", 1.0);
+    init_moving_attitude_std_rad = nh->declare_parameter<double>("init.moving_attitude_std_rad", 0.03);
+    init_moving_gyro_bias_std_rad_s = nh->declare_parameter<double>("init.moving_gyro_bias_std_rad_s", 0.05);
+    init_moving_accel_bias_std_m_s2 = nh->declare_parameter<double>("init.moving_accel_bias_std_m_s2", 0.1);
 
     nh->declare_parameter<int>("system.tbb_max_thread_global", 1);
     nh->declare_parameter<double>("system.imu_wait_timeout_s", 2.0);
@@ -298,8 +308,11 @@ void readParameters(shared_ptr<rclcpp::Node> &nh)
         imu_frame == lidar_frame || imu_frame == reference_frame || lidar_frame == reference_frame ||
         !positive(acc_norm) || !positive(p_pre->max_scan_ms) ||
         !positive(p_imu->stationary_duration_s) || !positive(p_imu->stationary_gyro_rad_s) ||
-        !positive(p_imu->stationary_accel_ratio))
-        throw std::invalid_argument("invalid G1 input frames or stationary initialization thresholds");
+        !positive(p_imu->stationary_accel_ratio) || !positive(p_imu->moving_gyro_rad_s) ||
+        !positive(p_imu->moving_accel_dev_m_s2) || !positive(init_moving_velocity_std_m_s) ||
+        !positive(init_moving_attitude_std_rad) || !positive(init_moving_gyro_bias_std_rad_s) ||
+        !positive(init_moving_accel_bias_std_m_s2))
+        throw std::invalid_argument("invalid G1 input frames or initialization thresholds");
     if (std::abs(gravity[0]) > 1e-8 || std::abs(gravity[1]) > 1e-8 || gravity[2] >= 0.0)
         throw std::invalid_argument("G1 gravity-aligned map requires vertical negative mapping.gravity");
     if (gravity_reference_frame.empty() || gravity_reference_frame == world_frame ||

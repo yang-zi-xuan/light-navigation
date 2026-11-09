@@ -54,6 +54,17 @@ class ImuProcess
     double stationary_duration_s = 0.5;  // 窗口最短连续时长，s；与 MAX_INI_COUNT 同时满足
     double stationary_gyro_rad_s = 1.5;  // 窗口平均角速度向量模长上限，rad/s，只用于排除明显异常数据
     double stationary_accel_ratio = 0.5;  // 窗口平均比力模长偏离 expected_acc_norm 的比例上限，只用于排除明显异常数据
+    double moving_gyro_rad_s = 0.04;  // 窗口平均角速度模长超过该值视为运动启动，rad/s；静止窗口实测约 0.01
+    double moving_accel_dev_m_s2 = 0.3;  // 窗口平均比力模长偏离 expected_acc_norm 超过该值视为运动启动，m/s^2；静止窗口实测小于 0.05
+
+    // 初始化窗口平均值是否显示机器人在转动或加速。此时平均角速度不是陀螺零偏，
+    // 平均比力模长偏差不是加速度计零偏，initializeG1Pose 不采信它们作为零偏初值。
+    // 仅在 imu_need_init_ 为 false 之后有意义。
+    bool movingStart() const
+    {
+        return mean_gyr.norm() > moving_gyro_rad_s ||
+               std::abs(mean_acc.norm() - expected_acc_norm) > moving_accel_dev_m_s2;
+    }
 
     MD(12, 12) state_cov = MD(12, 12)::Identity();  // 当前源码没有使用
     int lidar_type;  // 由 main 赋值为 preprocess.lidar_type，当前没有读取

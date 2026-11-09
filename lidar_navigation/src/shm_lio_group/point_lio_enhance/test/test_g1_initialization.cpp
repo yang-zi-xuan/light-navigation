@@ -200,6 +200,36 @@ TEST(G1ImuInitialization, AcceptsModerateRotationAndHigherAccelerationMagnitude)
     EXPECT_TRUE(imu.after_imu_init_);
 }
 
+TEST(G1ImuInitialization, StaticWindowIsNotMovingStart)
+{
+    // 静止窗口（含小幅零偏与噪声）必须走原初始化路径，零偏初值取窗口平均值。
+    ImuProcess imu;
+    imu.gravity_ = V3D(0, 0, -9.7947);
+    feedImu(imu, 6, [](sensor_msgs::msg::Imu &sample, double) {
+        sample.linear_acceleration.z = 9.7947 + 0.03;
+        sample.angular_velocity.z = 0.012;
+    });
+    ASSERT_FALSE(imu.imu_need_init_);
+    EXPECT_FALSE(imu.movingStart());
+}
+
+TEST(G1ImuInitialization, RotationOrAccelerationInWindowIsMovingStart)
+{
+    // 现场失败会话的窗口：平均角速度 0.05 到 1.25 rad/s，平均比力模长 8.6 到 10.5 m/s^2。
+    for (const auto &[gyro_z, acc_z] : {std::pair{0.06, 9.7947}, std::pair{1.25, 9.3}, std::pair{0.01, 8.6},
+                                        std::pair{0.01, 10.2}})
+    {
+        ImuProcess imu;
+        imu.gravity_ = V3D(0, 0, -9.7947);
+        feedImu(imu, 6, [&](sensor_msgs::msg::Imu &sample, double) {
+            sample.linear_acceleration.z = acc_z;
+            sample.angular_velocity.z = gyro_z;
+        });
+        ASSERT_FALSE(imu.imu_need_init_) << gyro_z << " " << acc_z;
+        EXPECT_TRUE(imu.movingStart()) << gyro_z << " " << acc_z;
+    }
+}
+
 TEST(G1ImuInitialization, RejectsWholeWindowWithSustainedRotation)
 {
     ImuProcess imu;

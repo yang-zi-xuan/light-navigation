@@ -236,6 +236,28 @@ bool initializeG1Pose()
     kf_output.x_.vel.setZero();
     kf_output.x_.acc.setZero();
     kf_output.x_.omg.setZero();
+    if (p_imu->movingStart())
+    {
+        // 窗口平均值包含真实转动和加速度：平均角速度不是陀螺零偏，平均比力模长偏差不是加速度计零偏，
+        // 初速度和姿态也不可信。零偏取零，并放宽这几项的初始协方差（状态序：vel 12，rot 3，bg 24，ba 27），
+        // 让后续点面观测在数秒内修正。静止启动不进入此分支，状态和协方差与此前逐位一致。
+        // 协方差随观测更新自行收敛，不改变滤波模型、噪声参数和观测处理。
+        const double velocity_var = init_moving_velocity_std_m_s * init_moving_velocity_std_m_s;
+        const double attitude_var = init_moving_attitude_std_rad * init_moving_attitude_std_rad;
+        const double gyro_bias_var = init_moving_gyro_bias_std_rad_s * init_moving_gyro_bias_std_rad_s;
+        const double accel_bias_var = init_moving_accel_bias_std_m_s2 * init_moving_accel_bias_std_m_s2;
+        RCLCPP_WARN(logger,
+                    "Moving start: window mean_gyro=%.3f rad/s, mean_acc_norm=%.3f m/s^2; zero IMU bias priors, "
+                    "std vel=%.2f m/s att=%.3f rad bg=%.3f rad/s ba=%.3f m/s^2",
+                    p_imu->mean_gyr.norm(), p_imu->mean_acc.norm(), init_moving_velocity_std_m_s,
+                    init_moving_attitude_std_rad, init_moving_gyro_bias_std_rad_s, init_moving_accel_bias_std_m_s2);
+        kf_output.x_.bg.setZero();
+        kf_output.x_.ba.setZero();
+        kf_output.P_.block<3, 3>(12, 12) = Eigen::Matrix3d::Identity() * velocity_var;
+        kf_output.P_.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * attitude_var;
+        kf_output.P_.block<3, 3>(24, 24) = Eigen::Matrix3d::Identity() * gyro_bias_var;
+        kf_output.P_.block<3, 3>(27, 27) = Eigen::Matrix3d::Identity() * accel_bias_var;
+    }
     RCLCPP_INFO(logger, "Gravity-aligned G1 reference initialized at [%.3f, %.3f, %.3f], frame=%s; no ground observation required",
                 requested_position.x(), requested_position.y(), requested_position.z(), reference_frame.c_str());
     return true;
