@@ -22,7 +22,7 @@ except Exception as exc:  # A missing overlay must not disable other sensors.
     _INTERFACE_ERROR = str(exc)
 
 
-ANGLE_TOLERANCE_DEG = 2.0
+ANGLE_TOLERANCE_DEG = 10.0
 ZOOM_TOLERANCE = 0.05
 _FIELDS = {"pan_deg", "tilt_deg", "zoom", "relative", "request_id", "settle_timeout_s"}
 

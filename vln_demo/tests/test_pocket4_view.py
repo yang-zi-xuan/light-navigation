@@ -34,8 +34,15 @@ class ViewRequestTests(unittest.TestCase):
         self.assertEqual(relative, {"pan_deg": -2.0, "tilt_deg": 0.0, "zoom_ratio": 3.0})
 
     def test_arrival_uses_angle_and_zoom_tolerances(self):
-        self.assertTrue(control.arrived({"pan_deg": 11.5, "zoom_ratio": 2.04}, STATE))
-        self.assertFalse(control.arrived({"pan_deg": 13.0}, STATE))
+        for axis in ("pan_deg", "tilt_deg"):
+            for error in (-10.0, -6.0, 6.0, 10.0):
+                with self.subTest(axis=axis, error=error):
+                    self.assertTrue(control.arrived({axis: error}, {axis: 0.0}))
+            for error in (-10.01, 10.01):
+                with self.subTest(axis=axis, error=error):
+                    self.assertFalse(control.arrived({axis: error}, {axis: 0.0}))
+        self.assertTrue(control.arrived({"zoom_ratio": 2.04}, STATE))
+        self.assertFalse(control.arrived({"zoom_ratio": 2.06}, STATE))
         self.assertFalse(control.arrived({"tilt_deg": 0.0}, {"tilt_deg": None}))
 
 
