@@ -29,12 +29,12 @@ drivers:
     command: []
     startup_timeout_sec: 20
   pocket3:
-    enabled: true
+    enabled: false
     required: false
     command: []
     startup_timeout_sec: 20
   pocket4:
-    enabled: false
+    enabled: true
     required: false
     command: []
     startup_timeout_sec: 20

@@ -1,0 +1,232 @@
+# Phone + Pocket 4 low/HD/state profile. No D435, lidar or motor startup.
+buffer_manager:
+  status_hz: 1.0
+  stale_after_sec: 2.0
+drivers:
+  pocket4:
+    enabled: true
+    required: false
+    command: []
+    startup_timeout_sec: 20
+  pocket3:
+    enabled: false
+    required: false
+    command: []
+    startup_timeout_sec: 20
+  unitree:
+    enabled: false
+    required: true
+    command: []
+    startup_timeout_sec: 20
+  livox:
+    enabled: false
+    required: true
+    command: []
+    startup_timeout_sec: 20
+  realsense:
+    enabled: false
+    required: true
+    command: []
+    startup_timeout_sec: 20
+  phone:
+    enabled: true
+    required: true
+    command: []
+    startup_timeout_sec: 30
+  odometry:
+    enabled: false
+    required: true
+    command: []
+    startup_timeout_sec: 20
+pocket4:
+  # DJI Osmo Pocket 4 in Webcam (UVC) mode. "auto" finds it by its UVC card name.
+  device: auto
+  fourcc: MJPG
+  capture_width: 1920
+  capture_height: 1080
+  capture_fps: 30
+  hd_width: 1920
+  hd_height: 1080
+  hd_publish_fps: 1.0
+  low_width: 640
+  low_height: 360
+  low_publish_fps: 2.0
+  status_poll_hz: 5
+  # Robot-facing convention: pan > 0 looks left, tilt > 0 looks up, 0/0 = mounted forward.
+  # UVC pan grows to the right (verified on this robot's Pocket 3); confirm with scripts/pocket4_probe.py.
+  pan_sign: -1
+  tilt_sign: 1
+  pan_zero_deg: 0.0
+  tilt_zero_deg: 0.0
+  zoom_raw_per_ratio: 100.0
+  # Horizontal FOV at 1x for the 16:9 webcam image (20 mm equivalent lens); refine on the robot.
+  hfov_deg: 80.0
+  digital_zoom_max: 4.0
+  frame_id: pocket4_camera_optical_frame
+  state_frame_id: pocket4_device_frame
+  reconnect_seconds: 2.0
+  startup_timeout_sec: 15.0
+  frame_timeout_sec: 3.0
+  state_timeout_sec: 2.0
+phone_camera:
+  serial: ''
+  facing: back
+  camera_id: ''
+  width: 640
+  height: 360
+  hd_width: 1280
+  hd_height: 720
+  capture_width: 1280
+  capture_height: 720
+  fps: 30
+  read_fps: 1
+  frame_id: phone_camera_optical_frame
+  reconnect_seconds: 5.0
+  startup_timeout_sec: 15.0
+  frame_timeout_sec: 5.0
+phone_navigation:
+  enabled: true
+  serial: ''
+  poll_seconds: 1.0
+  max_snapshot_age_seconds: 5.0
+  max_location_age_seconds: 5.0
+  max_accuracy_m: 50.0
+phone_gps:
+  serial: ''
+  source: gps
+  max_age_seconds: 5.0
+  continuous: true
+  timeout_seconds: 60
+  accuracy_m: 10.0
+  poll_seconds: 2.0
+  frame_id: phone_gps
+realsense:
+  source: pihai_zmq
+  shared_endpoint: tcp://127.0.0.1:5557
+  shared_rcv_hwm: 2
+  shared_stale_after_sec: 2.0
+  shared_max_capture_age_sec: 2.0
+  shared_future_tolerance_sec: 0.25
+  serial: ''
+  depth_width: 640
+  depth_height: 480
+  depth_fps: 60
+  color_width: 640
+  color_height: 480
+  color_fps: 30
+  allow_partial_streams: true
+  frame_id: realsense_depth_optical_frame
+  color_frame_id: realsense_color_optical_frame
+  reconnect_seconds: 5.0
+topics:
+  g1_lowstate: /lowstate
+  g1_imu: /secondary_imu
+  odometry: /dog_odom
+  livox_points: /utlidar/cloud_livox_mid360
+  livox_imu: /utlidar/imu_livox_mid360
+g1:
+  family: hg
+  lowstate_type: unitree_hg/msg/LowState
+  imu_type: unitree_hg/msg/IMUState
+  stale_after_sec: 2.0
+  joint_names: []
+livox:
+  stale_after_sec: 2.0
+odometry:
+  stale_after_sec: 2.0
+streams:
+  pocket4_image_hd:
+    enabled: true
+    driver: pocket4
+    input_topic: /sensors/pocket4/image_hd_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: header
+    required: false
+    stale_after_sec: 5.0
+    buffer: {enabled: false, capacity: 1, sample_hz: 0.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 2}
+  pocket4_image_low:
+    enabled: true
+    driver: pocket4
+    input_topic: /sensors/pocket4/image_low_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: header
+    required: false
+    stale_after_sec: 5.0
+    buffer: {enabled: false, capacity: 1, sample_hz: 0.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 2}
+  pocket4_state:
+    enabled: true
+    driver: pocket4
+    input_topic: /sensors/pocket4/state
+    message_type: sensor_hub_msgs/msg/Pocket4State
+    timestamp_source: header
+    required: false
+    stale_after_sec: 2.0
+    buffer: {capacity: 50, sample_hz: 5.0, retention_seconds: 10.0, drop_policy: drop_oldest, copy_values: true}
+    qos: {reliability: reliable, depth: 10}
+  phone_image:
+    enabled: true
+    driver: phone
+    input_topic: /sensors/phone/image_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: receive
+    required: true
+    stale_after_sec: 5.0
+    buffer:
+      enabled: false
+      capacity: 8
+      sample_hz: 10.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: reliable
+      depth: 2
+  phone_image_hd:
+    enabled: true
+    driver: phone
+    input_topic: /sensors/phone/image_hd_raw
+    message_type: sensor_msgs/msg/Image
+    timestamp_source: receive
+    required: true
+    stale_after_sec: 5.0
+    buffer:
+      enabled: false
+      capacity: 1
+      sample_hz: 1.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: reliable
+      depth: 2
+  phone_gps:
+    enabled: true
+    driver: phone
+    input_topic: /sensors/phone/gps/fix
+    message_type: sensor_msgs/msg/NavSatFix
+    required: false
+    stale_after_sec: 5.0
+    buffer:
+      capacity: 120
+      sample_hz: 1.0
+      drop_policy: drop_oldest
+      copy_values: true
+    qos:
+      reliability: reliable
+      depth: 10
+supervisor:
+  startup_timeout_sec: 60.0
+  stale_after_sec: 2.0
+  recovery_timeout_sec: 8.0
+recording:
+  enabled: false
+  output_dir: ./data
+  split_size_mb: 1024
+  min_free_mb: 1024
+  topics:
+  - /sensors/phone/image_raw
+  - /sensors/phone/image_hd_raw
+  - /sensors/phone/gps/fix
+  - /sensors/pocket4/image_hd_raw
+  - /sensors/pocket4/image_low_raw
+  - /sensors/pocket4/state

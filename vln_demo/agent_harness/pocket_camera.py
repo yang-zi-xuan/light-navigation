@@ -1,9 +1,8 @@
-"""Whether the model may use Pocket 3: pocket3 or none.
+"""Select the model-facing Pocket camera: pocket4 or none.
 
 One switch: the navigation sensor profile's ``drivers`` block decides which camera
-node runs, and the same block enables Pocket 3's sources, tools and manual
-text. Pocket 4 remains internal, even if its driver is enabled.
-LONGAN_POCKET_CAMERA overrides Pocket 3 availability. Only the driver flags
+node runs, and the same block selects that camera's sources, tools and manual
+text. LONGAN_POCKET_CAMERA overrides the model-facing selection. Only the driver flags
 are read, line by line, so the model process needs no YAML dependency.
 """
 from __future__ import annotations
@@ -12,8 +11,8 @@ import os
 from pathlib import Path
 import re
 
-CAMERAS = ("pocket3", "none")
-DEFAULT_CAMERA = "pocket3"
+CAMERAS = ("pocket4", "none")
+DEFAULT_CAMERA = "pocket4"
 DEFAULT_SENSOR_CONFIG = (Path(__file__).resolve().parents[2]
                          / "zixuan.yang-dev/sensor_hub/config/sensors_g1_15_navigation.yaml")
 
@@ -44,8 +43,8 @@ def camera_from_sensor_config(path) -> str | None:
         flags = drivers_enabled(Path(path).read_text(encoding="utf-8"))
     except OSError:
         return None
-    if flags.get("pocket3"):
-        return "pocket3"
+    if flags.get("pocket4"):
+        return "pocket4"
     if "pocket3" in flags or "pocket4" in flags:
         return "none"
     return None

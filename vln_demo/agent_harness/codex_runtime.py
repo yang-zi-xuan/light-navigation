@@ -216,7 +216,8 @@ class RobotRuntime:
         command = {"phone": "phone_image", "phone_hd": "phone_image_hd", "pocket3": "pocket3_image",
                    "pocket3_hd": "pocket3_image_hd", "pocket4": "pocket4_image", "pocket4_hd": "pocket4_image_hd",
                    "color": "realsense_color",
-                   "route": "phone_navigation", "camera_state": "pocket3_state"}[source]
+                   "route": "phone_navigation",
+                   "camera_state": "pocket4_state"}[source]
         if source.startswith("pocket") or source == "camera_state":
             async with self.camera_lock:
                 data = await self.rpc(command, 1500)
@@ -603,23 +604,25 @@ class RobotRuntime:
             reply = await self.rpc({"op": "pocket4_view", **control}, 6000)
             receipt = {**reply, "request_id": rid}
             frames = []
-            if reply.get("accepted") and image != "none":
+            if reply.get("accepted") and reply.get("arrived") and image != "none":
                 command, source = ("pocket4_image", "pocket4") if image == "low" else ("pocket4_image_hd", "pocket4_hd")
                 after = int(reply.get("settled_at_unix_ns") or reply.get("issued_at_unix_ns") or 0)
                 deadline = self.clock() + 2.5
                 frame = {}
                 while True:
                     frame = await self.rpc(command, 1500)
-                    if frame.get("ok") and int(frame.get("stamp_ns") or 0) >= after:
+                    if frame.get("ok") and frame.get("fresh", True) and int(frame.get("stamp_ns") or 0) >= after:
                         break
                     if self.clock() >= deadline:
                         break
                     await asyncio.sleep(0.2)
-                taken_after = bool(frame.get("ok") and int(frame.get("stamp_ns") or 0) >= after)
-                receipt["image"] = {"source": source, "ok": bool(frame.get("ok")), "taken_after_move": taken_after,
+                taken_after = bool(frame.get("ok") and frame.get("fresh", True)
+                                   and int(frame.get("stamp_ns") or 0) >= after)
+                receipt["image"] = {"source": source, "ok": bool(taken_after and frame.get("jpeg_base64")),
+                                    "taken_after_move": taken_after,
                                     "width": frame.get("jpeg_width"), "height": frame.get("jpeg_height"),
                                     "error": frame.get("error")}
-                if frame.get("ok") and frame.get("jpeg_base64"):
+                if taken_after and frame.get("jpeg_base64"):
                     frames = [{"source": source, "data": frame["jpeg_base64"],
                                "mime_type": frame.get("mime_type", "image/jpeg")}]
             record["receipt"] = receipt

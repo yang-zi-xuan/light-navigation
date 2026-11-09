@@ -3,9 +3,9 @@
 Tool schemas and live task data remain code-owned. Static descriptions are
 selected from this document so native MCP and handoffs agree.
 
-Pocket 3 text carries a trailing ``<!--pocket3-->`` tag. When Pocket 3 is
-disabled, tagged rows and sections are omitted. With the default Pocket 3
-profile, MCP and the CODEX.md handoff use the exact same document.
+Pocket 4 text carries a trailing ``<!--pocket4-->`` tag. Those rows and
+sections are hidden when the camera is disabled; CODEX.md links to the
+shared source.
 """
 from __future__ import annotations
 
@@ -16,17 +16,17 @@ import re
 
 MANUAL_PATH = Path(__file__).with_name("navigation_instructions.md")
 _TOOL_SECTIONS = {"原生工具"}
-_CAMERA_TAG = re.compile(r"\s*<!--\s*(pocket3)\s*-->\s*$")
+_CAMERA_TAG = re.compile(r"\s*<!--\s*(pocket4)\s*-->\s*$")
 
 
 def read_manual_source() -> str:
-    """The canonical CODEX.md handoff, including Pocket 3's tagged text."""
+    """The canonical CODEX.md handoff, including camera-specific tagged text."""
     return MANUAL_PATH.read_text(encoding="utf-8")
 
 
 @lru_cache(maxsize=16)
 def filter_manual(text: str, camera: str) -> str:
-    if camera not in {"pocket3", "none"}:
+    if camera not in {"pocket4", "none"}:
         raise ValueError("unknown Pocket camera: " + str(camera))
     kept, skipping = [], False
     for line in text.splitlines(keepends=True):

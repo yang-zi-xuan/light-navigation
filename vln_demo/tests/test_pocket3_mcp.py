@@ -199,7 +199,7 @@ class Pocket3SettingsTests(unittest.TestCase):
 
 
 class Pocket3PromptTests(unittest.TestCase):
-    def test_active_and_legacy_prompts_offer_pocket3_and_omit_pocket4(self):
+    def test_active_and_legacy_prompts_offer_pocket4_and_omit_pocket3(self):
         package = Path(__file__).resolve().parents[1] / "agent_harness"
         agent_tree = ast.parse((package / "agent.py").read_text(encoding="utf-8"))
         alias = next(node for node in agent_tree.body if isinstance(node, ast.Assign)
@@ -213,9 +213,9 @@ class Pocket3PromptTests(unittest.TestCase):
         for name, prompt in prompts.items():
             with self.subTest(prompt=name):
                 self.assertEqual(prompt.count(read_manual()), 1)
-                for keyword in ("Pocket 3", "1.55", "robot_camera", "set_pocket3_control"):
+                for keyword in ("Pocket 4", "pocket4", "set_pocket4_view", "正值向左"):
                     self.assertIn(keyword, prompt)
-                for keyword in ("Pocket 4", "pocket4", "set_pocket4_view"):
+                for keyword in ("Pocket 3", "pocket3", "robot_camera", "set_pocket3_control"):
                     self.assertNotIn(keyword, prompt)
                 self.assertNotIn("暂时禁用", prompt)
                 self.assertNotIn("用户明确恢复前", prompt)

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from agent_harness import codex_mcp, lidar_mcp, mcp_server, memory_mcp, step_server
 from agent_harness.codex_tools import TOOLS
 from agent_harness.legacy_api_contract import tool_description as legacy_description
-from agent_harness.navigation_manual import read_manual, section, tool_description
+from agent_harness.navigation_manual import read_manual, filter_manual, section, tool_description
 from agent_harness.prompt_library import ManualContext, PromptLibrary
 
 
@@ -15,7 +15,7 @@ class NavigationManualTests(unittest.IsolatedAsyncioTestCase):
     def test_handoff_and_default_prompts_use_identical_document(self):
         handoff = Path(__file__).resolve().parents[1] / "CODEX.md"
         manual = read_manual()
-        self.assertEqual(handoff.read_text(encoding="utf-8"), manual)
+        self.assertEqual(filter_manual(handoff.read_text(encoding="utf-8"), "pocket4"), manual)
         self.assertEqual(codex_mcp.INSTRUCTIONS, manual)
         for module in (mcp_server, lidar_mcp, memory_mcp, step_server):
             self.assertEqual(module.server.create_initialization_options().instructions, manual)
@@ -37,13 +37,13 @@ class NavigationManualTests(unittest.IsolatedAsyncioTestCase):
                 names.add(tool.name)
         for obsolete in ("image_context", "reuse_image_ids", "memory_overview", "memory_read",
                          "reference_id", "兼容入口", "参考图预理解", "finish_navigation",
-                         "Pocket 4", "pocket4", "set_pocket4_view"):
+                         "Pocket 3", "pocket3", "set_pocket3_control"):
             self.assertNotIn(obsolete, read_manual())
         self.assertIn("雷达底图", section("参考与归档"))
         self.assertNotIn("camera_state", names)  # This is a source, not a tool.
-        self.assertIn("robot_camera", names)
-        self.assertIn("set_pocket3_control", names)
-        self.assertFalse(any("pocket4" in name for name in names))
+        self.assertNotIn("robot_camera", names)
+        self.assertNotIn("set_pocket3_control", names)
+        self.assertIn("set_pocket4_view", names)
         self.assertNotIn("robot_goal_pixel", names)
         self.assertNotIn("observe_phone_gps", names)
 

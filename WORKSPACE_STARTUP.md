@@ -46,13 +46,13 @@ adb install -r /home/unitree/astra-navigation/releases/phone-gps-helper-latest.a
 
 在手机上完成安装确认、允许精确定位，并在应用设置中填写高德 Web 配置。使用时保持手机解锁、导航助手在前台。没有设置目的地时 `idle` 正常；无卫星定位时 GPS 返回无定位。
 
-## 准备 Pocket 3 云台相机
+## 准备 Pocket 4 云台相机
 
-Pocket 3 装在机身上，镜头离地约 1.55 米，云台归零时朝正前方。用 USB-C 线接到机器人，开机后在相机屏幕上选择“网络摄像头（Webcam）”。只连线不选模式时，它会以存储模式出现几秒后断开，采集程序找不到它。网络摄像头模式下机身屏幕约 30 秒后自动熄灭，不影响画面输出和云台控制。
+用 USB-C 数据线将 Pocket 4 连接到机器人，开机后在相机屏幕上选择“网络摄像头（Webcam）”。采集配置使用 `device: auto`，按设备名识别 Pocket 4；连接后应在 `/dev/v4l/by-id/` 或 V4L2 设备列表中看到该相机。
 
-`robot_stack.sh start` 会同时启动 Pocket 3 采集，它是可选设备：没插或没进摄像头模式时只记录等待，不影响其他采集和导航。模型通过 `robot_observe` 的 `pocket3` / `pocket3_hd` 取图、`camera_state` 读云台角度，用 `robot_camera` 转向取图，用 `set_pocket3_control` 变焦或单独调角度。横滚读数需要另装只读内核模块（`zixuan.yang-dev/sensor_hub/drivers/pocket3_roll`），不装时其余功能照常。
+`robot_stack.sh start` 默认启动 Pocket 4 采集，它是可选设备：未连接或未进入摄像头模式时等待设备，不阻断其他采集和导航。模型通过 `robot_observe` 的 `pocket4` / `pocket4_hd` 取图、`camera_state` 读云台状态，用 `set_pocket4_view` 调整水平角、俯仰角和变焦。Pocket 4 水平角左转为正、俯仰角抬头为正；安装零位和方向按实际状态核验，参数在配置的 `pocket4` 节中维护。
 
-Pocket 4 的采集和控制代码仍保留，但当前没有提供给模型，两个 G1 #15 采集配置里也已关闭。
+两个 G1 #15 配置均已启用 Pocket 4。修改相机配置后需重新连接导航 MCP，刷新模型工具列表。
 
 ## 启动采集与观察
 
@@ -65,7 +65,7 @@ bash robot_stack.sh logs
 
 这会启动本机雷达驱动、定位/地图/规划、导航用传感器采集，并启动已有的 Codex 工具桥。**联合入口使用 `--no-actuate`，不启动底层运控或 SDK 运动输出，也不下发目标。** 启动后保持机器人静止，等待定位初始化；是否就绪以状态和日志为准。
 
-默认提供手机普通图 640×360、高清图 1280×720（均约 1 Hz）、GPS、导航信息及已配置的 D435/里程计观测；Pocket 3 作为可选设备启用，自动录制关闭。重复 `start` 会保留已有服务；前台单独采集仍需先在原终端退出。Mid360s 原始点云和 IMU 采集已通过 `astra-mid360s.service` 设置开机自启，进程退出后每 3 秒重启。定位、规划及其他传感器采集沿用手动启动。雷达服务管理详见 [G1 #15 联合运行](G1_15_STACK.md#mid360s-开机采集与故障恢复)。
+默认提供手机普通图 640×360、高清图 1280×720（均约 1 Hz）、GPS、导航信息及已配置的 D435/里程计观测；Pocket 4 作为可选设备启用，自动录制关闭。重复 `start` 会保留已有服务；前台单独采集仍需先在原终端退出。Mid360s 原始点云和 IMU 采集已通过 `astra-mid360s.service` 设置开机自启，进程退出后每 3 秒重启。定位、规划及其他传感器采集沿用手动启动。雷达服务管理详见 [G1 #15 联合运行](G1_15_STACK.md#mid360s-开机采集与故障恢复)。
 
 只用手机时运行以下命令；入口会先检测并关闭同一 ROS 域中当前用户的已有 sensor_hub 采集实例（包括后台采集服务），再启动手机采集：
 
@@ -76,13 +76,13 @@ bash run_phone_sensors.sh
 
 此入口默认只采集手机图像、GPS 和导航；在原终端按 `Ctrl+C` 退出。
 
-只需要手机与 Pocket 3 时，先将 Pocket 3 设为网络摄像头模式，再使用：
+只需要手机与 Pocket 4 时，先将 Pocket 4 设为网络摄像头模式，再使用：
 
 ```bash
-bash /home/unitree/astra-navigation/run_phone_sensors.sh --pocket3
+bash /home/unitree/astra-navigation/run_phone_sensors.sh --pocket4
 ```
 
-此模式加载 `sensors_codex.yaml`，保留相同的旧采集检测与替换流程，不启动 D435 共享采集，也不依赖雷达里程计。完整导航采集配置 `sensors_g1_15_navigation.yaml` 将深度和里程计列为必需数据，启动超时或持续过期会关闭整组采集，因此不用于仅启动手机与 Pocket 3。
+此模式加载 `sensors_phone_pocket4.yaml`，保留相同的旧采集检测与替换流程，不启动 D435 共享采集，也不依赖雷达里程计。完整导航采集配置 `sensors_g1_15_navigation.yaml` 将深度和里程计列为必需数据，启动超时或持续过期会关闭整组采集，因此不用于仅启动手机与 Pocket 4。
 
 需要恢复完整联合采集时，退出上述前台采集后再执行 `bash robot_stack.sh start`；若前台雷达运动模式仍在运行，不要执行该联合启动命令，见下文。
 

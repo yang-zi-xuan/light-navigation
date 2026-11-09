@@ -19,6 +19,7 @@ from mcp.types import Implementation
 from PIL import Image
 
 from agent_harness.codex_tools import TOOLS
+from agent_harness.navigation_manual import read_manual
 from test_codex_runtime import Backend
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,17 +95,17 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     sources = observe.input_schema['properties']['sources']['items']['enum']
                     self.assertEqual(observe.description, TOOLS['robot_observe']['description'])
                     self.assertNotIn('robot_goal_pixel', {tool.name for tool in listed.tools})
-                    self.assertIn('set_pocket3_control', {tool.name for tool in listed.tools})
-                    self.assertIn('robot_camera', {tool.name for tool in listed.tools})
-                    self.assertNotIn('set_pocket4_view', {tool.name for tool in listed.tools})
+                    self.assertIn('set_pocket4_view', {tool.name for tool in listed.tools})
+                    self.assertNotIn('robot_camera', {tool.name for tool in listed.tools})
+                    self.assertNotIn('set_pocket3_control', {tool.name for tool in listed.tools})
                     self.assertIn('map_fused', sources)
-                    self.assertTrue({'pocket3', 'pocket3_hd', 'camera_state'} <= set(sources))
-                    for source in ('map_grid', 'gps', 'pocket4', 'pocket4_hd'):
+                    self.assertTrue({'pocket4', 'pocket4_hd', 'camera_state'} <= set(sources))
+                    for source in ('map_grid', 'gps', 'pocket3', 'pocket3_hd'):
                         self.assertNotIn(source, sources)
                         result = await client.call_tool('robot_observe', {'sources': [source]})
                         self.assertTrue(result.is_error, result)
                         self.assertFalse(any(item.type == 'image' for item in result.content))
-                    result = await client.call_tool('set_pocket4_view', {'request_id': 'gone', 'pan_deg': 0})
+                    result = await client.call_tool('set_pocket3_control', {'request_id': 'gone', 'control': 'pan_deg', 'value': 0})
                     self.assertTrue(result.is_error, result)
                     result = await client.call_tool('robot_goal_pixel', {
                         'request_id': 'disabled', 'reason': 'reject obsolete tool',
@@ -322,9 +323,9 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 async with ClientSession(read, write) as client:
                     initialized = await client.initialize()
                     self.assertIn('结合手机相机', initialized.instructions)
-                    self.assertIn('Pocket 3', initialized.instructions)
-                    self.assertNotIn('Pocket 4', initialized.instructions)
-                    self.assertIn('1.55 米', initialized.instructions)
+                    self.assertIn('Pocket 4', initialized.instructions)
+                    self.assertNotIn('Pocket 3', initialized.instructions)
+                    self.assertIn('正值向左', initialized.instructions)
                     self.assertIn('尽量远的可靠目标', initialized.instructions)
                     self.assertIn('1.05 米', initialized.instructions)
                     self.assertIn('以直接视觉为主导', initialized.instructions)
@@ -334,15 +335,15 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('map_fused', initialized.instructions)
                     self.assertNotIn('`gps`', initialized.instructions)
                     self.assertIn('手柄接管、急停和显式暂停优先', initialized.instructions)
-                    self.assertEqual(initialized.instructions, (ROOT / 'CODEX.md').read_text(encoding='utf-8'))
+                    self.assertEqual(initialized.instructions, read_manual())
                     listed = await client.list_tools()
-                    self.assertEqual(len(listed.tools), 14)
+                    self.assertEqual(len(listed.tools), 13)
                     self.assertEqual({t.name for t in listed.tools}, {'robot_status', 'robot_observe', 'robot_move',
                                                                     'robot_goal', 'robot_query',
                                                                     'robot_stop', 'robot_set_final', 'robot_append_final',
                                                                     'robot_add_waypoint', 'robot_remove_waypoints',
                                                                     'set_phone_navigation_target', 'set_phone_navigation_view',
-                                                                    'robot_camera', 'set_pocket3_control'})
+                                                                    'set_pocket4_view'})
                     final_schema = next(tool for tool in listed.tools if tool.name == 'robot_set_final').model_dump(
                         by_alias=True)['inputSchema']
                     self.assertIn('clear_intermediates', final_schema['required'])
@@ -470,7 +471,8 @@ class BlockModels:
 sys.meta_path.insert(0, BlockModels())
 from agent_harness import codex_mcp, codex_cli
 from pathlib import Path
-assert codex_mcp.INSTRUCTIONS == Path(codex_mcp.__file__).with_name('navigation_instructions.md').read_text(encoding='utf-8')
+from agent_harness.navigation_manual import read_manual
+assert codex_mcp.INSTRUCTIONS == read_manual()
 print('api-free')
 '''
         with tempfile.TemporaryDirectory() as directory:

@@ -1,15 +1,18 @@
-"""Models use Pocket 3 through the native catalogue; Pocket 4 stays internal."""
+"""Each model profile offers only its selected Pocket camera."""
 import asyncio
 import copy
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from agent_harness.codex_runtime import RobotRuntime
-from agent_harness.codex_tools import SOURCES, TOOLS
+from agent_harness.codex_tools import catalogue
 from test_codex_runtime import Backend
 
 
 class PocketPolicyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.sources, self.tools = catalogue('pocket4')
+
     def runtime(self):
         backend = Backend()
         request = backend.request
@@ -22,17 +25,17 @@ class PocketPolicyTests(unittest.IsolatedAsyncioTestCase):
 
         return RobotRuntime(request=rpc), backend
 
-    def test_catalogue_offers_pocket3_hides_pocket4_and_keeps_metric_goals(self):
-        self.assertTrue({'pocket3', 'pocket3_hd', 'camera_state'} <= set(SOURCES))
-        self.assertFalse({'pocket4', 'pocket4_hd'} & set(SOURCES))
-        self.assertIn('map_fused', SOURCES)
-        self.assertFalse({'map_grid', 'gps'} & set(SOURCES))
-        self.assertNotIn('robot_goal_pixel', TOOLS)
-        self.assertIn('set_pocket3_control', TOOLS)
-        self.assertIn('robot_camera', TOOLS)
-        self.assertNotIn('set_pocket4_view', TOOLS)
+    def test_catalogue_offers_pocket4_hides_pocket3_and_keeps_metric_goals(self):
+        self.assertTrue({'pocket4', 'pocket4_hd', 'camera_state'} <= set(self.sources))
+        self.assertFalse({'pocket3', 'pocket3_hd'} & set(self.sources))
+        self.assertIn('map_fused', self.sources)
+        self.assertFalse({'map_grid', 'gps'} & set(self.sources))
+        self.assertNotIn('robot_goal_pixel', self.tools)
+        self.assertNotIn('set_pocket3_control', self.tools)
+        self.assertNotIn('robot_camera', self.tools)
+        self.assertIn('set_pocket4_view', self.tools)
         for name in ('robot_set_final', 'robot_append_final', 'robot_add_waypoint'):
-            schema = TOOLS[name]['inputSchema']
+            schema = self.tools[name]['inputSchema']
             self.assertTrue({'x', 'y'} <= set(schema['required']))
             self.assertFalse({'u', 'v'} & set(schema['properties']))
 
@@ -52,32 +55,29 @@ class PocketPolicyTests(unittest.IsolatedAsyncioTestCase):
         await runtime.close()
         self.assertEqual(len(backend.calls), 4, 'Camera-only calls must not create motion to cancel')
 
-    async def test_model_pocket3_calls_reach_the_bridge(self):
+    async def test_pocket3_public_calls_never_reach_the_bridge(self):
         runtime, backend = self.runtime()
-        control, _ = await runtime.call('set_pocket3_control', {'request_id': 'zoom', 'control': 'zoom_ratio', 'value': 2})
-        self.assertTrue(control['ok'], control)
-        self.assertEqual(backend.calls[-1], {'op': 'pocket3_control', 'control': 'zoom_ratio', 'value': 2, 'request_id': 'zoom'})
-        observed, images = await runtime.call('robot_observe', {'sources': ['pocket3', 'camera_state']})
-        self.assertEqual([item['source'] for item in observed['observations']], ['pocket3', 'camera_state'])
-        self.assertEqual([image['source'] for image in images], ['pocket3'])
-        self.assertIn('pocket3_image', backend.calls)
-        self.assertIn('pocket3_state', backend.calls)
-        frames = {'low': {'jpeg_base64': backend.image}}
-        with patch('agent_harness.pocket3_observation.Pocket3Observer.observe',
-                   AsyncMock(return_value=({'ok': True, 'resolution': 'low'}, frames))):
-            aimed, aimed_images = await runtime.call('robot_camera', {'request_id': 'aim', 'pan_deg': -20,
-                                                                      'tilt_deg': 5, 'resolution': 'low'})
-        self.assertTrue(aimed['ok'], aimed)
-        self.assertEqual([image['source'] for image in aimed_images], ['pocket3'])
-
-    async def test_pocket4_model_calls_never_reach_bridge(self):
-        runtime, backend = self.runtime()
-        attempts = [('set_pocket4_view', {'request_id': 'aim', 'pan_deg': 0})]
-        for source in ('pocket4', 'pocket4_hd'):
+        attempts = [
+            ('set_pocket3_control', {'request_id': 'zoom', 'control': 'zoom_ratio', 'value': 2}),
+            ('robot_camera', {'request_id': 'aim', 'pan_deg': 0, 'tilt_deg': 0, 'resolution': 'low'})]
+        for source in ('pocket3', 'pocket3_hd'):
             attempts.append(('robot_observe', {'sources': [source]}))
             attempts.append(('robot_observe', {'sources': ['phone', source], 'include_state': True}))
         for name, arguments in attempts:
             with self.subTest(tool=name, arguments=arguments):
+                result, images = await runtime.call(name, arguments)
+                self.assertFalse(result['ok'], result)
+                self.assertEqual(images, [])
+        self.assertEqual(backend.calls, [])
+        self.assertEqual(runtime.records, {})
+
+    async def test_disabled_camera_profile_rejects_pocket4_before_bridge(self):
+        runtime, backend = self.runtime()
+        with patch('agent_harness.codex_tools.TOOLS', catalogue('none')[1]):
+            for name, arguments in (
+                ('set_pocket4_view', {'request_id': 'aim', 'pan_deg': 0}),
+                ('robot_observe', {'sources': ['pocket4']}),
+                ('robot_observe', {'sources': ['camera_state']})):
                 result, images = await runtime.call(name, arguments)
                 self.assertFalse(result['ok'], result)
                 self.assertEqual(images, [])
@@ -140,7 +140,7 @@ class PocketPolicyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(backend.calls, [])
             release.set()
             await asyncio.gather(aim_task, state_task, control_task)
-        self.assertEqual(backend.calls[0], 'pocket3_state')
+        self.assertEqual(backend.calls[0], 'pocket4_state')
         self.assertEqual(backend.calls[1]['op'], 'pocket3_control')
 
 

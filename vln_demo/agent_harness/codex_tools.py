@@ -14,7 +14,7 @@ from .pocket_camera import active_pocket_camera
 
 BASE_SOURCES = ["map_fused", "phone", "phone_hd", "depth", "color", "route", "route_map", "route_screen"]
 # Only the active Pocket camera's sources and tools are offered (see pocket_camera).
-POCKET_SOURCES = {"pocket3": ["pocket3", "pocket3_hd", "camera_state"], "none": []}
+POCKET_SOURCES = {"pocket4": ["pocket4", "pocket4_hd", "camera_state"], "none": []}
 ID = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}
 NUMBER = {"type": "number"}
 
@@ -138,24 +138,21 @@ def catalogue(camera=None):
             describe("robot_stop"),
             {"reason": REASON}, ["reason"]),
     }
-    if camera == "pocket3":
-        tools.update({
-            "robot_camera": spec(
-                describe("robot_camera"),
-                {"request_id": REQUEST_ID,
-                 "pan_deg": described(NUMBER, "Pocket 3 云台水平角，度，绝对值：正值向右、负值向左，0 为机身正前方；范围见 camera_state。"),
-                 "tilt_deg": described(NUMBER, "Pocket 3 云台俯仰角，度，绝对值：正值抬头、负值低头，0 为水平。"),
-                 "resolution": {"type": "string", "enum": ["low", "hd", "both"],
-                                "description": "到位后返回的画面：low 为 640×360，hd 为 1280×720，both 同方向各一张。"}},
-                ["request_id", "pan_deg", "tilt_deg", "resolution"]),
-            "set_pocket3_control": spec(
-                describe("set_pocket3_control"),
-                {"request_id": REQUEST_ID,
-                 "control": {"type": "string", "enum": ["pan_deg", "tilt_deg", "zoom_ratio", "zoom_raw"],
-                             "description": "一次只设一项：水平角、俯仰角、变焦倍数或变焦原始值。"},
-                 "value": described(NUMBER, "目标值：角度用度，zoom_ratio 为 1–4 倍，zoom_raw 为整数（倍数×100）；须在 camera_state 给出的范围内，超出直接拒绝。")},
-                ["request_id", "control", "value"]),
-        })
+    if camera == "pocket4":
+        tools["set_pocket4_view"] = spec(
+            describe("set_pocket4_view"),
+            {"request_id": REQUEST_ID,
+             "pan_deg": described(NUMBER, "云台水平角，度；正值向左、负值向右，0 为机身正前方，范围见 camera_state。"),
+             "tilt_deg": described(NUMBER, "云台俯仰角，度；正值抬头、负值低头，0 为水平，范围见 camera_state。"),
+             "zoom": {"type": "number", "exclusiveMinimum": 0,
+                      "description": "变焦倍数，范围见 camera_state；relative=true 时为当前倍数的乘数。"},
+             "relative": {"type": "boolean", "default": False,
+                          "description": "false 使用绝对角度和倍数；true 在当前角度上加偏移，变焦乘以 zoom。"},
+             "image": {"type": "string", "enum": ["low", "hd", "none"], "default": "low",
+                       "description": "到位后返回普通图、高清图，或不取图；只动相机，不动机器人。"}},
+            ["request_id"])
+        tools["set_pocket4_view"]["inputSchema"]["anyOf"] = [
+            {"required": [axis]} for axis in ("pan_deg", "tilt_deg", "zoom")]
     return sources, tools
 
 

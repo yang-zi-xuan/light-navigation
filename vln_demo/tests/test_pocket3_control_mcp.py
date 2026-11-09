@@ -182,7 +182,7 @@ class Pocket3ControlIntegrationContractTests(unittest.TestCase):
                           cfg.pocket3_control_service, cfg.pocket3_control_timeout_ms),
                          ("/test/camera/state", 500, "/test/camera/set", 800))
 
-    def test_all_prompts_offer_pocket3_and_omit_pocket4(self):
+    def test_all_prompts_offer_pocket4_and_omit_pocket3(self):
         package = Path(__file__).resolve().parents[1] / "agent_harness"
         tree = ast.parse((package / "agent.py").read_text(encoding="utf-8"))
         alias = next(node for node in tree.body if isinstance(node, ast.Assign)
@@ -196,9 +196,9 @@ class Pocket3ControlIntegrationContractTests(unittest.TestCase):
         for name, prompt in prompts.items():
             with self.subTest(prompt=name):
                 self.assertEqual(prompt.count(read_manual()), 1)
-                for keyword in ("Pocket 3", "1.55", "robot_camera", "set_pocket3_control"):
+                for keyword in ("Pocket 4", "pocket4", "set_pocket4_view", "正值向左"):
                     self.assertIn(keyword, prompt)
-                for keyword in ("Pocket 4", "pocket4", "set_pocket4_view"):
+                for keyword in ("Pocket 3", "pocket3", "robot_camera", "set_pocket3_control"):
                     self.assertNotIn(keyword, prompt)
                 self.assertNotIn("暂时禁用", prompt)
                 self.assertNotIn("用户明确恢复前", prompt)

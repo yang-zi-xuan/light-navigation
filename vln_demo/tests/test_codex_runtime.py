@@ -34,7 +34,7 @@ class Backend:
         if isinstance(payload, str):
             if payload == 'snapshot':
                 return {'ok': True, 'sensors': {'phone': {'age_ms': 20}}}
-            if payload == 'pocket3_state':
+            if payload in {'pocket3_state', 'pocket4_state'}:
                 return {'ok': True, 'fresh': True, 'age_ms': 20, 'roll_deg': 0}
             return {'ok': True, 'fresh': True, 'jpeg_base64': self.image, 'age_ms': 20}
         op = payload['op']

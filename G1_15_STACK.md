@@ -45,7 +45,7 @@ systemctl --user disable --now astra-mid360s.service
 发布话题为 `/utlidar/cloud_livox_mid360` 与 `/utlidar/imu_livox_mid360`。`robot_stack.sh stop` 也会明确停止该雷达服务；再次 `robot_stack.sh start` 会恢复采集。自动恢复针对进程退出，未配置数据停滞看门狗。开机行为以 enable 和 linger 配置保证，本次未重启机器人进行整机开机验收。
 
 
-雷达已同步老机完整提交 `475835c` 的原生队列、规划、跟踪与地图渲染。`fusion_control.sh start` 和 `restart` 现在默认启用 SDK 输出；新机 `start_g1_15_observe.sh` 显式使用 `start --no-actuate`，所以此联合入口保持 `actuate=false`，不会启动实际运控、SDK运动输出，也不设置导航目标。手机双路图为 640×360 和 1280×720，均 1 Hz，直接发布、不进入图像 buffer。GPS、手机导航、D435深度/RGB/IMU及机体里程计由 sensor_hub 采集。原生 G1 状态/IMU 和 Livox 点云/IMU 仍由既有硬件与雷达驱动提供给运控/LIO；日常导航不再额外启动它们的规范化转发器和重复buffer，给实时运控保留CPU空间。GPS无卫星定位时返回无定位，不用网络定位伪装GPS；手机未设目的地时导航状态为 idle。Pocket 3 作为可选设备启用，Pocket 4 和自动录制关闭。
+雷达已同步老机完整提交 `475835c` 的原生队列、规划、跟踪与地图渲染。`fusion_control.sh start` 和 `restart` 现在默认启用 SDK 输出；新机 `start_g1_15_observe.sh` 显式使用 `start --no-actuate`，所以此联合入口保持 `actuate=false`，不会启动实际运控、SDK运动输出，也不设置导航目标。手机双路图为 640×360 和 1280×720，均 1 Hz，直接发布、不进入图像 buffer。GPS、手机导航、D435深度/RGB/IMU及机体里程计由 sensor_hub 采集。原生 G1 状态/IMU 和 Livox 点云/IMU 仍由既有硬件与雷达驱动提供给运控/LIO；日常导航不再额外启动它们的规范化转发器和重复buffer，给实时运控保留CPU空间。GPS无卫星定位时返回无定位，不用网络定位伪装GPS；手机未设目的地时导航状态为 idle。Pocket 4 作为可选设备启用，Pocket 3 和自动录制关闭。
 
 D435由共享相机管理器统一持有，后续运控复用同一采集。采集服务只向 ROS launch 主进程发送停止信号，由 launch 关闭自己的节点；相机管理器按owner回收，保留独立运控/录制的owner，避免停止采集时误杀其他用户的相机。
 

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 from PIL import Image
 
 from agent_harness.codex_runtime import RobotRuntime
+from agent_harness.codex_tools import catalogue
 from agent_harness.information_archive import InformationArchive
 from agent_harness.lidar_goal_archive import LidarGoalArchive
 from agent_harness.ros_sensor_bridge import dispatch_request
@@ -24,6 +25,12 @@ def picture(source, data="aW1hZ2U=", mime="image/png"):
 
 
 class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # Exercise Pocket 4 archives independently of environment overrides.
+        self.tool_patch = patch('agent_harness.codex_tools.TOOLS', catalogue('pocket4')[1])
+        self.tool_patch.start()
+        self.addCleanup(self.tool_patch.stop)
+
     def runtime(self, backend="lidar", response=None, task="task-one"):
         calls = []
 
@@ -87,7 +94,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls, [])
 
     async def test_retired_map_sources_are_rejected_before_reading_or_archiving(self):
-        for source in ("map_local", "map_overview", "map_grid", "gps", "pocket4", "pocket4_hd"):
+        for source in ("map_local", "map_overview", "map_grid", "gps", "pocket3", "pocket3_hd"):
             runtime, calls = self.runtime()
             runtime.observe = AsyncMock()
             result, frames = await runtime.call("robot_observe", {"sources": [source]})
@@ -235,12 +242,12 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pocket_reads_save_exact_camera_images_beside_phone_images(self):
         encoded = {}
-        for source, color in (("phone", "red"), ("pocket3", "green"), ("pocket3_hd", "blue")):
+        for source, color in (("phone", "red"), ("pocket4", "green"), ("pocket4_hd", "blue")):
             raw = io.BytesIO()
             Image.new("RGB", (17, 11), color).save(raw, format="PNG")
             encoded[source] = base64.b64encode(raw.getvalue()).decode("ascii")
         calls = []
-        commands = {"phone_image": "phone", "pocket3_image": "pocket3", "pocket3_image_hd": "pocket3_hd"}
+        commands = {"phone_image": "phone", "pocket4_image": "pocket4", "pocket4_image_hd": "pocket4_hd"}
         with tempfile.TemporaryDirectory() as directory:
             archive = InformationArchive(directory)
             try:
@@ -257,7 +264,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
                 runtime = RobotRuntime(request=request, task_id="same-task")
                 results = []
-                for sources in (["phone", "pocket3"], ["pocket3_hd"]):
+                for sources in (["phone", "pocket4"], ["pocket4_hd"]):
                     data, frames = await runtime.call("robot_observe", {"sources": sources})
                     self.assertTrue(data["ok"])
                     self.assertEqual([frame["source"] for frame in frames], sources)
@@ -286,12 +293,12 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len({path.parent for path in paths}), 1)
             self.assertEqual(paths[0].parent.name, "提取信息")
             self.assertEqual(calls.count("phone_image"), 1)
-            self.assertEqual(calls.count("pocket3_image"), 1)
-            self.assertEqual(calls.count("pocket3_image_hd"), 1)
+            self.assertEqual(calls.count("pocket4_image"), 1)
+            self.assertEqual(calls.count("pocket4_image_hd"), 1)
             self.assertEqual(len(calls), 6)  # Three camera reads, initial state, two archive enqueues.
 
     async def test_pocket_without_returned_image_never_enqueues_archive(self):
-        for source, command in (("pocket3", "pocket3_image"), ("pocket3_hd", "pocket3_image_hd")):
+        for source, command in (("pocket4", "pocket4_image"), ("pocket4_hd", "pocket4_image_hd")):
             for reply in ({"ok": True}, {"ok": False, "jpeg_base64": "aW1hZ2U="}):
                 with self.subTest(source=source, reply=reply):
                     calls = []
@@ -307,29 +314,34 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(archive)
                     self.assertEqual(calls, [command])
 
-    async def test_directed_pocket_read_normalizes_stream_names_and_archives_without_reread(self):
+    async def test_directed_pocket_read_archives_new_hd_image_without_reread(self):
         runtime, calls = self.runtime()
-        observer = SimpleNamespace(observe=AsyncMock(return_value=(
-            {"ok": True, "reported_position": {"pan_deg": 5, "tilt_deg": -10}},
-            {"low": {"jpeg_base64": "bG93", "mime_type": "image/png"},
-             "hd": {"jpeg_base64": "aGQ=", "mime_type": "image/png"}})))
-        args = {"request_id": "camera-one", "pan_deg": 5, "tilt_deg": -10, "resolution": "both"}
-        with patch("agent_harness.pocket3_observation.Pocket3Observer", return_value=observer):
-            data, frames = await runtime.call("robot_camera", args)
-            replay, replay_frames = await runtime.call("robot_camera", args)
+        request = runtime.request
+
+        def camera_request(payload, timeout_ms):
+            if isinstance(payload, dict) and payload.get("op") == "pocket4_view":
+                return {"ok": True, "accepted": True, "arrived": True, "settled_at_unix_ns": 100}
+            if payload == "pocket4_image_hd":
+                return {"ok": True, "fresh": True, "stamp_ns": 101,
+                        "jpeg_base64": "aGQ=", "mime_type": "image/png"}
+            return request(payload, timeout_ms)
+
+        runtime.request = camera_request
+        args = {"request_id": "camera-one", "pan_deg": 5, "tilt_deg": -10, "image": "hd"}
+        data, frames = await runtime.call("set_pocket4_view", args)
+        replay, replay_frames = await runtime.call("set_pocket4_view", args)
         self.assertTrue(data["ok"])
         self.assertEqual(data["information_archive"]["status"], "queued")
         self.assertTrue(replay["replayed"])
         self.assertEqual(replay_frames, [])
         self.assertNotIn("information_archive", replay)
-        self.assertEqual([frame["source"] for frame in frames], ["pocket3", "pocket3_hd"])
-        self.assertEqual([frame["data"] for frame in frames], ["bG93", "aGQ="])
-        observer.observe.assert_awaited_once()
+        self.assertEqual([frame["source"] for frame in frames], ["pocket4_hd"])
+        self.assertEqual([frame["data"] for frame in frames], ["aGQ="])
         self.assertEqual(len(calls), 1)
         archive = calls[0][0]
-        self.assertEqual(archive["tool"], "robot_camera")
+        self.assertEqual(archive["tool"], "set_pocket4_view")
         self.assertEqual(archive["arguments"], args)
-        self.assertEqual([frame["source"] for frame in archive["images"]], ["pocket3", "pocket3_hd"])
+        self.assertEqual([frame["source"] for frame in archive["images"]], ["pocket4_hd"])
 
     async def test_transport_mutation_does_not_mutate_model_result(self):
         def request(payload, timeout_ms):
