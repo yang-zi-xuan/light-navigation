@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from agent_harness.autonomous_prompt import NAV_INSTRUCTIONS
-from agent_harness.navigation_manual import read_manual
+from agent_harness.navigation_manual import read_manual, section, tool_description
 from agent_harness.navigation import NavigationSession, StepReport, cycle_memory, is_navigation_goal, output_text, parse_verdict, phone_image_from_calls, read_phone_history, remembered_reason, save_phone_history, step_report_from_outputs
 
 
@@ -22,8 +22,11 @@ class NavigationPromptTests(unittest.TestCase):
                 self.assertNotIn("先接近、对正", prompt)
                 self.assertIn("一次走完到下一处能停的地方", prompt)
                 self.assertIn("步态、平衡与落脚", prompt)
-                for removed in ("abort", "间隙", "0.45", "不要向前", "可见通行空间", "靠近障碍", "防碰撞", "不要调用 observe_d435"):
+                for removed in ("abort", "间隙", "0.45", "不要向前", "可见通行空间", "防碰撞", "不要调用 observe_d435"):
                     self.assertNotIn(removed, prompt)
+        # Proximity is valid map-legend information, not a motion-staging rule.
+        for instructions in (section("行为准则"), tool_description("robot_move")):
+            self.assertNotIn("靠近障碍", instructions)
         self.assertEqual(NAV_INSTRUCTIONS, read_manual())
         self.assertEqual(legacy.count(read_manual()), 1)
 
