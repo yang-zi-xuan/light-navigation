@@ -12,8 +12,8 @@ from PIL import Image
 
 from agent_harness.navigation_manual import section
 from agent_harness.lidar_fused import (
-    ESDF_TOPIC, OBSTACLES_TOPIC, OBSTACLE_RGB, SELECTION_GUIDANCE, InvalidFusedMap,
-    fused_picture, read_esdf, read_obstacles,
+    ESDF_TOPIC, LOCAL_GRID_TOPIC, OBSTACLES_TOPIC, OBSTACLE_RGB, SELECTION_GUIDANCE,
+    InvalidFusedMap, _grow_step, fused_picture, read_esdf, read_local_grid, read_obstacles,
 )
 
 
@@ -64,8 +64,9 @@ class FusedPictureTests(unittest.TestCase):
         mode, size, values = pixels(encoded)
         self.assertEqual(mode, "RGB")
         self.assertEqual(size, (3, 2))
-        self.assertEqual(values, [(0, 0, 0), (255, 255, 255), (127, 127, 127),
-                                  OBSTACLE_RGB, (255, 255, 255), (0, 0, 0)])
+        # Zero-distance cells and the cell holding the current obstacle are all the
+        # one obstacle orange; the cells between them are joined for display.
+        self.assertEqual([values[i] for i in (0, 3, 5)], [OBSTACLE_RGB] * 3)
         self.assertEqual(geometry["source_topics"], [ESDF_TOPIC, OBSTACLES_TOPIC])
         self.assertEqual(geometry["source_esdf_stamp_ns"], 1000000001)
         self.assertEqual(geometry["source_obstacles_stamp_ns"], 2000000002)
@@ -103,7 +104,7 @@ class FusedPictureTests(unittest.TestCase):
         self.assertEqual(after["obstacles_drawn_cells"], 1)
         self.assertEqual(after["obstacles_outside_grid"], 3)
         self.assertEqual(pixels(second)[2][4], OBSTACLE_RGB)
-        self.assertEqual(pixels(second)[2][3], (255, 255, 255))
+        self.assertNotEqual(pixels(second)[2][3], OBSTACLE_RGB)  # the old cell is no longer an obstacle
         self.assertEqual(after["grid_origin"]["x"], 10.3)
 
     def test_empty_cloud_clears_overlay_without_changing_esdf(self):
@@ -140,6 +141,134 @@ class FusedPictureTests(unittest.TestCase):
             with self.subTest(error=error), self.assertRaises(InvalidFusedMap) as raised:
                 read_esdf(message)
             self.assertEqual(raised.exception.code, error)
+
+
+def distance_cells(size, centre, resolution=.1):
+    """ESDF cells for one obstacle at `centre` (column, row): 91 at 0 m down to 1 at 1 m."""
+    cells = []
+    for row in range(size):
+        for column in range(size):
+            distance = math.hypot(column - centre[0], row - centre[1]) * resolution
+            cells.append(max(1, round(91 - 90 * min(distance, 1.0))))
+    return cells
+
+
+def free_cells(width, height, free_boxes=(), occupied=()):
+    """Free-space grid values: -1 unknown, 0 free. Boxes are (left, bottom, right, top), inclusive."""
+    cells = [-1] * (width * height)
+    for left, bottom, right, top in free_boxes:
+        for row in range(bottom, top + 1):
+            for column in range(left, right + 1):
+                cells[row * width + column] = 0
+    for column, row in occupied:
+        cells[row * width + column] = 100
+    return cells
+
+
+class AppearanceTests(unittest.TestCase):
+    def test_plus_growth_has_no_diagonals_or_edge_wraparound(self):
+        for center, expected in (
+            ((3, 3), {(3, 3), (2, 3), (4, 3), (3, 2), (3, 4)}),
+            ((0, 3), {(0, 3), (1, 3), (0, 2), (0, 4)}),
+        ):
+            with self.subTest(center=center):
+                mask = Image.new("L", (7, 7), 0)
+                mask.putpixel(center, 255)
+                grown = _grow_step(mask, plus=True)
+                occupied = {(x, y) for y in range(7) for x in range(7)
+                            if grown.getpixel((x, y))}
+                self.assertEqual(occupied, expected)
+
+    def render(self, grid, points=(), **kwargs):
+        cloud = read_obstacles(obstacles_message(points))
+        encoded, geometry = fused_picture(grid, cloud, **kwargs)
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as image:
+            return image.convert("RGB"), geometry
+
+    def test_halo_is_between_the_old_ramp_and_a_faint_one_and_ends_early(self):
+        size = 31
+        grid = read_esdf(esdf_message(size, size, distance_cells(size, (15, 15)), x=0, y=0))
+        image, _ = self.render(grid)
+        tone = [image.getpixel((15 + step, 15))[0] for step in range(0, 12)]
+        self.assertEqual(image.getpixel((15, 15)), OBSTACLE_RGB)
+        # The old ramp was 26 at 0.1 m and 77 at 0.3 m; this halo ends 25 percent sooner
+        # than the 0.7 m one, so it is fully white from 0.8 m on.
+        self.assertTrue(60 <= tone[1] <= 150, tone)
+        self.assertTrue(110 <= tone[3] <= 215, tone)
+        self.assertEqual(tone[1:], sorted(tone[1:]))
+        self.assertTrue(all(value == 255 for value in tone[8:]), tone)
+
+    def test_short_gaps_are_joined_in_the_obstacle_colour_and_not_counted_as_cells(self):
+        grid = read_esdf(esdf_message(12, 5, [1] * 60, x=0, y=0))
+        points = [(.15, .25), (.35, .25), (.95, .25)]  # a gap of one cell, then a gap of five
+        image, geometry = self.render(grid, points)
+        row = 5 - 1 - 2
+        self.assertEqual([image.getpixel((column, row)) for column in (1, 3, 9)], [OBSTACLE_RGB] * 3)
+        self.assertEqual(image.getpixel((2, row)), OBSTACLE_RGB)
+        for column in (4, 5, 6, 7, 8):
+            self.assertNotEqual(image.getpixel((column, row)), OBSTACLE_RGB)
+        self.assertEqual(geometry["obstacles_drawn_cells"], 3)  # only real current cells are counted
+
+    def test_ground_is_one_solid_colour_without_a_local_grid(self):
+        image, geometry = self.render(read_esdf(esdf_message(6, 6, [1] * 36, x=0, y=0)))
+        self.assertEqual(set(image.getdata()), {(255, 255, 255)})
+        self.assertEqual(geometry["local_grid"], {"reason": "not_provided", "used": False})
+        self.assertIn("ground", geometry["legend"])
+
+    def test_local_grid_adds_continuous_orange_walls_and_leaves_free_and_unknown_ground_alike(self):
+        grid = read_esdf(esdf_message(40, 40, [1] * 1600, x=0, y=0))
+        # A free block, a wall of two six cell lines with a one cell gap, and a two cell speck.
+        cells = free_cells(30, 20, [(2, 2, 13, 13)], occupied=[(5 + k, 16) for k in range(6)]
+                           + [(12 + k, 16) for k in range(6)] + [(25, 3), (26, 3)])
+        # Origin is half a cell off the ESDF grid, as in the real rolling grids.
+        local = read_local_grid(esdf_message(30, 20, cells, x=.05, y=.05))
+        image, geometry = self.render(grid, local=local)
+        flip = lambda column, row: image.getpixel((column, 39 - row))
+        self.assertEqual(flip(8, 4), (255, 255, 255))  # free ground is plain white
+        self.assertEqual(flip(30, 30), (255, 255, 255))  # so is unknown ground
+        self.assertEqual([flip(column, 16) for column in (5, 10, 11, 17)], [OBSTACLE_RGB] * 4)  # gap joined
+        self.assertNotEqual(flip(25, 3), OBSTACLE_RGB)  # the speck is noise
+        info = geometry["local_grid"]
+        self.assertTrue(info["used"])
+        self.assertEqual(info["source_topic"], LOCAL_GRID_TOPIC)
+        self.assertEqual(info["occupied_cells_drawn"], 12)
+        self.assertLessEqual(info["alignment_error_m"], .0500001)
+        self.assertEqual(geometry["source_topics"], [ESDF_TOPIC, OBSTACLES_TOPIC])
+
+    def test_current_obstacles_on_and_off_a_wall_share_one_colour(self):
+        grid = read_esdf(esdf_message(40, 40, [1] * 1600, x=0, y=0))
+        cells = free_cells(30, 20, occupied=[(5 + k, 16) for k in range(8)])
+        local = read_local_grid(esdf_message(30, 20, cells, x=0, y=0))
+        image, geometry = self.render(grid, [(.75, 1.65), (2.05, .45)], local=local)
+        self.assertEqual(image.getpixel((7, 39 - 16)), OBSTACLE_RGB)
+        self.assertEqual(image.getpixel((20, 39 - 4)), OBSTACLE_RGB)
+        self.assertEqual(image.getpixel((9, 39 - 16)), OBSTACLE_RGB)
+        self.assertNotIn((52, 54, 60), set(image.getdata()))  # no separate dark obstacle colour
+        self.assertEqual(geometry["obstacles_drawn_cells"], 2)
+
+    def test_halo_follows_local_grid_walls_too(self):
+        grid = read_esdf(esdf_message(40, 40, [1] * 1600, x=0, y=0))
+        cells = free_cells(30, 20, occupied=[(5 + k, 16) for k in range(8)])
+        local = read_local_grid(esdf_message(30, 20, cells, x=0, y=0))
+        plain, _ = self.render(grid)
+        walled, _ = self.render(grid, local=local)
+        self.assertEqual(plain.getpixel((8, 39 - 18)), (255, 255, 255))
+        self.assertLess(walled.getpixel((8, 39 - 18))[0], 200)  # two cells above the wall
+        self.assertEqual(walled.getpixel((8, 39 - 30)), (255, 255, 255))
+
+    def test_incompatible_local_grid_is_ignored_with_a_reason(self):
+        grid = read_esdf(esdf_message(6, 6, [1] * 36, x=0, y=0))
+        local = read_local_grid(esdf_message(6, 6, [100] * 36, x=0, y=0, resolution=.2))
+        image, geometry = self.render(grid, local=local)
+        self.assertEqual(set(image.getdata()), {(255, 255, 255)})
+        self.assertEqual(geometry["local_grid"], {"reason": "resolution_mismatch", "used": False})
+
+    def test_local_grid_is_validated_like_other_grids(self):
+        message = esdf_message(cells=[0] * 6)
+        message.header.frame_id = "odom"
+        with self.assertRaises(InvalidFusedMap) as raised:
+            read_local_grid(message)
+        self.assertEqual(raised.exception.code, "unsupported_local_grid_frame")
 
 
 class RobotMarkerTests(unittest.TestCase):

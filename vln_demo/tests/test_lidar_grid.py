@@ -146,6 +146,36 @@ class FusedBridgeTests(unittest.TestCase):
         bridge.archive.update_snapshot.side_effect = RuntimeError("disk failure")
         self.assertTrue(bridge.observe(True)["ok"])
 
+    def test_local_grid_is_optional_and_never_changes_whether_the_map_is_usable(self):
+        bridge = self.populated()
+        without = bridge.observe(True)
+        self.assertFalse(without["views"]["fused"]["local_grid"]["used"])
+        bridge.update_local_grid(grid_message(cells=[0] * 6))
+        with_free = bridge.observe(True)
+        self.assertTrue(with_free["ok"] and with_free["fresh"])
+        self.assertTrue(with_free["views"]["fused"]["local_grid"]["used"])
+        self.assertEqual(with_free["source_topics"], ["/esdf_map", "/dynamic_obstacles"])
+        # A stale layer is left out of the picture without failing the observation.
+        old = self.populated()
+        old.update_local_grid(grid_message(cells=[0] * 6, stamp=time.time_ns() - 60000000000))
+        stale = old.observe(True)
+        self.assertTrue(stale["ok"])
+        self.assertFalse(stale["views"]["fused"]["local_grid"]["used"])
+        # A malformed message removes only that layer and records its reason.
+        broken = grid_message(cells=[0] * 6)
+        broken.header.frame_id = "odom"
+        bridge.update_local_grid(broken)
+        self.assertTrue(bridge.observe(True)["ok"])
+        self.assertEqual(bridge.layer_errors["local_grid"], "unsupported_local_grid_frame")
+
+    def test_local_grid_from_another_session_is_not_used(self):
+        bridge = self.populated()
+        bridge.update_local_grid(grid_message(cells=[0] * 6))
+        bridge.layers["local_grid"]["map_session_id"] = "map-old"
+        result = bridge.observe(True)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["views"]["fused"]["local_grid"]["used"])
+
     def test_esdf_can_be_reused_but_its_true_age_is_preserved(self):
         bridge = bridge_fixture()
         old = time.time_ns() - 60000000000

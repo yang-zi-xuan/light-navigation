@@ -2,8 +2,10 @@
 
 This module only decodes messages and draws a frozen pair of observations. It
 does not subscribe, accumulate obstacles, select a path, or judge freshness.
-An ESDF shade is a clipped distance, not an occupancy probability or evidence
-that the ground has been observed free. Python 3.8 is supported.
+The ground is one solid colour: no brightness says anything about whether the
+ground was observed or is free. A halo is a clipped distance to an obstacle,
+and the dark wall outlines come from the ESDF and the local occupancy grid.
+Python 3.8 is supported.
 """
 import base64
 import io
@@ -11,7 +13,7 @@ import math
 import numbers
 import struct
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageFilter, ImageOps
 
 from .lidar_grid import InvalidGrid, read_grid, robot_pixel
 from .lidar_robot_marker import draw_robot_marker
@@ -21,7 +23,17 @@ from .navigation_manual import section
 
 ESDF_TOPIC = "/esdf_map"
 OBSTACLES_TOPIC = "/dynamic_obstacles"
-OBSTACLE_RGB = (230, 81, 0)
+LOCAL_GRID_TOPIC = "/g1/navigation/local_grid"
+GROUND_RGB = (255, 255, 255)
+ESDF_UNKNOWN_RGB = (127, 127, 127)  # an ESDF cell marked -1; the producer does not emit it today
+OBSTACLE_RGB = (230, 81, 0)  # every obstacle cell: ESDF 0 m, local-grid occupied, current cloud, and the joins
+HALO_RANGE_M = 0.525  # distance shaded around obstacles; the ESDF saturates at 1 m
+HALO_RGB = (70, 72, 78)
+HALO_OPACITY = 255  # halo alpha (0-255) at the obstacle edge, fading to zero at HALO_RANGE_M
+HALO_FALLOFF = 0.75  # exponent of the fade; below 1 keeps the halo dark further from the obstacle
+HALO_SMOOTHING_CELLS = 1.5  # Gaussian radius that rounds the halo and hides the 0.1 m ESDF steps
+GAP_CELLS = 2  # obstacle cells at most 2 * n cells apart are joined for display
+WALL_MIN_CELLS = 6  # local-grid occupied clusters smaller than this are treated as noise
 MAX_OBSTACLE_POINTS = 500000
 MAX_OBSTACLE_BYTES = 64 * 1024 * 1024
 MAX_POINT_STEP = 1024
@@ -135,19 +147,170 @@ def read_obstacles(message):
         raise InvalidFusedMap("invalid_obstacles_message") from exc
 
 
-def _fused_layers(grid, obstacles):
+def _close(mask, radius):
+    """Morphological closing of a 0/255 mask with a (2*radius+1) square window.
+
+    The mask is padded with zeros first, so the outside of the picture counts as
+    empty. r repeated 3x3 steps equal one window of 2r+1, at much lower cost.
+    """
+    result = ImageOps.expand(mask, border=radius, fill=0)
+    for step in (ImageFilter.MaxFilter(3), ImageFilter.MinFilter(3)):
+        for _ in range(radius):
+            result = result.filter(step)
+    return result.crop((radius, radius, radius + mask.width, radius + mask.height))
+
+
+def _grow_step(mask, plus):
+    """Dilate a 0/255 mask by one cell with a 3x3 square, or with a plus shape when `plus`.
+
+    Alternating the two gives a near-circular (octagonal) growth instead of a square.
+    """
+    if not plus:
+        return mask.filter(ImageFilter.MaxFilter(3))
+    result = mask.copy()
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        shifted = Image.new("L", mask.size, 0)
+        shifted.paste(mask, (dx, dy))
+        result = ImageChops.lighter(result, shifted)
+    return result
+
+
+def read_local_grid(message):
+    """Freeze a complete /g1/navigation/local_grid message; only its occupied cells are drawn.
+
+    Source values: -1 unknown, 0 known free, 100 occupied. Free and unknown cells
+    do not change the picture.
+    """
+    try:
+        grid = read_grid(message)
+    except InvalidGrid as exc:
+        raise InvalidFusedMap(exc.code.replace("grid", "local_grid")) from exc
+    grid.update(frame_id="map", source_topic=LOCAL_GRID_TOPIC)
+    return grid
+
+
+def _drop_small_clusters(mask, minimum):
+    """Remove 8-connected groups of fewer than `minimum` cells from a 0/255 mask; walls survive."""
+    width, height = mask.size
+    pixels = mask.load()
+    cells = {(x, y) for y in range(height) for x in range(width) if pixels[x, y]} if mask.getbbox() else set()
+    seen = set()
+    for start in cells:
+        if start in seen:
+            continue
+        group, stack = [start], [start]
+        seen.add(start)
+        while stack:
+            x, y = stack.pop()
+            for nx in (x - 1, x, x + 1):
+                for ny in (y - 1, y, y + 1):
+                    if (nx, ny) in cells and (nx, ny) not in seen:
+                        seen.add((nx, ny))
+                        group.append((nx, ny))
+                        stack.append((nx, ny))
+        if len(group) < minimum:
+            for cell in group:
+                pixels[cell] = 0
+    return mask
+
+
+def _wall_plane(local, grid):
+    """Occupied cells of the local grid in the ESDF image frame; (None, info) if not alignable.
+
+    The local grid is smaller than the ESDF and rolls independently, so it is
+    placed at the whole-cell offset of its origin (error is reported, at most
+    half a cell). Clusters under WALL_MIN_CELLS cells are dropped as noise;
+    wall lines stay.
+    """
+    resolution, width, height = grid["resolution_m"], grid["width"], grid["height"]
+    if abs(local["resolution_m"] - resolution) > 1e-6 * resolution:
+        return None, {"reason": "resolution_mismatch"}
+    dx = (local["origin"]["x"] - grid["origin"]["x"]) / resolution
+    dy = (local["origin"]["y"] - grid["origin"]["y"]) / resolution
+    left, bottom = int(round(dx)), int(round(dy))
+    occupied = bytes(255 if value == 101 else 0 for value in range(256))
+    wall = _drop_small_clusters(
+        _flipped(local["cells"].translate(occupied), local["width"], local["height"]), WALL_MIN_CELLS)
+    mask = Image.new("L", (width, height), 0)
+    mask.paste(wall, (left, height - (bottom + local["height"])))
+    return mask, {"alignment_error_m": max(abs(dx - left), abs(dy - bottom)) * resolution,
+                  "offset_cells": [left, bottom], "occupied_cells_drawn": mask.histogram()[255]}
+
+
+def _flipped(plane, width, height):
+    """Turn a row-major ROS cell plane (row 0 = lowest Y) into an image with +Y up."""
+    rows = b"".join(plane[row * width:(row + 1) * width] for row in range(height - 1, -1, -1))
+    return Image.frombytes("L", (width, height), rows)
+
+
+def _esdf_planes(grid, width, height):
+    """Split the ESDF into a near-obstacle strength plane, an obstacle-core plane and an unknown plane.
+
+    read_grid shifts all original values by one: 0 is unknown, 2..92 are the
+    distances 1 m..0 m. Only distances below HALO_RANGE_M produce shading; the
+    core plane marks the zero-distance cells.
+    """
+    strength = [0] * 256
+    for value in range(2, 93):
+        distance = (92 - value) / 90.0
+        strength[value] = round(255 * max(0.0, 1.0 - distance / HALO_RANGE_M))
+    core = [0] * 256
+    core[92] = 255
+    unknown = [255 if value == 0 else 0 for value in range(256)]
+    cells = grid["cells"]
+    return (_flipped(cells.translate(bytes(strength)), width, height),
+            _flipped(cells.translate(bytes(core)), width, height),
+            _flipped(cells.translate(bytes(unknown)), width, height))
+
+
+def _halo_strength(solid, halo_cells):
+    """Halo strength around solid cells, fading linearly over halo_cells dilation steps."""
+    ladder, grown = Image.new("L", solid.size, 0), solid
+    for step in range(1, halo_cells + 1):
+        grown = _grow_step(grown, plus=bool(step % 2))
+        level = round(255 * (1 - step / (halo_cells + 1.0)))
+        ladder = ImageChops.lighter(ladder, grown.point([0] + [level] * 255))
+    return ladder
+
+
+def _shade(strength, core, unknown, current, wall=None, halo_cells=7):
+    """Compose the display from the planes; every plane is an 'L' image of one size.
+
+    Obstacles are the ESDF zero-distance cells, the local grid's occupied cells and the
+    current cloud, all drawn in one orange. Gaps of up to GAP_CELLS cells between them are
+    joined in the same orange, and the halo is computed from all of them so every wall
+    carries a shadow.
+    """
+    width, height = strength.size
+    if wall is None:
+        wall = Image.new("L", (width, height), 0)
+    shaded = Image.new("RGB", (width, height), GROUND_RGB)
+    if unknown.getbbox() is not None:
+        shaded.paste(ESDF_UNKNOWN_RGB, mask=unknown)
+    region = ImageChops.lighter(ImageChops.lighter(strength, core), ImageChops.lighter(current, wall)).getbbox()
+    if region is None:
+        return shaded
+    margin = halo_cells + GAP_CELLS + 3
+    box = (max(0, region[0] - margin), max(0, region[1] - margin),
+           min(width, region[2] + margin), min(height, region[3] + margin))
+    dark = ImageChops.lighter(core.crop(box), wall.crop(box))
+    here = current.crop(box)
+    solid = ImageChops.lighter(dark, here)
+    strength_box = ImageChops.lighter(strength.crop(box), _halo_strength(solid, halo_cells))
+    soft = strength_box.filter(ImageFilter.GaussianBlur(HALO_SMOOTHING_CELLS))
+    # Remove the faint blur tails so the displayed halo ends where HALO_RANGE_M ends.
+    soft = soft.point([0 if value < 12 else value for value in range(256)])
+    alpha = soft.point([round(HALO_OPACITY * (value / 255.0) ** HALO_FALLOFF) for value in range(256)])
+    part = shaded.crop(box)
+    part.paste(HALO_RGB, mask=alpha)
+    part.paste(OBSTACLE_RGB, mask=_close(solid, GAP_CELLS))
+    shaded.paste(part, box)
+    return shaded
+
+
+def _fused_layers(grid, obstacles, local=None):
     """Render complete, unmarked source layers before choosing a display crop."""
     width, height, resolution = grid["width"], grid["height"], grid["resolution_m"]
-    # read_grid shifts all original values by one. Map -1 to gray, 1 to white
-    # (distance >= 1 m), and 91 to black (zero obstacle distance).
-    shades = [127] + [0] * 255
-    for value in range(1, 92):
-        shades[value + 1] = round(255 * (91 - value) / 90)
-    grayscale = grid["cells"].translate(bytes(shades))
-    rows = b"".join(grayscale[row * width:(row + 1) * width]
-                    for row in range(height - 1, -1, -1))
-    image = Image.frombytes("L", (width, height), rows).convert("RGB")
-    pixels = image.load()
     origin_x, origin_y = grid["origin"]["x"], grid["origin"]["y"]
     bounds = grid["bounds_m"]
     outside = 0
@@ -163,8 +326,14 @@ def _fused_layers(grid, obstacles):
             outside += 1
             continue
         occupied_cells.add((column, height - 1 - row))
+    current = Image.new("L", (width, height), 0)
+    current_pixels = current.load()
     for cell in occupied_cells:
-        pixels[cell] = OBSTACLE_RGB
+        current_pixels[cell] = 255
+    strength, core, unknown = _esdf_planes(grid, width, height)
+    wall_plane, local_info = _wall_plane(local, grid) if local is not None else (None, {"reason": "not_provided"})
+    image = _shade(strength, core, unknown, current, wall_plane,
+                   halo_cells=int(math.ceil(HALO_RANGE_M / resolution)))
     geometry = {
         "xmin": origin_x + .5 * resolution,
         "xmax": origin_x + (width - .5) * resolution,
@@ -183,13 +352,20 @@ def _fused_layers(grid, obstacles):
         "obstacles_input_points": obstacles["point_count"],
         "obstacles_nonfinite_points": obstacles["nonfinite_points"],
         "obstacles_outside_grid": outside, "obstacles_drawn_cells": len(occupied_cells),
-        "legend": {"esdf": "black=0 m; white>=1 m obstacle distance; gray=unknown (-1)",
-                   "obstacles": "orange #e65100=current obstacle projection; one cell per pixel",
-                   "warning": "ESDF brightness is not observed-free evidence; overlay is not motion classification",
+        "legend": {"ground": "white = ground; the colour says nothing about whether it was observed or is passable",
+                   "halo": "soft gray shadow within %.1f m of an obstacle (darker = closer)" % HALO_RANGE_M,
+                   "obstacles": "orange #e65100 = obstacle cells: ESDF 0 m, the local grid's occupied cells "
+                                "and the current obstacle projection, gaps up to %.1f m joined"
+                                % (2 * GAP_CELLS * resolution),
+                   "warning": "overlay is not motion classification",
                    "selection_guidance": SELECTION_GUIDANCE},
         "esdf_encoding": "distance_0_to_1m_as_91_to_1",
         "layers_synchronized": False,
+        "local_grid": dict(local_info, used=wall_plane is not None),
     }
+    if wall_plane is not None:
+        geometry["local_grid"]["source_topic"] = LOCAL_GRID_TOPIC
+        geometry["local_grid"]["source_stamp_ns"] = local["stamp_ns"]
     return image, geometry
 
 
@@ -210,20 +386,21 @@ def _encode(image):
     return base64.b64encode(output.getvalue()).decode("ascii")
 
 
-def fused_picture(grid, obstacles, *, pose=None, pose_stamp_ns=None):
+def fused_picture(grid, obstacles, *, local=None, pose=None, pose_stamp_ns=None):
     """Return the complete source picture and its unmodified map geometry."""
-    image, geometry = _fused_layers(grid, obstacles)
+    image, geometry = _fused_layers(grid, obstacles, local)
     _mark_robot(image, geometry, pose, pose_stamp_ns)
     return _encode(image), geometry
 
 
-def fused_observation(grid, obstacles, *, pose=None, pose_stamp_ns=None):
+def fused_observation(grid, obstacles, *, local=None, pose=None, pose_stamp_ns=None):
     """Return a compact model PNG and a complete source PNG from one snapshot.
 
     No interpolation is used. Crop selection sees only the original layers,
     then both pictures receive their own correctly projected robot marker.
+    `local` is the optional frozen local grid whose occupied cells add wall outlines; None keeps the ESDF-only picture.
     """
-    full_image, full_geometry = _fused_layers(grid, obstacles)
+    full_image, full_geometry = _fused_layers(grid, obstacles, local)
     image, geometry = adaptive_view(full_image, full_geometry, pose)
     _mark_robot(full_image, full_geometry, pose, pose_stamp_ns)
     _mark_robot(image, geometry, pose, pose_stamp_ns)

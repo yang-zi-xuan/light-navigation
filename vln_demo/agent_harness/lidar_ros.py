@@ -9,8 +9,11 @@ import uuid
 
 from .decision_journal import safe_emit
 from .lidar_deferred import WRITE_OPS, DeferredWrites, request_key
-from .lidar_fused import (ESDF_TOPIC, OBSTACLES_TOPIC, InvalidFusedMap,
-                          fused_observation, read_esdf, read_obstacles)
+from .lidar_fused import (ESDF_TOPIC, LOCAL_GRID_TOPIC, OBSTACLES_TOPIC, InvalidFusedMap,
+                          fused_observation, read_esdf, read_local_grid, read_obstacles)
+
+# The local grid (wall outlines) is optional; a layer older than this is left out of the picture.
+LOCAL_GRID_MAX_AGE_S = 5.0
 
 # Served by the actuator bridge, not the lidar group.
 MANUAL_OPS = frozenset({"manual_step", "query_manual_step", "cancel_manual_step"})
@@ -72,6 +75,7 @@ class LidarRosBridge:
             node.create_subscription(String, "/g1/navigation/state", lambda msg: self.update("state", msg), qos),
             node.create_subscription(OccupancyGrid, ESDF_TOPIC, self.update_esdf, qos),
             node.create_subscription(PointCloud2, OBSTACLES_TOPIC, self.update_obstacles, obstacle_qos),
+            node.create_subscription(OccupancyGrid, LOCAL_GRID_TOPIC, self.update_local_grid, qos),
             # The actuator bridge publishes its own state, independent of the lidar group.
             node.create_subscription(String, "/g1/navigation/bridge_state", self.update_control, qos)]
         self.control_cache = None
@@ -141,6 +145,7 @@ class LidarRosBridge:
                 self.session_floor_ns = min(stamps) if stamps else time.time_ns()
                 self.received.pop("esdf", None)
                 self.received.pop("obstacles", None)
+                self.received.pop("local_grid", None)
             elif not old_session:
                 # Transient ESDF may arrive before the first state callback.
                 # Bind that startup snapshot once; subsequent resets clear it.
@@ -321,6 +326,21 @@ class LidarRosBridge:
     def update_obstacles(self, msg):
         self._update_layer("obstacles", msg, read_obstacles)
 
+    def update_local_grid(self, msg):
+        self._update_layer("local_grid", msg, read_local_grid)
+
+    @staticmethod
+    def _usable_local_grid(layers, session, now_ns, now_mono, received):
+        """The optional local-grid layer, or None; it never makes an observation fail."""
+        local = layers.get("local_grid")
+        if local is None or not session or local.get("map_session_id") != session:
+            return None
+        if not 0 <= (now_ns - local["stamp_ns"]) / 1e9 <= LOCAL_GRID_MAX_AGE_S:
+            return None
+        if now_mono - received.get("local_grid", float("-inf")) > LOCAL_GRID_MAX_AGE_S:
+            return None
+        return local
+
     def close(self):
         for name in ("archive", "motion_archive"):
             archive = getattr(self, name, None)
@@ -410,6 +430,7 @@ class LidarRosBridge:
                 received = self.received.get("state", 0)
                 esdf = self.layers.get("esdf")
                 obstacles = self.layers.get("obstacles")
+                layers = dict(self.layers)
                 errors = dict(self.layer_errors)
                 layer_received = dict(self.received)
             now_ns, now_mono = time.time_ns(), time.monotonic()
@@ -421,6 +442,7 @@ class LidarRosBridge:
             received = layer_received.get("state", 0)
             esdf = _frozen["layers"].get("esdf")
             obstacles = _frozen["layers"].get("obstacles")
+            layers = _frozen["layers"]
             errors = _frozen["layer_errors"]
             now_ns, now_mono = _frozen["captured_ns"], _frozen["captured_monotonic"]
         control = self.control_status() if _frozen is None and hasattr(self, "lock") else None
@@ -497,8 +519,9 @@ class LidarRosBridge:
         if _frozen is None and hasattr(self, "node") and self.node.count_publishers(ESDF_TOPIC) == 0:
             value.update(ok=False, fresh=False, error="esdf_publisher_unavailable")
             return value
+        local = self._usable_local_grid(layers, session, now_ns, now_mono, layer_received)
         encoded, geometry, full_encoded, full_geometry = fused_observation(
-            esdf, obstacles, pose=value.get("pose"), pose_stamp_ns=value.get("pose_stamp_ns"))
+            esdf, obstacles, local=local, pose=value.get("pose"), pose_stamp_ns=value.get("pose_stamp_ns"))
         value.pop("error", None)
         value.update(snapshot_id=_frozen["snapshot_id"] if _frozen is not None else uuid.uuid4().hex,
                      rendered_stamp_ns=time.time_ns(),
