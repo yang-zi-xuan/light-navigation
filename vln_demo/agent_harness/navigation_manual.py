@@ -12,12 +12,20 @@ unless its tag is active. The tags themselves never reach the model. CODEX.md
 links to the shared source, which holds every variant.
 
 Python 3.8 compatible: the ROS bridge reads one section of this manual.
+
+This file is also loaded on its own, by path and outside the package, by
+robot-harness's skill generator (scripts/build-skills.mjs), which calls
+``read_manual_source()`` and ``filter_manual(raw, camera)``. Sibling modules are
+therefore reached through ``_sibling`` rather than a relative import.
 """
 from __future__ import annotations
 
 from functools import lru_cache
+import importlib
+import importlib.util
 from pathlib import Path
 import re
+import sys
 
 
 MANUAL_PATH = Path(__file__).with_name("navigation_instructions.md")
@@ -27,6 +35,23 @@ CAMERAS = ("pocket4", "none")
 KNOWN_TAGS = frozenset({"pocket4", "custom", "official", "arm"})
 
 
+def _sibling(name: str):
+    """A module of this package; by path when this file was loaded without its package."""
+    if __package__:
+        return importlib.import_module("." + name, __package__)
+    key = "_navigation_manual_" + name
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, Path(__file__).with_name(name + ".py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[key] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[key]
+            raise
+    return sys.modules[key]
+
+
 def read_manual_source() -> str:
     """The canonical CODEX.md handoff, including every tagged variant."""
     return MANUAL_PATH.read_text(encoding="utf-8")
@@ -34,12 +59,10 @@ def read_manual_source() -> str:
 
 def active_tags(camera: str | None = None, controller: str | None = None) -> tuple:
     """Tags switched on for one Pocket camera setting and one controller."""
-    from .pocket_camera import active_pocket_camera
-    from .robot_controller import features
-    camera = camera or active_pocket_camera()
+    camera = camera or _sibling("pocket_camera").active_pocket_camera()
     if camera not in CAMERAS:
         raise ValueError("unknown Pocket camera: " + str(camera))
-    tags = set(features(controller))
+    tags = set(_sibling("robot_controller").features(controller))
     if camera != "none":
         tags.add(camera)
     return tuple(sorted(tags))

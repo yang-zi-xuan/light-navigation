@@ -189,6 +189,51 @@ class ManualTagTests(unittest.TestCase):
             self.assertEqual(filter_manual(text, 'none', 'official'), '## A\nkept\nonly official\n## C\n')
 
 
+class StandaloneManualTests(unittest.TestCase):
+    """robot-harness's skill generator loads navigation_manual.py and pocket_camera.py by
+    path, outside the package, in a bare interpreter (scripts/build-skills.mjs)."""
+
+    READER = r'''
+import importlib.util, json, sys
+from pathlib import Path
+directory = Path(sys.argv[1])
+def load(name):
+    spec = importlib.util.spec_from_file_location("harness_skill_" + name, directory / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+manual = load("navigation_manual")
+camera = load("pocket_camera").active_pocket_camera()
+raw = manual.read_manual_source()
+print(json.dumps({"camera": camera, "source": manual.filter_manual(raw, camera),
+                  "packages": sorted(name for name in sys.modules if name.startswith("agent_harness"))}))
+'''
+
+    def run_reader(self, **environment):
+        import subprocess
+        import sys
+        package = Path(__file__).resolve().parents[1] / 'agent_harness'
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(('LONGAN_', 'G1_', 'PYTHONPATH'))}
+        completed = subprocess.run([sys.executable, '-B', '-I', '-c', self.READER, str(package)],
+                                   env={**env, **environment}, cwd='/', capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        return json.loads(completed.stdout)
+
+    def test_the_two_argument_filter_works_without_the_package(self):
+        result = self.run_reader(LONGAN_POCKET_CAMERA='pocket4')
+        self.assertEqual(result['packages'], [], 'the standalone load pulled in the agent_harness package')
+        self.assertEqual(result['source'], read_manual('pocket4', 'custom'))
+        self.assertNotIn('<!--', result['source'])
+        self.assertNotIn('## 手臂', result['source'])
+
+    def test_standalone_filter_follows_the_selected_controller(self):
+        result = self.run_reader(LONGAN_POCKET_CAMERA='none', LONGAN_CONTROLLER='official')
+        self.assertEqual(result['source'], read_manual('none', 'official'))
+        self.assertIn('## 手臂', result['source'])
+        self.assertNotIn('Pocket', result['source'])
+
+
 class RuntimeControllerTests(unittest.IsolatedAsyncioTestCase):
     async def move(self, controller):
         fake = Backend()

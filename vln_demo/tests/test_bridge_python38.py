@@ -27,6 +27,10 @@ def imported_modules(tree, modules):
                 parts = alias.name.split('.')
                 if parts[0] == 'agent_harness' and len(parts) > 1 and parts[1] in modules:
                     found.add(parts[1])
+        elif (isinstance(node, ast.Call) and getattr(node.func, 'id', None) == '_sibling' and node.args
+              and isinstance(node.args[0], ast.Constant) and node.args[0].value in modules):
+            # navigation_manual reaches its siblings by name so that it also loads outside the package.
+            found.add(node.args[0].value)
     return found
 
 
