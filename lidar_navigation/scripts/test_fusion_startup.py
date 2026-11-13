@@ -354,6 +354,28 @@ if sys.argv[1] == 'launch':
         for arguments in (('arm-release', '--force'), ('arm-release', '--direct', 'extra')):
             self.assertEqual(self.run_entry(*arguments).returncode, 2)
 
+    def test_controller_probe_runs_the_outlet_read_only_with_the_official_network_settings(self):
+        result = self.run_entry('controller-probe')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('官方运控出口尚未构建', result.stderr)
+        share = self.root/'install/navigation_bridge/share/navigation_bridge/config'
+        share.mkdir(parents=True)
+        (share/'navigation_bridge_official.yaml').write_text(
+            '/**:\n  ros__parameters:\n    dds:\n      network_interface: eth9\n      domain_id: 42\n')
+        node = self.root/'install/navigation_bridge/lib/navigation_bridge/navigation_bridge_sdk_node'
+        node.parent.mkdir(parents=True)
+        node.write_text('#!/usr/bin/env bash\necho "probe $*" >> "$TEST_EVENTS"\nexit 0\n')
+        node.chmod(0o755)
+        self.assertEqual(self.run_entry('controller-probe').returncode, 0)
+        self.assertEqual(self.run_entry('controller-probe', '12').returncode, 0)
+        self.assertEqual(self.events.read_text().splitlines(), [
+            'probe --probe-only true --probe-count 5 --interface eth9 --domain 42 --rpc-timeout 1.0',
+            'probe --probe-only true --probe-count 12 --interface eth9 --domain 42 --rpc-timeout 1.0'])
+        for arguments in (('controller-probe', 'many'), ('controller-probe', '5', 'extra')):
+            self.assertEqual(self.run_entry(*arguments).returncode, 2)
+        # Nothing but the probe ran: no cleanup of a running stack, no selection written.
+        self.assertFalse((self.root/'runtime/controller.json').exists())
+
     def selection(self):
         return json.loads((self.root/'runtime/controller.json').read_text(encoding='utf-8'))
 

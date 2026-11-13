@@ -190,6 +190,21 @@ PY
       exec timeout 5 ros2 service call /g1/navigation/bridge_resume std_srvs/srv/Trigger '{}'
     ;;
   status) exec ros2 topic echo /g1/navigation/state ;;
+  controller-probe)
+    # Read-only look at the official controller: prints its motion mode and state
+    # machine a few times. Sends no velocity and changes no mode; takes no output
+    # lock, so it also runs beside a started stack.
+    [[ $# -le 2 && "${2:-5}" =~ ^[0-9]{1,3}$ ]] || { echo "用法：$0 controller-probe [次数]" >&2; exit 2; }
+    share="$ROOT/install/navigation_bridge/share/navigation_bridge"
+    node="$ROOT/install/navigation_bridge/lib/navigation_bridge/navigation_bridge_sdk_node"
+    [[ -x "$node" && -f "$share/config/navigation_bridge_official.yaml" ]] || {
+      echo "官方运控出口尚未构建：bash $ROOT/scripts/fusion_control.sh build" >&2; exit 1; }
+    read -r interface domain < <(/usr/bin/python3 -c 'import sys, yaml
+dds = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["/**"]["ros__parameters"]["dds"]
+print(dds["network_interface"], dds["domain_id"])' "$share/config/navigation_bridge_official.yaml")
+    exec "$node" --probe-only true --probe-count "${2:-5}" --interface "$interface" --domain "$domain" \
+      --rpc-timeout 1.0
+    ;;
   arm-release)
     # --direct: no arm outlet is running (the stack is down or was killed) but the
     # arms may still be held by its last command. Start the arm outlet for this one
@@ -205,5 +220,5 @@ print(dds["network_interface"], dds["domain_id"])' "$share/config/navigation_bri
     exec "$node" --model "$share/config/g1_arm_model.json" --interface "$interface" --domain "$domain" \
       --release-and-exit true
     ;;
-  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status|arm-status|arm-release [--direct]}；选项：[--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3]" >&2; exit 2 ;;
+  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status|controller-probe [次数]|arm-status|arm-release [--direct]}；选项：[--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3]" >&2; exit 2 ;;
 esac
