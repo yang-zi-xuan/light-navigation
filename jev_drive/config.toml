@@ -1,0 +1,67 @@
+# Jev 视觉直控实验的参数。修改后下次启动生效。
+#
+# Jev 每一步只在七个动作里选一个（前进、后退、左移、右移、左转、右转、停止），不输出数字；
+# 每个动作走多快、走多久在这里定。机器人执行完一个动作就停下，看新的画面再决定下一步。
+
+# ---- 每个动作的速度和时间 ----
+# 可用范围（超出会拒绝启动，因为运控在范围外不按给定速度响应）：
+#   前进 0.2–1.0 m/s，后退 0.2–0.6 m/s，左右横移 0.15–0.5 m/s，转向 30–90 °/s；每个动作最长 3 秒。
+# 实际下发时摇杆会多保持 0.2–0.3 秒，用来抵消起步延迟。
+
+[actions.forward]
+speed_m_s = 0.4
+duration_s = 1.0        # 约 0.4 米
+
+[actions.backward]
+speed_m_s = 0.3
+duration_s = 1.0        # 约 0.3 米
+
+[actions.left]
+speed_m_s = 0.25
+duration_s = 1.0        # 约 0.25 米
+
+[actions.right]
+speed_m_s = 0.25
+duration_s = 1.0
+
+[actions.turn_left]
+speed_deg_s = 45.0
+duration_s = 0.67       # 约 30°
+
+[actions.turn_right]
+speed_deg_s = 45.0
+duration_s = 0.67
+
+# ---- 决策 ----
+[decision]
+# Jev 对所选动作的把握低于这个值时，这一步不动，等下一帧重新决定。
+min_confidence = 0.5
+# Jev 认为“前方是楼梯”的概率达到这个值时，不执行前进。
+stairs_block = 0.5
+# 连续这么多次选择“停止”，认为任务结束。
+stop_count = 2
+# 连续这么多次因把握不足或楼梯而不动，结束本次运行。
+hold_limit = 5
+
+# ---- 运行上限（只在 --go 实际运动时生效）----
+[limits]
+max_steps = 30
+max_seconds = 120
+
+# ---- 时序 ----
+[timing]
+# 动作结束后至少再等这么久的画面才用于下一次决策，避免用到运动中拍的画面。
+settle_s = 0.3
+# 这么久拿不到新画面就结束。
+frame_timeout_s = 5.0
+# 等 Jev 回答的最长时间。
+api_timeout_s = 2.5
+# Jev 连续失败这么多次就结束（只在 --go 时生效）。
+api_failure_limit = 5
+
+# ---- 默认规则（和画面、任务一起发给 Jev；命令行的 --rule 会追加在后面）----
+[task]
+rules = [
+  "Never walk into a wall, a door, a person, or an object.",
+  "Never walk onto stairs.",
+]
