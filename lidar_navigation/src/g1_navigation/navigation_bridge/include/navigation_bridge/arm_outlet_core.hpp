@@ -452,6 +452,38 @@ private:
   std::string active_,last_,fault_;
 };
 
+// Arms that an earlier instance of the outlet may still be holding. That instance
+// leaves a marker file when it dies with the arms taken; its last command can
+// stay in effect on the robot. The successor takes the arms where they are and
+// hands them back as soon as it can see the joints.
+class Recovery {
+public:
+  // leftover: the marker of a dead predecessor exists.
+  // once: this process exists only to hand the arms back (operator request) and
+  //       gives up after `patience_ns` without joint state; a serving process waits.
+  Recovery(bool leftover,bool once,std::int64_t started_ns,std::int64_t patience_ns=2000000000LL)
+  : pending_(leftover||once),leftover_(leftover),once_(once),started_ns_(started_ns),patience_ns_(patience_ns) {}
+
+  // Before every control tick. `stopping`: the process was asked to exit.
+  void step(ArmOutletCore &core,const Feedback &feedback,std::int64_t now,bool stopping) {
+    if(!pending_)return;
+    if(core.holdsArms())pending_=false;  // a fresh take replaces whatever was left in effect
+    else if(core.recover(feedback,now))pending_=false;
+    else if(stopping||(once_&&now-started_ns_>patience_ns_)){pending_=false;failed_=true;}
+    else if(now-started_ns_>patience_ns_)waiting_=true;
+  }
+  bool pending() const {return pending_;}
+  // The hand-back was needed and could not be done.
+  bool failed() const {return failed_;}
+  // No joint state yet; still trying.
+  bool waiting() const {return pending_&&waiting_;}
+  // The predecessor's marker must survive this process: its arms were never taken back.
+  bool keepMarker() const {return failed_&&leftover_;}
+private:
+  bool pending_,leftover_,once_,failed_{false},waiting_{false};
+  std::int64_t started_ns_,patience_ns_;
+};
+
 // One request of the wire protocol (JSON datagrams) against the core. Shared by
 // the SDK process and the simulator used in tests.
 inline Json::Value handle(ArmOutletCore &core,const Json::Value &request,const Feedback &feedback,

@@ -406,6 +406,64 @@ int main(int argc,char **argv) {
     Rig no_state(model);no_state.feedback.seen=false;
     check(!no_state.core.recover(no_state.feedback,no_state.now),"recovery needs joint state");
   }
+  {  // ---- arms left behind by a killed predecessor ----------------------------
+    // Joint state is there at once: taken where they are, handed back, marker may go.
+    Rig rig(model);
+    Recovery quick(true,false,rig.now);
+    quick.step(rig.core,rig.feedback,rig.now,false);
+    check(!quick.pending()&&!quick.failed()&&!quick.keepMarker()&&rig.core.state()==ArmOutletCore::State::Releasing,
+          "recovered on the first step with joint state");
+
+    // A serving outlet without joint state keeps waiting, however long, and keeps the marker meanwhile.
+    Rig blind(model);blind.feedback.seen=false;
+    Recovery patient(true,false,blind.now);
+    patient.step(blind.core,blind.feedback,blind.now+kS,false);
+    check(patient.pending()&&!patient.waiting(),"within its patience it just tries");
+    patient.step(blind.core,blind.feedback,blind.now+60*kS,false);
+    check(patient.pending()&&patient.waiting()&&!patient.failed(),"a serving outlet never gives up on held arms");
+    blind.feedback.seen=true;blind.feedback.stamp_ns=blind.now+61*kS;
+    patient.step(blind.core,blind.feedback,blind.now+61*kS,false);
+    check(!patient.pending()&&!patient.failed()&&blind.core.state()==ArmOutletCore::State::Releasing,
+          "it takes the arms back the moment the joints are visible");
+
+    // Asked to exit before that happened: gives up, and the marker stays for the next start.
+    Rig leaving(model);leaving.feedback.seen=false;
+    Recovery interrupted(true,false,leaving.now);
+    interrupted.step(leaving.core,leaving.feedback,leaving.now+kS,true);
+    check(!interrupted.pending()&&interrupted.failed()&&interrupted.keepMarker(),
+          "an exit before the hand-back keeps the predecessor's marker");
+
+    // A fresh take by a client replaces the stale command: nothing is left to recover,
+    // and no second take-and-release happens after that client releases.
+    Rig taken(model);taken.feedback.stamp_ns=taken.now-kS;  // stale at start: recovery cannot run yet
+    Recovery superseded(true,false,taken.now);
+    superseded.step(taken.core,taken.feedback,taken.now,false);
+    check(superseded.pending(),"still pending without fresh joint state");
+    taken.tick();  // joint state arrives; a client's take is processed before the next recovery step
+    check(taken.engage(),"a client takes the arms");
+    superseded.step(taken.core,taken.feedback,taken.now,false);
+    check(!superseded.pending()&&!superseded.failed()&&!superseded.keepMarker(),"superseded by the fresh take");
+    taken.core.release("alice","done",false,taken.wall);
+    taken.seconds(1.5);
+    superseded.step(taken.core,taken.feedback,taken.now,false);
+    check(taken.core.state()==ArmOutletCore::State::Released,"no recovery cycle after a normal release");
+
+    // The operator's one-shot hand-back: gives up after its patience and says so.
+    Rig once(model);once.feedback.seen=false;
+    Recovery direct(false,true,once.now);
+    direct.step(once.core,once.feedback,once.now+kS,false);
+    check(direct.pending(),"the one-shot waits for joint state first");
+    direct.step(once.core,once.feedback,once.now+3*kS,false);
+    check(!direct.pending()&&direct.failed()&&!direct.keepMarker(),
+          "without joint state it fails; it leaves no marker of its own behind");
+    Recovery direct_leftover(true,true,once.now);
+    direct_leftover.step(once.core,once.feedback,once.now+3*kS,false);
+    check(direct_leftover.failed()&&direct_leftover.keepMarker(),"but a predecessor's marker is kept");
+    Recovery none(false,false,once.now);
+    none.step(once.core,once.feedback,once.now,false);
+    check(!none.pending()&&!none.failed()&&once.core.state()==ArmOutletCore::State::Released,
+          "a normal start has nothing to recover and takes nothing");
+  }
   {  // ---- the wire protocol ---------------------------------------------------
     Rig rig(model);
     Json::Value request(Json::objectValue);request["v"]=1;request["seq"]=7;request["op"]="status";

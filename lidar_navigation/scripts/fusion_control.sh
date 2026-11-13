@@ -57,7 +57,12 @@ case "$action" in
     ;;
   arm-release)
     # Give the arms back to the official controller, whatever a model session left behind.
-    exec /usr/bin/python3 "$ROOT/scripts/g1_arm_ctl.py" release
+    if [[ "${2:-}" != --direct ]]; then
+      [[ $# == 1 ]] || { echo "用法：$0 arm-release [--direct]" >&2; exit 2; }
+      exec /usr/bin/python3 "$ROOT/scripts/g1_arm_ctl.py" release
+    fi
+    [[ $# == 2 ]] || { echo "用法：$0 arm-release [--direct]" >&2; exit 2; }
+    # --direct continues below: it needs the SDK libraries of the built workspace.
     ;;
   restart)
     action=start
@@ -185,5 +190,20 @@ PY
       exec timeout 5 ros2 service call /g1/navigation/bridge_resume std_srvs/srv/Trigger '{}'
     ;;
   status) exec ros2 topic echo /g1/navigation/state ;;
-  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status|arm-status|arm-release}；选项：[--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3]" >&2; exit 2 ;;
+  arm-release)
+    # --direct: no arm outlet is running (the stack is down or was killed) but the
+    # arms may still be held by its last command. Start the arm outlet for this one
+    # purpose: take the arms at their measured pose, blend the weight to zero, exit.
+    # It publishes on rt/arm_sdk; a running arm outlet holds the lease and refuses it.
+    share="$ROOT/install/navigation_bridge/share/navigation_bridge"
+    node="$ROOT/install/navigation_bridge/lib/navigation_bridge/g1_arm_sdk_node"
+    [[ -x "$node" && -f "$share/config/g1_arm_model.json" ]] || {
+      echo "手臂出口尚未构建：bash $ROOT/scripts/fusion_control.sh build" >&2; exit 1; }
+    read -r interface domain < <(/usr/bin/python3 -c 'import sys, yaml
+dds = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["/**"]["ros__parameters"]["dds"]
+print(dds["network_interface"], dds["domain_id"])' "$share/config/navigation_bridge_official.yaml")
+    exec "$node" --model "$share/config/g1_arm_model.json" --interface "$interface" --domain "$domain" \
+      --release-and-exit true
+    ;;
+  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status|arm-status|arm-release [--direct]}；选项：[--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3]" >&2; exit 2 ;;
 esac

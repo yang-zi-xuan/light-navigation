@@ -333,6 +333,27 @@ if sys.argv[1] == 'launch':
                 self.assertNotIn('请先构建本工作区', result.stderr)
         self.assertFalse(self.events.exists())
 
+    def test_direct_arm_release_runs_the_arm_outlet_once_with_the_official_network_settings(self):
+        result = self.run_entry('arm-release', '--direct')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('手臂出口尚未构建', result.stderr)
+        share = self.root/'install/navigation_bridge/share/navigation_bridge/config'
+        share.mkdir(parents=True)
+        (share/'g1_arm_model.json').write_text('{}')
+        (share/'navigation_bridge_official.yaml').write_text(
+            '/**:\n  ros__parameters:\n    dds:\n      network_interface: eth9\n      domain_id: 42\n')
+        node = self.root/'install/navigation_bridge/lib/navigation_bridge/g1_arm_sdk_node'
+        node.parent.mkdir(parents=True)
+        node.write_text('#!/usr/bin/env bash\necho "arm_node $*" >> "$TEST_EVENTS"\nexit 0\n')
+        node.chmod(0o755)
+        result = self.run_entry('arm-release', '--direct')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.events.read_text().splitlines(), [
+            'arm_node --model ' + str(share/'g1_arm_model.json') +
+            ' --interface eth9 --domain 42 --release-and-exit true'])
+        for arguments in (('arm-release', '--force'), ('arm-release', '--direct', 'extra')):
+            self.assertEqual(self.run_entry(*arguments).returncode, 2)
+
     def selection(self):
         return json.loads((self.root/'runtime/controller.json').read_text(encoding='utf-8'))
 

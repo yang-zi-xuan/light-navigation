@@ -185,8 +185,8 @@ int main(int argc, char **argv)
     const auto period = std::chrono::nanoseconds(static_cast<std::int64_t>(1e9 / model.control().rate_hz));
     const bool leftover = marker.present();
     if (leftover) marker.adopt();
-    bool recovery_pending = leftover || options.release_and_exit;
-    const auto started = steadyNs();
+    // Arms a dead predecessor may still hold, or that the operator wants back now.
+    Recovery recovery(leftover, options.release_and_exit, steadyNs());
     std::string reported;
     auto next = std::chrono::steady_clock::now();
     bool stopping = false;
@@ -201,21 +201,16 @@ int main(int argc, char **argv)
         if (have_status) applyStatus(outlet_status, now, conditions);
         gate.tick(now);
         conditions.takeover = !gate.ready(now);
-        if (recovery_pending) {
-          // A previous instance may have died holding the arms (or the operator
-          // asks for them back): take them where they are and blend out.
-          if (core.recover(feedback, now)) recovery_pending = false;
-          else if (now - started > 2000000000LL) {
-            recovery_pending = false;
-            std::fprintf(stderr, "g1_arm_sdk: no joint state within 2 s; cannot take the arms back\n");
-          }
-        }
-        if (!running.load(std::memory_order_acquire) && !stopping) {
+        const bool exiting = !running.load(std::memory_order_acquire);
+        recovery.step(core, feedback, now, exiting);
+        if (exiting && !stopping) {
           stopping = true; core.shutdown(wallNs());
         }
         output = core.tick(feedback, conditions, now, wallNs());
-        marker.set(core.holdsArms() || recovery_pending);
-        const std::string line = std::string(core.stateName()) + (core.fault().empty() ? "" : " fault=" + core.fault());
+        marker.set(core.holdsArms() || recovery.pending() || recovery.keepMarker());
+        const std::string line = std::string(core.stateName()) + (core.fault().empty() ? "" : " fault=" + core.fault()) +
+          (recovery.waiting() ? " waiting for joint state to take the arms back" : "") +
+          (recovery.failed() ? " could not take the arms back: no joint state" : "");
         if (line != reported) {std::fprintf(stderr, "g1_arm_sdk: %s\n", line.c_str()); reported = line;}
       }
       if (output.publish) {
@@ -231,7 +226,7 @@ int main(int argc, char **argv)
         command.crc() = crc32(command);
         if (!publisher->Write(command)) std::fprintf(stderr, "g1_arm_sdk: arm command not published\n");
       }
-      if ((stopping || options.release_and_exit) && !recovery_pending && !output.publish) break;
+      if ((stopping || options.release_and_exit) && !recovery.pending() && !output.publish) break;
       next += period;
       const auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(next - std::chrono::steady_clock::now());
       if (wait.count() < -200) next = std::chrono::steady_clock::now();  // never burst after a stall
@@ -239,11 +234,12 @@ int main(int argc, char **argv)
                                   feedback, conditions);
       std::this_thread::sleep_until(next);
     }
-    marker.set(false);
+    // A hand-back that never happened keeps the predecessor's marker for the next start.
+    if (!recovery.keepMarker()) marker.set(false);
     // Subscribers own callbacks capturing local state: destroy them first.
     remote.reset(); state.reset(); publisher.reset();
     ChannelFactory::Instance()->Release();
-    return 0;
+    return options.release_and_exit && recovery.failed() ? 1 : 0;
   } catch (const std::exception &error) {
     std::fprintf(stderr, "g1_arm_sdk: %s\n", error.what());
     if (initialized) ChannelFactory::Instance()->Release();
