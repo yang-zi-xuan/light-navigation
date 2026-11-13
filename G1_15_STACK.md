@@ -1,6 +1,6 @@
 # 新 G1 #15 联合运行
 
-工作区 `/home/unitree/astra-navigation`，主分支 `master`，板卡序列号 `1421426022480`。本文是 2026-11-05 新机器的联合配置；`G1_15_DEPLOYMENT.md` 保留的是初次迁移记录。
+工作区 `/home/unitree/astra-navigation`，主分支 `master`，板卡序列号 `1421426022480`。本文是 2026-11-05 新机器的联合配置；初次迁移记录 `G1_15_DEPLOYMENT.md` 已移出工作区，用 `git show 3aa53d8^:G1_15_DEPLOYMENT.md` 查看。
 
 ## 采集、定位和模型工具
 
@@ -128,7 +128,7 @@ instinct_onboard/cpp/build-new-machine-verify/g1_four_policies \
 - 完整采集配置合入手机双路图像、GPS和导航，并统一使用同域单实例锁。
 - 修复厂家视频服务退出后留下僵尸进程，导致D435误报5秒释放超时；只计存活进程，不放宽超时。
 - 修复深度/RGB赋值 ROS Image 时逐字节 Python 校验造成的积压，使用字节数组保留完全相同的图像数据。
-- 新增联合启动、停止、状态和日志入口，运行证据见 `G1_15_STACK_VALIDATION.json`。
+- 新增联合启动、停止、状态和日志入口；运行证据 `G1_15_STACK_VALIDATION.json` 已移出工作区，用 `git show 3aa53d8^:G1_15_STACK_VALIDATION.json` 查看。
 
 全仓 pre-commit 已在隔离副本执行；格式化、既有模型 YAML 的 Python 标签以及 `empy` 拼写检查未全部通过。未把全仓格式化混入本次功能修改，详细结果纳入验证记录。
 

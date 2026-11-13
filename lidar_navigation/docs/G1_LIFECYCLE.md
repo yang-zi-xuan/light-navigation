@@ -1,6 +1,6 @@
 # 定位导航启动、关闭与恢复
 
-Astra Navigation 使用 `/home/unitree/astra-navigation/lidar_navigation`，代码分支为 `dev`。jiarun 使用 `/home/unitree/jiarun/G1_of_Astra_ws`。两处都提供 `scripts/g1_control.sh`，同一台机器人一次只运行一套。
+Astra Navigation 使用 `/home/unitree/astra-navigation/lidar_navigation`，代码分支为 `master`。jiarun 使用 `/home/unitree/jiarun/G1_of_Astra_ws`。两处都提供 `scripts/g1_control.sh`，同一台机器人一次只运行一套。
 
 ## 日常操作
 
