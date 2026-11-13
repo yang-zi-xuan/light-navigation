@@ -86,6 +86,21 @@ class ToolLabelTests(unittest.TestCase):
                          '俯仰角：10°', '高清画面', '变焦：2倍', '2.5 秒'):
             self.assertIn(expected, text)
 
+    def test_arm_tools_are_described_in_body_frame_terms(self):
+        source = '''await tools.robot_arm_move({side:"left",x:0.3,y:0.2,z:0.1,reason:"reach the button",speed_m_s:0.1});
+                    await tools.robot_arm_move({side:"right",x:0,y:-0.05,z:0.02,relative:true});
+                    await tools.robot_arm_release({reason:"done"});'''
+        tool = describe_call('exec', script=source)
+        self.assertEqual([call['label'] for call in tool['calls']], ['移动手臂', '移动手臂', '结束手臂控制'])
+        text = call_text(tool)
+        for expected in ('左手移到机身坐标：x=0.3 米，y=0.2 米，z=0.1 米', '手的速度：0.1 米/秒',
+                         '右手相对当前位置：向右 0.05 米，向上 0.02 米', 'reach the button'):
+            self.assertIn(expected, text)
+        # Malformed arguments render without details rather than guessing.
+        for arguments in ({'side': 'both', 'x': 1, 'y': 2, 'z': 3}, {'side': 'left', 'x': 'a', 'y': 2, 'z': 3},
+                          {'side': 'left', 'x': 1}):
+            self.assertEqual(describe_call('robot_arm_move', arguments=arguments)['calls'][0]['details'], [])
+
     def test_unknown_tool_and_bad_arguments_do_not_break_rendering(self):
         tool = describe_call('custom_unknown', arguments='not JSON')
         self.assertEqual(tool['calls'][0]['label'], '调用工具')

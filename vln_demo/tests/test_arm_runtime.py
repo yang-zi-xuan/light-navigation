@@ -1,0 +1,420 @@
+"""robot_arm_move / robot_arm_release end to end: runtime -> bridge client -> the arm outlet's
+real core with simulated joints. No DDS, no robot."""
+import asyncio
+import copy
+import json
+import time
+import unittest
+
+import numpy as np
+
+from agent_harness import ros_sensor_bridge as bridge
+from agent_harness.arm_kinematics import ArmModel
+from agent_harness.codex_runtime import RobotRuntime
+from agent_harness.codex_tools import catalogue
+from agent_harness.model_projection import compact_codex_result
+from test_arm_control import Simulator, simulator_binary
+from test_codex_runtime import Backend
+
+
+class ArmBackend(Backend):
+    """The shared fake bridge, with arm operations served by a real arm outlet client."""
+
+    def __init__(self, arm_client=None):
+        super().__init__()
+        self.arm_client = arm_client
+        self.state['control'] = {'available': True, 'controller': 'official',
+                                 'official': {'walking': True, 'fsm_id': 500, 'fsm_mode': 0}}
+
+    def request(self, payload, timeout_ms=0):
+        if isinstance(payload, dict) and str(payload.get('op', '')).startswith('arm_'):
+            self.calls.append(copy.deepcopy(payload))
+            if self.arm_client is None:
+                return {'ok': False, 'accepted': False, 'error': 'arm_outlet_unavailable', 'dispatched': False}
+            return self.arm_client.request(payload)
+        return super().request(payload, timeout_ms)
+
+    def arm_ops(self):
+        return [call['op'] for call in self.calls if isinstance(call, dict) and str(call.get('op', '')).startswith('arm_')]
+
+
+def move(request_id, side='left', x=0.33, y=0.22, z=0.25, **extra):
+    return {'request_id': request_id, 'reason': 'test', 'side': side, 'x': x, 'y': y, 'z': z, **extra}
+
+
+class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
+    def test_arm_tools_exist_only_under_the_official_controller(self):
+        custom, official = catalogue('pocket4', 'custom')[1], catalogue('pocket4', 'official')[1]
+        self.assertFalse({'robot_arm_move', 'robot_arm_release'} & set(custom))
+        self.assertTrue({'robot_arm_move', 'robot_arm_release'} <= set(official))
+        self.assertEqual(len(official), len(custom) + 2)
+        schema = official['robot_arm_move']['inputSchema']
+        self.assertEqual(schema['required'], ['request_id', 'reason', 'side', 'x', 'y', 'z'])
+        self.assertEqual(schema['properties']['side']['enum'], ['left', 'right'])
+        from agent_harness import arm_plan, codex_tools
+        self.assertEqual(schema['properties']['speed_m_s']['maximum'], arm_plan.MAX_SPEED_M_S)
+        self.assertEqual((codex_tools.ARM_DEFAULT_SPEED_M_S, codex_tools.ARM_MAX_SPEED_M_S),
+                         (arm_plan.DEFAULT_SPEED_M_S, arm_plan.MAX_SPEED_M_S))
+        self.assertIn('省略时 0.15', schema['properties']['speed_m_s']['description'])
+        # Claude Code drops a tool whose schema has a top-level anyOf / oneOf.
+        for name in ('robot_arm_move', 'robot_arm_release'):
+            self.assertFalse({'anyOf', 'oneOf', 'allOf'} & set(official[name]['inputSchema']), name)
+            self.assertFalse(official[name]['read_only'])
+
+    async def test_custom_controller_connection_has_no_arm_tools_and_reads_no_arm_state(self):
+        backend = ArmBackend()
+        runtime = RobotRuntime(request=backend.request, controller='custom')
+        result, _ = await runtime.call('robot_arm_move', move('a'))
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['error'], 'unknown_tool')
+        status, _ = await runtime.call('robot_status', {})
+        self.assertNotIn('arm', status)
+        self.assertEqual(backend.arm_ops(), [])
+        await runtime.close()
+        self.assertEqual(backend.arm_ops(), [], 'a session that never had arm tools touched the arm outlet')
+
+    async def test_without_an_arm_outlet_the_tools_say_so_and_nothing_else_breaks(self):
+        backend = ArmBackend()
+        runtime = RobotRuntime(request=backend.request, controller='official')
+        status, _ = await runtime.call('robot_status', {})
+        self.assertTrue(status['ok'], 'a missing arm outlet must not fail the walking status')
+        self.assertEqual(status['arm'], {'engaged': False, 'state': 'unavailable', 'reason': 'arm_outlet_unavailable'})
+        result, _ = await runtime.call('robot_arm_move', move('a'))
+        self.assertEqual((result['error'], result['dispatched']), ('arm_unavailable', False))
+        self.assertEqual(runtime.records, {})
+        released, _ = await runtime.call('robot_arm_release', {'request_id': 'r', 'reason': 'done'})
+        self.assertTrue(released['ok'] and released['released'])
+        stopped, _ = await runtime.call('robot_stop', {'reason': 'done'})
+        self.assertTrue(stopped['ok'])
+
+    async def test_schema_rejects_malformed_arm_requests_before_any_bridge_call(self):
+        backend = ArmBackend()
+        runtime = RobotRuntime(request=backend.request, controller='official')
+        for bad in (move('a', side='both'), move('a', x=5.0), move('a', speed_m_s=0), move('a', speed_m_s=1.0),
+                    {k: v for k, v in move('a').items() if k != 'z'}, move('a', extra_field=1),
+                    {k: v for k, v in move('a').items() if k != 'reason'}):
+            result, _ = await runtime.call('robot_arm_move', bad)
+            self.assertFalse(result['ok'], bad)
+        self.assertEqual(backend.arm_ops(), [])
+
+
+@unittest.skipUnless(simulator_binary(), 'needs g1_arm_outlet_sim built with navigation_bridge')
+class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.sim = Simulator(scale=20)
+        self.addCleanup(self.sim.close)
+        self.backend = ArmBackend(self.sim.client)
+        self.runtime = RobotRuntime(request=self.backend.request, controller='official')
+        self.model = ArmModel.load()
+
+    def hand(self, side='left', commanded=True):
+        arm = self.sim.state()
+        return self.model.tool_position(np.array(arm['q_cmd' if commanded and 'q_cmd' in arm else 'q']), side)
+
+    async def test_status_reports_who_holds_the_arms_and_where_the_hands_are(self):
+        status, _ = await self.runtime.call('robot_status', {})
+        arm = status['arm']
+        self.assertEqual((arm['engaged'], arm['state'], arm['end_effector'], arm['frame']),
+                         (False, 'released', 'rubber_hand', 'body'))
+        np.testing.assert_allclose([arm['left'][k] for k in 'xyz'], self.hand('left', False), atol=6e-4)
+        self.assertAlmostEqual(arm['left']['y'], -arm['right']['y'], places=2)
+        self.assertNotIn('q', json.dumps(arm), 'raw joint vectors do not belong in the model-facing status')
+        self.assertLess(len(json.dumps(arm)), 400)
+        # A healthy idle arm block must not make the status look like a failure to the compactor.
+        self.assertTrue(status['ok'])
+        self.assertEqual(compact_codex_result('robot_status', status)['arm'], arm)
+        detailed, _ = await self.runtime.call('robot_status', {'detail': True})
+        self.assertIn('arm', detailed)
+        self.assertIn('sensors', detailed)
+
+    async def test_first_move_takes_the_arms_then_the_hand_arrives(self):
+        target = [0.33, 0.22, 0.25]
+        receipt, images = await self.runtime.call('robot_arm_move', move('m1'))
+        self.assertEqual(images, [])
+        self.assertTrue(receipt['ok'], receipt)
+        self.assertEqual((receipt['status'], receipt['arrived'], receipt['reason'], receipt['side']),
+                         ('arrived', True, 'arrived', 'left'))
+        self.assertEqual(receipt['target'], target)
+        np.testing.assert_allclose(receipt['reached'], target, atol=3e-3)
+        self.assertLess(receipt['error_m'], 0.004)
+        self.assertEqual(receipt['end_effector'], 'rubber_hand')
+        self.assertFalse(receipt['arm_outcome_unknown'])
+        self.assertNotIn('points', receipt, 'joint waypoints are not the model\'s business')
+        self.assertEqual(self.backend.arm_ops()[:3], ['arm_state', 'arm_engage', 'arm_state'])
+        self.assertEqual(self.backend.arm_ops().count('arm_move'), 1)
+        np.testing.assert_allclose(self.hand('left'), target, atol=3e-3)
+        status, _ = await self.runtime.call('robot_status', {})
+        self.assertEqual((status['arm']['engaged'], status['arm']['state']), (True, 'holding'))
+        np.testing.assert_allclose([status['arm']['left'][k] for k in 'xyz'], target, atol=3e-3)
+        self.assertEqual(compact_codex_result('robot_arm_move', receipt), receipt)
+
+    async def test_relative_moves_step_from_the_commanded_position(self):
+        first, _ = await self.runtime.call('robot_arm_move', move('m1', side='right', y=-0.22))
+        self.assertTrue(first['arrived'], first)
+        second, _ = await self.runtime.call('robot_arm_move', move('m2', side='right', x=0.0, y=-0.04, z=0.06,
+                                                                     relative=True))
+        self.assertTrue(second['arrived'], second)
+        np.testing.assert_allclose(second['target'], [0.33, -0.26, 0.31], atol=3e-3)
+        np.testing.assert_allclose(self.hand('right'), [0.33, -0.26, 0.31], atol=4e-3)
+        self.assertEqual(self.backend.arm_ops().count('arm_engage'), 1, 'the arms are taken once')
+
+    async def test_replay_and_conflict_never_move_twice(self):
+        receipt, _ = await self.runtime.call('robot_arm_move', move('m1'))
+        again, _ = await self.runtime.call('robot_arm_move', move('m1'))
+        self.assertTrue(again['replayed'])
+        self.assertEqual(again['reached'], receipt['reached'])
+        conflict, _ = await self.runtime.call('robot_arm_move', move('m1', z=0.3))
+        self.assertEqual(conflict['error'], 'request_id_conflict')
+        self.assertEqual(self.backend.arm_ops().count('arm_move'), 1)
+        queried, _ = await self.runtime.call('robot_query', {'request_id': 'm1'})
+        self.assertEqual((queried['status'], queried['arrived']), ('arrived', True))
+
+    async def test_unreachable_and_blocked_targets_are_refused_with_facts_and_nothing_is_sent(self):
+        far, _ = await self.runtime.call('robot_arm_move', move('far', x=0.9, y=0.5, z=0.6))
+        self.assertFalse(far['ok'])
+        self.assertEqual((far['error'], far['dispatched'], far['side']), ('target_unreachable', False, 'left'))
+        self.assertEqual(len(far['nearest_reachable']), 3)
+        chest, _ = await self.runtime.call('robot_arm_move', move('chest', x=0.12, y=0.0, z=0.25))
+        self.assertEqual(chest['error'], 'path_through_body')
+        self.assertIn(chest['blocking'], {'torso', 'chest_devices'})
+        self.assertEqual(self.backend.arm_ops().count('arm_move'), 0)
+        self.assertNotIn('far', self.runtime.records, 'a refused plan must stay retryable under the same id')
+        # The arms were taken to plan from a still pose and remain held, where they were.
+        self.assertEqual(self.sim.state()['state'], 'holding')
+        # The point the refusal names can be reached.
+        ok, _ = await self.runtime.call('robot_arm_move', move('near', x=far['nearest_reachable'][0],
+                                                               y=far['nearest_reachable'][1], z=far['nearest_reachable'][2]))
+        self.assertTrue(ok['arrived'], ok)
+
+    async def test_a_blocked_straight_line_reports_its_detour(self):
+        from agent_harness.arm_plan import plan_arm_move
+        # Lower the hand beside the hip, then ask for a point high in front of the chest:
+        # the straight line from there would drag the forearm across the chest.
+        await self.runtime.call('robot_arm_move', move('down', x=0.05, y=0.2, z=-0.12))
+        target = [0.35, 0.05, 0.40]
+        expected = plan_arm_move(self.model, self.sim.state()['q_cmd'], 'left', target)
+        self.assertIn('via', expected, 'this target no longer needs a detour; pick another for the test')
+        receipt, _ = await self.runtime.call('robot_arm_move', move('up', x=target[0], y=target[1], z=target[2]))
+        self.assertTrue(receipt['arrived'], receipt)
+        self.assertEqual(receipt['via'], expected['via'])
+        np.testing.assert_allclose(receipt['reached'], target, atol=3e-3)
+        # A target whose straight line is clear reports no detour.
+        direct, _ = await self.runtime.call('robot_arm_move', move('side', x=0.0, y=0.05, z=0.0, relative=True))
+        self.assertTrue(direct['arrived'], direct)
+        self.assertNotIn('via', direct)
+
+    async def test_robot_stop_stops_a_moving_arm_at_once_and_keeps_it_held(self):
+        start = self.hand('left', False)
+        task = asyncio.ensure_future(self.runtime.call('robot_arm_move', move('long', x=0.2, y=0.3, z=0.35,
+                                                                               speed_m_s=0.03)))
+        deadline = time.monotonic() + 5
+        while self.sim.state().get('state') != 'moving' and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        self.assertEqual(self.sim.state()['state'], 'moving')
+        started = time.monotonic()
+        stopped, _ = await self.runtime.call('robot_stop', {'reason': 'user asked'})
+        self.assertLess(time.monotonic() - started, 0.5, 'robot_stop waited behind the moving arm')
+        self.assertTrue(stopped['ok'], stopped)
+        self.assertTrue(stopped['cancelled'])
+        self.assertTrue(stopped['arm_stop']['cancelled'])
+        receipt, _ = await task
+        self.assertFalse(receipt['ok'])
+        self.assertEqual((receipt['status'], receipt['arrived'], receipt['reason']), ('cancelled', False, 'user asked'))
+        self.assertGreater(receipt['error_m'], 0.03)
+        held = self.sim.wait(lambda arm: arm['state'] == 'holding')
+        self.assertEqual(held['weight'], 1.0)
+        self.assertGreater(float(np.linalg.norm(self.hand('left') - np.array([0.2, 0.3, 0.35]))), 0.03)
+        self.assertGreater(float(np.linalg.norm(self.hand('left') - start)), 0.0)
+        # The arms are still taken and usable.
+        again, _ = await self.runtime.call('robot_arm_move', move('next', x=0.0, y=0.0, z=0.03, relative=True))
+        self.assertTrue(again['arrived'], again)
+        self.assertEqual(self.backend.arm_ops().count('arm_engage'), 1)
+
+    async def test_a_long_move_returns_while_still_moving_and_query_follows_it(self):
+        from unittest.mock import patch
+        with patch('agent_harness.codex_runtime.ARM_WAIT_CAP_S', 0.15):
+            receipt, _ = await self.runtime.call('robot_arm_move', move('slow', x=0.2, y=0.3, z=0.35, speed_m_s=0.02))
+        self.assertTrue(receipt['ok'], receipt)
+        self.assertEqual((receipt['status'], receipt['arrived'], receipt['reason']), ('executing', False, 'still_moving'))
+        self.assertGreater(receipt['remaining_s'], 0)
+        self.assertFalse(receipt['arm_outcome_unknown'])
+        self.assertEqual(self.sim.state()['state'], 'moving')
+        # Another arm command while it runs is refused, not queued.
+        busy, _ = await self.runtime.call('robot_arm_move', move('second', x=0, y=0, z=0.03, relative=True))
+        self.assertEqual((busy['error'], busy['state']), ('arm_busy', 'moving'))
+        running, _ = await self.runtime.call('robot_query', {'request_id': 'slow'})
+        self.assertEqual(running['status'], 'executing')
+        self.sim.wait(lambda arm: arm['state'] == 'holding', timeout=15)
+        done, _ = await self.runtime.call('robot_query', {'request_id': 'slow'})
+        self.assertEqual((done['status'], done['arrived'], done['ok']), ('arrived', True, True))
+        np.testing.assert_allclose(done['reached'], [0.2, 0.3, 0.35], atol=3e-3)
+
+    async def test_robot_stop_fences_an_arm_move_whose_reply_was_lost(self):
+        await self.runtime.call('robot_arm_move', move('m1'))
+        original = self.backend.request
+        held_back = []
+
+        def never_delivered(payload, timeout_ms=0):
+            if isinstance(payload, dict) and payload.get('op') == 'arm_move':
+                held_back.append(copy.deepcopy(payload))      # stuck somewhere on the way to the outlet
+                return {'ok': False, 'error': 'bridge_unavailable', 'transport_unknown': True}
+            return original(payload, timeout_ms)
+        self.runtime.request = never_delivered
+        lost, _ = await self.runtime.call('robot_arm_move', move('lost', z=0.3))
+        self.assertTrue(lost['arm_outcome_unknown'])
+        self.runtime.request = original
+        stopped, _ = await self.runtime.call('robot_stop', {'reason': 'stop'})
+        self.assertTrue(stopped['ok'], stopped)
+        cancels = [call for call in self.backend.calls if isinstance(call, dict) and call.get('op') == 'arm_cancel']
+        self.assertEqual([call['id'] for call in cancels], [held_back[0]['id'], ''])
+        resolved, _ = await self.runtime.call('robot_query', {'request_id': 'lost'})
+        self.assertEqual((resolved['status'], resolved['arm_outcome_unknown']), ('cancelled', False))
+        # The delayed request finally reaches the outlet: it must not run.
+        before = self.sim.state()['q_cmd']
+        late = self.sim.client.request(held_back[0])
+        self.assertFalse(late['accepted'])
+        self.assertEqual(late['reason'], 'cancelled_before_acceptance')
+        self.assertEqual(self.sim.state()['q_cmd'], before)
+        # And the session can command the arm again.
+        after, _ = await self.runtime.call('robot_arm_move', move('next', z=0.28))
+        self.assertTrue(after['arrived'], after)
+
+    async def test_walking_and_arm_commands_do_not_block_each_other(self):
+        token = (await self.runtime.status())['observation_token']
+        task = asyncio.ensure_future(self.runtime.call('robot_arm_move', move('long', x=0.2, y=0.3, z=0.35,
+                                                                               speed_m_s=0.03)))
+        deadline = time.monotonic() + 5
+        while self.sim.state().get('state') != 'moving' and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        started = time.monotonic()
+        goal, _ = await self.runtime.call('robot_goal', {'request_id': 'g', 'reason': 'walk', 'x': 2, 'y': 1})
+        walked, _ = await self.runtime.call('robot_move', {'request_id': 'w', 'observation_token': token,
+                                                             'reason': 'walk', 'segments': [{'forward_m': 0.3}]})
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertTrue(goal['accepted'] and walked['accepted'])
+        self.assertEqual(self.sim.state()['state'], 'moving', 'a walking command disturbed the arm')
+        await self.runtime.call('robot_stop', {'reason': 'done'})
+        await task
+
+    async def test_handheld_interrupts_the_move_and_the_receipt_says_so(self):
+        task = asyncio.ensure_future(self.runtime.call('robot_arm_move', move('h', x=0.2, y=0.3, z=0.35,
+                                                                            speed_m_s=0.03)))
+        deadline = time.monotonic() + 5
+        while self.sim.state().get('state') != 'moving' and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        self.sim.sim(takeover=True)
+        receipt, _ = await task
+        self.assertFalse(receipt['ok'])
+        self.assertEqual((receipt['status'], receipt['arrived'], receipt['reason']),
+                         ('interrupted', False, 'manual_takeover'))
+        status, _ = await self.runtime.call('robot_status', {})
+        self.assertEqual((status['arm']['engaged'], status['arm']['hold']), (True, 'manual_takeover'))
+        refused, _ = await self.runtime.call('robot_arm_move', move('during', x=0, y=0, z=0.03, relative=True))
+        self.assertFalse(refused['ok'])
+        self.assertEqual(refused['error'], 'manual_takeover')
+
+    async def test_controller_leaving_walking_state_gives_the_arms_back(self):
+        await self.runtime.call('robot_arm_move', move('m1'))
+        self.sim.sim(walking=False)
+        self.sim.wait(lambda arm: arm['state'] == 'released')
+        status, _ = await self.runtime.call('robot_status', {})
+        self.assertEqual((status['arm']['engaged'], status['arm']['fault'], status['arm']['controller_walking']),
+                         (False, 'controller_not_ready', False))
+        refused, _ = await self.runtime.call('robot_arm_move', move('m2', z=0.3))
+        self.assertEqual((refused['error'], refused['reason'], refused['dispatched']),
+                         ('arm_unavailable', 'controller_not_ready', False))
+        self.sim.sim(walking=True)
+        again, _ = await self.runtime.call('robot_arm_move', move('m3', z=0.3))
+        self.assertTrue(again['arrived'], again)
+
+    async def test_an_arm_that_does_not_follow_is_reported_not_pushed(self):
+        await self.runtime.call('robot_arm_move', move('m1'))
+        self.sim.sim(follow=False)
+        receipt, _ = await self.runtime.call('robot_arm_move', move('stuck', x=0.25, y=0.3, z=0.35))
+        self.assertFalse(receipt['ok'])
+        self.assertEqual((receipt['status'], receipt['reason'], receipt['fault']),
+                         ('interrupted', 'tracking_error', 'tracking_error'))
+        self.assertGreater(receipt['error_m'], 0.03)
+        np.testing.assert_allclose(receipt['reached'], [0.33, 0.22, 0.25], atol=5e-3)
+
+    async def test_release_hands_the_arms_back_and_close_does_it_for_a_forgetful_session(self):
+        await self.runtime.call('robot_arm_move', move('m1'))
+        released, _ = await self.runtime.call('robot_arm_release', {'request_id': 'r1', 'reason': 'done'})
+        self.assertEqual((released['ok'], released['released'], released['state']), (True, True, 'released'))
+        self.assertEqual(self.sim.state()['weight'], 0.0)
+        again, _ = await self.runtime.call('robot_arm_release', {'request_id': 'r1', 'reason': 'done'})
+        self.assertTrue(again['replayed'])
+        status, _ = await self.runtime.call('robot_status', {})
+        self.assertFalse(status['arm']['engaged'])
+        # Taken again, then the connection ends without a release.
+        await self.runtime.call('robot_arm_move', move('m2', z=0.3))
+        self.assertEqual(self.sim.state()['state'], 'holding')
+        await self.runtime.close()
+        self.sim.wait(lambda arm: arm['state'] == 'released')
+
+    async def test_a_cli_style_close_leaves_the_arms_held_between_calls(self):
+        saved = {}
+        runtime = RobotRuntime(request=self.backend.request, controller='official', checkpoint=saved.update)
+        await runtime.call('robot_arm_move', move('m1'))
+        await runtime.close(cancel=False)
+        self.assertEqual(self.sim.state()['state'], 'holding')
+        resumed = RobotRuntime(request=self.backend.request, controller='official', saved=copy.deepcopy(saved))
+        self.assertTrue(resumed.arm_engaged)
+        step, _ = await resumed.call('robot_arm_move', move('m2', x=0, y=0, z=0.03, relative=True))
+        self.assertTrue(step['arrived'], step)
+        replay, _ = await resumed.call('robot_arm_move', move('m1'))
+        self.assertTrue(replay['replayed'], 'receipts survive between CLI calls')
+        await resumed.close()
+        self.sim.wait(lambda arm: arm['state'] == 'released')
+
+    async def test_a_lost_reply_blocks_further_arm_commands_until_resolved(self):
+        await self.runtime.call('robot_arm_move', move('m1'))
+        original = self.backend.request
+
+        def lose_move(payload, timeout_ms=0):
+            reply = original(payload, timeout_ms)
+            if isinstance(payload, dict) and payload.get('op') == 'arm_move':
+                return {'ok': False, 'error': 'bridge_unavailable', 'transport_unknown': True}
+            return reply
+        self.runtime.request = lose_move
+        lost, _ = await self.runtime.call('robot_arm_move', move('lost', z=0.3))
+        self.assertTrue(lost['arm_outcome_unknown'])
+        self.runtime.request = original
+        blocked, _ = await self.runtime.call('robot_arm_move', move('next', z=0.28))
+        self.assertIn('unresolved_arm_motion', blocked['error'])
+        # Walking is not blocked by an unresolved arm receipt.
+        goal, _ = await self.runtime.call('robot_goal', {'request_id': 'g', 'reason': 'walk', 'x': 2, 'y': 1})
+        self.assertTrue(goal['accepted'])
+        # The query finds what really happened: the outlet did receive and run it.
+        resolved, _ = await self.runtime.call('robot_query', {'request_id': 'lost'})
+        self.assertFalse(resolved['arm_outcome_unknown'])
+        self.sim.wait(lambda arm: arm['state'] == 'holding')
+        final, _ = await self.runtime.call('robot_query', {'request_id': 'lost'})
+        self.assertEqual(final['status'], 'arrived')
+        after, _ = await self.runtime.call('robot_arm_move', move('next', z=0.28))
+        self.assertTrue(after['arrived'], after)
+
+
+@unittest.skipUnless(simulator_binary(), 'needs g1_arm_outlet_sim built with navigation_bridge')
+class ArmThroughBridgeDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_real_bridge_dispatcher_carries_the_arm_tools(self):
+        sim = Simulator(scale=20)
+        self.addCleanup(sim.close)
+
+        class Node:
+            arm = sim.client
+        fallback = ArmBackend()
+
+        def request(payload, timeout_ms=0):
+            if isinstance(payload, dict) and str(payload.get('op', '')).startswith('arm_'):
+                return json.loads(bridge.encode_response(json.dumps(payload), Node(), None, None, None))
+            return fallback.request(payload, timeout_ms)
+        runtime = RobotRuntime(request=request, controller='official')
+        receipt, _ = await runtime.call('robot_arm_move', move('m1'))
+        self.assertTrue(receipt['arrived'], receipt)
+        released, _ = await runtime.call('robot_arm_release', {'request_id': 'r', 'reason': 'done'})
+        self.assertTrue(released['released'], released)
+
+
+if __name__ == '__main__':
+    unittest.main()

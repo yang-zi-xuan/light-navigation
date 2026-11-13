@@ -11,9 +11,12 @@ from jsonschema import Draft202012Validator
 from .motion_plan import calibration
 from .navigation_manual import tool_description
 from .pocket_camera import active_pocket_camera
-from .robot_controller import CONTROLLERS, active_controller
+from .robot_controller import CONTROLLERS, active_controller, arm_enabled
 
 
+# Hand speed ceiling of robot_arm_move: the default and the most a request may ask for.
+# arm_plan.py plans with the same two numbers (kept apart so this module needs no numpy).
+ARM_DEFAULT_SPEED_M_S, ARM_MAX_SPEED_M_S = 0.15, 0.3
 BASE_SOURCES = ["map_fused", "phone", "phone_hd", "depth", "color", "route", "route_map", "route_screen"]
 # Only the active Pocket camera's sources and tools are offered (see pocket_camera).
 POCKET_SOURCES = {"pocket4": ["pocket4", "pocket4_hd", "camera_state"], "none": []}
@@ -154,6 +157,24 @@ def catalogue(camera=None, controller=None):
             describe("robot_stop"),
             {"reason": REASON}, ["reason"]),
     }
+    if arm_enabled(controller):
+        coordinate = lambda axis: {"type": "number", "minimum": -2, "maximum": 2, "description": axis}  # noqa: E731
+        tools["robot_arm_move"] = spec(
+            describe("robot_arm_move"),
+            {"request_id": REQUEST_ID, "reason": REASON,
+             "side": {"type": "string", "enum": ["left", "right"], "description": "移动哪只手。"},
+             "x": coordinate("机身坐标 x，米，向前为正；relative=true 时是向前的位移。"),
+             "y": coordinate("机身坐标 y，米，向左为正；relative=true 时是向左的位移。"),
+             "z": coordinate("机身坐标 z，米，向上为正，原点在骨盆中心；relative=true 时是向上的位移。"),
+             "relative": {"type": "boolean", "default": False,
+                          "description": "false：x/y/z 是机身坐标里的位置；true：是相对这只手当前指令位置的位移。"},
+             "speed_m_s": {"type": "number", "exclusiveMinimum": 0, "maximum": ARM_MAX_SPEED_M_S,
+                           "description": "可选，手的移动速度上限 m/s，省略时 %s；关节转速另有上限，"
+                                          "实际常比它慢，回执的 duration_s 是实际用时。" % _speed(ARM_DEFAULT_SPEED_M_S)}},
+            ["request_id", "reason", "side", "x", "y", "z"])
+        tools["robot_arm_release"] = spec(
+            describe("robot_arm_release"),
+            {"request_id": REQUEST_ID, "reason": REASON}, ["request_id", "reason"])
     if camera == "pocket4":
         tools["set_pocket4_view"] = spec(
             describe("set_pocket4_view"),

@@ -14,6 +14,7 @@ LABELS = {
     'set_pocket3_control': '调整 Pocket 3 云台或变焦',
     'robot_set_final': '设置导航终点', 'robot_append_final': '追加导航终点',
     'robot_add_waypoint': '添加导航中间点', 'robot_remove_waypoints': '移除导航中间点',
+    'robot_arm_move': '移动手臂', 'robot_arm_release': '结束手臂控制',
     'set_phone_navigation_target': '设置手机导航目的地',
     'set_phone_navigation_view': '调整手机导航地图视图',
     'exec_command': '运行终端命令', 'Bash': '运行终端命令',
@@ -284,6 +285,21 @@ def _description(name, arguments):
                     items.append('{} {:g}{}'.format(positive if value >= 0 else negative, abs(value), unit))
             if items:
                 details.append('第 {} 段：{}'.format(index, '，'.join(items)))
+    if short == 'robot_arm_move':
+        sides = {'left': '左手', 'right': '右手'}
+        if isinstance(args.get('side'), str) and args['side'] in sides and all(
+                _number(args.get(key)) for key in ('x', 'y', 'z')):
+            if args.get('relative') is True:
+                items = []
+                for key, positive, negative in (('x', '向前', '向后'), ('y', '向左', '向右'), ('z', '向上', '向下')):
+                    if args[key]:
+                        items.append('{} {:g} 米'.format(positive if args[key] > 0 else negative, abs(args[key])))
+                details.append('{}相对当前位置：{}'.format(sides[args['side']], '，'.join(items) or '不动'))
+            else:
+                details.append('{}移到机身坐标：x={:g} 米，y={:g} 米，z={:g} 米'.format(
+                    sides[args['side']], args['x'], args['y'], args['z']))
+        if _number(args.get('speed_m_s')):
+            details.append('手的速度：{:g} 米/秒'.format(args['speed_m_s']))
     if short == 'robot_camera':
         for key, label in (('pan_deg', '云台水平角'), ('tilt_deg', '云台俯仰角')):
             if _number(args.get(key)):

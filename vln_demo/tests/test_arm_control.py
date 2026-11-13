@@ -18,9 +18,12 @@ WORKSPACE = Path(__file__).resolve().parents[2]
 
 
 def simulator_binary():
-    """The DDS-free arm outlet built with navigation_bridge, or None when it is not built."""
+    """The DDS-free arm outlet built with navigation_bridge, or None when it is not built.
+
+    G1_ARM_OUTLET_SIM names another build, for running these tests before the
+    workspace build has been updated.
+    """
     candidates = [os.getenv('G1_ARM_OUTLET_SIM', ''),
-                  str(WORKSPACE / '.runtime/official-dev/build/navigation_bridge/g1_arm_outlet_sim'),
                   str(WORKSPACE / 'lidar_navigation/build/navigation_bridge/g1_arm_outlet_sim')]
     for path in candidates:
         if path and os.access(path, os.X_OK):

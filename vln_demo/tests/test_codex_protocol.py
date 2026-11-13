@@ -146,6 +146,64 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         finally:
             robot.close()
 
+    async def test_official_controller_connection_offers_the_arm_tools_to_every_client(self):
+        robot = FakeRobot()
+        try:
+            env = {**robot.env(), 'LONGAN_CONTROLLER': 'official'}
+            parameters = StdioServerParameters(command=sys.executable,
+                args=['-m', 'agent_harness.codex_mcp'], env=env, cwd=str(ROOT))
+            for client_name in ('claude-code', 'codex'):
+                with self.subTest(client=client_name):
+                    async with stdio_client(parameters) as (read, write):
+                        async with ClientSession(read, write, client_info=Implementation(
+                                name=client_name, version='test')) as client:
+                            initialized = await client.initialize()
+                            self.assertEqual(initialized.instructions, read_manual(None, 'official'))
+                            self.assertIn('## 手臂', initialized.instructions)
+                            self.assertIn('楼梯和坡道没有验证过', initialized.instructions)
+                            self.assertNotIn('<!--', initialized.instructions)
+                            listed = {tool.name: tool for tool in (await client.list_tools()).tools}
+                            self.assertEqual(len(listed), 15)
+                            self.assertTrue({'robot_arm_move', 'robot_arm_release'} <= set(listed))
+                            schema = listed['robot_arm_move'].input_schema
+                            self.assertEqual(schema['required'], ['request_id', 'reason', 'side', 'x', 'y', 'z'])
+                            self.assertFalse({'anyOf', 'oneOf'} & set(schema))
+                            self.assertIn('机身坐标', listed['robot_arm_move'].description)
+                            move_schema = listed['robot_move'].input_schema['properties']['segments']['items']
+                            self.assertEqual(move_schema['properties']['speed_m_s']['maximum'], 0.6)
+                            # No arm outlet behind this fake bridge: the tool answers, and says why not.
+                            reply = await client.call_tool('robot_arm_move', {
+                                'request_id': 'a1', 'reason': 'test', 'side': 'left', 'x': 0.3, 'y': 0.2, 'z': 0.2})
+                            self.assertTrue(reply.is_error)
+                            body = json.loads(reply.content[0].text)
+                            self.assertEqual(body['error'], 'arm_unavailable')
+                            invalid = await client.call_tool('robot_arm_move', {
+                                'request_id': 'a2', 'reason': 'test', 'side': 'both', 'x': 0.3, 'y': 0.2, 'z': 0.2})
+                            self.assertTrue(invalid.is_error)
+            self.assertEqual(robot.backend.motions(), [])
+        finally:
+            robot.close()
+
+    async def test_default_connection_never_offers_or_accepts_arm_tools(self):
+        robot = FakeRobot()
+        try:
+            parameters = StdioServerParameters(command=sys.executable,
+                args=['-m', 'agent_harness.codex_mcp'], env=robot.env(), cwd=str(ROOT))
+            async with stdio_client(parameters) as (read, write):
+                async with ClientSession(read, write) as client:
+                    initialized = await client.initialize()
+                    self.assertNotIn('## 手臂', initialized.instructions)
+                    self.assertNotIn('robot_arm_move', initialized.instructions)
+                    names = {tool.name for tool in (await client.list_tools()).tools}
+                    self.assertFalse({'robot_arm_move', 'robot_arm_release'} & names)
+                    reply = await client.call_tool('robot_arm_move', {
+                        'request_id': 'a1', 'reason': 'test', 'side': 'left', 'x': 0.3, 'y': 0.2, 'z': 0.2})
+                    self.assertTrue(reply.is_error)
+            self.assertEqual([call for call in robot.backend.calls
+                              if isinstance(call, dict) and str(call.get('op', '')).startswith('arm_')], [])
+        finally:
+            robot.close()
+
     async def test_append_final_uses_one_native_mcp_write_and_replays_without_resending(self):
         robot = FakeRobot()
         try:

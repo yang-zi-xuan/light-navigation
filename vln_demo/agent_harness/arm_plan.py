@@ -228,7 +228,8 @@ def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None
             "path_m": round(path_m, 3), "speed_m_s": round(path_m / duration, 3), "duration_s": round(duration, 3),
             "q_start": [float(value) for value in q_start],
             "points": [[float(value) for value in point[WAIST:]] for point in points],
-            "dt": [round(seconds, 4) for seconds in durations],
+            # Rounded up: a segment is never shorter than the speed limits allow.
+            "dt": [math.ceil(seconds * 1e4 - 1e-9) / 1e4 for seconds in durations],
             "q_end": [float(value) for value in points[-1]], "warnings": warnings}
     if via is not None:
         plan["via"] = _round(via)
