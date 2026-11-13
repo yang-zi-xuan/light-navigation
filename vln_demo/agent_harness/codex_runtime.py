@@ -178,21 +178,35 @@ class RobotRuntime:
         self.save()
         return token
 
-    async def status(self, detail=False):
-        arm = None
+    async def status(self, sections=None, detail=False):
+        """The whole robot status. ``sections`` is what the model asked to see.
+
+        The selection is recorded in the result and applied where the reply is
+        written for the model (model_projection); callers in this process, the
+        archive and a host around this runtime always get every part. Only the
+        parts that cost a request of their own are read on demand: sensor
+        health (``sensors``, or ``detail`` for callers in code) and the joint
+        angles (``arm_joints``).
+        """
+        sections = list(sections) if sections else None
+        want_sensors = detail or bool(sections and "sensors" in sections)
+        reads = [self.state()]
+        if want_sensors:
+            reads.append(self.rpc("snapshot", 800))
         if arm_enabled(self.controller):
-            if detail:
-                state, sensors, arm = await asyncio.gather(self.state(), self.rpc("snapshot", 800), self.arm_state())
-            else:
-                (state, arm), sensors = await asyncio.gather(self.state(), self.arm_state()), None
-        elif detail:
-            state, sensors = await asyncio.gather(self.state(), self.rpc("snapshot", 800))
-        else:
-            state, sensors = await self.state(), None
+            reads.append(self.arm_state())
+        replies = await asyncio.gather(*reads)
+        state = replies[0]
+        sensors = replies[1] if want_sensors else None
+        arm = replies[-1] if arm_enabled(self.controller) else None
         result = {"ok": bool(state.get("ok")), "backend": self.backend,
                   "state": compact_state(state), "observation_token": self.bind(state)}
+        if sections:
+            result["sections"] = sections
         if arm is not None:
             result["arm"] = self.arm_summary(arm)
+            if sections and "arm_joints" in sections:
+                result["arm_joints"] = self.arm_joints(arm)
         changed = self.controller_changed(state)
         if changed is not None:
             result["controller_changed"] = changed
@@ -736,6 +750,41 @@ class RobotRuntime:
         trajectory = arm.get("trajectory")
         if isinstance(trajectory, dict) and trajectory.get("active"):
             result["moving"] = {"remaining_s": trajectory.get("remaining_s")}
+        return result
+
+    def arm_joints(self, arm):
+        """Joint angles of the waist and both arms, measured and (while the arms are held) commanded."""
+        if "unavailable" in arm:
+            return {"state": "unavailable", "reason": arm["unavailable"]}
+        result = {"unit": "rad"}
+
+        def split(values):
+            return {"waist": [round(float(v), 3) for v in values[:3]],
+                    "left": [round(float(v), 3) for v in values[3:10]],
+                    "right": [round(float(v), 3) for v in values[10:17]]}
+
+        measured, commanded = arm.get("q"), arm.get("q_cmd")
+        if isinstance(measured, list) and len(measured) == 17:
+            result["measured"] = split(measured)
+            if isinstance(arm.get("joint_state_age_s"), (int, float)):
+                result["age_s"] = round(float(arm["joint_state_age_s"]), 3)
+            try:
+                import numpy as np
+                model = self.load_arm_model(arm.get("end_effector") or active_end_effector())
+                q = np.array(measured, dtype=float)
+                if np.all(np.isfinite(q)):
+                    # Where the hands really are; the `arm` part reports the commanded pose while they are held.
+                    result["hands_measured"] = {
+                        side: dict(zip("xyz", (round(float(v), 3) for v in model.tool_position(q, side))))
+                        for side in ("left", "right")}
+            except Exception as exc:
+                result["position_error"] = type(exc).__name__
+        else:
+            result["measured"] = None
+        if arm.get("engaged") and isinstance(commanded, list) and len(commanded) == 17:
+            result["commanded"] = split(commanded)
+            if isinstance(arm.get("tracking_error_rad"), (int, float)):
+                result["tracking_error_rad"] = round(float(arm["tracking_error_rad"]), 3)
         return result
 
     async def arm_move(self, args):

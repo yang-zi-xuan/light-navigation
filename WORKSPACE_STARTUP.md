@@ -190,6 +190,12 @@ bash run_codex.sh --cli --session verify robot_stop '{"reason":"验证结束"}'
 
 每条指令换一个新的 `request_id`；重复使用同一个只会返回原回执，不会再执行。命令行两次调用之间手臂保持被接管的状态。
 
+模型用 `robot_status` 的 `sections` 选要看的部分，不传时只有位姿、队列、运控和手的位置。命令行打印的是完整状态，不受选择影响；要看关节角：
+
+```bash
+bash run_codex.sh --cli --session verify robot_status '{"sections":["arm_joints"]}'
+```
+
 **行走（先做）**
 
 1. 分别在阻尼、站立、行走状态下运行 `controller-probe`，记下每种状态的 `mode`、`fsm_id`、`fsm_mode`。把行走状态的编号写进 [navigation_bridge_official.yaml](lidar_navigation/src/g1_navigation/navigation_bridge/config/navigation_bridge_official.yaml) 的 `walking_fsm_ids`（现在的 500、501、801 来自 SDK 头文件，没有在这台机器上核对）。`rpc_ms` 应为几毫秒。

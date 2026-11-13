@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 from jsonschema import Draft202012Validator
 
+from .model_projection import default_status_sections, status_sections
 from .motion_plan import calibration
 from .navigation_manual import tool_description
 from .pocket_camera import active_pocket_camera
@@ -76,6 +77,24 @@ PHONE_POINT = {"type": "object", "properties": {
     "required": ["longitude", "latitude"], "additionalProperties": False}
 
 
+STATUS_SECTION_TEXT = {
+    "pose": "位姿、定位和雷达是否可用",
+    "queue": "目标、队列和进度",
+    "control": "运控出口、直控和手柄接管",
+    "arm": "两只手的位置和是否被保持",
+    "arm_joints": "腰和双臂的关节角、实测的手位置",
+    "sensors": "各传感器是否有新数据",
+    "diagnostics": "各数据的时效和内部标识",
+}
+
+
+def status_sections_description(arm=False):
+    """What each part of robot_status holds, and what is returned when none is named."""
+    parts = "；".join("`{}` {}".format(name, STATUS_SECTION_TEXT[name]) for name in status_sections(arm))
+    return "本次要看的部分，越少越短：{}。不传时返回 {}。".format(
+        parts, "、".join("`{}`".format(name) for name in default_status_sections(arm)))
+
+
 def spec(description, properties, required=(), read_only=False):
     return {"description": description, "read_only": read_only,
             "inputSchema": {"type": "object", "properties": properties,
@@ -91,6 +110,7 @@ def catalogue(camera=None, controller=None):
     if controller not in CONTROLLERS:
         raise ValueError("unknown controller: " + str(controller))
     sources = BASE_SOURCES[:3] + POCKET_SOURCES[camera] + BASE_SOURCES[3:]
+    arm = arm_enabled(controller)
 
     def describe(name):
         return tool_description(name, camera, controller)
@@ -117,7 +137,9 @@ def catalogue(camera=None, controller=None):
             ["request_id", "coordinate_system", "destination"]),
         "robot_status": spec(
             describe("robot_status"),
-            {"detail": {"type": "boolean", "default": False, "description": "附传感器健康状态，不取图。"}}, read_only=True),
+            {"sections": {"type": "array", "items": {"type": "string", "enum": list(status_sections(arm))},
+                          "minItems": 1, "uniqueItems": True, "description": status_sections_description(arm)}},
+            read_only=True),
         "robot_observe": spec(
             describe("robot_observe"),
             {"sources": {"type": "array", "items": {"type": "string", "enum": sources},

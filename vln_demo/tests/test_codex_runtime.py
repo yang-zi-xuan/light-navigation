@@ -231,6 +231,27 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(more['status'], 'deferred')
         self.assertEqual(len(fake.motions()), 2)
 
+    async def test_status_records_the_selection_and_reads_sensor_health_only_on_request(self):
+        backend = Backend()
+        runtime = RobotRuntime(request=backend.request)
+        plain, _ = await runtime.call('robot_status', {})
+        self.assertNotIn('sections', plain)
+        self.assertNotIn('sensors', plain)
+        self.assertNotIn('snapshot', backend.calls)
+        chosen, _ = await runtime.call('robot_status', {'sections': ['pose', 'sensors']})
+        self.assertEqual(chosen['sections'], ['pose', 'sensors'])
+        self.assertEqual(chosen['sensors'], {'phone': {'age_ms': 20}})
+        self.assertEqual(backend.calls.count('snapshot'), 1)
+        # The runtime's own result is whole whatever was selected: the host, the archive and
+        # the motion binding read it. The selection is applied where the reply goes to the model.
+        self.assertEqual(chosen['state'], plain['state'])
+        self.assertIn(chosen['observation_token'], runtime.tokens)
+        for refused in ({'sections': []}, {'sections': ['arm']}, {'sections': ['arm_joints']}, {'detail': True}):
+            reply, _ = await runtime.call('robot_status', refused)
+            self.assertFalse(reply['ok'], refused)
+        internal = await runtime.status(detail=True)
+        self.assertIn('sensors', internal)
+
     async def test_status_keeps_restore_and_manual_step_fields(self):
         runtime, fake = self.runtime()
         fake.state.update(restored=True, restore_pending=False, restore_count=1, restored_from_session='map-0',

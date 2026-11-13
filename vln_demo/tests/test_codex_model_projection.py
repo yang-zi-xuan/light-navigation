@@ -70,6 +70,39 @@ def observation():
     }
 
 
+def status():
+    """A healthy robot_status as the runtime returns it while a goal is tracked (taken from a real session)."""
+    goal = {"goal_id": "ed428749fa26c9c0082d52f3c9cd78b9", "status": "tracking", "reason": "沿步道前方继续",
+            "x": -43, "y": -122.5, "progress": 0.0773336}
+    return {"ok": True, "backend": "lidar", "observation_token": "status-token", "future_field": "retain",
+            "elapsed_ms": 65.42,
+            "state": {
+                "ok": True, "ready": True, "status": "tracking", "reason": "new_target", "fresh": True,
+                "pose": {"x": -6.301010607849601, "y": -126.11492389218427, "yaw": 2.8650557690016236},
+                "frame_id": "map", "units": "m", "map_session_id": "10daa3e9e5-6288c94b", "control_epoch": 54,
+                "manual_latched": False, "remote_active": False, "operator_paused": False,
+                "owner_id": "codex_6fad4e2901324f67bb7c4626ca50ebad",
+                "bridge_age_s": 0.003203954000127851, "source_age_s": 1.04735673,
+                "observation_stamp_ns": 1794322829023212432,
+                "distances": {"travelled_m": 424.1327436067231, "goal_straight_line_m": 36.87659823182519,
+                              "active_path_total_m": 37.20336349319672, "active_path_remaining_m": 37.126029893196716},
+                "health": {"bridge": True, "odometry": True, "map": True, "lio": True},
+                "waypoint_queue": {"active_id": "walk-north", "completed": False, "has_final": True,
+                                   "final_goal": {"id": "walk-north", "status": "tracking", "x": -43, "y": -122.5,
+                                                  "relative": {"bearing_deg": 13.98384786356306,
+                                                               "distance_m": 36.898700725286524}},
+                                   "intermediates": [], "relative_pose_stamp_ns": 1794322829823165893, "revision": 57},
+                "planning_bounds_m": {"xmin": -53.2, "xmax": 46.8, "ymin": -174.60000000000002, "ymax": -74.6},
+                "history": {"source": "/static_history_obstacles", "stamp_ns": 1794322827923039436, "active_columns": 0},
+                "observation_ages": {"bridge_received_s": 0.04574176400001306, "lio_source_s": 0.627422836},
+                "manual_step": None, "restored": False, "restore_pending": False, "restore_count": 0,
+                "restored_from_session": None,
+                "session_lineage": {"previous_session": "10daa3e9e5-6288c94a"},
+                "deferred_writes": {"pending": 0, "expired": 0, "replayed": 0, "pending_ids": []},
+                "lidar_available": True, "control": {"available": True, "age_s": 0.0, "manual_step": None},
+                "active_goal": dict(goal), "last_goal": dict(goal), "future_state_field": "retain"}}
+
+
 def result():
     return {"ok": True, "backend": "lidar", "observations": [observation()],
             "information_archive": {"status": "queued", "record_path": "/archive/frame.json",
@@ -287,6 +320,104 @@ class NativeModelProjectionTests(unittest.TestCase):
             self.assertEqual(shown[key], original[key])
         original["state"]["health"]["lio"] = False
         self.assertEqual(compact_codex_result("robot_status", original), original)
+
+    def test_status_without_a_selection_shows_position_queue_and_control_only(self):
+        original = status()
+        before = copy.deepcopy(original)
+        shown = compact_codex_result("robot_status", original)
+        self.assertEqual(original, before, "the archive copy is never edited")
+        state = shown["state"]
+        for key in ("ok", "ready", "status", "reason", "fresh", "pose", "map_session_id", "health", "lidar_available",
+                    "waypoint_queue", "distances", "active_goal", "planning_bounds_m", "control", "manual_latched",
+                    "remote_active", "operator_paused", "manual_step", "future_state_field"):
+            self.assertIn(key, state)
+        for key in ("observation_ages", "bridge_age_s", "source_age_s", "observation_stamp_ns", "history",
+                    "session_lineage", "deferred_writes", "restore_count", "owner_id", "control_epoch", "frame_id",
+                    "units"):
+            self.assertNotIn(key, state, key + " is a diagnostic")
+        self.assertEqual((shown["observation_token"], shown["future_field"]), ("status-token", "retain"))
+        self.assertNotIn("sensors", shown, "sensor health is read only when asked for")
+        self.assertNotIn("last_goal", state, "the same goal is not repeated")
+        self.assertLess(len(json.dumps(shown)), .7 * len(json.dumps(original)))
+
+    def test_status_numbers_are_rounded_to_the_millimetre(self):
+        shown = compact_codex_result("robot_status", status())
+        self.assertEqual(shown["state"]["pose"], {"x": -6.301, "y": -126.115, "yaw": 2.865})
+        self.assertEqual(shown["state"]["distances"]["active_path_remaining_m"], 37.126)
+        self.assertEqual(shown["state"]["waypoint_queue"]["relative_pose_stamp_ns"], 1794322829823165893)
+
+    def test_status_shows_exactly_the_selected_parts(self):
+        keys = {"pose": "pose", "queue": "waypoint_queue", "control": "control", "diagnostics": "observation_ages"}
+        for sections in (["pose"], ["queue"], ["control"], ["diagnostics"], ["pose", "control"]):
+            shown = compact_codex_result("robot_status", {**status(), "sections": sections})
+            for name, key in keys.items():
+                self.assertEqual(key in shown["state"], name in sections, (sections, key))
+            self.assertNotIn("sections", shown)
+            # Never selected away: what the reply is, the binding token, and fields this table does not know.
+            for key in ("ok", "status", "reason", "fresh", "future_state_field"):
+                self.assertIn(key, shown["state"], (sections, key))
+            self.assertEqual((shown["ok"], shown["observation_token"], shown["future_field"]),
+                             (True, "status-token", "retain"))
+        diagnostics = compact_codex_result("robot_status", {**status(), "sections": ["diagnostics"]})["state"]
+        for key in ("bridge_age_s", "history", "session_lineage", "owner_id", "control_epoch"):
+            self.assertIn(key, diagnostics)
+
+    def test_a_status_with_a_problem_is_returned_whole_whatever_was_selected(self):
+        for change in (lambda s: s["health"].update(lio=False), lambda s: s.update(fresh=False),
+                       lambda s: s["control"].update(available=False), lambda s: s.update(ok=False, error="stale")):
+            original = {**status(), "sections": ["queue"]}
+            change(original["state"])
+            self.assertEqual(compact_codex_result("robot_status", copy.deepcopy(original)), original)
+        changed = {**status(), "sections": ["queue"], "controller_changed": {"running": "official"}}
+        self.assertEqual(compact_codex_result("robot_status", copy.deepcopy(changed)), changed)
+
+    def test_facts_that_change_what_can_be_done_show_with_every_selection(self):
+        cases = (({"restored": True, "restored_from_session": "map-zero"}, ("restored", "restored_from_session")),
+                 ({"restore_pending": True}, ("restore_pending",)),
+                 ({"manual_latched": True}, ("manual_latched",)),
+                 ({"remote_active": True}, ("remote_active",)),
+                 ({"operator_paused": True}, ("operator_paused",)),
+                 ({"lidar_available": False, "lidar_reason": "localization_not_ready"},
+                  ("lidar_available", "lidar_reason")),
+                 ({"deferred_writes": {"pending": 1, "expired": 0, "replayed": 0, "pending_ids": ["stop-1"]}},
+                  ("deferred_writes",)))
+        for change, visible in cases:
+            original = {**status(), "sections": ["diagnostics" if "manual_latched" in change else "queue"]}
+            original["state"].update(change)
+            shown = compact_codex_result("robot_status", original)["state"]
+            for key in visible:
+                self.assertEqual(shown[key], original["state"][key], key)
+        quiet = compact_codex_result("robot_status", {**status(), "sections": ["queue"]})["state"]
+        for key in ("restored", "manual_latched", "lidar_available", "deferred_writes"):
+            self.assertNotIn(key, quiet)
+
+    def test_the_arm_part_follows_the_selection_unless_the_arms_need_attention(self):
+        arm = {"engaged": True, "state": "holding", "end_effector": "rubber_hand", "frame": "body",
+               "left": {"x": 0.2654321, "y": 0.149, "z": 0.048}, "right": {"x": 0.262, "y": -0.151, "z": 0.046}}
+        joints = {"unit": "rad", "measured": {"waist": [0.0, 0.0, 0.0], "left": [0.1] * 7, "right": [0.1] * 7}}
+        default = compact_codex_result("robot_status", {**status(), "arm": arm})
+        self.assertEqual(default["arm"]["left"], {"x": 0.265, "y": 0.149, "z": 0.048})
+        self.assertNotIn("arm_joints", default)
+        self.assertNotIn("arm", compact_codex_result("robot_status", {**status(), "arm": arm, "sections": ["pose"]}))
+        selected = compact_codex_result("robot_status",
+                                        {**status(), "arm": arm, "arm_joints": joints, "sections": ["arm_joints"]})
+        self.assertEqual(selected["arm_joints"], joints)
+        self.assertNotIn("arm", selected)
+        self.assertNotIn("pose", selected["state"])
+        for notable in ({"fault": "tracking_error"}, {"hold": "paused"}, {"controller_walking": False},
+                        {"engaged": False, "state": "unavailable", "reason": "arm_outlet_unavailable"}):
+            shown = compact_codex_result("robot_status", {**status(), "arm": {**arm, **notable}, "sections": ["pose"]})
+            self.assertEqual(shown["arm"]["state"], {**arm, **notable}["state"], notable)
+
+    def test_state_attached_to_an_observation_reads_like_a_status_without_a_selection(self):
+        original = {**result(), "robot": status()}
+        shown = self.project(original)
+        self.assertIn("pose", shown["robot"]["state"])
+        self.assertIn("waypoint_queue", shown["robot"]["state"])
+        self.assertNotIn("history", shown["robot"]["state"])
+        self.assertEqual(shown["robot"]["observation_token"], "status-token")
+        original["robot"]["state"]["health"]["lio"] = False
+        self.assertEqual(self.project(original), original)
 
     def test_unknown_or_missing_success_shape_is_not_reinterpreted(self):
         for original in ({"state": observation()}, {"ok": True, "state": {"status": "waiting"}},

@@ -169,12 +169,21 @@ class ManualTagTests(unittest.TestCase):
         self.assertNotIn('Pocket', read_manual('none', 'official'))
         self.assertEqual(section('雷达图说明', 'pocket4', 'official'), section('雷达图说明', 'pocket4', 'custom'))
 
-    def test_only_the_robot_move_row_differs_between_controllers(self):
+    def test_only_the_robot_move_row_and_the_arm_parts_of_the_status_differ_between_controllers(self):
         custom, official = catalogue('pocket4', 'custom')[1], catalogue('pocket4', 'official')[1]
         self.assertEqual(set(custom), {name for name in official if not name.startswith('robot_arm_')})
         for name in custom:
-            if name != 'robot_move':
+            if name not in ('robot_move', 'robot_status'):
                 self.assertEqual(custom[name], official[name], name)
+        # The status has the same row; only the official controller can be asked for the arm parts.
+        self.assertEqual(custom['robot_status']['description'], official['robot_status']['description'])
+        parts = lambda tools: tools['robot_status']['inputSchema']['properties']['sections']
+        self.assertEqual([name for name in parts(official)['items']['enum'] if name not in parts(custom)['items']['enum']],
+                         ['arm', 'arm_joints'])
+        self.assertEqual([name for name in parts(official)['items']['enum'] if not name.startswith('arm')],
+                         parts(custom)['items']['enum'])
+        self.assertNotIn('arm', parts(custom)['description'])
+        self.assertIn('`arm_joints`', parts(official)['description'])
         self.assertNotIn('台阶', official['robot_move']['description'])
         self.assertIn('官方运控离开行走状态', official['robot_move']['description'])
 

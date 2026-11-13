@@ -526,16 +526,121 @@ def strip_geolocation(value):
     return result
 
 
+# ---- robot_status: the parts a model can ask for ---------------------------------
+# The runtime always returns the whole status, so archives, the host and the
+# motion bindings see everything. The model names the parts it wants; the same
+# selection is applied here, where the reply is written for the model.
+STATUS_SECTIONS = ("pose", "queue", "control", "sensors", "diagnostics")
+ARM_STATUS_SECTIONS = ("arm", "arm_joints")
+DEFAULT_STATUS_SECTIONS = ("pose", "queue", "control")
+# Keys of ``state`` by part. A key listed nowhere is shown with every selection,
+# so a field a later producer adds is never hidden by this table.
+_STATUS_STATE_KEYS = {
+    "pose": {"pose", "map_session_id", "health", "lidar_available", "lidar_reason",
+             "restored", "restore_pending", "restored_from_session"},
+    "queue": {"waypoint_queue", "distances", "active_goal", "pending_goal", "last_goal", "planning_bounds_m"},
+    "control": {"control", "manual_step", "manual_latched", "remote_active", "operator_paused",
+                "active", "remaining_s", "deadline_monotonic_s", "direct_protocol", "motion_backend"},
+    "diagnostics": {"frame_id", "units", "owner_id", "control_epoch", "bridge_session_id", "snapshot_id",
+                    "bridge_age_s", "source_age_s", "observation_stamp_ns", "history", "observation_ages",
+                    "session_lineage", "deferred_writes", "restore_count", "state_bridge_age_s",
+                    "state_source_age_s", "source_topics", "source_stamps_ns", "source_ages_s", "source_skew_s",
+                    "source_grid_topic", "esdf_reused", "esdf_age_s", "obstacles_age_s", "source_received_ages_s",
+                    "synchronized", "esdf_snapshot_reused", "freshness_basis", "rendered_stamp_ns"},
+}
+# What the arm block says only when the arms need attention.
+_STATUS_ARM_NOTABLE = ("fault", "hold", "controller_walking", "position_error", "reason")
+# Facts that change what the model may do next. Each is shown with every
+# selection while it holds, together with the fields that explain it.
+_STATUS_NOTABLE = (
+    ("lidar_available", False, ("lidar_reason",)),
+    ("restored", True, ("restored_from_session",)),
+    ("restore_pending", True, ()),
+    ("manual_latched", True, ()),
+    ("remote_active", True, ()),
+    ("operator_paused", True, ()),
+)
+
+
+def status_sections(arm=False):
+    """Names a model may pass as ``sections`` of robot_status."""
+    return STATUS_SECTIONS[:3] + (ARM_STATUS_SECTIONS if arm else ()) + STATUS_SECTIONS[3:]
+
+
+def default_status_sections(arm=False):
+    return DEFAULT_STATUS_SECTIONS + (("arm",) if arm else ())
+
+
+def _rounded(value, places=3):
+    """Millimetres and thousandths of a radian are finer than anything measured here."""
+    if isinstance(value, float):
+        return round(value, places) if math.isfinite(value) else value
+    if isinstance(value, dict):
+        return {key: _rounded(child, places) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_rounded(child, places) for child in value]
+    return value
+
+
+def _waiting_writes(state):
+    writes = state.get("deferred_writes")
+    return isinstance(writes, dict) and any(writes.get(key) for key in ("pending", "expired", "pending_ids"))
+
+
+def _codex_status(result):
+    """One robot status as the model asked for it.
+
+    A status that reports a problem is returned whole and untouched, whatever
+    was selected. A healthy one keeps the parts named in ``sections`` (the
+    position, queue and control parts when none were named), every field this
+    table does not know, and the token that binds a later motion to it.
+    """
+    state = result.get("state")
+    if (result.get("ok") is not True or not isinstance(state, dict) or state.get("ok") is not True
+            or _codex_problem(state) or result.get("controller_changed")
+            or _codex_problem({key: result[key] for key in ("arm", "arm_joints") if key in result})):
+        return result
+    arm = result.get("arm")
+    requested = result.get("sections")
+    if isinstance(requested, (list, tuple)) and requested:
+        selected = set(requested)
+    else:
+        selected = set(default_status_sections(isinstance(arm, dict)))
+    shown = _codex_observation(state)
+    if "diagnostics" in selected:
+        shown.update((key, copy.deepcopy(state[key])) for key in _CODEX_OBSERVATION_DIAGNOSTICS if key in state)
+    hidden = set().union(*(keys for name, keys in _STATUS_STATE_KEYS.items() if name not in selected))
+    if _waiting_writes(state):
+        hidden.discard("deferred_writes")
+    for key, value, related in _STATUS_NOTABLE:
+        if state.get(key) is value:
+            hidden.difference_update((key, *related))
+    shown = {key: value for key, value in shown.items() if key not in hidden}
+    if "last_goal" in shown and shown.get("active_goal") == shown["last_goal"]:
+        shown.pop("last_goal")  # The same goal, word for word.
+    view = {key: value for key, value in result.items() if key not in ("sections", "arm")}
+    view["state"] = shown
+    if isinstance(arm, dict) and ("arm" in selected or any(key in arm for key in _STATUS_ARM_NOTABLE)
+                                  or arm.get("state") == "unavailable"):
+        view["arm"] = arm
+    elif arm is not None and not isinstance(arm, dict):
+        view["arm"] = arm
+    return _rounded(view)
+
+
 def compact_codex_result(tool, data):
     """Detach native MCP presentation without changing bindings or archives.
 
-    Only healthy fused observations and status state lose known diagnostics.
-    Action receipts, other sources, unknown fields and any uncertain result
-    remain complete. Image blocks are transported separately and untouched.
+    Only healthy fused observations and status state lose known diagnostics,
+    and a healthy status shows the parts the model selected. Action receipts,
+    other sources, unknown fields and any uncertain result remain complete.
+    Image blocks are transported separately and untouched.
     """
     result = copy.deepcopy(data)
     if tool in {"robot_observe", "set_phone_navigation_view"} and not _geolocation_exposed():
         result = strip_geolocation(result)
+    if tool == "robot_status":
+        return _codex_status(result) if isinstance(result, dict) else result
     if (not isinstance(result, dict) or result.get("ok") is not True
             or _codex_problem(result)):
         return result
@@ -545,8 +650,7 @@ def compact_codex_result(tool, data):
             if isinstance(value, dict) and value.get("source") == "map_fused"
             and value.get("ok") is True else value
             for value in result["observations"]]
-    elif tool == "robot_status":
-        state = result.get("state")
-        if isinstance(state, dict) and state.get("ok") is True:
-            result["state"] = _codex_observation(state)
+        if isinstance(result.get("robot"), dict):
+            # The state attached by include_state reads like a robot_status without a selection.
+            result["robot"] = _codex_status(result["robot"])
     return result

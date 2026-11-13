@@ -123,9 +123,35 @@ class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
         # A healthy idle arm block must not make the status look like a failure to the compactor.
         self.assertTrue(status['ok'])
         self.assertEqual(compact_codex_result('robot_status', status)['arm'], arm)
-        detailed, _ = await self.runtime.call('robot_status', {'detail': True})
+        detailed, _ = await self.runtime.call('robot_status', {'sections': ['arm', 'sensors']})
         self.assertIn('arm', detailed)
         self.assertIn('sensors', detailed)
+        self.assertNotIn('arm_joints', detailed)
+
+    async def test_joint_angles_are_a_part_of_the_status_the_model_selects(self):
+        status, _ = await self.runtime.call('robot_status', {'sections': ['arm_joints']})
+        joints, arm = status['arm_joints'], self.sim.state()
+        self.assertEqual(joints['unit'], 'rad')
+        self.assertEqual([len(joints['measured'][part]) for part in ('waist', 'left', 'right')], [3, 7, 7])
+        np.testing.assert_allclose(joints['measured']['waist'] + joints['measured']['left'] + joints['measured']['right'],
+                                   arm['q'], atol=6e-4)
+        np.testing.assert_allclose([joints['hands_measured']['left'][k] for k in 'xyz'], self.hand('left', False),
+                                   atol=6e-4)
+        self.assertNotIn('commanded', joints, 'nothing is commanded while the arms are released')
+        shown = compact_codex_result('robot_status', status)
+        self.assertEqual(shown['arm_joints'], joints)
+        self.assertNotIn('arm', shown)
+        self.assertNotIn('pose', shown['state'])
+        self.assertLess(len(json.dumps(shown, separators=(',', ':'))), 700)
+
+        await self.runtime.call('robot_arm_move', move('m1'))
+        held, _ = await self.runtime.call('robot_status', {'sections': ['arm', 'arm_joints']})
+        joints, arm = held['arm_joints'], self.sim.state()
+        np.testing.assert_allclose(joints['commanded']['left'], arm['q_cmd'][3:10], atol=6e-4)
+        self.assertIn('tracking_error_rad', joints)
+        np.testing.assert_allclose([joints['hands_measured']['left'][k] for k in 'xyz'], self.hand('left', False),
+                                   atol=2e-3)
+        self.assertEqual(set(compact_codex_result('robot_status', held)) & {'arm', 'arm_joints'}, {'arm', 'arm_joints'})
 
     async def test_first_move_takes_the_arms_then_the_hand_arrives(self):
         target = [0.33, 0.22, 0.25]
