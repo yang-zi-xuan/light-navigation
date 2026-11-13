@@ -326,7 +326,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('Pocket 4', initialized.instructions)
                     self.assertNotIn('Pocket 3', initialized.instructions)
                     self.assertIn('正值向左', initialized.instructions)
-                    self.assertIn('尽量远的可靠目标', initialized.instructions)
+                    self.assertIn('最远的可靠目标', initialized.instructions)
                     self.assertIn('1.05 米', initialized.instructions)
                     self.assertIn('以直接视觉为主导', initialized.instructions)
                     self.assertIn('玻璃、细杆、栏杆', initialized.instructions)
