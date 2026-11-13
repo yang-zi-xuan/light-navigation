@@ -405,6 +405,23 @@ class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
         await resumed.close()
         self.sim.wait(lambda arm: arm['state'] == 'released')
 
+    async def test_a_host_that_closes_without_cancelling_hands_the_arms_back_itself(self):
+        saved = {}
+        runtime = RobotRuntime(request=self.backend.request, controller='official', checkpoint=saved.update)
+        self.assertIsNone(await runtime.arm_handback('host_session_over'), 'arms that were never taken')
+        self.assertEqual(self.sim.state()['state'], 'released')
+        await runtime.call('robot_arm_move', move('m1'))
+        self.assertTrue(saved['arm_engaged'])
+        handed = await runtime.arm_handback('host_session_over')
+        self.assertEqual((handed['ok'], handed['accepted']), (True, True))
+        self.sim.wait(lambda arm: arm['state'] == 'released')
+        self.assertEqual((runtime.arm_engaged, saved['arm_engaged']), (False, False))
+        # No receipt: it is not a model request, and a second one has nothing left to do.
+        self.assertEqual([rid for rid, record in runtime.records.items() if record['backend'] == 'arm'], ['m1'])
+        self.assertIsNone(await runtime.arm_handback('host_session_over'))
+        await runtime.close(cancel=False)
+        self.assertEqual(self.sim.state()['state'], 'released')
+
     async def test_a_lost_reply_blocks_further_arm_commands_until_resolved(self):
         await self.runtime.call('robot_arm_move', move('m1'))
         original = self.backend.request

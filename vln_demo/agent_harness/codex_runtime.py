@@ -916,6 +916,24 @@ class RobotRuntime:
             self.save()
         return result
 
+    async def arm_handback(self, reason):
+        """Give the arms back because nobody will command them any more; None when they are not taken.
+
+        Not a model request, so it leaves no receipt. ``close()`` does this for a
+        connection that ends. A host that closes with ``cancel=False``, which
+        leaves the robot as it is, calls it itself when its session is over.
+        """
+        if not self.arm_engaged:
+            return None
+        reply = await self.rpc({"op": "arm_release", "owner": self.arm_owner(), "reason": reason,
+                                "force": False}, 1500)
+        result = {key: reply.get(key) for key in ("ok", "accepted", "error")}
+        safe_emit(self.journal, "runtime.shutdown_arm_release", task_id=self.task_id, result=result)
+        if reply.get("accepted") or self.arm_outlet_absent(reply):
+            self.arm_engaged = False
+            self.save()
+        return result
+
     async def arm_release(self, args):
         """Hand both arms and the waist back to the official controller."""
         rid = args["request_id"]
@@ -1072,12 +1090,8 @@ class RobotRuntime:
                 receipt = await self.stop("codex_connection_closed")
                 safe_emit(self.journal, "runtime.shutdown_stop", task_id=self.task_id,
                           result=receipt)
-                if self.arm_engaged:
-                    # Nobody will command the arms after this connection: give them back.
-                    released = await self.rpc({"op": "arm_release", "owner": self.arm_owner(),
-                                               "reason": "codex_connection_closed", "force": False}, 1500)
-                    safe_emit(self.journal, "runtime.shutdown_arm_release", task_id=self.task_id,
-                              result={key: released.get(key) for key in ("ok", "accepted", "error")})
+                # Nobody will command the arms after this connection: give them back.
+                await self.arm_handback("codex_connection_closed")
             if self.depth is not None:
                 self.depth.close()
         finally:
