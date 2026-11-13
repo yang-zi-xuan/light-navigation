@@ -97,6 +97,7 @@
     "engage_s": 1.0,
     "release_s": 0.8,
     "fast_release_s": 0.2,
+    "rate_ramp_s": 0.25,
     "lowstate_hold_s": 0.1,
     "lowstate_release_s": 1.0,
     "status_stale_s": 2.0,

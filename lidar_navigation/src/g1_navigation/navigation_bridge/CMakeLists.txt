@@ -70,6 +70,15 @@ target_include_directories(navigation_bridge_sdk_node PRIVATE
 target_link_libraries(navigation_bridge_sdk_node
   ${UNITREE_SDK2_LIBRARY} ${DDSCXX_LIBRARY} ${DDS_LIBRARY} Threads::Threads)
 install(TARGETS navigation_bridge_sdk_node DESTINATION lib/${PROJECT_NAME})
+# Arm outlet for the official controller: rt/arm_sdk publisher behind its own local socket.
+add_executable(g1_arm_sdk_node src/g1_arm_sdk_node.cpp)
+target_compile_features(g1_arm_sdk_node PRIVATE cxx_std_17)
+target_include_directories(g1_arm_sdk_node PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${UNITREE_INCLUDE_DIR} ${DDS_INCLUDE_DIR} ${DDSCXX_INCLUDE_DIR})
+target_link_libraries(g1_arm_sdk_node
+  ${UNITREE_SDK2_LIBRARY} ${DDSCXX_LIBRARY} ${DDS_LIBRARY} jsoncpp_lib Threads::Threads)
+install(TARGETS g1_arm_sdk_node DESTINATION lib/${PROJECT_NAME})
 endif()
 
 install(TARGETS navigation_bridge_node relative_goal_bridge waypoint_queue
@@ -107,6 +116,18 @@ if(BUILD_TESTING)
   add_test(NAME test_arm_kinematics COMMAND test_arm_kinematics
     ${CMAKE_CURRENT_SOURCE_DIR}/config/g1_arm_model.json
     ${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/arm_kinematics_cases.json)
+  add_executable(test_arm_outlet_core test/test_arm_outlet_core.cpp)
+  target_compile_features(test_arm_outlet_core PRIVATE cxx_std_17)
+  target_compile_options(test_arm_outlet_core PRIVATE -UNDEBUG)
+  target_include_directories(test_arm_outlet_core PRIVATE include)
+  target_link_libraries(test_arm_outlet_core jsoncpp_lib)
+  add_test(NAME test_arm_outlet_core COMMAND test_arm_outlet_core
+    ${CMAKE_CURRENT_SOURCE_DIR}/config/g1_arm_model.json)
+  # The arm outlet's core and protocol with a simulated robot, for tests of the tool layer.
+  add_executable(g1_arm_outlet_sim test/g1_arm_outlet_sim.cpp)
+  target_compile_features(g1_arm_outlet_sim PRIVATE cxx_std_17)
+  target_include_directories(g1_arm_outlet_sim PRIVATE include)
+  target_link_libraries(g1_arm_outlet_sim jsoncpp_lib Threads::Threads)
   add_executable(test_waypoint_queue test/test_waypoint_queue.cpp)
   target_compile_features(test_waypoint_queue PRIVATE cxx_std_17)
   target_include_directories(test_waypoint_queue PRIVATE include)
