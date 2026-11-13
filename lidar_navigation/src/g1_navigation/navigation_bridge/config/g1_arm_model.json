@@ -1,0 +1,107 @@
+{
+  "description": "Unitree G1 (29 自由度) 腰部与双臂的运动学、末端和机身禁入体。手臂出口 g1_arm_sdk_node 与模型侧 arm_kinematics.py 读同一份文件。",
+  "source": {
+    "model": "g1_29dof_rev_1_0",
+    "file": "/home/unitree/pihai/hiking_deploy_g1/sim2sim/assets/scene/g1.xml",
+    "sha256_prefix": "08cc00db21fb75a2",
+    "transcribed": "2026-11-13",
+    "note": "关节位姿、轴和转角范围逐项抄录自该 MJCF（外部工程，只读）；每个关节位于子连杆原点，角度为弧度，四元数为 w,x,y,z。禁入体、末端和控制参数不来自 MJCF，见各自的 basis。"
+  },
+  "frames": {
+    "pelvis": "机身坐标：原点在骨盆中心，+x 前、+y 左、+z 上",
+    "torso": "torso_link，位于 waist_pitch 关节之后"
+  },
+  "motor_order": [
+    "waist_yaw", "waist_roll", "waist_pitch",
+    "left_shoulder_pitch", "left_shoulder_roll", "left_shoulder_yaw", "left_elbow",
+    "left_wrist_roll", "left_wrist_pitch", "left_wrist_yaw",
+    "right_shoulder_pitch", "right_shoulder_roll", "right_shoulder_yaw", "right_elbow",
+    "right_wrist_roll", "right_wrist_pitch", "right_wrist_yaw"
+  ],
+  "first_motor_index": 12,
+  "weight_motor_index": 29,
+  "chains": {
+    "waist": [
+      {"joint": "waist_yaw", "pos": [0.0, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0], "axis": [0, 0, 1], "range": [-2.618, 2.618]},
+      {"joint": "waist_roll", "pos": [-0.0039635, 0.0, 0.044], "quat": [1.0, 0.0, 0.0, 0.0], "axis": [1, 0, 0], "range": [-0.52, 0.52]},
+      {"joint": "waist_pitch", "pos": [0.0, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0], "axis": [0, 1, 0], "range": [-0.52, 0.52]}
+    ],
+    "left": [
+      {"joint": "left_shoulder_pitch", "pos": [0.0039563, 0.10022, 0.24778], "quat": [0.990264, 0.139201, 1.38722e-05, -9.86868e-05], "axis": [0, 1, 0], "range": [-3.0892, 2.6704]},
+      {"joint": "left_shoulder_roll", "pos": [0.0, 0.038, -0.013831], "quat": [0.990268, -0.139172, 0.0, 0.0], "axis": [1, 0, 0], "range": [-1.5882, 2.2515]},
+      {"joint": "left_shoulder_yaw", "pos": [0.0, 0.00624, -0.1032], "quat": [1.0, 0.0, 0.0, 0.0], "axis": [0, 0, 1], "range": [-2.618, 2.618]},
+      {"joint": "left_elbow", "pos": [0.015783, 0.0, -0.080518], "quat": [1.0, 0.0, 0.0, 0.0], "axis": [0, 1, 0], "range": [-1.0472, 2.0944]},
+      {"joint": "left_wrist_roll", "pos": [0.1, 0.00188791, -0.01], "quat": [1.0, 0.0, 0.0, 0.0], "axis": [1, 0, 0], "range": [-1.97222, 1.97222]},
+      {"joint": "left_wrist_pitch", "pos": [0.038, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0], "axis": [0, 1, 0], "range": [-1.61443, 1.61443]},
+      {"joint": "left_wrist_yaw", "pos": [0.046, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0], "axis": [0, 0, 1], "range": [-1.61443, 1.61443]}
+    ],
+    "right": [
+      {"joint": "right_shoulder_pitch", "pos": [0.0039563, -0.10021, 0.24778], "quat": [0.990264, -0.139201, 1.38722e-05, 9.86868e-05], "axis": [0, 1, 0], "range": [-3.0892, 2.6704]},
+      {"joint": "right_shoulder_roll", "pos": [0.0, -0.038, -0.013831], "quat": [0.990268, 0.139172, 0.0, 0.0], "axis": [1, 0, 0], "range": [-2.2515, 1.5882]},
+      {"joint": "right_shoulder_yaw", "pos": [0.0, -0.00624, -0.1032], "quat": [1.0, 0.0, 0.0, 0.0], "axis": [0, 0, 1], "range": [-2.618, 2.618]},
+      {"joint": "right_elbow", "pos": [0.015783, 0.0, -0.080518], "quat": [1.0, 0.0, 0.0, 0.0], "axis": [0, 1, 0], "range": [-1.0472, 2.0944]},
+      {"joint": "right_wrist_roll", "pos": [0.1, -0.00188791, -0.01], "quat": [1.0, 0.0, 0.0, 0.0], "axis": [1, 0, 0], "range": [-1.97222, 1.97222]},
+      {"joint": "right_wrist_pitch", "pos": [0.038, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0], "axis": [0, 1, 0], "range": [-1.61443, 1.61443]},
+      {"joint": "right_wrist_yaw", "pos": [0.046, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0], "axis": [0, 0, 1], "range": [-1.61443, 1.61443]}
+    ]
+  },
+  "end_effectors": {
+    "rubber_hand": {
+      "tool": [0.08, 0.0, 0.0],
+      "tip": [0.174, 0.0, 0.0],
+      "radius": 0.06,
+      "confirmed_on_robot": false,
+      "basis": "tool 为 MJCF 的 palm 标记点（腕偏航连杆坐标）；tip 和 radius 取自 rubber_hand 网格包围盒：安装偏移 0.0415 加网格长 0.132，半宽最大 0.063"
+    },
+    "dex3": {
+      "tool": [0.085, 0.0, 0.0],
+      "tip": [0.23, 0.0, 0.0],
+      "radius": 0.07,
+      "confirmed_on_robot": false,
+      "basis": "按手掌网格估计：假定安装偏移同橡胶手 0.0415，手掌长 0.087，tool 取掌心；tip 含伸直的手指约 0.10；radius 含拇指侧伸"
+    }
+  },
+  "arm_capsules": {
+    "forearm_radius": 0.045,
+    "forearm_from_elbow_m": 0.06,
+    "basis": "前臂取肘关节到腕偏航关节的连线上距肘 0.06 米之后的一段（肘部紧贴身侧，由上臂结构限位），手取腕偏航关节到 tip 的连线；MJCF 碰撞胶囊半径 0.035 加 0.01"
+  },
+  "keep_out": [
+    {"name": "torso", "frame": "torso", "shape": "capsule", "a": [0.01, 0.0, 0.02], "b": [0.01, 0.0, 0.30], "radius": 0.09,
+     "basis": "MJCF torso_collision（半径 0.09，z 0.08–0.20）上下延长到腰和肩"},
+    {"name": "head", "frame": "torso", "shape": "sphere", "c": [0.01, 0.0, 0.43], "radius": 0.11,
+     "basis": "MJCF head_collision（半径 0.06，z 0.43）放大到头部外壳和头顶雷达"},
+    {"name": "chest_devices", "frame": "torso", "shape": "box", "min": [0.05, -0.07, 0.12], "max": [0.15, 0.07, 0.33], "confirmed_on_robot": false,
+     "basis": "胸前手机及支架的占位估计：手机中心离地约 1.05 米（骨盆以上约 0.26 米），宽约 0.08、高约 0.16、连支架突出胸前约 0.05 米，四周各留 0.02 米。没有量过；Pocket 4 的安装位置未知，不在其内。需按实际位置和尺寸修正"},
+    {"name": "lower_body", "frame": "pelvis", "shape": "capsule", "a": [0.02, 0.0, -0.04], "b": [0.02, 0.0, -0.6], "radius": 0.09,
+     "basis": "骨盆和两腿之间的空间，不随步态变化。只挡住手伸进两腿之间和骨盆；大腿外侧和行走时前摆的腿不在其内（手自然下垂时本来就贴着大腿）"}
+  ],
+  "clearance_margin_m": 0.01,
+  "sample_spacing_m": 0.02,
+  "limits": {
+    "joint_margin_rad": 0.03,
+    "max_joint_speed_rad_s": 1.0,
+    "max_points": 64,
+    "max_duration_s": 60.0,
+    "min_segment_s": 0.02,
+    "start_tolerance_rad": 0.05,
+    "max_check_step_rad": 0.05,
+    "basis": "关节速度上限 1.0 rad/s 为保守取值（官方 arm_sdk 示例为 0.5 rad/s）"
+  },
+  "control": {
+    "rate_hz": 50.0,
+    "kp": {"waist": 60.0, "arm": 60.0, "wrist": 40.0},
+    "kd": {"waist": 1.5, "arm": 1.5, "wrist": 1.5},
+    "wrist_joints": ["left_wrist_pitch", "left_wrist_yaw", "right_wrist_pitch", "right_wrist_yaw"],
+    "motor_mode": 1,
+    "engage_s": 1.0,
+    "release_s": 0.8,
+    "fast_release_s": 0.2,
+    "lowstate_hold_s": 0.1,
+    "lowstate_release_s": 1.0,
+    "status_stale_s": 2.0,
+    "tracking_error_rad": 0.3,
+    "tracking_error_s": 0.5,
+    "basis": "增益和 50 Hz 取自宇树 g1_arm7_sdk_dds_example（kp 60、kd 1.5），腕部俯仰和偏航（5 N·m 电机）取 xr_teleoperate 的 40；其余为本工程取值，均未在实机核对"
+  }
+}

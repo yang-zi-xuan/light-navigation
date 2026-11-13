@@ -1,0 +1,183 @@
+"""Arm forward kinematics and body clearances; pure numpy, no hardware."""
+import json
+import math
+from pathlib import Path
+import unittest
+
+import numpy as np
+
+from agent_harness.arm_kinematics import (ARM, JOINTS, MODEL_PATH, OTHER_ARM, SIDES, ArmModel, PathClearance,
+                                          axis_rotation, point_box, point_segment, quat_matrix, segment_samples)
+
+FIXTURE = MODEL_PATH.parents[1] / 'test/fixtures/arm_kinematics_cases.json'
+# Torso origin in the pelvis frame with the waist at zero (waist_roll offset in the model).
+TORSO = np.array([-0.0039635, 0.0, 0.044])
+
+
+def pose(**joints):
+    model = ArmModel.load()
+    q = np.zeros(JOINTS)
+    for name, value in joints.items():
+        q[model.motor_order.index(name)] = value
+    return q
+
+
+class ArmKinematicsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.model = ArmModel.load()
+
+    def test_model_file_is_complete_and_names_its_source(self):
+        data = json.loads(MODEL_PATH.read_text(encoding='utf-8'))
+        self.assertEqual(data['source']['model'], 'g1_29dof_rev_1_0')
+        self.assertEqual(len(data['motor_order']), JOINTS)
+        self.assertEqual((data['first_motor_index'], data['weight_motor_index']), (12, 29))
+        self.assertEqual(data['motor_order'][:4], ['waist_yaw', 'waist_roll', 'waist_pitch', 'left_shoulder_pitch'])
+        self.assertEqual(data['motor_order'][-1], 'right_wrist_yaw')
+        self.assertEqual(set(data['end_effectors']), {'rubber_hand', 'dex3'})
+        # Nothing in this file has been checked against the real robot yet; it says so itself.
+        self.assertFalse(data['end_effectors']['dex3']['confirmed_on_robot'])
+        for volume in data['keep_out']:
+            self.assertIn(volume['frame'], ('torso', 'pelvis'))
+            self.assertIn(volume['shape'], ('capsule', 'sphere', 'box'))
+            self.assertTrue(volume['basis'])
+        with self.assertRaises(ValueError):
+            ArmModel.load('gripper')
+
+    def test_palm_position_matches_values_derived_independently_from_the_source_model(self):
+        for sign, side in ((1, 'left'), (-1, 'right')):
+            zero = self.model.tool_position(np.zeros(JOINTS), side) - TORSO
+            np.testing.assert_allclose(zero, [0.2837, sign * 0.1486, 0.0512], atol=1e-4)
+        bent = pose(left_shoulder_pitch=.35, left_shoulder_roll=.18, left_elbow=.87,
+                    right_shoulder_pitch=.35, right_shoulder_roll=-.18, right_elbow=.87)
+        np.testing.assert_allclose(self.model.tool_position(bent, 'left') - TORSO, [0.0328, 0.2288, -0.1744], atol=1e-4)
+        np.testing.assert_allclose(self.model.tool_position(bent, 'right') - TORSO, [0.0328, -0.2288, -0.1744], atol=1e-4)
+
+    def test_left_and_right_arms_mirror_each_other(self):
+        rng = np.random.default_rng(3)
+        mirror = np.array([1, -1, -1, 1, -1, 1, -1])      # pitch joints keep their sign, roll and yaw flip
+        for _ in range(20):
+            q = np.zeros(JOINTS)
+            left = rng.uniform(-1, 1, ARM)
+            q[self.model.arm_slice('left')] = left
+            q[self.model.arm_slice('right')] = left * mirror
+            a, b = self.model.tool_position(q, 'left'), self.model.tool_position(q, 'right')
+            # The source model's two shoulders differ by 0.01 mm in y and 0.03 mrad in tilt.
+            np.testing.assert_allclose(a * [1, -1, 1], b, atol=2e-4)
+
+    def test_waist_moves_both_hands_and_single_joints_move_the_expected_way(self):
+        base = pose(left_elbow=.5, right_elbow=.5)
+        hand = self.model.tool_position(base, 'left')
+        turned = base.copy(); turned[0] = math.pi / 2          # waist yaw left by 90 degrees
+        np.testing.assert_allclose(self.model.tool_position(turned, 'left'),
+                                   [-hand[1], hand[0], hand[2]], atol=5e-3)
+        raised = base.copy(); raised[self.model.motor_order.index('left_shoulder_pitch')] = -0.5
+        self.assertGreater(self.model.tool_position(raised, 'left')[2], hand[2] + 0.05,
+                           'negative shoulder pitch raises the hand forward and up')
+        out = base.copy(); out[self.model.motor_order.index('left_shoulder_roll')] = 0.6
+        self.assertGreater(self.model.tool_position(out, 'left')[1], hand[1] + 0.05,
+                           'positive left shoulder roll moves the hand outward')
+        # The right arm does not move when only left joints change.
+        np.testing.assert_allclose(self.model.tool_position(raised, 'right'), self.model.tool_position(base, 'right'))
+
+    def test_jacobian_matches_finite_differences(self):
+        rng = np.random.default_rng(11)
+        for _ in range(50):
+            q = rng.uniform(self.model.lower, self.model.upper)
+            for side in SIDES:
+                jacobian = self.model.jacobian(q, side)
+                self.assertEqual(jacobian.shape, (3, ARM))
+                first = self.model.arm_slice(side).start
+                for index in range(ARM):
+                    step = np.zeros(JOINTS); step[first + index] = 1e-6
+                    numeric = (self.model.tool_position(q + step, side) - self.model.tool_position(q - step, side)) / 2e-6
+                    np.testing.assert_allclose(jacobian[:, index], numeric, atol=1e-7)
+
+    def test_end_effector_profile_moves_the_tool_point_not_the_arm(self):
+        dex3 = ArmModel.load('dex3')
+        q = pose(left_elbow=.8)
+        rubber_arm, dex_arm = self.model.arm(q, 'left'), dex3.arm(q, 'left')
+        np.testing.assert_allclose(rubber_arm['wrist'], dex_arm['wrist'])
+        self.assertAlmostEqual(float(np.linalg.norm(rubber_arm['tool'] - rubber_arm['wrist'])), 0.08)
+        self.assertAlmostEqual(float(np.linalg.norm(dex_arm['tool'] - dex_arm['wrist'])), 0.085)
+        self.assertGreater(dex3.hand_radius, self.model.hand_radius)
+
+    def test_joint_limits_carry_the_margin(self):
+        elbow = self.model.motor_order.index('left_elbow')
+        self.assertAlmostEqual(self.model.upper[elbow], 2.0944 - 0.03)
+        self.assertAlmostEqual(self.model.lower[elbow], -1.0472 + 0.03)
+        self.assertTrue(self.model.within_limits(np.zeros(JOINTS)))
+        beyond = np.zeros(JOINTS); beyond[elbow] = 2.08
+        self.assertFalse(self.model.within_limits(beyond))
+        low, high = self.model.arm_limits('right')
+        self.assertEqual((len(low), len(high)), (ARM, ARM))
+        self.assertAlmostEqual(low[1], -2.2515 + 0.03)       # right shoulder roll mirrors the left
+
+    def test_geometry_helpers(self):
+        a, b = np.array([0., 0., 0.]), np.array([1., 0., 0.])
+        self.assertAlmostEqual(point_segment(np.array([.5, 2., 0.]), a, b), 2.0)
+        self.assertAlmostEqual(point_segment(np.array([-3., 4., 0.]), a, b), 5.0)       # beyond the start
+        self.assertAlmostEqual(point_segment(np.array([1., 0., 0.]), a, a), 1.0)        # a degenerate segment
+        low, high = np.array([0., 0., 0.]), np.array([1., 2., 3.])
+        self.assertAlmostEqual(point_box(np.array([2., 1., 1.]), low, high), 1.0)
+        self.assertAlmostEqual(point_box(np.array([2., 3., 1.]), low, high), math.sqrt(2))
+        self.assertAlmostEqual(point_box(np.array([.2, 1., 1.]), low, high), -0.2)       # depth when inside
+        self.assertEqual(len(segment_samples(a, b, 0.25)), 5)
+        self.assertEqual(len(segment_samples(a, a, 0.25)), 2)
+        np.testing.assert_allclose(quat_matrix([1, 0, 0, 0]), np.eye(3))
+        np.testing.assert_allclose(axis_rotation(np.array([0., 0., 1.]), math.pi / 2) @ [1, 0, 0], [0, 1, 0], atol=1e-12)
+
+    def test_natural_poses_are_clear_and_poses_inside_the_body_are_not(self):
+        for name, q in (('zero', np.zeros(JOINTS)),
+                        ('bent', pose(left_shoulder_pitch=.35, left_shoulder_roll=.18, left_elbow=.87,
+                                      right_shoulder_pitch=.35, right_shoulder_roll=-.18, right_elbow=.87))):
+            with self.subTest(pose=name):
+                self.assertGreaterEqual(min(self.model.clearances(q).values()), 0.0)
+        # In the zero pose the upper arm hangs and the forearm points forward. Negative
+        # left shoulder yaw swings the forearm inward; a negative elbow angle raises it.
+        chest = pose(left_shoulder_yaw=-1.3, left_elbow=-0.6)
+        clearances = self.model.clearances(chest)
+        self.assertLess(clearances['torso'], -0.05, clearances)
+        self.assertLess(clearances['chest_devices'], -0.05, clearances)
+        self.assertGreater(clearances['lower_body'], 0.0, clearances)
+        # Both forearms swung inward until the hands meet in front of the body.
+        together = pose(left_shoulder_yaw=-0.8, right_shoulder_yaw=0.8)
+        self.assertLess(self.model.clearances(together)[OTHER_ARM], -0.05)
+        # Arms hanging beside the hips, as the robot stands in standby: the hands rest
+        # against the thighs, inside the lower-body volume by a little.
+        hanging = pose(left_elbow=1.35, right_elbow=1.35)
+        self.assertLess(self.model.clearances(hanging)['lower_body'], 0.0)
+        self.assertGreater(self.model.clearances(hanging)['lower_body'], -0.05)
+        self.assertEqual(list(self.model.clearances(chest)),
+                         ['torso', 'head', 'chest_devices', 'lower_body', OTHER_ARM])
+
+    def test_a_path_may_leave_a_volume_it_starts_in_but_never_enter_or_go_deeper(self):
+        path = PathClearance({'torso': 0.05, 'lower_body': -0.02})
+        self.assertIsNone(path.step({'torso': 0.05, 'lower_body': -0.01}))
+        self.assertEqual(path.step({'torso': 0.05, 'lower_body': -0.03}), 'lower_body')
+        self.assertIsNone(path.step({'torso': 0.05, 'lower_body': 0.01}))
+        self.assertEqual(path.step({'torso': 0.05, 'lower_body': -0.001}), 'lower_body')
+        self.assertEqual(path.step({'torso': -0.01, 'lower_body': 0.02}), 'torso')
+        both = PathClearance({'torso': 0.1, 'head': 0.1})
+        self.assertEqual(both.step({'torso': -0.01, 'head': -0.05}), 'head')
+
+    def test_shared_fixture_pins_this_implementation_and_the_outlets(self):
+        fixture = json.loads(FIXTURE.read_text(encoding='utf-8'))
+        self.assertGreaterEqual(len(fixture['cases']), 20)
+        models = {name: ArmModel.load(name) for name in ('rubber_hand', 'dex3')}
+        for case in fixture['cases']:
+            model, q = models[case['end_effector']], np.array(case['q'])
+            for side in SIDES:
+                arm = model.arm(q, side)
+                for name in ('shoulder', 'elbow', 'wrist', 'tool', 'tip'):
+                    np.testing.assert_allclose(arm[name], case[side][name], atol=1e-12)
+            clearances = model.clearances(q)
+            self.assertEqual(set(clearances), set(case['clearances']))
+            for name, value in clearances.items():
+                self.assertAlmostEqual(
+                    value, case['clearances'][name], places=12,
+                    msg='the model file changed: regenerate with tests/make_arm_kinematics_fixture.py')
+
+
+if __name__ == '__main__':
+    unittest.main()

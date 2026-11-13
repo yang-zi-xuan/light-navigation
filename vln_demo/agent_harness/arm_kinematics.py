@@ -1,0 +1,252 @@
+"""Forward kinematics of the G1 waist and arms, and the body volumes the arms stay out of.
+
+All constants come from one file shared with the arm outlet process
+(``navigation_bridge/config/g1_arm_model.json``, transcribed from the 29-DoF
+model); the outlet repeats the clearance check on every trajectory it receives,
+so both sides must sample and measure in exactly the same way.
+
+Frame: the pelvis ("body frame" in the manual) — origin at the pelvis centre,
++x forward, +y left, +z up. A configuration is 17 joint angles in motor order:
+waist yaw, roll, pitch, then seven joints of the left arm and seven of the right.
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+
+MODEL_PATH = (Path(__file__).resolve().parents[2]
+              / "lidar_navigation/src/g1_navigation/navigation_bridge/config/g1_arm_model.json")
+SIDES = ("left", "right")
+WAIST, ARM = 3, 7
+JOINTS = WAIST + 2 * ARM
+# Index of the elbow joint and of the last joint (wrist yaw) within one arm.
+ELBOW, WRIST = 3, 6
+OTHER_ARM = "other_arm"
+
+
+def quat_matrix(quat):
+    w, x, y, z = (float(value) for value in quat)
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    w, x, y, z = w / norm, x / norm, y / norm, z / norm
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                     [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                     [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
+
+
+def axis_rotation(axis, angle):
+    """Rotation by ``angle`` about a unit ``axis`` (Rodrigues)."""
+    x, y, z = axis
+    c, s = math.cos(angle), math.sin(angle)
+    k = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+    return np.eye(3) + s * k + (1 - c) * (k @ k)
+
+
+def point_segment(point, a, b):
+    """Distance from ``point`` to the segment a-b."""
+    ab = b - a
+    length2 = float(ab @ ab)
+    t = 0.0 if length2 <= 1e-18 else min(1.0, max(0.0, float((point - a) @ ab) / length2))
+    return float(np.linalg.norm(point - (a + t * ab)))
+
+
+def point_box(point, low, high):
+    """Distance from ``point`` to an axis-aligned box; negative depth when inside."""
+    outside = np.maximum(np.maximum(low - point, point - high), 0.0)
+    distance = float(np.linalg.norm(outside))
+    if distance > 0.0:
+        return distance
+    return -float(np.min(np.minimum(point - low, high - point)))
+
+
+def segment_samples(a, b, spacing):
+    """Points along a-b, both ends included, no farther apart than ``spacing``."""
+    count = max(1, int(math.ceil(float(np.linalg.norm(b - a)) / spacing - 1e-9)))
+    return [a + (b - a) * (index / count) for index in range(count + 1)]
+
+
+class ArmModel:
+    def __init__(self, data, end_effector="rubber_hand"):
+        if end_effector not in data["end_effectors"]:
+            raise ValueError("unknown end effector: " + str(end_effector))
+        self.data = data
+        self.end_effector = end_effector
+        self.motor_order = list(data["motor_order"])
+        self.first_motor_index = int(data["first_motor_index"])
+        if len(self.motor_order) != JOINTS:
+            raise ValueError("arm model must list 17 joints")
+        self.chains = {}
+        for name in ("waist",) + SIDES:
+            self.chains[name] = [(np.array(joint["pos"], dtype=float), quat_matrix(joint["quat"]),
+                                  np.array(joint["axis"], dtype=float)) for joint in data["chains"][name]]
+        order = [joint["joint"] for name in ("waist",) + SIDES for joint in data["chains"][name]]
+        if order != self.motor_order:
+            raise ValueError("arm model chains do not follow the motor order")
+        ranges = [joint["range"] for name in ("waist",) + SIDES for joint in data["chains"][name]]
+        margin = float(data["limits"]["joint_margin_rad"])
+        self.lower = np.array([low for low, _ in ranges]) + margin
+        self.upper = np.array([high for _, high in ranges]) - margin
+        tool = data["end_effectors"][end_effector]
+        self.tool = np.array(tool["tool"], dtype=float)
+        self.tip = np.array(tool["tip"], dtype=float)
+        self.hand_radius = float(tool["radius"])
+        self.forearm_radius = float(data["arm_capsules"]["forearm_radius"])
+        self.forearm_start = float(data["arm_capsules"]["forearm_from_elbow_m"])
+        self.margin = float(data["clearance_margin_m"])
+        self.spacing = float(data["sample_spacing_m"])
+        self.volumes = []
+        for volume in data["keep_out"]:
+            if volume["frame"] not in ("torso", "pelvis"):
+                raise ValueError("unknown keep-out frame: " + str(volume["frame"]))
+            if volume["shape"] == "capsule":
+                a, b, radius = volume["a"], volume["b"], volume["radius"]
+            elif volume["shape"] == "sphere":
+                a, b, radius = volume["c"], volume["c"], volume["radius"]
+            elif volume["shape"] == "box":
+                a, b, radius = volume["min"], volume["max"], 0.0
+            else:
+                raise ValueError("unknown keep-out shape: " + str(volume["shape"]))
+            self.volumes.append((volume["name"], volume["frame"] == "torso", volume["shape"],
+                                 np.array(a, dtype=float), np.array(b, dtype=float), float(radius)))
+
+    @classmethod
+    def load(cls, end_effector="rubber_hand", path=None):
+        with Path(path or MODEL_PATH).open(encoding="utf-8") as stream:
+            return cls(json.load(stream), end_effector)
+
+    # ---- configuration layout -------------------------------------------------
+    @staticmethod
+    def arm_slice(side):
+        start = WAIST + (0 if side == "left" else ARM)
+        return slice(start, start + ARM)
+
+    def arm_limits(self, side):
+        index = self.arm_slice(side)
+        return self.lower[index], self.upper[index]
+
+    def within_limits(self, q, tolerance=1e-9):
+        q = np.asarray(q, dtype=float)
+        return bool(np.all(q >= self.lower - tolerance) and np.all(q <= self.upper + tolerance))
+
+    # ---- forward kinematics ---------------------------------------------------
+    def torso(self, q):
+        """Rotation and origin of the torso frame in the pelvis frame."""
+        rotation, origin = np.eye(3), np.zeros(3)
+        for (pos, fixed, axis), angle in zip(self.chains["waist"], q[:WAIST]):
+            origin = origin + rotation @ pos
+            rotation = rotation @ fixed @ axis_rotation(axis, float(angle))
+        return rotation, origin
+
+    def arm(self, q, side):
+        """Joint origins, joint axes and hand points of one arm in the pelvis frame."""
+        q = np.asarray(q, dtype=float)
+        rotation, origin = self.torso(q)
+        origins, axes = [], []
+        for (pos, fixed, axis), angle in zip(self.chains[side], q[self.arm_slice(side)]):
+            origin = origin + rotation @ pos
+            rotation = rotation @ fixed
+            origins.append(origin)
+            axes.append(rotation @ axis)
+            rotation = rotation @ axis_rotation(axis, float(angle))
+        return {"origins": origins, "axes": axes, "rotation": rotation,
+                "shoulder": origins[0], "elbow": origins[ELBOW], "wrist": origins[WRIST],
+                "tool": origin + rotation @ self.tool, "tip": origin + rotation @ self.tip}
+
+    def tool_position(self, q, side):
+        return self.arm(q, side)["tool"]
+
+    @staticmethod
+    def arm_jacobian(arm):
+        """d(tool position) / d(arm joint angles), 3 x 7, from one ``arm()`` result."""
+        return np.column_stack([np.cross(axis, arm["tool"] - origin)
+                                for axis, origin in zip(arm["axes"], arm["origins"])])
+
+    def jacobian(self, q, side):
+        return self.arm_jacobian(self.arm(q, side))
+
+    # ---- clearance from the body ---------------------------------------------
+    def capsules(self, q, side):
+        """The forearm and the hand of one arm: (start, end, radius)."""
+        arm = self.arm(q, side)
+        along = arm["wrist"] - arm["elbow"]
+        length = float(np.linalg.norm(along))
+        # The elbow itself rides against the side of the body; the checked part starts past it.
+        start = arm["elbow"] + along * (min(self.forearm_start, length) / length if length > 1e-9 else 0.0)
+        return [(start, arm["wrist"], self.forearm_radius), (arm["wrist"], arm["tip"], self.hand_radius)]
+
+    def clearances(self, q):
+        """Smallest gap in metres between both forearms and hands and each volume.
+
+        A negative value is how far inside (margin included) the arms are. The
+        key ``other_arm`` is the gap between the two arms themselves.
+        """
+        q = np.asarray(q, dtype=float)
+        torso_rotation, torso_origin = self.torso(q)
+        capsules = {side: self.capsules(q, side) for side in SIDES}
+        points, radii = {}, {}
+        for side in SIDES:
+            sampled = [(point, radius) for a, b, radius in capsules[side]
+                       for point in segment_samples(a, b, self.spacing)]
+            points[side] = np.array([point for point, _ in sampled])
+            radii[side] = np.array([radius for _, radius in sampled])
+        everything = np.vstack([points[side] for side in SIDES])
+        reach = np.concatenate([radii[side] for side in SIDES]) + self.margin
+        # Row vectors: (p - origin) @ R is R^T (p - origin), the point in the torso frame.
+        in_torso = (everything - torso_origin) @ torso_rotation
+        result = {}
+        for name, torso_frame, shape, a, b, radius in self.volumes:
+            local = in_torso if torso_frame else everything
+            if shape == "box":
+                outside = np.maximum(np.maximum(a - local, local - b), 0.0)
+                distance = np.linalg.norm(outside, axis=1)
+                depth = np.min(np.minimum(local - a, b - local), axis=1)
+                gap = np.where(distance > 0.0, distance, -depth)
+            else:
+                gap = _points_segment(local, a, b) - radius
+            result[name] = float(np.min(gap - reach))
+        best = math.inf
+        for side, other in (("left", "right"), ("right", "left")):
+            for a, b, other_radius in capsules[other]:
+                gap = _points_segment(points[side], a, b) - radii[side] - other_radius - self.margin
+                best = min(best, float(np.min(gap)))
+        result[OTHER_ARM] = best
+        return result
+
+
+def _points_segment(points, a, b):
+    """Distances from each row of ``points`` to the segment a-b."""
+    ab = b - a
+    length2 = float(ab @ ab)
+    if length2 <= 1e-18:
+        return np.linalg.norm(points - a, axis=1)
+    along = np.clip(((points - a) @ ab) / length2, 0.0, 1.0)
+    return np.linalg.norm(points - (a + along[:, None] * ab), axis=1)
+
+
+class PathClearance:
+    """Decide, configuration by configuration, whether a path stays clear of the body.
+
+    The first configuration is where the arms already are. An arm that starts
+    inside a volume may leave it, never go deeper; once out it stays out. The
+    arm outlet applies the same rule (arm_kinematics.hpp).
+    """
+    TOLERANCE = 1e-3
+
+    def __init__(self, start):
+        self.best = dict(start)
+        self.escaped = {name: value >= 0.0 for name, value in start.items()}
+
+    def step(self, clearances):
+        """Name of the volume this configuration enters, or None when it is acceptable."""
+        blocking = None
+        for name, value in clearances.items():
+            if value >= 0.0:
+                self.escaped[name] = True
+            elif self.escaped[name] or value < self.best[name] - self.TOLERANCE:
+                if blocking is None or value < clearances[blocking]:
+                    blocking = name
+            else:
+                self.best[name] = max(self.best[name], value)
+        return blocking
