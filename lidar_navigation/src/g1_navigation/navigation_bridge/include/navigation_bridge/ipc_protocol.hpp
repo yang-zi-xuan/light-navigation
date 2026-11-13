@@ -50,7 +50,7 @@ struct IpcStatus
   std::int64_t monotonic_ns{0};
   // Output sink actually in use and the official controller's state machine.
   std::uint8_t sink{0};
-  std::uint8_t reserved{0};
+  std::uint8_t controller_state{0};
   std::uint16_t reserved2{0};
   std::int16_t fsm_id{0};
   std::int16_t fsm_mode{0};
@@ -59,10 +59,16 @@ static_assert(sizeof(IpcCommand) == 48U, "Unexpected navigation bridge IPC ABI")
 static_assert(sizeof(IpcStatus) == 64U, "Unexpected status IPC ABI");
 // Fields that describe what the outlet is currently driving.
 enum class SinkKind : std::uint8_t {None = 0, Stick = 1, Loco = 2};
+// What an observing sink last learned about its controller. Unobserved: a sink
+// that cannot see its consumer (the joystick topic of the custom policy).
+enum class ControllerState : std::uint8_t {
+  Unknown = 0, Walking = 1, NotWalking = 2, Released = 3, Unreachable = 4, Unobserved = 5
+};
 struct IpcOutput
 {
   std::uint8_t sink{0};
   std::uint8_t walking{0};
+  std::uint8_t state{0};
   std::int16_t fsm_id{0};
   std::int16_t fsm_mode{0};
 };
@@ -89,6 +95,18 @@ inline const char *gateReasonName(GateReason reason)
     case GateReason::Paused: return "explicit_pause";
     case GateReason::InvalidRemote: return "invalid_handheld";
     case GateReason::Holding: return "controller_not_ready";
+  }
+  return "unknown";
+}
+inline const char *controllerStateName(std::uint8_t state)
+{
+  switch (static_cast<ControllerState>(state)) {
+    case ControllerState::Walking: return "walking";
+    case ControllerState::NotWalking: return "not_walking";
+    case ControllerState::Released: return "released";
+    case ControllerState::Unreachable: return "unreachable";
+    case ControllerState::Unobserved: return "unobserved";
+    case ControllerState::Unknown: break;
   }
   return "unknown";
 }

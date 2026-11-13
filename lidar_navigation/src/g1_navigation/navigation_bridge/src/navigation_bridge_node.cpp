@@ -380,6 +380,7 @@ private:
          << ",\"sdk_paused\":" << ((status_.flags & (Paused | Holding)) ? "true" : "false")
          << ",\"controller_holding\":" << ((status_.flags & Holding) ? "true" : "false")
          << ",\"sink\":\"" << sinkName(seen ? status_.sink : 0) << "\""
+         << ",\"controller_state\":\"" << controllerStateName(seen ? status_.controller_state : 0) << "\""
          << ",\"fsm_id\":" << status_.fsm_id << ",\"fsm_mode\":" << status_.fsm_mode
          << ",\"control_enabled\":" << (control_enabled_ ? "true" : "false")
          << ",\"fusion_mode\":" << (fusion_mode_ ? "true" : "false")

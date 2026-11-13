@@ -33,15 +33,18 @@ public:
   {
     output_.sink = static_cast<std::uint8_t>(kind);
     output_.walking = observed_controller ? 0 : 1;
+    output_.state = static_cast<std::uint8_t>(
+      observed_controller ? ControllerState::Unknown : ControllerState::Unobserved);
     gate_.setHolding(observed_controller);
   }
 
   // The controller's state as last seen by the sink. A controller that stops
   // walking holds the outlet until the operator resumes; one that was already
   // walking when this outlet first saw it needs no resume.
-  void observe(bool walking, int fsm_id, int fsm_mode)
+  void observe(bool walking, int fsm_id, int fsm_mode, ControllerState state)
   {
     output_.walking = walking ? 1 : 0;
+    output_.state = static_cast<std::uint8_t>(state);
     output_.fsm_id = static_cast<std::int16_t>(fsm_id); output_.fsm_mode = static_cast<std::int16_t>(fsm_mode);
     if (!walking) {
       gate_.setHolding(true); pending_ = false; neutral();
@@ -82,7 +85,7 @@ public:
     }
     if (packet.kind == IpcKind::Command) return false;
     reply = gate_.status(now, packet.sequence, accepted);
-    reply.sink = output_.sink;
+    reply.sink = output_.sink; reply.controller_state = output_.state;
     reply.fsm_id = output_.fsm_id; reply.fsm_mode = output_.fsm_mode;
     return true;
   }

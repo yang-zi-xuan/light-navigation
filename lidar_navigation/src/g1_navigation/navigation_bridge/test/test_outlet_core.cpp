@@ -66,6 +66,9 @@ int main()
   // Status queries and operations are answered with the request sequence.
   check(core.packet(operation(IpcKind::Status, 77), t + 520 * kMs, reply) && reply.reply_sequence == 77 &&
         (reply.flags & Ready) && !(reply.flags & OperationAccepted), "status query: answered, nothing accepted");
+  check(reply.sink == static_cast<std::uint8_t>(SinkKind::Stick) &&
+        reply.controller_state == static_cast<std::uint8_t>(ControllerState::Unobserved),
+        "the joystick output reports that it cannot see its controller");
 
   // Handheld input wins at once and releases at neutral.
   core.remote({0, .4F, 0, 0, 0}, RemoteSource::WirelessController, t + 600 * kMs);
@@ -112,22 +115,24 @@ int main()
         "an observed controller starts held");
   loco.packet(command(1), t, reply);
   check(loco.packet(operation(IpcKind::Status, 90), t, reply) && !(reply.flags & Ready) &&
-        (reply.flags & Holding) && reply.reason == GateReason::Holding && reply.sink == 2,
+        (reply.flags & Holding) && reply.reason == GateReason::Holding && reply.sink == 2 &&
+        reply.controller_state == static_cast<std::uint8_t>(ControllerState::Unknown),
         "output is held and the sink is reported before the controller is seen walking");
-  loco.observe(true, 500, 0);
+  loco.observe(true, 500, 0, ControllerState::Walking);
   check(loco.output().walking == 1 && loco.output().fsm_id == 500 &&
         loco.packet(operation(IpcKind::Status, 91), t + kMs, reply) && (reply.flags & Ready) &&
-        !(reply.flags & Holding) && reply.fsm_id == 500,
+        !(reply.flags & Holding) && reply.fsm_id == 500 &&
+        reply.controller_state == static_cast<std::uint8_t>(ControllerState::Walking),
         "a controller already walking when first seen needs no resume");
   loco.packet(command(2), t + 2 * kMs, reply);
   check(loco.flush(t + 2 * kMs) && loco_sink.written.size() == 1, "output flows while walking");
-  loco.observe(false, 1, 0);
+  loco.observe(false, 1, 0, ControllerState::NotWalking);
   check(loco.output().walking == 0 && loco_sink.neutrals == 1, "the controller leaving walking state goes neutral");
   loco.packet(command(3), t + 3 * kMs, reply);
   check(loco.flush(t + 3 * kMs) && loco_sink.written.size() == 1, "a stopped controller takes no commands");
   check(loco.packet(operation(IpcKind::Resume, 92), t + 4 * kMs, reply) && !(reply.flags & OperationAccepted),
         "resume is refused while the controller is not walking");
-  loco.observe(true, 500, 0);
+  loco.observe(true, 500, 0, ControllerState::Walking);
   check(loco.packet(operation(IpcKind::Status, 93), t + 5 * kMs, reply) && (reply.flags & Holding),
         "a returning controller stays held until the operator resumes");
   check(loco.packet(operation(IpcKind::Resume, 94), t + 6 * kMs, reply) && (reply.flags & OperationAccepted) &&

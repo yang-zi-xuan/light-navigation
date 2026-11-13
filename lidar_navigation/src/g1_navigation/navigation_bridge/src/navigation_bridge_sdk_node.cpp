@@ -1,3 +1,4 @@
+#include "navigation_bridge/loco_sink.hpp"
 #include "navigation_bridge/outlet_core.hpp"
 #include "navigation_bridge/unix_datagram_receiver.hpp"
 
@@ -16,6 +17,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -27,6 +29,8 @@
 #include <unitree/robot/channel/channel_factory.hpp>
 #include <unitree/robot/channel/channel_publisher.hpp>
 #include <unitree/robot/channel/channel_subscriber.hpp>
+#include <unitree/robot/b2/motion_switcher/motion_switcher_client.hpp>
+#include <unitree/robot/g1/loco/g1_loco_client.hpp>
 
 using unitree::robot::ChannelFactory;
 using unitree::robot::ChannelPublisher;
@@ -58,7 +62,41 @@ struct Options
   int domain_id{0};
   double timeout_s{0.2};
   bool fusion{false};
+  // Official controller output (--sink loco).
+  LocoConfig loco;
+  double rpc_timeout_s{0.3};
+  // Read-only: print the official controller's mode and state machine, send nothing else.
+  bool probe_only{false};
+  int probe_count{0};
 };
+double number(const std::string &key, const char *value)
+{
+  char *end = nullptr; const double parsed = std::strtod(value, &end);
+  if (*end || end == value || !std::isfinite(parsed)) throw std::invalid_argument("Invalid number for " + key);
+  return parsed;
+}
+std::vector<int> integers(const std::string &key, const char *value)
+{
+  std::vector<int> out; const std::string text(value); std::size_t start = 0;
+  while (start <= text.size()) {
+    const auto comma = text.find(',', start);
+    const auto item = text.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+    if (!item.empty()) {
+      char *end = nullptr; const long parsed = std::strtol(item.c_str(), &end, 10);
+      if (*end || parsed < -32768 || parsed > 32767) throw std::invalid_argument("Invalid integer list for " + key);
+      out.push_back(static_cast<int>(parsed));
+    }
+    if (comma == std::string::npos) break;
+    start = comma + 1;
+  }
+  return out;
+}
+bool boolean(const std::string &key, const char *value)
+{
+  const std::string text(value);
+  if (text != "true" && text != "false") throw std::invalid_argument(key + " must be true or false");
+  return text == "true";
+}
 Options parseOptions(int argc, char **argv)
 {
   Options out;
@@ -79,14 +117,29 @@ Options parseOptions(int argc, char **argv)
       if (*end || end == value || !std::isfinite(out.timeout_s) || out.timeout_s <= 0)
         throw std::invalid_argument("Invalid timeout");
     } else if (key == "--sink") {
-      if (std::string(value) != "stick") throw std::invalid_argument("--sink must be stick");
+      if (std::string(value) != "stick" && std::string(value) != "loco")
+        throw std::invalid_argument("--sink must be stick or loco");
       out.sink = value;
-    } else if (key == "--fusion") {
-      if (std::string(value) != "true" && std::string(value) != "false")
-        throw std::invalid_argument("--fusion must be true or false");
-      out.fusion = std::string(value) == "true";
-    } else throw std::invalid_argument("Unknown option " + key);
+    } else if (key == "--fusion") out.fusion = boolean(key, value);
+    else if (key == "--probe-only") out.probe_only = boolean(key, value);
+    else if (key == "--probe-count") out.probe_count = static_cast<int>(number(key, value));
+    else if (key == "--rpc-timeout") out.rpc_timeout_s = number(key, value);
+    else if (key == "--loco-deadband") out.loco.deadband = number(key, value);
+    else if (key == "--loco-forward") out.loco.forward_speed_mps = number(key, value);
+    else if (key == "--loco-backward") out.loco.backward_speed_mps = number(key, value);
+    else if (key == "--loco-lateral") out.loco.lateral_speed_mps = number(key, value);
+    else if (key == "--loco-yaw") out.loco.yaw_speed_rad_s = number(key, value);
+    else if (key == "--loco-send-rate") out.loco.send_period_s = 1.0 / number(key, value);
+    else if (key == "--loco-duration") out.loco.command_duration_s = number(key, value);
+    else if (key == "--loco-neutral-duration") out.loco.neutral_duration_s = number(key, value);
+    else if (key == "--loco-poll-period") out.loco.poll_period_s = number(key, value);
+    else if (key == "--loco-walking-fsm") out.loco.walking_fsm_ids = integers(key, value);
+    else if (key == "--loco-walking-modes") out.loco.walking_fsm_modes = integers(key, value);
+    else throw std::invalid_argument("Unknown option " + key);
   }
+  if ((out.sink == "loco" || out.probe_only) &&
+      (!validLocoConfig(out.loco) || !std::isfinite(out.rpc_timeout_s) || out.rpc_timeout_s <= 0))
+    throw std::invalid_argument("Invalid official controller output options");
   if (out.socket_path.empty() || out.socket_path.size() >= sizeof(sockaddr_un::sun_path))
     throw std::invalid_argument("Invalid socket path");
   return out;
@@ -126,6 +179,54 @@ public:
 private:
   ChannelPublisher<WirelessController_> &publisher_;
 };
+// The official controller's own services. Used from one thread only.
+class SdkLocoApi final : public LocoApi
+{
+public:
+  explicit SdkLocoApi(double timeout_s)
+  {
+    loco_.SetTimeout(static_cast<float>(timeout_s)); loco_.Init();
+    switcher_.SetTimeout(static_cast<float>(timeout_s)); switcher_.Init();
+  }
+  int setVelocity(float vx, float vy, float omega, float duration_s) override
+  {
+    return loco_.SetVelocity(vx, vy, omega, duration_s);
+  }
+  int fsm(int &fsm_id, int &fsm_mode) override
+  {
+    const int result = loco_.GetFsmId(fsm_id);
+    return result ? result : loco_.GetFsmMode(fsm_mode);
+  }
+  int mode(std::string &name) override
+  {
+    std::string form;
+    return switcher_.CheckMode(form, name);
+  }
+private:
+  unitree::robot::g1::LocoClient loco_;
+  unitree::robot::b2::MotionSwitcherClient switcher_;
+};
+// Read-only look at the official controller: two status queries per line, no
+// velocity, no mode change, no output lease and no IPC socket.
+int probe(const Options &options)
+{
+  ChannelFactory::Instance()->Init(options.domain_id, options.network_interface);
+  {
+    SdkLocoApi api(options.rpc_timeout_s);
+    for (int index = 0; running.load() && (options.probe_count <= 0 || index < options.probe_count); ++index) {
+      std::string name; int fsm_id = 0, fsm_mode = 0;
+      const auto started = steadyNs();
+      const int mode_code = api.mode(name);
+      const int fsm_code = api.fsm(fsm_id, fsm_mode);
+      std::printf("{\"mode_code\":%d,\"mode\":\"%s\",\"fsm_code\":%d,\"fsm_id\":%d,\"fsm_mode\":%d,\"rpc_ms\":%.1f}\n",
+        mode_code, name.c_str(), fsm_code, fsm_id, fsm_mode, (steadyNs() - started) * 1e-6);
+      std::fflush(stdout);
+      std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(options.loco.poll_period_s * 1000)));
+    }
+  }
+  ChannelFactory::Instance()->Release();
+  return 0;
+}
 class Receiver
 {
 public:
@@ -144,14 +245,26 @@ int main(int argc, char **argv)
   bool initialized = false;
   try {
     const auto options = parseOptions(argc, argv);
-    Receiver receiver(options.socket_path);
     std::signal(SIGINT, stopHandler); std::signal(SIGTERM, stopHandler);
+    if (options.probe_only) return probe(options);
+    Receiver receiver(options.socket_path);
     ChannelFactory::Instance()->Init(options.domain_id, options.network_interface);
     initialized = true;
-    auto publisher = std::make_unique<ChannelPublisher<WirelessController_>>(options.dds_topic);
-    publisher->InitChannel();
-    StickSink sink(*publisher);
-    OutletCore core(nonce(), options.fusion, sink, options.timeout_s);
+    const bool loco = options.sink == "loco";
+    // Only the selected output exists: the official mode never publishes the joystick topic.
+    std::unique_ptr<ChannelPublisher<WirelessController_>> publisher;
+    std::unique_ptr<StickSink> stick_sink;
+    std::unique_ptr<LocoSink> loco_sink;
+    if (loco) {
+      loco_sink = std::make_unique<LocoSink>(options.loco);
+    } else {
+      publisher = std::make_unique<ChannelPublisher<WirelessController_>>(options.dds_topic);
+      publisher->InitChannel();
+      stick_sink = std::make_unique<StickSink>(*publisher);
+    }
+    OutletSink &sink = loco ? static_cast<OutletSink &>(*loco_sink) : static_cast<OutletSink &>(*stick_sink);
+    OutletCore core(nonce(), options.fusion, sink, options.timeout_s,
+      loco ? SinkKind::Loco : SinkKind::Stick, loco);
     std::mutex output_mutex;
     std::unique_ptr<ChannelSubscriber<WirelessController_>> remote;
     std::unique_ptr<ChannelSubscriber<LowState_>> low_remote;
@@ -172,6 +285,40 @@ int main(int argc, char **argv)
         if (core.neutralFailed()) running.store(false);
       }, 1);
     }
+    std::thread worker;
+    if (loco) {
+      worker = std::thread([&]() {
+        // Every blocking call to the official controller happens on this thread.
+        SdkLocoApi api(options.rpc_timeout_s);
+        LocoDriver driver(options.loco);
+        std::string reported;
+        while (running.load(std::memory_order_acquire)) {
+          const auto seen = driver.step(steadyNs(), api, *loco_sink);
+          if (seen) {
+            {
+              std::lock_guard<std::mutex> guard(output_mutex);
+              core.observe(seen->walking, seen->fsm_id, seen->fsm_mode, seen->state);
+            }
+            const std::string line = std::string(controllerStateName(static_cast<std::uint8_t>(seen->state))) +
+              " mode=" + seen->mode_name + " fsm_id=" + std::to_string(seen->fsm_id) +
+              " fsm_mode=" + std::to_string(seen->fsm_mode);
+            if (line != reported) {
+              std::fprintf(stderr, "navigation_bridge_sdk: official controller %s\n", line.c_str());
+              reported = line;
+            }
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        driver.finish(api, *loco_sink);
+      });
+    }
+    // Declared after everything the worker touches: an exception below stops and
+    // joins it before the core, the sink and the lock are destroyed.
+    struct WorkerJoin
+    {
+      std::thread &thread;
+      ~WorkerJoin() {running.store(false, std::memory_order_release); if (thread.joinable()) thread.join();}
+    } worker_join{worker};
     while (running.load(std::memory_order_acquire)) {
       pollfd descriptor{receiver.fd(), POLLIN, 0};
       const int ready = ::poll(&descriptor, 1, 20);
@@ -204,6 +351,9 @@ int main(int argc, char **argv)
     {
       std::lock_guard<std::mutex> guard(output_mutex); core.stop();
     }
+    // The worker sends its final zero velocity before the subscribers go away.
+    running.store(false, std::memory_order_release);
+    if (worker.joinable()) worker.join();
     // Subscribers own callbacks capturing the core and publisher: destroy them first.
     low_remote.reset();
     remote.reset();

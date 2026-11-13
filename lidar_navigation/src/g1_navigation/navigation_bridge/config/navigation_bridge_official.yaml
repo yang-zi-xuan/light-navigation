@@ -1,0 +1,44 @@
+/**:
+  ros__parameters:
+    # 官方运控模式下的运控出口参数。由 fusion_control.sh start --controller official 选用，
+    # 键与 navigation_bridge.yaml 相同，另加 sink 与 loco 两组。
+    # 标注“未实测”的数值是保守初值，需按 WORKSPACE_STARTUP.md 的官方运控验证步骤在实机核对后回填。
+    input_topic: /g1/cmd_vel_ori
+    fusion_mode: false
+    # 输出端：官方运控的速度接口（LocoClient.SetVelocity）；此模式不发布 rt/vln/stick。
+    sink: loco
+    dds_output_topic: rt/vln/stick
+    ipc:
+      socket_path: /tmp/g1_navigation_bridge.sock
+    dds:
+      network_interface: eth0
+      domain_id: 0
+    # 出口多久收不到新指令就归零，秒。
+    input_timeout_s: 0.2
+    watchdog_period_s: 0.02
+    input_header_max_age_s: 0.25
+    header_future_tolerance_s: 0.05
+    manual_step:
+      status_fresh_s: 0.5
+    encoder:
+      # 官方接口直接收速度，摇杆量与速度线性对应，没有死区。
+      deadband: 0.0
+      # 摇杆满幅对应的速度，也是雷达跟踪和直控能请求的上限。未实测。
+      forward_speed_mps: 0.6
+      backward_speed_mps: 0.4
+      lateral_speed_mps: 0.3
+      yaw_speed_rad_s: 0.8
+    loco:
+      # 向官方运控发送速度的频率，Hz。
+      send_rate_hz: 20.0
+      # 每条速度指令的有效期，秒；出口进程消失后官方运控最多再走这么久。未实测。
+      command_duration_s: 0.4
+      # 停下时那一条零速度的有效期，秒；之后不再发送，遥控器重新独占。
+      neutral_duration_s: 0.2
+      # 查询官方运控模式和状态机的周期，秒。
+      poll_period_s: 0.5
+      # 单次请求的等待上限，秒。
+      rpc_timeout_s: 0.3
+      # 可以行走的状态机编号。未实测：500/501 为常规运控，801 为走跑运控。
+      walking_fsm_ids: [500, 501, 801]
+      # 进一步限定这些状态下允许的 fsm_mode 时，加一行 walking_fsm_modes: [0, 3]；不写表示不限定。

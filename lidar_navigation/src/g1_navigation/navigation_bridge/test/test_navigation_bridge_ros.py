@@ -50,8 +50,8 @@ class BridgeSimulation(unittest.TestCase):
         self.reply_to_resume = False
         # None: the fake SDK never answers status queries; otherwise these flags.
         self.status_flags = None
-        # (sink, fsm_id, fsm_mode) the fake SDK reports with each status.
-        self.status_output = (1, 0, 0)
+        # (sink, controller_state, fsm_id, fsm_mode) the fake SDK reports with each status.
+        self.status_output = (1, 5, 0, 0)
         self.peer = None
         self.running = True
         self.worker = threading.Thread(target=self.receive, daemon=True)
@@ -90,19 +90,19 @@ class BridgeSimulation(unittest.TestCase):
                 self.packets.append(dict(version=fields[1], kind=fields[2], size=fields[3],
                                          sequence=fields[5], lx=fields[6], ly=fields[7], rx=fields[8]))
                 if fields[2] == 2 and self.status_flags is not None:
-                    sink, fsm_id, fsm_mode = self.status_output
+                    sink, state, fsm_id, fsm_mode = self.status_output
                     reason = 4 if self.status_flags & 128 else 0
                     self.receiver.sendto(STATUS.pack(0x47314E42, IPC_VERSION, STATUS.size, 111, 222, fields[5],
-                                                     self.status_flags, reason, 0, 1, sink, 0, 0, fsm_id, fsm_mode),
-                                         peer)
+                                                     self.status_flags, reason, 0, 1, sink, state, 0,
+                                                     fsm_id, fsm_mode), peer)
                 if fields[2] == 3 and self.reply_to_resume:
                     # Resume acknowledgment has no Fusion flag or matching epoch.
                     self.receiver.sendto(STATUS.pack(0x47314E42, IPC_VERSION, STATUS.size, 111, 222,
                                                      fields[5], 16 | 32, 0, 0, 1, 1, 0, 0, 0, 0), peer)
 
-    def start_adapter(self):
+    def start_adapter(self, parameters='navigation_bridge.yaml'):
         binary = Path(get_package_prefix('navigation_bridge')) / 'lib/navigation_bridge/navigation_bridge_node'
-        config = Path(get_package_share_directory('navigation_bridge')) / 'config/navigation_bridge.yaml'
+        config = Path(get_package_share_directory('navigation_bridge')) / 'config' / parameters
         self.child = subprocess.Popen([str(binary), '--ros-args', '--params-file', str(config), '-p', 'fusion_mode:=true',
                                        '-p', 'ipc.socket_path:=' + self.path],
                                       stdout=self.log, stderr=subprocess.STDOUT)
@@ -290,17 +290,19 @@ class BridgeSimulation(unittest.TestCase):
     def test_output_sink_and_a_controller_hold_are_reported_and_stop_direct_moves(self):
         self.sdk_ready()
         self.assertEqual(self.states[-1]['sink'], 'stick')
+        self.assertEqual(self.states[-1]['controller_state'], 'unobserved')
         self.assertFalse(self.states[-1]['controller_holding'])
         # Official locomotion output, controller walking.
-        self.status_output = (2, 500, 0)
+        self.status_output = (2, 1, 500, 0)
         self.until(lambda: self.states[-1].get('sink') == 'loco' and self.states[-1].get('fsm_id') == 500)
+        self.assertEqual(self.states[-1]['controller_state'], 'walking')
         self.assertFalse(self.states[-1]['sdk_paused'])
         accepted, body = self.send_step('walk', duration=2.)
         self.assertTrue(accepted, body)
         self.until(lambda: self.manual_step().get('active'))
         # The controller leaves its walking state: the step stops and the outlet
         # reports a hold, which the queue treats like a pause.
-        self.status_output = (2, 1, 0)
+        self.status_output = (2, 2, 1, 0)
         self.status_flags = 1 | 128
         self.until(lambda: self.states[-1].get('controller_holding') and not self.manual_step().get('active'))
         self.assertEqual(self.manual_step()['reason'], 'controller_not_ready')
@@ -308,6 +310,7 @@ class BridgeSimulation(unittest.TestCase):
         self.assertTrue(self.states[-1]['sdk_paused'])
         self.assertEqual(self.states[-1]['reason'], 'controller_not_ready')
         self.assertEqual(self.states[-1]['fsm_id'], 1)
+        self.assertEqual(self.states[-1]['controller_state'], 'not_walking')
         accepted, body = self.send_step('refused')
         self.assertFalse(accepted)
         self.assertEqual(body['error'], 'controller_not_ready')
@@ -390,6 +393,21 @@ class BridgeSimulation(unittest.TestCase):
         self.assertEqual([tuple(round(value, 6) for value in axes) for axes in order], expected,
                          'segments were not executed once each, in order')
         self.assertIn(2, seen, 'bridge never reported the last segment')
+
+    def test_official_parameters_encode_velocity_linearly(self):
+        self.stop_adapter()
+        self.start_adapter('navigation_bridge_official.yaml')
+        self.until(lambda: self.command_pub.get_subscription_count() > 0)
+        count = len(self.commands())
+        deadline = time.monotonic() + 3
+        while len(self.commands()) == count and time.monotonic() < deadline:
+            self.send_command(vx=.3)
+            self.spin(.04)
+        self.assertGreater(len(self.commands()), count, 'the official parameter file was not accepted')
+        last = self.commands()[-1]
+        # 0.3 m/s of a 0.6 m/s forward maximum, no deadband; 0.1 rad/s left of 0.8.
+        self.assertAlmostEqual(last['ly'], .5, places=5)
+        self.assertAlmostEqual(last['rx'], -.125, places=5)
 
     def test_adapter_restart_needs_no_retired_sender_identity(self):
         self.send_command()
