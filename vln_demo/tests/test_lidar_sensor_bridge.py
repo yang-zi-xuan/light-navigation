@@ -74,6 +74,38 @@ class LidarSensorBridgeTests(unittest.TestCase):
         taken = self.control(sink="loco", controller_holding=True, sdk_paused=True, manual_latched=True)
         self.assertEqual(taken["reason"], "manual_takeover")
 
+    def test_a_direct_move_planned_for_the_other_controller_is_never_sent(self):
+        def bridge_for(sink):
+            bridge = object.__new__(LidarRosBridge)
+            bridge.lock = threading.Lock()
+            bridge.control_cache = {"sdk_status_fresh": True, "ready": True, "manual_step": None}
+            if sink:
+                bridge.control_cache["sink"] = sink
+            bridge.received = {"control": time.monotonic()}
+            client = Mock()
+            client.wait_for_service.return_value = True
+            bridge.clients = {"manual_step": (client, Mock())}
+            bridge._dispatch = Mock(return_value={"ok": True, "accepted": True})
+            return bridge
+
+        refused = bridge_for("loco")
+        result = refused.request({"op": "manual_step", "controller": "custom"})
+        self.assertEqual((result["error"], result["planned_for"], result["running"]),
+                         ("controller_mismatch", "custom", "official"))
+        self.assertFalse(result["accepted"])
+        self.assertFalse(result["dispatched"])
+        refused._dispatch.assert_not_called()
+        for sink, planned in (("loco", "official"), ("stick", "custom"),
+                              ("stick", None),   # a caller that names no controller
+                              (None, "official")):   # an outlet built before it reported its output
+            with self.subTest(sink=sink, planned=planned):
+                bridge = bridge_for(sink)
+                payload = {"op": "manual_step"}
+                if planned:
+                    payload["controller"] = planned
+                self.assertTrue(bridge.request(payload)["accepted"])
+                bridge._dispatch.assert_called_once()
+
     def test_choice_protocol_rejects_an_old_generated_service_type_before_dispatch(self):
         bridge = object.__new__(LidarRosBridge)
         client = Mock()

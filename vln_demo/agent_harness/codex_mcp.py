@@ -27,7 +27,7 @@ def create_server(runtime):
         client = ctx.session.client_params
         is_claude_code = client is not None and client.client_info.name == "claude-code"
         tools = []
-        for name, definition in TOOLS.items():
+        for name, definition in (getattr(runtime, "tools", None) or TOOLS).items():
             schema = definition["inputSchema"]
             if is_claude_code and "oneOf" in schema:
                 # Claude drops tools with a top-level oneOf. Keep the original
@@ -49,7 +49,7 @@ def create_server(runtime):
         return CallToolResult(content=content, isError=not bool(data.get("ok")))
 
     return Server("longan-robot", version="1.0.0", instructions=INSTRUCTIONS,
-                  get_tool_input_schema=lambda name: TOOLS.get(name, {}).get("inputSchema"),
+                  get_tool_input_schema=lambda name: (getattr(runtime, "tools", None) or TOOLS).get(name, {}).get("inputSchema"),
                   on_list_tools=list_tools, on_call_tool=call_tool)
 
 

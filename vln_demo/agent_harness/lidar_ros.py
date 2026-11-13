@@ -666,12 +666,32 @@ class LidarRosBridge:
             if op in {"set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "manual_step"}:
                 result["accepted"] = False
             return result
+        if op == "manual_step":
+            mismatch = self._controller_mismatch(payload)
+            if mismatch is not None:
+                return mismatch
         result = self._dispatch(payload)
         if op == "query_lidar_goal" and deferred is not None and isinstance(result, dict):
             metadata = deferred.replay_metadata(payload.get("goal_id", ""))
             if metadata:
                 result.update(metadata)
         return result
+
+    def _controller_mismatch(self, payload):
+        """A direct move planned for one controller must not run on the other.
+
+        The joystick values of a move encode its speeds with the planning
+        controller's deadband and limits. An outlet that does not report its
+        output (built before it could) is not second-guessed.
+        """
+        planned = payload.get("controller")
+        if planned not in ("custom", "official") or not hasattr(self, "lock"):
+            return None
+        running = self.control_status().get("controller")
+        if running not in ("custom", "official") or running == planned:
+            return None
+        return {"ok": False, "accepted": False, "dispatched": False, "error": "controller_mismatch",
+                "planned_for": planned, "running": running}
 
     def _dispatch(self, payload):
         """Send one request to the navigation services; the client must be ready."""

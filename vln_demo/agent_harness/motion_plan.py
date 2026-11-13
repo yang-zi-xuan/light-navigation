@@ -2,8 +2,8 @@
 
 The model states how far to go and how far to turn; this module chooses the
 speeds, the matching joystick values and the hold times. One calibration table
-serves the planner, the archive's predicted path and the receipt, so the three
-cannot drift apart.
+per locomotion controller serves the planner, the archive's predicted path and
+the receipt, so the three cannot drift apart.
 
 Body frame: +forward, +left, turns positive to the left (counter-clockwise),
 the same convention as map coordinates and ``yaw_deg``.
@@ -32,6 +32,23 @@ CALIBRATION = {
                 "turn_deg_s": math.degrees(1.57)},
     "startup_lag_s": {"forward": 0.2, "lateral": 0.3, "turn": 0.22},
 }
+# Unitree's official controller behind the outlet's velocity output: the stick is
+# linear in velocity (no deadband) and its full scale is the encoder section of
+# navigation_bridge_official.yaml. Nothing here has been measured on the robot
+# yet: the startup lag is taken as zero, so an open-loop move comes out short
+# rather than long until it is calibrated.
+OFFICIAL_CALIBRATION = {
+    "policy": "unitree_official",
+    "measured": None,
+    "deadband": 0.0,
+    "max": {"forward_m_s": 0.6, "backward_m_s": 0.4, "lateral_m_s": 0.3, "turn_deg_s": math.degrees(0.8)},
+    "min_reliable": {"linear_m_s": 0.1, "lateral_m_s": 0.1, "turn_deg_s": 10.0},
+    "default": {"forward_m_s": 0.6, "backward_m_s": 0.4, "lateral_m_s": 0.3,
+                "turn_deg_s": math.degrees(0.8)},
+    "startup_lag_s": {"forward": 0.0, "lateral": 0.0, "turn": 0.0},
+}
+CALIBRATIONS = {"custom": CALIBRATION, "official": OFFICIAL_CALIBRATION}
+UNMEASURED_WARNING = "open_loop_amounts_not_calibrated_for_this_controller"
 MAX_SEGMENTS = 3
 MAX_TOTAL_S = 3600.0
 _EPS_M, _EPS_DEG = 0.005, 0.2
@@ -53,11 +70,15 @@ def _number(value, name):
     return float(value)
 
 
-def _stick(speed, maximum):
+def calibration(controller="custom"):
+    """The table of one controller; an unknown name is a programming error."""
+    return CALIBRATIONS[controller]
+
+
+def _stick(speed, maximum, deadband):
     """Joystick value whose post-deadband command equals ``speed``."""
     if abs(speed) < 1e-9:
         return 0.0
-    deadband = CALIBRATION["deadband"]
     value = deadband + (1 - deadband) * min(abs(speed) / maximum, 1.0)
     return math.copysign(round(min(value, 1.0), 4), speed)
 
@@ -69,18 +90,22 @@ def _starts(previous, current):
     return previous * current <= 0 or abs(previous) < 0.5 * abs(current)
 
 
-def plan_move(segments):
+def plan_move(segments, controller="custom"):
     """Return ``(plan, wire_segments)`` or raise MovePlanError.
 
     ``segments`` are the model's objects: forward_m, left_m, turn_deg and the
     optional speed_m_s / turn_speed_deg_s. Amounts given together run at once
-    and finish together, so forward plus turn is an arc.
+    and finish together, so forward plus turn is an arc. ``controller`` names
+    the calibration: the joystick values only mean these speeds on that controller.
     """
     if not isinstance(segments, list) or not 1 <= len(segments) <= MAX_SEGMENTS:
         raise MovePlanError("invalid_move_segments", "give 1 to %d segments" % MAX_SEGMENTS)
-    cal = CALIBRATION
+    cal = calibration(controller)
     maximum, minimum, default = cal["max"], cal["min_reliable"], cal["default"]
+    deadband = cal["deadband"]
     planned, wire, warnings = [], [], []
+    if cal["measured"] is None:
+        warnings.append(UNMEASURED_WARNING)
     previous = (0.0, 0.0, 0.0)
     total = 0.0
     for index, segment in enumerate(segments, 1):
@@ -142,9 +167,10 @@ def plan_move(segments):
         duration = body_s + lag
         total += duration
         # Controller axes: lx and rx are positive to the right, ly forward.
-        stick = {"lx": -_stick(speeds[1], maximum["lateral_m_s"]) + 0.0,
-                 "ly": _stick(speeds[0], maximum["forward_m_s"] if speeds[0] >= 0 else maximum["backward_m_s"]) + 0.0,
-                 "rx": -_stick(math.radians(speeds[2]), math.radians(maximum["turn_deg_s"])) + 0.0}
+        stick = {"lx": -_stick(speeds[1], maximum["lateral_m_s"], deadband) + 0.0,
+                 "ly": _stick(speeds[0], maximum["forward_m_s"] if speeds[0] >= 0 else maximum["backward_m_s"],
+                              deadband) + 0.0,
+                 "rx": -_stick(math.radians(speeds[2]), math.radians(maximum["turn_deg_s"]), deadband) + 0.0}
         planned.append({"index": index, "forward_m": forward, "left_m": left, "turn_deg": turn,
                         "speed": {"forward_m_s": round(speeds[0], 3), "left_m_s": round(speeds[1], 3),
                                   "turn_deg_s": round(speeds[2], 2)},
@@ -160,7 +186,8 @@ def plan_move(segments):
             "predicted_body_displacement": {"forward_m": round(net["x"], 3), "left_m": round(net["y"], 3),
                                             "turn_deg": round(math.degrees(net["yaw"]), 1)},
             "warnings": warnings,
-            "calibration": {key: CALIBRATION[key] for key in ("policy", "measured", "startup_lag_s")}}
+            "calibration": {"controller": controller,
+                            **{key: cal[key] for key in ("policy", "measured", "startup_lag_s")}}}
     return plan, wire
 
 

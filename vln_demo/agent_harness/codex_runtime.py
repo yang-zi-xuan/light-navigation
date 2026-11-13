@@ -16,8 +16,9 @@ import time
 import uuid
 from types import SimpleNamespace
 
-from .codex_tools import validate
+from .codex_tools import ACTIVE_CONTROLLER, ACTIVE_POCKET_CAMERA, catalogue, validate
 from .motion_plan import MovePlanError, plan_move
+from .robot_controller import CONTROLLERS
 from .decision_journal import DecisionJournal, safe_emit
 
 
@@ -80,10 +81,16 @@ def compact_map_geometry(geometry):
 
 class RobotRuntime:
     def __init__(self, backend="lidar", request=None, saved=None, checkpoint=None, clock=time.monotonic,
-                 task_id=None, journal=None):
+                 task_id=None, journal=None, controller=None):
         if backend not in ("lidar", "direct"):
             raise ValueError("backend must be lidar or direct")
         self.backend, self.request, self.clock = backend, request or transport, clock
+        # The locomotion controller this tool set was loaded for. It is fixed for
+        # the life of the connection; the outlet reports the one actually running.
+        self.controller = controller or ACTIVE_CONTROLLER
+        # None: the catalogue loaded for this process, looked up at each call.
+        self.tools = (None if self.controller == ACTIVE_CONTROLLER
+                      else catalogue(ACTIVE_POCKET_CAMERA, self.controller)[1])
         self.checkpoint = checkpoint or (lambda _: None)
         saved = saved or {}
         if saved and saved.get("backend") != backend:
@@ -166,6 +173,9 @@ class RobotRuntime:
             state, sensors = await self.state(), None
         result = {"ok": bool(state.get("ok")), "backend": self.backend,
                   "state": compact_state(state), "observation_token": self.bind(state)}
+        changed = self.controller_changed(state)
+        if changed is not None:
+            result["controller_changed"] = changed
         if sensors is not None:
             result["sensors"] = {
                 name: {key: value for key, value in record.items()
@@ -174,6 +184,16 @@ class RobotRuntime:
             if not sensors.get("ok"):
                 result["sensor_error"] = sensors.get("error", "snapshot_unavailable")
         return result
+
+    def controller_changed(self, state):
+        """The outlet now drives another controller than this connection was loaded for."""
+        control = state.get("control") if isinstance(state, dict) else None
+        live = control.get("controller") if isinstance(control, dict) else None
+        if live not in CONTROLLERS or live == self.controller:
+            return None
+        return {"tools_loaded_for": self.controller, "running": live,
+                "effect": "walking speeds, open-loop amounts and the arm tools follow the controller "
+                          "these tools were loaded for; reconnect the navigation MCP to load the running one"}
 
     async def observation(self, source):
         if source in {"map_grid", "map_local", "map_overview", "gps"}:
@@ -344,7 +364,7 @@ class RobotRuntime:
                 # Amounts become timed joystick segments here; nothing is sent
                 # for a request the planner refuses.
                 try:
-                    move_plan, wire_segments = plan_move(args["segments"])
+                    move_plan, wire_segments = plan_move(args["segments"], self.controller)
                 except MovePlanError as exc:
                     return failure(exc.code, detail=str(exc), dispatched=False)
                 if self.backend == "direct" and len(wire_segments) != 1:
@@ -368,6 +388,9 @@ class RobotRuntime:
                            "segments": [{key: float(segment[key]) for key in ("lx", "ly", "rx", "duration_s")}
                                         for segment in wire_segments],
                            "plan": move_plan,
+                           # The joystick values only mean these amounts on this controller;
+                           # the bridge refuses them when the outlet drives the other one.
+                           "controller": self.controller,
                            "archive_context": {"task_id": self.task_id, "request_id": rid, "tool": name}}
             else:
                 queue_operation = {"robot_set_final": 2, "robot_append_final": 5, "robot_add_waypoint": 1,
@@ -696,7 +719,7 @@ class RobotRuntime:
         requested_ns = time.time_ns()
         archive_args = None
         try:
-            validate(name, args)
+            validate(name, args, self.tools)
             if name in {"robot_observe", "robot_camera", "set_phone_navigation_view", "set_pocket4_view"}:
                 archive_args = copy.deepcopy(args)
             if name == "robot_status":

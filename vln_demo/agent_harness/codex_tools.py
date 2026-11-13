@@ -8,8 +8,10 @@ from __future__ import annotations
 import math
 from jsonschema import Draft202012Validator
 
+from .motion_plan import calibration
 from .navigation_manual import tool_description
 from .pocket_camera import active_pocket_camera
+from .robot_controller import CONTROLLERS, active_controller
 
 
 BASE_SOURCES = ["map_fused", "phone", "phone_hd", "depth", "color", "route", "route_map", "route_screen"]
@@ -38,19 +40,30 @@ def amount(text):
     return {"type": "number", "minimum": -100, "maximum": 100, "description": text}
 
 
-MOVE_SEGMENT = {
-    "type": "object", "additionalProperties": False,
-    "properties": {
-        "forward_m": amount("前进米数，负值后退。"),
-        "left_m": amount("向左横移米数，负值向右。"),
-        "turn_deg": {"type": "number", "minimum": -720, "maximum": 720,
-                     "description": "转向度数，正值左转（逆时针）、负值右转，与 yaw_deg 同向。"},
-        "speed_m_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 1.0,
-                      "description": "可选，平移速度 m/s；省略时按上限：前进 1.0、后退 0.6、横移 0.5。"},
-        "turn_speed_deg_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 90,
-                             "description": "可选，转向速度 °/s；省略时按上限约 90°/s。"}},
-    "anyOf": [{"required": ["forward_m"]}, {"required": ["left_m"]}, {"required": ["turn_deg"]}],
-    "description": "一段动作。同一段里给的几项同时进行、同时结束：只给一项就是直走、横移或原地转，前进加转向是一段弧线。"}
+def _speed(value):
+    return ("%.2f" % value).rstrip("0").rstrip(".") if value != int(value) else "%.1f" % value
+
+
+def move_segment(controller):
+    """One robot_move segment; the speed limits are those of the selected controller."""
+    limit = calibration(controller)["max"]
+    top_speed = max(limit["forward_m_s"], limit["backward_m_s"], limit["lateral_m_s"])
+    top_turn = math.ceil(limit["turn_deg_s"] - 1e-9)
+    return {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            "forward_m": amount("前进米数，负值后退。"),
+            "left_m": amount("向左横移米数，负值向右。"),
+            "turn_deg": {"type": "number", "minimum": -720, "maximum": 720,
+                         "description": "转向度数，正值左转（逆时针）、负值右转，与 yaw_deg 同向。"},
+            "speed_m_s": {"type": "number", "exclusiveMinimum": 0, "maximum": top_speed,
+                          "description": "可选，平移速度 m/s；省略时按上限：前进 %s、后退 %s、横移 %s。" % (
+                              _speed(limit["forward_m_s"]), _speed(limit["backward_m_s"]),
+                              _speed(limit["lateral_m_s"]))},
+            "turn_speed_deg_s": {"type": "number", "exclusiveMinimum": 0, "maximum": top_turn,
+                                 "description": "可选，转向速度 °/s；省略时按上限约 %d°/s。" % round(limit["turn_deg_s"])}},
+        "anyOf": [{"required": ["forward_m"]}, {"required": ["left_m"]}, {"required": ["turn_deg"]}],
+        "description": "一段动作。同一段里给的几项同时进行、同时结束：只给一项就是直走、横移或原地转，前进加转向是一段弧线。"}
 
 
 PHONE_POINT = {"type": "object", "properties": {
@@ -66,15 +79,18 @@ def spec(description, properties, required=(), read_only=False):
                             "required": list(required), "additionalProperties": False}}
 
 
-def catalogue(camera=None):
-    """Sources and tool specs offered to the model for one Pocket camera setting."""
+def catalogue(camera=None, controller=None):
+    """Sources and tool specs offered to the model for one camera setting and controller."""
     camera = camera or active_pocket_camera()
     if camera not in POCKET_SOURCES:
         raise ValueError("unknown Pocket camera: " + str(camera))
+    controller = controller or active_controller()
+    if controller not in CONTROLLERS:
+        raise ValueError("unknown controller: " + str(controller))
     sources = BASE_SOURCES[:3] + POCKET_SOURCES[camera] + BASE_SOURCES[3:]
 
     def describe(name):
-        return tool_description(name, camera)
+        return tool_description(name, camera, controller)
 
     tools = {
         "set_phone_navigation_view": spec(
@@ -108,7 +124,7 @@ def catalogue(camera=None):
         "robot_move": spec(
             describe("robot_move"),
             {**BINDING, "segments": {
-                "type": "array", "minItems": 1, "maxItems": 3, "items": MOVE_SEGMENT,
+                "type": "array", "minItems": 1, "maxItems": 3, "items": move_segment(controller),
                 "description": "1–3 段，按顺序连续执行，段与段之间不停；最后一段结束才停下。"}},
             [*BINDING, "segments"]),
         "robot_goal": spec(
@@ -157,13 +173,16 @@ def catalogue(camera=None):
 
 
 ACTIVE_POCKET_CAMERA = active_pocket_camera()
-SOURCES, TOOLS = catalogue(ACTIVE_POCKET_CAMERA)
+ACTIVE_CONTROLLER = active_controller()
+SOURCES, TOOLS = catalogue(ACTIVE_POCKET_CAMERA, ACTIVE_CONTROLLER)
+MOVE_SEGMENT = move_segment(ACTIVE_CONTROLLER)
 
 
-def validate(name, arguments):
-    if name not in TOOLS:
+def validate(name, arguments, tools=None):
+    tools = TOOLS if tools is None else tools
+    if name not in tools:
         raise ValueError("unknown_tool")
-    Draft202012Validator(TOOLS[name]["inputSchema"]).validate(arguments)
+    Draft202012Validator(tools[name]["inputSchema"]).validate(arguments)
 
     def finite(value):
         if isinstance(value, float) and not math.isfinite(value):

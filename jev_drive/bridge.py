@@ -76,6 +76,9 @@ class Bridge:
         return self.rpc({
             "op": "manual_step", "owner_id": self.owner, "request_id": request_id, "map_session_id": "",
             "reason": reason, "segments": wire_segments, "plan": plan,
+            # The joystick table of this experiment is the custom controller's; the
+            # bridge refuses the step when the outlet drives the official one.
+            "controller": "custom",
             # Files the bridge's own move record under this run.
             "archive_context": {"task_id": self.owner, "request_id": request_id, "tool": "jev_drive"},
         }, 4500)

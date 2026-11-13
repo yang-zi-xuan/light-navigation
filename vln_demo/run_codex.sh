@@ -62,6 +62,9 @@ if [[ "$mode" != "cli" && $# -gt 0 ]]; then
 fi
 export VLN_MOTION_BACKEND="$backend"
 export PYTHONPATH="$CODEX_VLN_DIR${PYTHONPATH:+:$PYTHONPATH}"
+# The lidar start entry records the locomotion controller it was started with.
+# The tool set, walking calibration and manual of this connection follow it.
+export LONGAN_CONTROLLER_FILE="${LONGAN_CONTROLLER_FILE:-$CODEX_WORKSPACE/lidar_navigation/runtime/controller.json}"
 # Neither environment/profile files nor the API harness are loaded here.
 export D435_AUTO_ACQUIRE=0
 

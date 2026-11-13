@@ -3,9 +3,15 @@
 Tool schemas and live task data remain code-owned. Static descriptions are
 selected from this document so native MCP and handoffs agree.
 
-Pocket 4 text carries a trailing ``<!--pocket4-->`` tag. Those rows and
-sections are hidden when the camera is disabled; CODEX.md links to the
-shared source.
+Text that only holds for one configuration carries a trailing tag comment:
+``<!--pocket4-->`` for the Pocket 4 camera, ``<!--custom-->`` or
+``<!--official-->`` for the locomotion controller the operator started, and
+``<!--arm-->`` for the arm tools of the official controller. A tagged table row
+or line is dropped, and a tagged section is hidden up to the next section,
+unless its tag is active. The tags themselves never reach the model. CODEX.md
+links to the shared source, which holds every variant.
+
+Python 3.8 compatible: the ROS bridge reads one section of this manual.
 """
 from __future__ import annotations
 
@@ -16,45 +22,62 @@ import re
 
 MANUAL_PATH = Path(__file__).with_name("navigation_instructions.md")
 _TOOL_SECTIONS = {"原生工具"}
-_CAMERA_TAG = re.compile(r"\s*<!--\s*(pocket4)\s*-->\s*$")
+_TAG = re.compile(r"\s*<!--\s*([a-z0-9_]+)\s*-->\s*$")
+CAMERAS = ("pocket4", "none")
+KNOWN_TAGS = frozenset({"pocket4", "custom", "official", "arm"})
 
 
 def read_manual_source() -> str:
-    """The canonical CODEX.md handoff, including camera-specific tagged text."""
+    """The canonical CODEX.md handoff, including every tagged variant."""
     return MANUAL_PATH.read_text(encoding="utf-8")
 
 
-@lru_cache(maxsize=16)
-def filter_manual(text: str, camera: str) -> str:
-    if camera not in {"pocket4", "none"}:
+def active_tags(camera: str | None = None, controller: str | None = None) -> tuple:
+    """Tags switched on for one Pocket camera setting and one controller."""
+    from .pocket_camera import active_pocket_camera
+    from .robot_controller import features
+    camera = camera or active_pocket_camera()
+    if camera not in CAMERAS:
         raise ValueError("unknown Pocket camera: " + str(camera))
+    tags = set(features(controller))
+    if camera != "none":
+        tags.add(camera)
+    return tuple(sorted(tags))
+
+
+@lru_cache(maxsize=32)
+def _filtered(text: str, tags: tuple) -> str:
     kept, skipping = [], False
     for line in text.splitlines(keepends=True):
         body = line.rstrip("\n")
-        tag = _CAMERA_TAG.search(body)
+        tag = _TAG.search(body)
+        if tag and tag[1] not in KNOWN_TAGS:
+            # A misspelt tag would silently show or hide text for every configuration.
+            raise ValueError("Unknown navigation manual tag: " + tag[1])
         if body.startswith("## "):
-            skipping = bool(tag) and tag[1] != camera
-        if skipping:
+            skipping = bool(tag) and tag[1] not in tags
+        if skipping or (tag and tag[1] not in tags):
             continue
-        if tag:
-            if tag[1] != camera:
-                continue
-        kept.append(line)
+        kept.append(_TAG.sub("", body) + line[len(body):] if tag else line)
     return "".join(kept)
 
 
-def read_manual(camera: str | None = None) -> str:
-    """The manual the model receives, for the active (or given) Pocket camera."""
-    from .pocket_camera import active_pocket_camera
-    return filter_manual(read_manual_source(), camera or active_pocket_camera())
+def filter_manual(text: str, camera: str, controller: str | None = None) -> str:
+    """``text`` as one configuration reads it; the active controller when none is given."""
+    return _filtered(text, active_tags(camera, controller))
 
 
-@lru_cache(maxsize=8)
+def read_manual(camera: str | None = None, controller: str | None = None) -> str:
+    """The manual the model receives, for the active (or given) camera and controller."""
+    return _filtered(read_manual_source(), active_tags(camera, controller))
+
+
+@lru_cache(maxsize=16)
 def _sections(text: str) -> dict[str, str]:
     matches = list(re.finditer(r"^## ([^\n]+)\n", text, re.MULTILINE))
     result = {}
     for index, match in enumerate(matches):
-        title = _CAMERA_TAG.sub("", match[1]).strip()
+        title = _TAG.sub("", match[1]).strip()
         if title in result:
             raise ValueError("Duplicate navigation manual section: " + title)
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
@@ -62,12 +85,12 @@ def _sections(text: str) -> dict[str, str]:
     return result
 
 
-def section(title: str, camera: str | None = None) -> str:
+def section(title: str, camera: str | None = None, controller: str | None = None) -> str:
     """Select a section of the current MCP navigation manual."""
-    return _sections(read_manual(camera))[title]
+    return _sections(read_manual(camera, controller))[title]
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=16)
 def _tool_descriptions(text: str) -> dict[str, str]:
     descriptions = {}
     for title, body in _sections(text).items():
@@ -76,7 +99,7 @@ def _tool_descriptions(text: str) -> dict[str, str]:
         for line in body.splitlines():
             if not line.startswith("|"):
                 continue
-            line = _CAMERA_TAG.sub("", line)
+            line = _TAG.sub("", line)
             columns = line.strip().strip("|").split("|")
             if len(columns) != 2:
                 continue
@@ -91,5 +114,5 @@ def _tool_descriptions(text: str) -> dict[str, str]:
     return descriptions
 
 
-def tool_description(name: str, camera: str | None = None) -> str:
-    return _tool_descriptions(read_manual(camera))[name]
+def tool_description(name: str, camera: str | None = None, controller: str | None = None) -> str:
+    return _tool_descriptions(read_manual(camera, controller))[name]
