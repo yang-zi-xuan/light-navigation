@@ -110,6 +110,117 @@ G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh 
 
 直接调用 `fusion_control.sh start` 或 `restart` 时默认启用运动输出，观察模式必须明确加 `--no-actuate`。本机使用 ROS 域 `0`、`eth0` 与 `config/g1_15_cyclonedds.xml`；不要套用其他机器的通信配置。
 
+## 使用官方运控与手臂
+
+机器人有两种底层运控，一次任务只用一种，由操作员在启动雷达运动模式时选定：
+
+| | 自研运控（默认） | 官方运控 |
+| --- | --- | --- |
+| 是什么 | `run_d435_cpp.sh` 启动的策略运控，上一节的流程 | 宇树出厂的运控，用遥控器站立和行走 |
+| 行走 | 雷达目标、队列和 `robot_move` | 同样的工具，由官方运控执行 |
+| 手臂 | 不可用（策略每个周期控制全部关节） | 模型多出 `robot_arm_move`、`robot_arm_release` |
+| 楼梯、坡道 | 支持 | 没有验证过 |
+
+**现状：代码和离线测试已完成，没有在实机上运行过。** 官方运控的状态机编号、速度上限、手臂接口在行走时是否生效，都要先按下面的“首次上机验证”逐项核对；在那之前不要让模型直接执行任务。
+
+### 一次性部署
+
+官方模式需要新的可执行文件和配置。雷达运动模式未运行时：
+
+```bash
+cd /home/unitree/astra-navigation/lidar_navigation
+bash scripts/build_g1_workspace.sh \
+  -DUNITREE_SDK2_ROOT=/home/unitree/astra-navigation/.runtime/third_party/unitree_sdk2 \
+  --packages-select navigation_bridge mpc_tracking
+bash /home/unitree/astra-navigation/vln_demo/run_codex.sh --bridge-service stop
+bash /home/unitree/astra-navigation/vln_demo/run_codex.sh --bridge-service start
+```
+
+这次构建同时更新自研模式使用的运控出口程序，所以部署后第一次用自研模式行走也要有人看着。没有部署时，自研模式照常可用，选择官方模式会被启动检查拒绝并列出缺少的文件。
+
+### 启动
+
+1. **不要启动自研运控**（`run_d435_cpp.sh`）。它一启动就会释放官方运控，退出后也不会恢复；此后怎样让官方运控重新接管（遥控器、App 还是重启机器人）还没有核实。
+2. 用遥控器让官方运控站立并进入行走状态，机器人能用摇杆走动。
+3. 终端二启动雷达运动模式时加上运控选择：
+
+   ```bash
+   cd /home/unitree/astra-navigation/lidar_navigation
+   G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh start --actuate \
+     --controller official --end-effector rubber_hand
+   ```
+
+   `--end-effector` 写手腕上实际装的末端：`rubber_hand`（橡胶手，默认）或 `dex3`（灵巧手，手指不可控）。自研运控仍在运行时这条命令会拒绝启动。
+4. 终端三的手机采集与原来相同。
+5. 重新连接导航 MCP。模型的工具和说明在连接时按所选运控加载；`robot_status` 的 `control.controller` 应为 `official`。
+
+启动时官方运控已在行走状态，雷达目标和直控立即可用。否则运控出口处于“运控未就绪”保持，等它进入行走状态后执行一次 `bash scripts/fusion_control.sh resume`。任务中用遥控器把官方运控切出行走状态（例如阻尼）时同样进入保持：队列清空，手臂立即交还，回到行走状态后也要 `resume`。
+
+`G1_ARM_OUTLET=false` 加在启动命令前，可以只用官方运控行走、不启动手臂出口。
+
+### 手臂相关的命令
+
+在 `lidar_navigation` 目录执行：
+
+| 命令 | 作用 |
+| --- | --- |
+| `bash scripts/fusion_control.sh controller-probe` | 只读。打印官方运控的模式名、状态机编号和请求耗时，不发速度、不改模式 |
+| `bash scripts/fusion_control.sh arm-status` | 手臂是否被接管、权重、保持原因、故障 |
+| `bash scripts/fusion_control.sh arm-release` | 把双臂和腰交还给官方运控并等待确认，不管模型会话留下什么 |
+| `bash scripts/fusion_control.sh arm-release --direct` | 导航栈没有运行时用：单独启动一次手臂出口，接回手臂、交还、退出 |
+| `bash scripts/fusion_control.sh pause` | 与原来相同；运动中的手臂停住并继续保持，不交还 |
+
+手臂被接管后由手臂出口保持，不再随步态摆动，直到 `robot_arm_release`、`arm-release`、模型会话正常结束或官方运控离开行走状态。遥控器摇杆或按键有输入时，运动中的手臂停住并保持。
+
+### 首次上机验证
+
+每一步都需要人在现场；手臂步骤先在吊架或有人扶持的情况下做。发现与下面不符就停下，不要继续后面的步骤。
+
+验证时不连模型，用命令行逐条下发，回执是一段 JSON。同一组验证用同一个 `--session`：
+
+```bash
+cd /home/unitree/astra-navigation/vln_demo
+bash run_codex.sh --cli --session verify robot_status '{}'
+# 直控需要上一条输出里的 observation_token
+bash run_codex.sh --cli --session verify robot_move '{"request_id":"walk1","observation_token":"<observation_token>","reason":"官方运控首次验证","segments":[{"forward_m":0.3,"speed_m_s":0.2}]}'
+bash run_codex.sh --cli --session verify robot_arm_move '{"request_id":"arm1","reason":"手臂首次验证","side":"left","x":0,"y":0,"z":0.03,"relative":true}'
+bash run_codex.sh --cli --session verify robot_arm_release '{"request_id":"rel1","reason":"验证结束"}'
+bash run_codex.sh --cli --session verify robot_stop '{"reason":"验证结束"}'
+```
+
+每条指令换一个新的 `request_id`；重复使用同一个只会返回原回执，不会再执行。命令行两次调用之间手臂保持被接管的状态。
+
+**行走（先做）**
+
+1. 分别在阻尼、站立、行走状态下运行 `controller-probe`，记下每种状态的 `mode`、`fsm_id`、`fsm_mode`。把行走状态的编号写进 [navigation_bridge_official.yaml](lidar_navigation/src/g1_navigation/navigation_bridge/config/navigation_bridge_official.yaml) 的 `walking_fsm_ids`（现在的 500、501、801 来自 SDK 头文件，没有在这台机器上核对）。`rpc_ms` 应为几毫秒。
+2. 按“启动”一节启动，不连模型。终端里运控出口应打印 `official controller walking`。
+3. 先 `robot_status`，`control.controller` 应为 `official`、`control.available` 为真。再下发上面那条 `robot_move`（前进 0.3 米，0.2 m/s），确认机器人走、走完自己停。
+4. 行走中拨动遥控器摇杆：机器人应立即听遥控器的，松开后不再继续原来的动作。再试 `pause` 和 `resume`。
+5. 行走中结束运控出口进程（终端二 `Ctrl+C`）：机器人应在约半秒内自己停下。
+6. 量几段 `robot_move` 的实际距离和角度，回填 [motion_plan.py](vln_demo/agent_harness/motion_plan.py) 的官方运控标定表（起步时滞现在按 0 处理，所以会走得偏短）；速度上限与 yaml 的 `encoder` 同时改。
+7. 下发一个两三米外的雷达目标，确认到点并停下。
+
+**手臂（行走通过后再做，先站立不动）**
+
+1. `arm-status` 应显示 `released`、`walking: true`、关节状态年龄为几毫秒。
+2. 下发上面那条 `robot_arm_move`（左手向上 0.03 米）。预期：手臂在约 1 秒内被平稳接管，不跳动，另一只手和腰保持不动。接管瞬间有跳动、腰部发软或抖动，立即 `arm-release` 并停止验证。
+3. 再做几次 0.05–0.1 米的移动，对照回执的 `reached` 和实际位置；记下手臂伸出时的下垂量。
+4. 手臂保持时用遥控器切到阻尼：手臂应立即交还。
+5. 手臂保持时 `kill -9` 手臂出口进程（`g1_arm_sdk_node`）：观察手臂是保持、下垂还是回摆，约 1 秒后它自动重启并交还。
+6. `arm-release`，手臂回到自然摆动。
+7. 最后才试行走中保持手臂、行走中移动手臂。手伸得越远、托的东西越重，行走越不稳。
+
+验证中核对出的数值回填配置文件后重新启动；验证记录放在 `.runtime/` 下，不写进本手册。
+
+### 需要知道的事实
+
+- **手臂不避外物。** 路径只避开机器人自身（躯干、头、胸前设备、两腿之间、另一只手），手臂是位置控制、不感知接触。
+- **胸前设备的禁入区是估计值。** [g1_arm_model.json](lidar_navigation/src/g1_navigation/navigation_bridge/config/g1_arm_model.json) 里手机的占位没有量过，Pocket 4 的安装位置未知、不在其内；Dex3 的末端点也是估计。按实际安装修改该文件的 `keep_out` 和 `end_effectors`，改后运行 `vln_demo/tests/make_arm_kinematics_fixture.py` 并重新构建。
+- **手够不到地面。** 掌心最低只到骨盆下方约 0.15 米，正前方最远不到半米。
+- **末端只定位置。** 不控制手的朝向，也不控制手指。
+- **官方模式的速度上限是保守初值。** 前进 0.6、后退 0.4、横移 0.3 m/s，转向 0.8 rad/s。
+- **两种模式不能混用。** 连接时加载的工具和标定跟着启动时的选择；中途换运控后要重新连接 MCP，`robot_status` 会用 `controller_changed` 提示。
+
 ## 连接模型与查看地图
 
 联合入口会启动已安装的工具桥 `robot-navigation-bridge.service`。单独查看或启动它：
@@ -159,6 +270,8 @@ ssh -L 8875:127.0.0.1:8875 unitree-new-hotspot
 | 退出雷达组 | `bash scripts/fusion_control.sh shutdown` | 退出本工作区当前雷达进程组 |
 | 查看管理状态 | `bash scripts/fusion_control.sh lifecycle-status` | 查看是否运行及退出状态 |
 | 重启观察模式 | `bash scripts/fusion_control.sh restart --no-actuate` | 重建定位会话，清空持久队列，旧目标不自动重发 |
+
+官方运控模式下，`pause` 还会让运动中的手臂停住并保持，`shutdown` 会先把手臂交还；详见[使用官方运控与手臂](#使用官方运控与手臂)。
 
 雷达因定位故障自动整组重启时，队列节点会把未完成的中间点和终点连同它们相对机身的位置写在 `lidar_navigation/runtime/goal_queue.json`，新会话收到首个位姿后按该相对位置重新换算并继续执行，不需要模型重发；记录超过 30 秒或操作员执行 `start` / `restart` / `shutdown` 时该文件被清除，不恢复。重启空窗期模型下发的队列指令由工具桥代收，恢复后按原顺序补发。
 

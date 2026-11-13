@@ -8,6 +8,8 @@
 
 给新模型只需提供 [CODEX.md](CODEX.md)，它链接到打包的 `agent_harness/navigation_instructions.md`，是当前 MCP 导航规则、工具说明、设备安装和任务注意事项的唯一来源。原生 MCP 的说明和工具描述均从该文件读取。
 
+说明里按配置区分的内容带行尾标签：`<!--pocket4-->`（Pocket 4 相机）、`<!--custom-->` / `<!--official-->`（操作员启动时选定的运控）、`<!--arm-->`（官方运控下的手臂工具）。连接时只把当前配置的内容发给模型，标签本身不发；`CODEX.md` 里是全部变体。运控的选择读自雷达启动入口写的 `lidar_navigation/runtime/controller.json`，`LONGAN_CONTROLLER=custom|official` 可覆盖，见[使用官方运控与手臂](../WORKSPACE_STARTUP.md#使用官方运控与手臂)。
+
 工具 schema 保留程序约束，任务目标、实时状态和回执仍由运行时提供。修改后须新建模型会话或 MCP 连接加载，文件修改不代表已有连接已热更新，不自动重启设备或服务。
 
 ## 公开事件日志

@@ -24,6 +24,13 @@ Longan 的 start 和 restart 都自动启动 console，`--no-actuate` 也保留�
 bash scripts/g1_control.sh start --no-actuate
 ```
 
+`start` 和 `restart` 可加 `--controller custom|official`（默认 custom）和 `--end-effector rubber_hand|dex3`，选择运控出口驱动哪一种底层运控。选择通过环境变量传给两棵进程树，自动重启沿用同一选择，并记录在 `runtime/controller.json`（带 owner 身份，owner 退出时删除）。观察模式不启动运控出口，不能选择运控。
+
+- **custom**：运控出口把速度编码成摇杆量发到 `rt/vln/stick`，由自研策略运控读取。命令行与加入本选项之前完全相同。
+- **official**：运控出口改为调用官方运控的速度接口，约每 0.5 秒查询一次官方运控的模式和状态机；另外启动手臂出口 `g1_arm_sdk_node`。启动前检查自研运控不在运行。官方运控不在行走状态时出口保持并在 `bridge_state` 里报告 `controller_holding`，队列按暂停处理；回到行走状态后需要 `resume`。
+
+手臂出口是运控出口 launch 里的第三个进程，自己自动重启，退出不影响行走。它被强杀时在 `/tmp` 留下标记文件，重启后一看到关节状态就按实测姿态接回手臂并交还。`shutdown` 时它在约 1 秒内把手臂交还，在监督器给 SIGINT 的 2 秒窗口之内。`arm-status`、`arm-release`、`arm-release --direct`、`controller-probe` 的用法见[工作区启动指南](../../WORKSPACE_STARTUP.md#使用官方运控与手臂)。
+
 既有底层运控、雷达数据发布和 DDS 环境仍由各自现有入口准备。该脚本不重新启动机器人底层策略，也不新增传感器采集会话。
 
 在另一个终端进入同一工作区：

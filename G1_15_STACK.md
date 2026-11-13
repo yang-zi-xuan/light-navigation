@@ -83,6 +83,8 @@ cd /home/unitree/astra-navigation/vln_demo
 bash run_codex.sh --attach ipc:///tmp/longan_codex_bridge.sock
 ```
 
+上面是自研策略运控的入口。改用宇树官方运控（模型可以使用手臂）时不启动终端一，终端二加 `--controller official`；部署、启动和首次上机验证见[使用官方运控与手臂](WORKSPACE_STARTUP.md#使用官方运控与手臂)。
+
 明确暂停/恢复命令（不等同于退出全部采集）：
 ```bash
 cd /home/unitree/astra-navigation/lidar_navigation
