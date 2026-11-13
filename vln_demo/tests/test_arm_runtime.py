@@ -416,5 +416,61 @@ class ArmThroughBridgeDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(released['released'], released)
 
 
+@unittest.skipUnless(simulator_binary(), 'needs g1_arm_outlet_sim built with navigation_bridge')
+class ArmCommandLineTests(unittest.TestCase):
+    """The operator's first-run commands: one process per call, the arms stay held in between."""
+
+    def test_cli_moves_the_arm_in_steps_and_releases_it(self):
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        from test_codex_protocol import ROOT, FakeRobot
+        sim = Simulator(scale=20)
+        self.addCleanup(sim.close)
+        robot = FakeRobot()
+        self.addCleanup(robot.close)
+        robot.backend = ArmBackend(sim.client)
+        with tempfile.TemporaryDirectory() as directory:
+            env = {**robot.env(), 'LONGAN_CONTROLLER': 'official'}
+
+            def cli(tool, arguments, **changes):
+                completed = subprocess.run(
+                    [sys.executable, '-m', 'agent_harness.codex_cli', '--state-dir', directory, '--session', 'arm',
+                     tool, json.dumps(arguments)], env={**env, **changes}, cwd=str(ROOT),
+                    capture_output=True, text=True, timeout=30)
+                self.assertTrue(completed.stdout.strip(), completed.stderr)
+                return completed.returncode, json.loads(completed.stdout)
+
+            code, status = cli('robot_status', {})
+            self.assertEqual(code, 0, status)
+            self.assertEqual(status['arm']['state'], 'released')
+            code, first = cli('robot_arm_move', {'request_id': 'a1', 'reason': 'first check', 'side': 'left',
+                                                 'x': 0.0, 'y': 0.0, 'z': 0.03, 'relative': True})
+            self.assertEqual(code, 0, first)
+            self.assertTrue(first['arrived'], first)
+            self.assertEqual(sim.state()['state'], 'holding', 'the arms were given back between two CLI calls')
+            height = first['reached'][2]
+            code, second = cli('robot_arm_move', {'request_id': 'a2', 'reason': 'second step', 'side': 'left',
+                                                  'x': 0.0, 'y': 0.0, 'z': 0.03, 'relative': True})
+            self.assertTrue(second['arrived'], second)
+            self.assertAlmostEqual(second['reached'][2], height + 0.03, places=2)
+            self.assertEqual(sum(op == 'arm_engage' for op in robot.backend.arm_ops()), 1)
+            code, replay = cli('robot_arm_move', {'request_id': 'a1', 'reason': 'first check', 'side': 'left',
+                                                  'x': 0.0, 'y': 0.0, 'z': 0.03, 'relative': True})
+            self.assertTrue(replay['replayed'])
+            code, released = cli('robot_arm_release', {'request_id': 'r1', 'reason': 'done'})
+            self.assertEqual(code, 0, released)
+            self.assertTrue(released['released'], released)
+            sim.wait(lambda arm: arm['state'] == 'released')
+            # The same commands under the custom controller: the tool does not exist.
+            listed = subprocess.run([sys.executable, '-m', 'agent_harness.codex_cli', '--list-tools'],
+                                    env=robot.env(), cwd=str(ROOT), capture_output=True, text=True, timeout=30)
+            self.assertNotIn('robot_arm_move', json.loads(listed.stdout))
+            listed = subprocess.run([sys.executable, '-m', 'agent_harness.codex_cli', '--list-tools'],
+                                    env=env, cwd=str(ROOT), capture_output=True, text=True, timeout=30)
+            self.assertIn('robot_arm_move', json.loads(listed.stdout))
+
+
 if __name__ == '__main__':
     unittest.main()
