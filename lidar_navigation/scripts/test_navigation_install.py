@@ -87,17 +87,23 @@ class NavigationInstallTests(unittest.TestCase):
         path.unlink()
         self.assertEqual(check.check_install(True, self.get_prefix), ['缺少 launch 文件：' + str(path)])
 
-    def test_official_controller_needs_its_parameter_files(self):
+    def test_official_controller_needs_its_parameter_files_and_the_arm_outlet(self):
         self.install(True)
         self.assertEqual(check.check_install(True, self.get_prefix, controller='custom'), [])
         bridge = self.prefix/'share/navigation_bridge/config/navigation_bridge_official.yaml'
+        model = self.prefix/'share/navigation_bridge/config/g1_arm_model.json'
         tracking = self.prefix/'share/mpc_tracking/config/forward_tracking_official.yaml'
+        arm = self.prefix/'lib/navigation_bridge/g1_arm_sdk_node'
         self.assertCountEqual(check.check_install(True, self.get_prefix, controller='official'),
-                              ['缺少配置文件：' + str(bridge), '缺少配置文件：' + str(tracking)])
-        for path in (bridge, tracking):
+                              ['缺少可执行文件：' + str(arm), '缺少配置文件：' + str(bridge),
+                               '缺少配置文件：' + str(model), '缺少配置文件：' + str(tracking)])
+        for path in (bridge, model, tracking):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('# fixture\n')
+        arm.write_text('#!/bin/sh\nexit 0\n')
+        arm.chmod(0o755)
         self.assertEqual(check.check_install(True, self.get_prefix, controller='official'), [])
+        self.assertNotIn('g1_arm_sdk_node', check.requirements(True, 'custom')['navigation_bridge'][0])
         # Observation mode starts no outlet and needs none of them.
         self.assertEqual(check.configuration(False, 'official'), {})
 

@@ -51,6 +51,14 @@ case "$action" in
     /usr/bin/python3 "$ROOT/scripts/controller_selection.py" clear --root "$ROOT"
     exit "$status"
     ;;
+  arm-status)
+    # Local socket only: works without the ROS environment.
+    exec /usr/bin/python3 "$ROOT/scripts/g1_arm_ctl.py" status
+    ;;
+  arm-release)
+    # Give the arms back to the official controller, whatever a model session left behind.
+    exec /usr/bin/python3 "$ROOT/scripts/g1_arm_ctl.py" release
+    ;;
   restart)
     action=start
     ;;
@@ -165,6 +173,7 @@ PY
     ;;
   pause|stop)
     # Pause the actuator bridge (works without the lidar group) and the lidar queue.
+    # The arm outlet follows the bridge's pause: a moving arm stops and keeps holding.
     status=1
     timeout 5 ros2 service call /g1/control/pause std_srvs/srv/Trigger '{}' && status=0
     timeout 5 ros2 service call /g1/navigation/pause std_srvs/srv/Trigger '{}' && status=0
@@ -176,5 +185,5 @@ PY
       exec timeout 5 ros2 service call /g1/navigation/bridge_resume std_srvs/srv/Trigger '{}'
     ;;
   status) exec ros2 topic echo /g1/navigation/state ;;
-  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status}；选项：[--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3]" >&2; exit 2 ;;
+  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status|arm-status|arm-release}；选项：[--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3]" >&2; exit 2 ;;
 esac

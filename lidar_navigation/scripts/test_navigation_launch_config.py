@@ -122,6 +122,62 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.bridge.selected_controller({'G1_CONTROLLER': 'vendor'})
 
+    def test_arm_outlet_command_follows_the_end_effector_and_the_navigation_socket(self):
+        values = self.bridge_values('navigation_bridge_official.yaml')
+        command = self.bridge.arm_command('/arm', '/share/g1_arm_model.json', values, 'dex3')
+        self.assertEqual(command, ['/arm', '--socket', '/tmp/g1_arm_outlet.sock',
+                                   '--status-socket', '/tmp/g1_navigation_bridge.sock',
+                                   '--model', '/share/g1_arm_model.json', '--end-effector', 'dex3',
+                                   '--domain', '0', '--interface', 'eth0'])
+        with self.assertRaises(RuntimeError):
+            self.bridge.arm_command('/arm', '/share/g1_arm_model.json', values, 'gripper')
+        self.assertNotEqual(self.bridge.ARM_SOCKET, values['ipc']['socket_path'])
+
+    def started(self, **environment):
+        """Process command lines the outlet launch would start for one environment."""
+        context = LaunchContext()
+        context.launch_configurations.update(fusion_mode='true', parameters='')
+        share = Path(__file__).resolve().parents[1] / 'src/g1_navigation/navigation_bridge'
+        commands = []
+
+        def process(**arguments):
+            commands.append(arguments)
+            return SimpleNamespace(**arguments)
+        clean = {key: value for key, value in os.environ.items() if not key.startswith('G1_')}
+        with patch.dict(os.environ, dict(clean, **environment), clear=True), \
+                patch.object(self.bridge, 'get_package_share_directory', return_value=str(share)), \
+                patch.object(self.bridge, 'get_package_prefix', return_value='/prefix'), \
+                patch.object(self.bridge, '_claim_bridge_socket',
+                             side_effect=lambda path: SimpleNamespace(close=lambda: None, path=path)) as claim, \
+                patch.object(self.bridge, 'ExecuteProcess', side_effect=process), \
+                patch.object(self.bridge, 'Node', side_effect=lambda **arguments: SimpleNamespace(**arguments)), \
+                patch.object(self.bridge, 'RegisterEventHandler', side_effect=lambda handler: handler), \
+                patch.object(self.bridge, 'OnShutdown', side_effect=lambda **arguments: SimpleNamespace(**arguments)), \
+                patch.object(self.bridge, 'OnProcessExit', side_effect=lambda **arguments: SimpleNamespace(**arguments)):
+            self.bridge._start_processes(context)
+        return commands, [call.args[0] for call in claim.call_args_list]
+
+    def test_arm_outlet_starts_only_with_the_official_controller_and_restarts_alone(self):
+        commands, claimed = self.started()
+        self.assertEqual([Path(item['cmd'][0]).name for item in commands], ['navigation_bridge_sdk_node'])
+        self.assertEqual(claimed, ['/tmp/g1_navigation_bridge.sock'])
+        self.assertNotIn('respawn', commands[0])
+
+        commands, claimed = self.started(G1_CONTROLLER='official', G1_END_EFFECTOR='dex3')
+        self.assertEqual([Path(item['cmd'][0]).name for item in commands],
+                         ['navigation_bridge_sdk_node', 'g1_arm_sdk_node'])
+        self.assertEqual(claimed, ['/tmp/g1_navigation_bridge.sock', '/tmp/g1_arm_outlet.sock'])
+        self.assertIn('loco', commands[0]['cmd'])
+        arm = commands[1]
+        self.assertTrue(arm['respawn'], 'a crashed arm outlet must come back to hand the arms over')
+        self.assertEqual(arm['cmd'][arm['cmd'].index('--end-effector') + 1], 'dex3')
+        self.assertTrue(arm['cmd'][arm['cmd'].index('--model') + 1].endswith('config/g1_arm_model.json'))
+        self.assertTrue(Path(arm['cmd'][arm['cmd'].index('--model') + 1]).is_file())
+
+        # The operator can start the official controller without any arm outlet.
+        commands, claimed = self.started(G1_CONTROLLER='official', G1_ARM_OUTLET='false')
+        self.assertEqual([Path(item['cmd'][0]).name for item in commands], ['navigation_bridge_sdk_node'])
+
     def test_tracker_limits_follow_the_selected_controller(self):
         def files(nodes):
             return [Path(item).name for item in nodes['forward_path_tracking'].parameters if isinstance(item, str)]

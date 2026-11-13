@@ -34,6 +34,7 @@ class FusionStartupTests(unittest.TestCase):
         self.entry.write_text(original)
         shutil.copy2(Path(__file__).with_name('g1_process_lifecycle.py'), scripts/'g1_process_lifecycle.py')
         shutil.copy2(Path(__file__).with_name('controller_selection.py'), scripts/'controller_selection.py')
+        shutil.copy2(Path(__file__).with_name('g1_arm_ctl.py'), scripts/'g1_arm_ctl.py')
         # Installation validation has separate fixtures; this suite exercises lifecycle only.
         (scripts/'check_navigation_install.py').write_text('import os, sys\nsys.exit(int(os.environ.get("TEST_INSTALL_RESULT", "0")))\n')
         # Console preflight has separate tests; never start a server in lifecycle fixtures.
@@ -321,6 +322,16 @@ if sys.argv[1] == 'launch':
                 self.assertIn('--controller custom|official', result.stderr)
         self.assertFalse(self.events.exists())
         self.assertFalse((self.root/'runtime/controller.json').exists())
+
+    def test_arm_actions_need_no_ros_environment_and_report_a_missing_outlet(self):
+        # install/setup.bash is what the other actions source; without it these still run.
+        (self.root/'install/setup.bash').unlink()
+        for action in ('arm-status', 'arm-release'):
+            with self.subTest(action=action):
+                result = self.run_entry(action)
+                self.assertIn(result.returncode, (0, 1, 3), result.stderr)
+                self.assertNotIn('请先构建本工作区', result.stderr)
+        self.assertFalse(self.events.exists())
 
     def selection(self):
         return json.loads((self.root/'runtime/controller.json').read_text(encoding='utf-8'))

@@ -25,7 +25,8 @@ def requirements(actuate, controller='custom'):
     if actuate:
         executables, _ = packages['navigation_bridge']
         packages['navigation_bridge'] = (
-            executables + ('navigation_bridge_node', 'navigation_bridge_sdk_node'),
+            executables + ('navigation_bridge_node', 'navigation_bridge_sdk_node') +
+            (('g1_arm_sdk_node',) if controller == 'official' else ()),
             ('navigation_bridge.launch.py',))
     return packages
 
@@ -33,7 +34,7 @@ def requirements(actuate, controller='custom'):
 def configuration(actuate, controller='custom'):
     """Parameter files the selected controller needs, per package."""
     if actuate and controller == 'official':
-        return {'navigation_bridge': ('navigation_bridge_official.yaml',),
+        return {'navigation_bridge': ('navigation_bridge_official.yaml', 'g1_arm_model.json'),
                 'mpc_tracking': ('forward_tracking_official.yaml',)}
     return {}
 

@@ -107,6 +107,28 @@ def sdk_command(executable, values, fusion, controller):
     return command
 
 
+END_EFFECTORS = ("rubber_hand", "dex3")
+ARM_SOCKET = "/tmp/g1_arm_outlet.sock"
+
+
+def arm_command(executable, model, values, end_effector):
+    """Command line of the arm outlet: the official controller's arms through rt/arm_sdk."""
+    if end_effector not in END_EFFECTORS:
+        raise RuntimeError("G1_END_EFFECTOR must be rubber_hand or dex3: " + end_effector)
+    dds = values["dds"]
+    return [
+        executable,
+        "--socket", ARM_SOCKET,
+        # The arm outlet learns from the navigation outlet whether the official
+        # controller is walking and whether the operator paused or took over.
+        "--status-socket", str(values["ipc"]["socket_path"]),
+        "--model", model,
+        "--end-effector", end_effector,
+        "--domain", str(dds["domain_id"]),
+        "--interface", str(dds["network_interface"]),
+    ]
+
+
 def _start_processes(context):
     controller = selected_controller()
     explicit = LaunchConfiguration("parameters").perform(context)
@@ -119,8 +141,19 @@ def _start_processes(context):
     sdk_executable = os.path.join(
         get_package_prefix("navigation_bridge"), "lib", "navigation_bridge", "navigation_bridge_sdk_node")
     command = sdk_command(sdk_executable, values, fusion, controller)
+    arm = []
+    if controller == "official" and (os.environ.get("G1_ARM_OUTLET", "") or "true").lower() != "false":
+        share = get_package_share_directory("navigation_bridge")
+        arm = [arm_command(
+            os.path.join(get_package_prefix("navigation_bridge"), "lib", "navigation_bridge", "g1_arm_sdk_node"),
+            os.path.join(share, "config", "g1_arm_model.json"), values,
+            os.environ.get("G1_END_EFFECTOR", "") or "rubber_hand")]
     lease = _claim_bridge_socket(ipc["socket_path"])
+    arm_lease = _claim_bridge_socket(ARM_SOCKET) if arm else None
     sdk = ExecuteProcess(cmd=command, output="screen")
+    # The arm outlet restarts on its own: its exit must not stop walking, and a
+    # restarted outlet first hands back arms a killed predecessor was holding.
+    arm_processes = [ExecuteProcess(cmd=item, output="screen", respawn=True, respawn_delay=1.0) for item in arm]
     ros = Node(
         package="navigation_bridge",
         executable="navigation_bridge_node",
@@ -128,10 +161,16 @@ def _start_processes(context):
         output="screen",
         parameters=[str(parameters), {"fusion_mode": fusion}],
     )
+    def release_leases(event, context):
+        lease.close()
+        if arm_lease is not None:
+            arm_lease.close()
+
     return [
-        RegisterEventHandler(OnShutdown(on_shutdown=lambda event, context: lease.close())),
+        RegisterEventHandler(OnShutdown(on_shutdown=release_leases)),
         sdk,
         ros,
+    ] + arm_processes + [
         RegisterEventHandler(OnProcessExit(target_action=sdk, on_exit=_sdk_exited)),
     ]
 

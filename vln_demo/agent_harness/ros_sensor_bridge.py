@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 import zmq
+from .arm_control import ARM_OPS, ARM_WRITES, ArmOutletClient
 from .config import Settings
 from .decision_journal import safe_emit
 from .pocket3_control import Pocket3Controller
@@ -17,13 +18,16 @@ ENDPOINT = os.getenv("VLN_SENSOR_BRIDGE_ENDPOINT", "ipc:///tmp/vln_sensor_bridge
 MOTION_WRITES = frozenset({
     "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "cancel_lidar_goal",
     "manual_step", "cancel_manual_step", "step", "direct_step", "direct_cancel", "stop",
-})
+}) | ARM_WRITES
 CACHE_READS = frozenset({
     "snapshot", "realsense_color", "phone_image", "phone_image_hd", "pocket3_image",
     "pocket3_image_hd", "pocket3_state", "phone_gps", "phone_navigation",
     "pocket4_image", "pocket4_image_hd", "pocket4_state",
 })
-CACHE_READ_OPS = frozenset({"capabilities", "lidar_state", "observe_lidar", "status", "archive_information"})
+# Arm operations go to the arm outlet over their own local socket, each on its own
+# connection: none of them touches ROS, so none needs the serial service lane and
+# a stop never waits behind another request.
+CACHE_READ_OPS = frozenset({"capabilities", "lidar_state", "observe_lidar", "status", "archive_information"}) | ARM_OPS
 
 
 def journal_status(node):
@@ -212,6 +216,7 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                     "direct_duration_min_s": 0.1,
                     "direct_duration_max_s": 3600.0,
                     "manual_step": lidar is not None,
+                    "arm": getattr(node, "arm", None) is not None,
                     "deferred_writes": getattr(lidar, "deferred", None) is not None}
         if op == "archive_information":
             archive = getattr(node, "information_archive", None)
@@ -231,6 +236,11 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                   "query_lidar_goal", "cancel_lidar_goal", "manual_step", "query_manual_step",
                   "cancel_manual_step"}:
             return lidar.request(payload) if lidar else {"ok": False, "error": "lidar_backend_disabled"}
+        if op in ARM_OPS:
+            arm = getattr(node, "arm", None)
+            if arm is None:
+                return {"ok": False, "accepted": False, "error": "arm_outlet_unavailable", "dispatched": False}
+            return arm.request(payload)
         if op == "pocket4_view":
             pocket4 = getattr(node, "pocket4", None)
             if pocket4 is None:
@@ -402,6 +412,8 @@ def main():
         lidar = LidarRosBridge(node)
     pocket3 = Pocket3Controller(node, cfg)
     node.pocket4 = Pocket4Controller(node, cfg)
+    # A socket client only: it works whether or not an arm outlet is running.
+    node.arm = ArmOutletClient()
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     spin_thread = threading.Thread(target=executor.spin, daemon=True)
