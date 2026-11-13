@@ -124,13 +124,13 @@ int main(int argc,char **argv) {
     auto refused=rig.core.move(rig.request("early",0.4,1.0),Feedback{},rig.conditions,rig.now,rig.wall);
     check(refused["error"]=="joint_state_unavailable","a move needs joint feedback");
     const double start=rig.core.command()[6];
-    const Json::Value first=rig.request("m1",0.6,1.2);
+    const Json::Value first=rig.request("m1",0.6,1.6);
     Json::Value start_pose=first["start"];
     auto accepted=rig.move(first);
     check(accepted["accepted"].asBool()&&accepted["status"]=="executing"&&accepted["points"].asUInt()==4&&
-          std::abs(accepted["duration_s"].asDouble()-1.2)<1e-9,"move accepted");
+          std::abs(accepted["duration_s"].asDouble()-1.6)<1e-9,"move accepted");
     check(rig.move(rig.request("m2",0.1,1.0))["error"]=="arm_move_active","one move at a time");
-    Json::Value same=rig.request("m1",0.6,1.2);
+    Json::Value same=rig.request("m1",0.6,1.6);
     for(int i=0;i<14;++i)same["start"][i]=start_pose[i];
     for(int step=0;step<4;++step)for(int i=0;i<14;++i)same["points"][step][i]=first["points"][step][i];
     check(rig.move(same)["replayed"].asBool()&&rig.core.state()==ArmOutletCore::State::Moving,
@@ -161,7 +161,7 @@ int main(int argc,char **argv) {
     check(rig.engage(),"engaged");
     auto fast=rig.request("fast",1.0,0.5);
     check(rig.move(fast)["error"]=="joint_speed"&&rig.core.query("fast")["joint"]=="left_elbow","faster than the joint speed limit");
-    auto beyond=rig.request("beyond",1.9,3.0);
+    auto beyond=rig.request("beyond",1.9,6.0);
     auto reply=rig.move(beyond);
     check(reply["error"]=="joint_limit"&&reply["joint"]=="left_elbow","beyond a joint limit");
     auto shifted=rig.request("shifted",0.2,1.0);shifted["start"][3]=shifted["start"][3].asDouble()+0.2;
@@ -318,6 +318,37 @@ int main(int argc,char **argv) {
     check(rig.move(rig.request("again",0.2,1.0))["accepted"].asBool(),"the arm can be commanded again");
     rig.seconds(2.0);
     check(rig.core.query("again")["status"]=="finished","and moves normally once free");
+    check(rig.core.fault().empty()&&!rig.core.status(rig.feedback,rig.conditions,rig.now).isMember("fault"),
+          "a move that arrives clears the tracking fault");
+  }
+  {  // ---- "arrived" means the arm is there, not the command -------------------
+    Rig rig(model);
+    check(rig.engage(),"engaged");
+    const double start=rig.core.command()[6];
+    rig.follow=false;  // the arm is held back from the first tick
+    // A short move: the command reaches its last waypoint before the tracking watchdog would trip.
+    check(rig.move(rig.request("short",0.16,0.4))["accepted"].asBool(),"move accepted");
+    rig.seconds(0.9);
+    check(rig.core.state()==ArmOutletCore::State::Moving&&rig.core.query("short")["status"]=="executing"&&
+          std::abs(rig.core.command()[6]-(start+0.16))<1e-9,
+          "the command is at the last waypoint but the move is not reported finished");
+    rig.seconds(model.control().arrival_wait_s);
+    const auto receipt=rig.core.query("short");
+    check(receipt["status"]=="interrupted"&&receipt["reason"]=="tracking_error"&&!receipt["ok"].asBool(),
+          "an arm that never got there is not reported as arrived");
+    check(rig.core.state()==ArmOutletCore::State::Holding&&rig.core.command()[6]==rig.feedback.q[6]&&
+          rig.core.fault()=="tracking_error","the command drops back to the measured pose");
+    // A lagging arm that does get there within the wait is a normal arrival.
+    Rig lagging(model);
+    check(lagging.engage(),"engaged");
+    lagging.follow=false;
+    check(lagging.move(lagging.request("lag",0.16,0.4))["accepted"].asBool(),"move accepted");
+    lagging.seconds(0.7);
+    check(lagging.core.query("lag")["status"]=="executing","waiting for the arm");
+    lagging.follow=true;
+    lagging.seconds(0.2);
+    check(lagging.core.query("lag")["status"]=="finished"&&lagging.core.state()==ArmOutletCore::State::Holding&&
+          lagging.core.fault().empty(),"arrived once the measured joints caught up");
   }
   {  // ---- an arm that keeps being blocked is handed back ----------------------
     Rig rig(model);

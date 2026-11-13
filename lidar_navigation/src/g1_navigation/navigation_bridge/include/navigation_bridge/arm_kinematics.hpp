@@ -93,7 +93,8 @@ struct Control {
   double rate_hz{50},kp[kJoints]{},kd[kJoints]{};
   int motor_mode{1};
   double engage_s{1},release_s{0.8},fast_release_s{0.2},rate_ramp_s{0.25},lowstate_hold_s{0.1},
-         lowstate_release_s{1},status_stale_s{2},tracking_error_rad{0.3},tracking_error_s{0.5};
+         lowstate_release_s{1},status_stale_s{2},tracking_error_rad{0.3},tracking_error_s{0.5},
+         arrival_error_rad{0.1},arrival_wait_s{1.0};
 };
 struct Limits {
   double max_joint_speed{1.0},max_duration_s{60},min_segment_s{0.02},start_tolerance{0.05},max_check_step{0.05};
@@ -161,6 +162,7 @@ public:
     control_.lowstate_hold_s=positive(control["lowstate_hold_s"]);control_.lowstate_release_s=positive(control["lowstate_release_s"]);
     control_.status_stale_s=positive(control["status_stale_s"]);
     control_.tracking_error_rad=positive(control["tracking_error_rad"]);control_.tracking_error_s=positive(control["tracking_error_s"]);
+    control_.arrival_error_rad=positive(control["arrival_error_rad"]);control_.arrival_wait_s=positive(control["arrival_wait_s"]);
     std::vector<std::string> wrists;
     for(const auto &item:control["wrist_joints"])wrists.push_back(item.asString());
     for(int i=0;i<kJoints;++i) {

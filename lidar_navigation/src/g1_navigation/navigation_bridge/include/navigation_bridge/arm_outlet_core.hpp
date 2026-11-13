@@ -12,6 +12,8 @@
 //   official controller stops walking  -> hand the arms back at once
 //   joint feedback or outlet status lost -> hand the arms back
 //   arm not following its command      -> hold where the arm actually is
+// A move is "finished" only when the measured joints have reached the last
+// waypoint, not when the command has.
 #include "navigation_bridge/arm_kinematics.hpp"
 #include "navigation_bridge/ipc_protocol.hpp"
 
@@ -121,7 +123,7 @@ public:
     record.result["max_tracking_error_rad"]=0.0;
     store(id,std::move(record));
     points_=std::move(points);times_=std::move(times);
-    tau_=0;rate_=0;stopping_=false;active_=id;state_=State::Moving;
+    tau_=0;rate_=0;stopping_=false;settle_since_=-1;active_=id;state_=State::Moving;
     return records_.at(id).result;
   }
 
@@ -365,7 +367,20 @@ private:
       if(std::abs(q_cmd_[i]-points_.back()[i])>1e-9)arrived=false;
     }
     if(stopping_&&rate_<=0.0){state_=State::Holding;clearTrajectory();}
-    else if(!stopping_&&arrived){finishActive("finished","arrived",wall_ns);state_=State::Holding;clearTrajectory();}
+    else if(!stopping_&&arrived) {
+      // The command is at the last waypoint. The move is finished when the arm is.
+      if(settle_since_<0)settle_since_=now;
+      if(feedbackFresh(feedback,now)&&trackingError(feedback)<=model_.control().arrival_error_rad) {
+        finishActive("finished","arrived",wall_ns);state_=State::Holding;clearTrajectory();
+        if(fault_=="tracking_error")fault_.clear();
+      } else if(now-settle_since_>ns(model_.control().arrival_wait_s)) {
+        // It never got there: stop commanding the target and hold where the arm is.
+        finishActive("interrupted","tracking_error",wall_ns);
+        for(int i=kWaist;i<kJoints;++i)q_cmd_[i]=feedback.q[i];
+        state_=State::Holding;clearTrajectory();over_since_=-1;fault_="tracking_error";
+        if(++resets_>=kTrackingResetLimit)beginRelease(model_.control().release_s,"arm_not_following");
+      }
+    }
   }
 
   void watchTracking(const Feedback &feedback,std::int64_t now,std::int64_t wall_ns) {
@@ -397,7 +412,7 @@ private:
     clearTrajectory();
     if(!fault.empty())fault_=fault;
   }
-  void clearTrajectory(){points_.clear();times_.clear();tau_=0;rate_=0;stopping_=false;active_.clear();}
+  void clearTrajectory(){points_.clear();times_.clear();tau_=0;rate_=0;stopping_=false;settle_since_=-1;active_.clear();}
   // Close the running move's receipt; the motion itself is handled by the caller.
   void finishActive(const std::string &status,const std::string &reason,std::int64_t wall_ns) {
     if(active_.empty()||records_.at(active_).result["status"]!="executing")return;
@@ -431,7 +446,7 @@ private:
   int tail_ticks_{0},resets_{0};
   bool stopping_{false};
   Config q_cmd_{};
-  std::int64_t last_tick_{0},over_since_{-1},clean_since_{-1};
+  std::int64_t last_tick_{0},over_since_{-1},clean_since_{-1},settle_since_{-1};
   std::vector<Config> points_;std::vector<double> times_;
   std::map<std::string,Record> records_;std::deque<std::string> order_;
   std::string active_,last_,fault_;

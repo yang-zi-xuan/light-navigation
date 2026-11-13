@@ -80,13 +80,13 @@
   "sample_spacing_m": 0.02,
   "limits": {
     "joint_margin_rad": 0.03,
-    "max_joint_speed_rad_s": 1.0,
+    "max_joint_speed_rad_s": 0.5,
     "max_points": 64,
     "max_duration_s": 60.0,
     "min_segment_s": 0.02,
     "start_tolerance_rad": 0.05,
     "max_check_step_rad": 0.05,
-    "basis": "关节速度上限 1.0 rad/s 为保守取值（官方 arm_sdk 示例为 0.5 rad/s）"
+    "basis": "关节速度上限 0.5 rad/s 取自宇树 g1_arm7_sdk_dds_example 的 max_joint_velocity；其余为本工程取值"
   },
   "control": {
     "rate_hz": 50.0,
@@ -103,6 +103,8 @@
     "status_stale_s": 2.0,
     "tracking_error_rad": 0.3,
     "tracking_error_s": 0.5,
-    "basis": "增益和 50 Hz 取自宇树 g1_arm7_sdk_dds_example（kp 60、kd 1.5），腕部俯仰和偏航（5 N·m 电机）取 xr_teleoperate 的 40；其余为本工程取值，均未在实机核对"
+    "arrival_error_rad": 0.1,
+    "arrival_wait_s": 1.0,
+    "basis": "kp 60、kd 1.5 和 50 Hz 取自宇树 g1_arm7_sdk_dds_example（该示例对 17 个关节都用 60）；腕部俯仰和偏航是 5 N·m 电机，这里取较软的 40，是本工程取值；各时间和误差门限也是本工程取值。均未在实机核对"
   }
 }
