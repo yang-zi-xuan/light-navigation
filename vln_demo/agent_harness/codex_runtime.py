@@ -879,24 +879,33 @@ class RobotRuntime:
             return dict(record["receipt"])
         return {**record["receipt"], "query": polled, "current_status_unknown": True}
 
+    @staticmethod
+    def arm_outlet_absent(reply):
+        """The bridge found no arm outlet listening: nothing was sent and no arm outlet can be moving an arm.
+
+        Only this exact answer means that. A request held back anywhere else on
+        the way (a wrapper's task gate, an older bridge) says nothing about the arm.
+        """
+        return reply.get("dispatched") is False and reply.get("error") == "arm_outlet_unavailable"
+
     async def arm_stop(self, reason):
         """Stop a moving arm of this session; the arms stay held. None when the arms were never used."""
         records = [record for record in self.records.values() if record["backend"] == "arm" and record.get("wire_id")]
         if not self.arm_engaged and not records:
             return None
-        fenced = True
+        fenced, stopped = True, False
         for record in records:
             if record["receipt"].get("arm_outcome_unknown"):
                 # Its reply was lost: it may still be on its way. Named explicitly, the
                 # outlet refuses it if it arrives after this stop.
                 fence = await self.rpc({"op": "arm_cancel", "owner": self.arm_owner(), "id": record["wire_id"],
                                         "reason": reason}, 1500)
-                fenced = fenced and (bool(fence.get("ok")) or fence.get("dispatched") is False)
+                fenced = fenced and (bool(fence.get("ok")) or self.arm_outlet_absent(fence))
+                stopped = stopped or bool(fence.get("cancelled"))
         reply = await self.rpc({"op": "arm_cancel", "owner": self.arm_owner(), "id": "", "reason": reason}, 1500)
-        if reply.get("dispatched") is False:
-            # No arm outlet: nothing of this session can be moving an arm.
+        if self.arm_outlet_absent(reply):
             reply = {**reply, "ok": True, "cancelled": False}
-        result = {"ok": bool(reply.get("ok")) and fenced, "cancelled": bool(reply.get("cancelled"))}
+        result = {"ok": bool(reply.get("ok")) and fenced, "cancelled": stopped or bool(reply.get("cancelled"))}
         if reply.get("error"):
             result["error"] = reply["error"]
         if result["ok"]:
@@ -924,7 +933,7 @@ class RobotRuntime:
             self.save()
             reply = await self.rpc({"op": "arm_release", "owner": self.arm_owner(), "reason": args["reason"],
                                     "force": False}, 1500)
-            if reply.get("dispatched") is False:
+            if self.arm_outlet_absent(reply):
                 record["receipt"] = {"ok": True, "request_id": rid, "released": True, "state": "unavailable",
                                      "reason": reply.get("error", "arm_outlet_unavailable"),
                                      "arm_outcome_unknown": False}

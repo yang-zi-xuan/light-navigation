@@ -279,6 +279,44 @@ class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
         after, _ = await self.runtime.call('robot_arm_move', move('next', z=0.28))
         self.assertTrue(after['arrived'], after)
 
+    async def test_a_stop_or_release_that_never_reached_the_outlet_is_not_reported_as_done(self):
+        # Something between the runtime and the arm outlet refuses to forward the request
+        # (a wrapper's task gate, for instance). The arm may well be moving.
+        task = asyncio.ensure_future(self.runtime.call('robot_arm_move', move('long', x=0.2, y=0.3, z=0.35,
+                                                                               speed_m_s=0.01)))
+        deadline = time.monotonic() + 5
+        while self.sim.state().get('state') != 'moving' and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        original = self.runtime.request
+
+        def held_back(payload, timeout_ms=0):
+            if isinstance(payload, dict) and payload.get('op') in ('arm_cancel', 'arm_release'):
+                return {'ok': False, 'accepted': False, 'error': 'task_gate_closed', 'dispatched': False}
+            return original(payload, timeout_ms)
+        self.runtime.request = held_back
+        stopped, _ = await self.runtime.call('robot_stop', {'reason': 'stop'})
+        self.assertFalse(stopped['ok'], stopped)
+        self.assertTrue(stopped['arm_outcome_unknown'])
+        self.assertEqual(stopped['arm_stop'], {'ok': False, 'cancelled': False, 'error': 'task_gate_closed'})
+        self.assertEqual(self.sim.state()['state'], 'moving', 'the test transport should not have stopped the arm')
+        # With the way open again the same stop goes through.
+        self.runtime.request = original
+        stopped, _ = await self.runtime.call('robot_stop', {'reason': 'stop'})
+        self.assertTrue(stopped['ok'] and stopped['arm_stop']['cancelled'], stopped)
+        receipt, _ = await task
+        self.assertEqual(receipt['status'], 'cancelled')
+        # The same for handing the arms back.
+        self.runtime.request = held_back
+        released, _ = await self.runtime.call('robot_arm_release', {'request_id': 'r', 'reason': 'done'})
+        self.assertFalse(released['ok'], released)
+        self.assertEqual(released['error'], 'task_gate_closed')
+        self.assertNotIn('released', released)
+        self.assertTrue(self.runtime.arm_engaged)
+        self.assertEqual(self.sim.state()['state'], 'holding')
+        self.runtime.request = original
+        released, _ = await self.runtime.call('robot_arm_release', {'request_id': 'r2', 'reason': 'done'})
+        self.assertTrue(released['released'], released)
+
     async def test_walking_and_arm_commands_do_not_block_each_other(self):
         token = (await self.runtime.status())['observation_token']
         task = asyncio.ensure_future(self.runtime.call('robot_arm_move', move('long', x=0.2, y=0.3, z=0.35,
