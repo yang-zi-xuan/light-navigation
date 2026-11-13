@@ -1,4 +1,4 @@
-#include "navigation_bridge/manual_gate.hpp"
+#include "navigation_bridge/outlet_core.hpp"
 #include "navigation_bridge/unix_datagram_receiver.hpp"
 
 #include <atomic>
@@ -105,6 +105,22 @@ public:
 private:
   int lock_{-1};
 };
+// The custom policy controller reads these axes as a second handheld.
+class StickSink final : public OutletSink
+{
+public:
+  explicit StickSink(ChannelPublisher<WirelessController_> &publisher) : publisher_(publisher) {}
+  bool write(const OutletAxes &axes) override
+  {
+    WirelessController_ output;
+    output.lx() = axes.lx; output.ly() = axes.ly; output.rx() = axes.rx; output.ry() = axes.ry;
+    output.keys() = axes.keys;
+    return publisher_.Write(output);
+  }
+  bool neutral() override {return write(OutletAxes{});}
+private:
+  ChannelPublisher<WirelessController_> &publisher_;
+};
 class Receiver
 {
 public:
@@ -129,19 +145,9 @@ int main(int argc, char **argv)
     initialized = true;
     auto publisher = std::make_unique<ChannelPublisher<WirelessController_>>(options.dds_topic);
     publisher->InitChannel();
-    ManualGate gate(nonce(), options.fusion);
+    StickSink sink(*publisher);
+    OutletCore core(nonce(), options.fusion, sink, options.timeout_s);
     std::mutex output_mutex;
-    WirelessController_ zero;
-    zero.lx() = zero.ly() = zero.rx() = zero.ry() = 0; zero.keys() = 0;
-    bool zero_sent = true;
-    std::int64_t last_output_ns = 0;
-    std::uint64_t last_sequence = 0;
-    auto send_zero = [&]() {
-      if (!zero_sent) {
-        if (!publisher->Write(zero)) running.store(false);
-        zero_sent = true;
-      }
-    };
     std::unique_ptr<ChannelSubscriber<WirelessController_>> remote;
     std::unique_ptr<ChannelSubscriber<LowState_>> low_remote;
     if (options.fusion) {
@@ -149,15 +155,16 @@ int main(int argc, char **argv)
       remote->InitChannel([&](const void *data) {
         const auto &message = *static_cast<const WirelessController_ *>(data);
         std::lock_guard<std::mutex> guard(output_mutex);
-        gate.remote(message.lx(), message.ly(), message.rx(), message.ry(), message.keys(), steadyNs());
-        if (!gate.ready(steadyNs())) send_zero();
+        core.remote({message.lx(), message.ly(), message.rx(), message.ry(), message.keys()},
+          RemoteSource::WirelessController, steadyNs());
+        if (core.neutralFailed()) running.store(false);
       }, 1);
       low_remote = std::make_unique<ChannelSubscriber<LowState_>>("rt/lowstate");
       low_remote->InitChannel([&](const void *data) {
         const auto input = decodeG1Remote(static_cast<const LowState_ *>(data)->wireless_remote());
         std::lock_guard<std::mutex> guard(output_mutex);
-        gate.remote(input, RemoteSource::LowState, steadyNs());
-        if (!gate.ready(steadyNs())) send_zero();
+        core.remote(input, RemoteSource::LowState, steadyNs());
+        if (core.neutralFailed()) running.store(false);
       }, 1);
     }
     while (running.load(std::memory_order_acquire)) {
@@ -166,8 +173,6 @@ int main(int argc, char **argv)
       if (ready < 0 && errno != EINTR) throw std::runtime_error("SDK bridge poll failed");
       if (ready > 0 && (descriptor.revents & POLLIN)) {
         // Bounded drains keep the handheld callback from waiting behind an IPC flood.
-        IpcCommand newest;
-        bool have_command = false;
         for (int drained = 0; drained < 32; ++drained) {
           IpcCommand packet;
           sockaddr_un peer{}; socklen_t peer_size = sizeof(peer);
@@ -176,48 +181,25 @@ int main(int argc, char **argv)
           if (bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
           if (bytes != static_cast<ssize_t>(sizeof(packet)) || !validIpcCommand(packet)) continue;
           std::lock_guard<std::mutex> guard(output_mutex);
-          const auto now = steadyNs();
-          bool accepted = false;
-          if (packet.kind == IpcKind::Resume) accepted = gate.resume(now);
-          else if (packet.kind == IpcKind::Pause) {
-            gate.setEnabled(false); have_command = false; send_zero(); accepted = true;
-          } else if (packet.kind == IpcKind::Enable) {
-            gate.setEnabled(true); accepted = true;
-          } else if (packet.kind == IpcKind::Clear) {
-            have_command = false; send_zero(); accepted = true;
-          } else if (packet.kind == IpcKind::Command && packet.sequence > last_sequence && gate.accept(packet, now)) {
-            last_sequence = packet.sequence;
-            newest = packet; have_command = true; accepted = true;
-          }
-          if (packet.kind != IpcKind::Command) {
-            const auto status = gate.status(now, packet.sequence, accepted);
+          IpcStatus status;
+          if (core.packet(packet, steadyNs(), status)) {
             ::sendto(receiver.fd(), &status, sizeof(status), MSG_DONTWAIT,
               reinterpret_cast<sockaddr *>(&peer), peer_size);
           }
         }
-        if (have_command) {
-          std::lock_guard<std::mutex> guard(output_mutex);
-          // The handheld or an explicit pause can change priority while draining.
-          const auto now = steadyNs(); gate.tick(now);
-          if (gate.ready(now)) {
-            WirelessController_ output;
-            output.lx() = newest.lx; output.ly() = newest.ly;
-            output.rx() = newest.rx; output.ry() = newest.ry; output.keys() = newest.keys;
-            if (!publisher->Write(output)) throw std::runtime_error("SDK output publication failed");
-            last_output_ns = steadyNs(); zero_sent = false;
-          }
-        }
+        std::lock_guard<std::mutex> guard(output_mutex);
+        if (!core.flush(steadyNs())) throw std::runtime_error("SDK output publication failed");
       }
       {
         std::lock_guard<std::mutex> guard(output_mutex);
-        const auto now = steadyNs(); gate.tick(now);
-        if (!gate.ready(now) || (last_output_ns && now - last_output_ns > options.timeout_s * 1e9)) send_zero();
+        core.tick(steadyNs());
+        if (core.neutralFailed()) running.store(false);
       }
     }
     {
-      std::lock_guard<std::mutex> guard(output_mutex); send_zero();
+      std::lock_guard<std::mutex> guard(output_mutex); core.stop();
     }
-    // Subscriber owns a callback capturing the gate and publisher: destroy it first.
+    // Subscribers own callbacks capturing the core and publisher: destroy them first.
     low_remote.reset();
     remote.reset();
     publisher.reset();
