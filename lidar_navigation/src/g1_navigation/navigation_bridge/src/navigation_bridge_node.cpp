@@ -175,7 +175,8 @@ public:
               reply->success = (state.flags & OperationAccepted) && (state.flags & Ready);
               if (reply->success) control_enabled_ = true;
               reply->message = reply->success ? "resumed; control_epoch=" + std::to_string(state.control_epoch) :
-                "resume requires no active handheld input";
+                ((state.flags & Holding) ? "resume requires the selected controller to be in a walking state" :
+                "resume requires no active handheld input");
               publishBridgeState(); return;
             }
           }
@@ -307,13 +308,14 @@ private:
     value.ready = value.seen && (status_.flags & Ready);
     value.takeover = value.seen && (status_.flags & (ManualLatched | RemoteActive));
     value.paused = !control_enabled_ || (value.seen && (status_.flags & Paused));
+    value.holding = value.seen && (status_.flags & Holding);
     return value;
   }
   void manualTick()
   {
     const auto state = outlet();
     // A takeover or pause seen here also fences a queue restore across a lidar restart.
-    const bool held = state.takeover || state.paused;
+    const bool held = state.takeover || state.paused || state.holding;
     if (held && !held_) manual_.noteBarrier(wallNs());
     held_ = held;
     std::string ended;
@@ -374,7 +376,11 @@ private:
          << ",\"sdk_status_seen\":" << (seen ? "true" : "false")
          << ",\"ready_is_diagnostic\":true"
          << ",\"sdk_status_age_s\":" << age
-         << ",\"sdk_paused\":" << ((status_.flags & Paused) ? "true" : "false")
+         // A controller hold stops the route exactly like a pause: queues clear and wait for resume.
+         << ",\"sdk_paused\":" << ((status_.flags & (Paused | Holding)) ? "true" : "false")
+         << ",\"controller_holding\":" << ((status_.flags & Holding) ? "true" : "false")
+         << ",\"sink\":\"" << sinkName(seen ? status_.sink : 0) << "\""
+         << ",\"fsm_id\":" << status_.fsm_id << ",\"fsm_mode\":" << status_.fsm_mode
          << ",\"control_enabled\":" << (control_enabled_ ? "true" : "false")
          << ",\"fusion_mode\":" << (fusion_mode_ ? "true" : "false")
          << ",\"sdk_monotonic_ns\":" << status_.monotonic_ns

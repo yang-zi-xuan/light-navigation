@@ -53,6 +53,8 @@ struct Options
 {
   std::string socket_path{"/tmp/g1_navigation_bridge.sock"}, network_interface{"eth0"};
   std::string dds_topic{"rt/vln/stick"}, remote_topic{"rt/wirelesscontroller"};
+  // Output backend chosen by the operator's start entry; reported in every status.
+  std::string sink{"stick"};
   int domain_id{0};
   double timeout_s{0.2};
   bool fusion{false};
@@ -76,6 +78,9 @@ Options parseOptions(int argc, char **argv)
       char *end = nullptr; out.timeout_s = std::strtod(value, &end);
       if (*end || end == value || !std::isfinite(out.timeout_s) || out.timeout_s <= 0)
         throw std::invalid_argument("Invalid timeout");
+    } else if (key == "--sink") {
+      if (std::string(value) != "stick") throw std::invalid_argument("--sink must be stick");
+      out.sink = value;
     } else if (key == "--fusion") {
       if (std::string(value) != "true" && std::string(value) != "false")
         throw std::invalid_argument("--fusion must be true or false");

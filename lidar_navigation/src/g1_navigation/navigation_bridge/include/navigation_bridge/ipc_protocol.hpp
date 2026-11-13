@@ -7,16 +7,16 @@ namespace navigation_bridge
 {
 
 constexpr std::uint32_t kIpcMagic = 0x47314E42U;
-constexpr std::uint16_t kIpcVersion = 3U;
+constexpr std::uint16_t kIpcVersion = 4U;
 enum class IpcKind : std::uint16_t {
   Command = 1, Status = 2, Resume = 3, Pause = 4, Enable = 5, Clear = 6
 };
 enum StatusFlag : std::uint32_t {
   Fusion = 1U, ManualLatched = 2U, RemoteActive = 4U, RemoteFresh = 8U,
-  Ready = 16U, OperationAccepted = 32U, Paused = 64U
+  Ready = 16U, OperationAccepted = 32U, Paused = 64U, Holding = 128U
 };
 enum class GateReason : std::uint32_t {
-  Ready = 0, Manual = 1, Paused = 2, InvalidRemote = 3
+  Ready = 0, Manual = 1, Paused = 2, InvalidRemote = 3, Holding = 4
 };
 
 struct IpcCommand
@@ -40,7 +40,7 @@ struct IpcStatus
 {
   std::uint32_t magic{kIpcMagic};
   std::uint16_t version{kIpcVersion};
-  std::uint16_t size{56U};
+  std::uint16_t size{64U};
   std::uint64_t boot_id{0U};
   std::uint64_t control_epoch{0U};
   std::uint64_t reply_sequence{0U};
@@ -48,9 +48,24 @@ struct IpcStatus
   GateReason reason{GateReason::Ready};
   std::int64_t remote_monotonic_ns{0};
   std::int64_t monotonic_ns{0};
+  // Output sink actually in use and the official controller's state machine.
+  std::uint8_t sink{0};
+  std::uint8_t reserved{0};
+  std::uint16_t reserved2{0};
+  std::int16_t fsm_id{0};
+  std::int16_t fsm_mode{0};
 };
 static_assert(sizeof(IpcCommand) == 48U, "Unexpected navigation bridge IPC ABI");
-static_assert(sizeof(IpcStatus) == 56U, "Unexpected status IPC ABI");
+static_assert(sizeof(IpcStatus) == 64U, "Unexpected status IPC ABI");
+// Fields that describe what the outlet is currently driving.
+enum class SinkKind : std::uint8_t {None = 0, Stick = 1, Loco = 2};
+struct IpcOutput
+{
+  std::uint8_t sink{0};
+  std::uint8_t walking{0};
+  std::int16_t fsm_id{0};
+  std::int16_t fsm_mode{0};
+};
 
 inline bool validIpcCommand(const IpcCommand &command)
 {
@@ -73,7 +88,18 @@ inline const char *gateReasonName(GateReason reason)
     case GateReason::Manual: return "manual_takeover";
     case GateReason::Paused: return "explicit_pause";
     case GateReason::InvalidRemote: return "invalid_handheld";
+    case GateReason::Holding: return "controller_not_ready";
   }
+  return "unknown";
+}
+inline const char *sinkName(std::uint8_t sink)
+{
+  switch (static_cast<SinkKind>(sink)) {
+    case SinkKind::Stick: return "stick";
+    case SinkKind::Loco: return "loco";
+    case SinkKind::None: break;
+  }
+  return "none";
   return "unknown";
 }
 

@@ -54,10 +54,14 @@ public:
     else release();
   }
   void setEnabled(bool enabled) {paused_ = !enabled;}
+  // The official controller cannot take velocity commands. Holding survives a
+  // resume: only the operator ends it, and only while the controller is usable.
+  void setHolding(bool holding) {holding_ = holding;}
   bool resume(std::int64_t now)
   {
     tick(now);
     if (fusion_ && remote_active_) return false;
+    if (holding_) return false;
     paused_ = false;
     ++epoch_;
     reason_ = GateReason::Ready;
@@ -68,7 +72,8 @@ public:
     tick(now);
     return validIpcCommand(p) && p.kind == IpcKind::Command && !p.keys && ready(now);
   }
-  bool ready(std::int64_t) const {return !paused_ && (!fusion_ || (!latched_ && !remote_active_));}
+  bool ready(std::int64_t) const
+  {return !paused_ && !holding_ && (!fusion_ || (!latched_ && !remote_active_));}
   bool fresh(std::int64_t now) const
   {
     for (const auto &sample : inputs_) if (sampleFresh(sample, now)) return true;
@@ -83,8 +88,10 @@ public:
     out.remote_monotonic_ns = remote_ns_; out.monotonic_ns = now;
     out.flags = (fusion_ ? Fusion : 0U) | (latched_ ? ManualLatched : 0U) |
       (remote_active_ ? RemoteActive : 0U) | (fresh(now) ? RemoteFresh : 0U) |
-      (ready(now) ? Ready : 0U) | (accepted ? OperationAccepted : 0U) | (paused_ ? Paused : 0U);
-    out.reason = latched_ ? reason_ : (paused_ ? GateReason::Paused : GateReason::Ready);
+      (ready(now) ? Ready : 0U) | (accepted ? OperationAccepted : 0U) | (paused_ ? Paused : 0U) |
+      (holding_ ? Holding : 0U);
+    out.reason = latched_ ? reason_ : (paused_ ? GateReason::Paused :
+      (holding_ ? GateReason::Holding : GateReason::Ready));
     return out;
   }
 private:
@@ -103,7 +110,7 @@ private:
     reason_ = reason;
   }
   std::uint64_t boot_id_, epoch_;
-  bool fusion_, latched_{false}, remote_active_{false}, paused_{false};
+  bool fusion_, latched_{false}, remote_active_{false}, paused_{false}, holding_{false};
   double deadband_;
   std::int64_t remote_timeout_ns_, remote_ns_{0};
   GateReason reason_{GateReason::Ready};

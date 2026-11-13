@@ -58,6 +58,25 @@ int main()
   expiry.tick(t + 1100000002);
   check(expiry.ready(t + 1100000002), "invalid physical input does not outlive its bounded sample lifetime");
 
+  // A held controller blocks output; only an explicit resume lifts it, and only
+  // when the controller can walk again.
+  ManualGate hold(450, true);
+  hold.setHolding(true);
+  check(!hold.ready(t) && !hold.accept(packet(), t), "a controller hold blocks ordinary commands");
+  check(!hold.resume(t + 1), "resume is refused while the controller is held");
+  check((hold.status(t + 1).flags & Holding) && hold.status(t + 1).reason == GateReason::Holding,
+        "the hold is reported");
+  hold.setHolding(false);
+  check(hold.ready(t + 2) && hold.accept(packet(2), t + 2), "releasing the hold without a resume restores output");
+  hold.setHolding(false);
+  check(hold.resume(t + 3) && hold.ready(t + 3), "resume works once the controller can walk again");
+  hold.setEnabled(false);
+  hold.setHolding(true);
+  hold.setEnabled(true);
+  check(!hold.ready(t + 4), "enabling does not lift a controller hold");
+  hold.setHolding(false);
+  check(hold.ready(t + 5), "only the hold kept output off");
+
   ManualGate multi(500, true);
   multi.remote({.5F, 0, 0, 0, 0}, RemoteSource::LowState, t);
   multi.remote({}, RemoteSource::WirelessController, t + 1);

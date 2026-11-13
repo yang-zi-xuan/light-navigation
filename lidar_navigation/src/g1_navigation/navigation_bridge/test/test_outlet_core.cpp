@@ -105,6 +105,36 @@ int main()
   check(core.flush(t + 940 * kMs) && sink.written.size() == 4 && sink.neutrals == before_clear + 1,
         "clear drops the pending command and goes neutral");
 
+  // Controller observations: hold until walking, hold again when it stops.
+  FakeSink loco_sink;
+  OutletCore loco(200, true, loco_sink, 0.2, SinkKind::Loco, true);
+  check(loco.output().sink == static_cast<std::uint8_t>(SinkKind::Loco) && loco.output().walking == 0,
+        "an observed controller starts held");
+  loco.packet(command(1), t, reply);
+  check(loco.packet(operation(IpcKind::Status, 90), t, reply) && !(reply.flags & Ready) &&
+        (reply.flags & Holding) && reply.reason == GateReason::Holding && reply.sink == 2,
+        "output is held and the sink is reported before the controller is seen walking");
+  loco.observe(true, 500, 0);
+  check(loco.output().walking == 1 && loco.output().fsm_id == 500 &&
+        loco.packet(operation(IpcKind::Status, 91), t + kMs, reply) && (reply.flags & Ready) &&
+        !(reply.flags & Holding) && reply.fsm_id == 500,
+        "a controller already walking when first seen needs no resume");
+  loco.packet(command(2), t + 2 * kMs, reply);
+  check(loco.flush(t + 2 * kMs) && loco_sink.written.size() == 1, "output flows while walking");
+  loco.observe(false, 1, 0);
+  check(loco.output().walking == 0 && loco_sink.neutrals == 1, "the controller leaving walking state goes neutral");
+  loco.packet(command(3), t + 3 * kMs, reply);
+  check(loco.flush(t + 3 * kMs) && loco_sink.written.size() == 1, "a stopped controller takes no commands");
+  check(loco.packet(operation(IpcKind::Resume, 92), t + 4 * kMs, reply) && !(reply.flags & OperationAccepted),
+        "resume is refused while the controller is not walking");
+  loco.observe(true, 500, 0);
+  check(loco.packet(operation(IpcKind::Status, 93), t + 5 * kMs, reply) && (reply.flags & Holding),
+        "a returning controller stays held until the operator resumes");
+  check(loco.packet(operation(IpcKind::Resume, 94), t + 6 * kMs, reply) && (reply.flags & OperationAccepted) &&
+        (reply.flags & Ready), "the operator resumes a walking controller");
+  loco.packet(command(4), t + 7 * kMs, reply);
+  check(loco.flush(t + 7 * kMs) && loco_sink.written.size() == 2, "output continues after the resume");
+
   // Output failures are reported to the process, which decides how to stop.
   FakeSink broken; broken.accept_write = false;
   OutletCore failing(101, false, broken, 0.2);

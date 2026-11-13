@@ -42,6 +42,38 @@ class LidarSensorBridgeTests(unittest.TestCase):
             self.assertFalse(result["dispatched"])
         client.call_async.assert_not_called()
 
+    def control(self, **state):
+        bridge = object.__new__(LidarRosBridge)
+        bridge.lock = threading.Lock()
+        bridge.control_cache = {"sdk_status_fresh": True, "ready": True, "manual_latched": False,
+                                "remote_active": False, "sdk_paused": False, "control_enabled": True,
+                                "manual_step": None, **state}
+        bridge.received = {"control": time.monotonic()}
+        return bridge.control_status()
+
+    def test_control_status_names_the_controller_the_outlet_drives(self):
+        custom = self.control(sink="stick", controller_holding=False, fsm_id=0, fsm_mode=0)
+        self.assertTrue(custom["available"])
+        self.assertEqual(custom["controller"], "custom")
+        self.assertNotIn("official", custom)
+        official = self.control(sink="loco", controller_holding=False, fsm_id=500, fsm_mode=0)
+        self.assertTrue(official["available"])
+        self.assertEqual(official["controller"], "official")
+        self.assertEqual(official["official"], {"walking": True, "fsm_id": 500, "fsm_mode": 0})
+        # An outlet built before the sink was reported.
+        self.assertEqual(self.control()["controller"], "unknown")
+
+    def test_a_controller_that_cannot_walk_is_the_reported_reason(self):
+        held = self.control(sink="loco", controller_holding=True, sdk_paused=True, ready=False,
+                            fsm_id=1, fsm_mode=0)
+        self.assertFalse(held["available"])
+        self.assertEqual(held["reason"], "controller_not_ready")
+        self.assertEqual(held["official"], {"walking": False, "fsm_id": 1, "fsm_mode": 0})
+        paused = self.control(sink="loco", controller_holding=False, sdk_paused=True, ready=False)
+        self.assertEqual(paused["reason"], "paused")
+        taken = self.control(sink="loco", controller_holding=True, sdk_paused=True, manual_latched=True)
+        self.assertEqual(taken["reason"], "manual_takeover")
+
     def test_choice_protocol_rejects_an_old_generated_service_type_before_dispatch(self):
         bridge = object.__new__(LidarRosBridge)
         client = Mock()

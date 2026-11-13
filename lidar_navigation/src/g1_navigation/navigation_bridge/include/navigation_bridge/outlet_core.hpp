@@ -24,8 +24,33 @@ public:
 class OutletCore
 {
 public:
-  OutletCore(std::uint64_t boot_id, bool fusion, OutletSink &sink, double timeout_s)
-  : gate_(boot_id, fusion), sink_(sink), timeout_ns_(static_cast<std::int64_t>(timeout_s * 1e9)) {}
+  // observed_controller: the sink reports whether its controller can walk, and
+  // output stays held until the first report says so.
+  OutletCore(std::uint64_t boot_id, bool fusion, OutletSink &sink, double timeout_s,
+    SinkKind kind = SinkKind::Stick, bool observed_controller = false)
+  : gate_(boot_id, fusion), sink_(sink), timeout_ns_(static_cast<std::int64_t>(timeout_s * 1e9)),
+    awaiting_first_(observed_controller)
+  {
+    output_.sink = static_cast<std::uint8_t>(kind);
+    output_.walking = observed_controller ? 0 : 1;
+    gate_.setHolding(observed_controller);
+  }
+
+  // The controller's state as last seen by the sink. A controller that stops
+  // walking holds the outlet until the operator resumes; one that was already
+  // walking when this outlet first saw it needs no resume.
+  void observe(bool walking, int fsm_id, int fsm_mode)
+  {
+    output_.walking = walking ? 1 : 0;
+    output_.fsm_id = static_cast<std::int16_t>(fsm_id); output_.fsm_mode = static_cast<std::int16_t>(fsm_mode);
+    if (!walking) {
+      gate_.setHolding(true); pending_ = false; neutral();
+    } else if (awaiting_first_) {
+      gate_.setHolding(false);
+    }
+    awaiting_first_ = false;
+  }
+  const IpcOutput &output() const {return output_;}
 
   // A handheld sample from either source: physical input wins at once.
   void remote(const RemoteInput &input, RemoteSource source, std::int64_t now)
@@ -39,7 +64,11 @@ public:
   bool packet(const IpcCommand &packet, std::int64_t now, IpcStatus &reply)
   {
     bool accepted = false;
-    if (packet.kind == IpcKind::Resume) accepted = gate_.resume(now);
+    if (packet.kind == IpcKind::Resume) {
+      // Only the operator ends a controller hold, and only once it can walk again.
+      if (output_.walking) gate_.setHolding(false);
+      accepted = gate_.resume(now);
+    }
     else if (packet.kind == IpcKind::Pause) {
       gate_.setEnabled(false); pending_ = false; neutral(); accepted = true;
     } else if (packet.kind == IpcKind::Enable) {
@@ -53,6 +82,8 @@ public:
     }
     if (packet.kind == IpcKind::Command) return false;
     reply = gate_.status(now, packet.sequence, accepted);
+    reply.sink = output_.sink;
+    reply.fsm_id = output_.fsm_id; reply.fsm_mode = output_.fsm_mode;
     return true;
   }
 
@@ -90,9 +121,10 @@ private:
 
   ManualGate gate_;
   OutletSink &sink_;
+  IpcOutput output_;
   std::int64_t timeout_ns_, last_output_ns_{0};
   std::uint64_t last_sequence_{0};
   OutletAxes newest_;
-  bool pending_{false}, neutral_sent_{true}, neutral_failed_{false};
+  bool pending_{false}, neutral_sent_{true}, neutral_failed_{false}, awaiting_first_{false};
 };
 }  // namespace navigation_bridge

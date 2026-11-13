@@ -20,6 +20,11 @@ MANUAL_OPS = frozenset({"manual_step", "query_manual_step", "cancel_manual_step"
 POINT_OPS = frozenset({"set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2"})
 
 
+def outlet_controller(value):
+    """Controller the actuator outlet drives: custom policy, official, or unknown."""
+    return {"stick": "custom", "loco": "official"}.get(value.get("sink"), "unknown")
+
+
 class LidarRosBridge:
     def __init__(self, node):
         from std_msgs.msg import String
@@ -115,10 +120,17 @@ class LidarRosBridge:
         available = bool(age <= 1.0 and value.get("sdk_status_fresh") and value.get("ready")
                          and not value.get("manual_latched") and not value.get("remote_active")
                          and not value.get("sdk_paused") and value.get("control_enabled", True))
-        result = {"available": available, "age_s": round(age, 2), "manual_step": value.get("manual_step")}
+        result = {"available": available, "age_s": round(age, 2), "manual_step": value.get("manual_step"),
+                  "controller": outlet_controller(value)}
+        if result["controller"] == "official":
+            # The official controller walks only in some states of its own state
+            # machine; the operator changes them with the handheld.
+            result["official"] = {"walking": not value.get("controller_holding"),
+                                  "fsm_id": value.get("fsm_id"), "fsm_mode": value.get("fsm_mode")}
         if not available:
             result["reason"] = ("actuator_bridge_stale" if age > 1.0 else
                                 "manual_takeover" if value.get("manual_latched") or value.get("remote_active") else
+                                "controller_not_ready" if value.get("controller_holding") else
                                 "paused" if value.get("sdk_paused") or not value.get("control_enabled", True) else
                                 "sdk_not_ready")
         return result

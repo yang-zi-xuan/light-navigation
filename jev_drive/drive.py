@@ -414,6 +414,7 @@ def main(argv=None):
                 "actuator_bridge_not_seen": "直控出口没有运行（先按启动手册启动运控和雷达导航的 --actuate）",
                 "actuator_bridge_stale": "直控出口状态过期", "manual_takeover": "手柄正在接管",
                 "paused": "已暂停", "sdk_not_ready": "运控未就绪",
+                "controller_not_ready": "官方运控不在行走状态",
                 "lidar_route_pending": "雷达导航队列里还有目标，它会在两步之间带着机器人走；先结束那个导航任务",
             }.get(reason, reason)), file=sys.stderr)
             return 1

@@ -28,7 +28,8 @@ except ImportError:
     ROS_READY = False
 
 PACKET = struct.Struct('<IHHIIQffffHHI')
-STATUS = struct.Struct('<IHHQQQIIqq')
+STATUS = struct.Struct('<IHHQQQIIqqBBHhh')
+IPC_VERSION = 4
 
 
 @unittest.skipUnless(ROS_READY and os.getenv('RUN_ROS_BRIDGE_SIM_TESTS') == '1',
@@ -49,6 +50,8 @@ class BridgeSimulation(unittest.TestCase):
         self.reply_to_resume = False
         # None: the fake SDK never answers status queries; otherwise these flags.
         self.status_flags = None
+        # (sink, fsm_id, fsm_mode) the fake SDK reports with each status.
+        self.status_output = (1, 0, 0)
         self.peer = None
         self.running = True
         self.worker = threading.Thread(target=self.receive, daemon=True)
@@ -87,12 +90,15 @@ class BridgeSimulation(unittest.TestCase):
                 self.packets.append(dict(version=fields[1], kind=fields[2], size=fields[3],
                                          sequence=fields[5], lx=fields[6], ly=fields[7], rx=fields[8]))
                 if fields[2] == 2 and self.status_flags is not None:
-                    self.receiver.sendto(STATUS.pack(0x47314E42, 3, STATUS.size, 111, 222, fields[5],
-                                                     self.status_flags, 0, 0, 1), peer)
+                    sink, fsm_id, fsm_mode = self.status_output
+                    reason = 4 if self.status_flags & 128 else 0
+                    self.receiver.sendto(STATUS.pack(0x47314E42, IPC_VERSION, STATUS.size, 111, 222, fields[5],
+                                                     self.status_flags, reason, 0, 1, sink, 0, 0, fsm_id, fsm_mode),
+                                         peer)
                 if fields[2] == 3 and self.reply_to_resume:
                     # Resume acknowledgment has no Fusion flag or matching epoch.
-                    self.receiver.sendto(STATUS.pack(0x47314E42, 3, STATUS.size, 111, 222,
-                                                     fields[5], 16 | 32, 0, 0, 1), peer)
+                    self.receiver.sendto(STATUS.pack(0x47314E42, IPC_VERSION, STATUS.size, 111, 222,
+                                                     fields[5], 16 | 32, 0, 0, 1, 1, 0, 0, 0, 0), peer)
 
     def start_adapter(self):
         binary = Path(get_package_prefix('navigation_bridge')) / 'lib/navigation_bridge/navigation_bridge_node'
@@ -172,7 +178,7 @@ class BridgeSimulation(unittest.TestCase):
         self.send_command()
         self.until(lambda: len(self.commands()) == 1)
         first = self.commands()[0]
-        self.assertEqual((first['version'], first['size']), (3, 48))
+        self.assertEqual((first['version'], first['size']), (IPC_VERSION, 48))
         self.assertAlmostEqual(first['ly'], .575, places=5)
         # The fake SDK never answers queries, and no manager control has been sent.
         self.spin(.65)
@@ -206,7 +212,8 @@ class BridgeSimulation(unittest.TestCase):
 
         # An old, not-ready SDK diagnostic with a different mode does not permit
         # or deny normal forwarding. It has no authority over velocity output.
-        self.receiver.sendto(STATUS.pack(0x47314E42, 3, STATUS.size, 1, 2, 0, 0, 0, 0, 1), self.peer)
+        self.receiver.sendto(STATUS.pack(0x47314E42, IPC_VERSION, STATUS.size, 1, 2, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0),
+                             self.peer)
         self.until(lambda: self.states and self.states[-1].get('sdk_status_seen') and not self.states[-1]['ready'])
         self.assertFalse(self.states[-1]['ready'])
         count = len(self.commands())
@@ -279,6 +286,31 @@ class BridgeSimulation(unittest.TestCase):
         self.assertEqual(body['error'], 'manual_takeover')
         self.spin(.1)
         self.assertEqual(len(self.commands()), count, 'a refused direct move produced output')
+
+    def test_output_sink_and_a_controller_hold_are_reported_and_stop_direct_moves(self):
+        self.sdk_ready()
+        self.assertEqual(self.states[-1]['sink'], 'stick')
+        self.assertFalse(self.states[-1]['controller_holding'])
+        # Official locomotion output, controller walking.
+        self.status_output = (2, 500, 0)
+        self.until(lambda: self.states[-1].get('sink') == 'loco' and self.states[-1].get('fsm_id') == 500)
+        self.assertFalse(self.states[-1]['sdk_paused'])
+        accepted, body = self.send_step('walk', duration=2.)
+        self.assertTrue(accepted, body)
+        self.until(lambda: self.manual_step().get('active'))
+        # The controller leaves its walking state: the step stops and the outlet
+        # reports a hold, which the queue treats like a pause.
+        self.status_output = (2, 1, 0)
+        self.status_flags = 1 | 128
+        self.until(lambda: self.states[-1].get('controller_holding') and not self.manual_step().get('active'))
+        self.assertEqual(self.manual_step()['reason'], 'controller_not_ready')
+        self.assertEqual(self.manual_step()['status'], 'interrupted')
+        self.assertTrue(self.states[-1]['sdk_paused'])
+        self.assertEqual(self.states[-1]['reason'], 'controller_not_ready')
+        self.assertEqual(self.states[-1]['fsm_id'], 1)
+        accepted, body = self.send_step('refused')
+        self.assertFalse(accepted)
+        self.assertEqual(body['error'], 'controller_not_ready')
 
     def test_manual_step_preempts_tracker_output_then_releases_and_reports(self):
         self.sdk_ready()

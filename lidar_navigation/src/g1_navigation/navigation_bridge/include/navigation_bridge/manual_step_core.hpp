@@ -29,6 +29,7 @@ struct Outlet {
   bool ready{false};     // SDK gate ready to publish
   bool takeover{false};  // handheld latched or active
   bool paused{false};    // SDK pause or explicit operator pause
+  bool holding{false};   // the selected controller cannot take commands yet
 };
 
 struct Axes {float lx{0},ly{0},rx{0};};
@@ -79,6 +80,7 @@ public:
     if(!outlet.seen||!outlet.fresh)error="sdk_bridge_unavailable";
     else if(outlet.takeover)error="manual_takeover";
     else if(outlet.paused)error="paused";
+    else if(outlet.holding)error="controller_not_ready";
     else if(!outlet.ready)error="sdk_not_ready";
     else if(!active_.empty())error="manual_step_active";
     else if(parsed.isNull())error="invalid_direct_command";
@@ -116,6 +118,7 @@ public:
     std::string reason;
     if(outlet.takeover)reason="manual_takeover";
     else if(outlet.paused)reason="paused";
+    else if(outlet.holding)reason="controller_not_ready";
     else if(!outlet.fresh)reason="sdk_bridge_lost";
     else if(elapsed>=record.plan.back().end_offset_ns)reason="duration_elapsed";
     if(!reason.empty()) {

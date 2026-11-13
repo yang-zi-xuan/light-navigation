@@ -30,6 +30,9 @@ int main() {
   check(core.submit(step("held",{segment(.5,1)}),held,0,200)["error"]=="manual_takeover","handheld takeover: refused");
   Outlet paused=live();paused.paused=true;
   check(core.submit(step("paused",{segment(.5,1)}),paused,0,200)["error"]=="paused","pause: refused");
+  Outlet holding=live();holding.holding=true;
+  check(core.submit(step("holding",{segment(.5,1)}),holding,0,200)["error"]=="controller_not_ready",
+        "a held controller: refused");
   Outlet unready=live();unready.ready=false;
   check(core.submit(step("unready",{segment(.5,1)}),unready,0,200)["error"]=="sdk_not_ready","SDK not ready: refused");
   for(const auto &bad:{step("empty",{}),step("four",{segment(.5,1),segment(.5,1),segment(.5,1),segment(.5,1)}),
@@ -68,6 +71,10 @@ int main() {
   check(core.submit(step("lost",{segment(.5,5)}),live(),30*kS,3000)["accepted"].asBool(),"step accepted");
   ended.clear();
   check(!core.tick(stale,30*kS+kS,3100,&ended)&&ended=="sdk_bridge_lost","losing the SDK status stops the step");
+  check(core.submit(step("heldmid",{segment(.5,5)}),live(),35*kS,3500)["accepted"].asBool(),"step accepted");
+  ended.clear();
+  check(!core.tick(holding,35*kS+kS,3600,&ended)&&ended=="controller_not_ready"&&
+        core.query("heldmid")["status"]=="interrupted","the controller leaving walking state stops the step");
 
   // Owner-scoped stop and fencing of a not yet received request.
   check(core.submit(step("mine",{segment(.5,5)}),live(),40*kS,4000)["accepted"].asBool(),"step accepted");
