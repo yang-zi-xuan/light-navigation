@@ -53,29 +53,74 @@ def _claim_bridge_socket(path):
     return lease
 
 
+CONTROLLER_PARAMETERS = {"custom": "navigation_bridge.yaml", "official": "navigation_bridge_official.yaml"}
+CONTROLLER_SINKS = {"custom": "stick", "official": "loco"}
+
+
+def selected_controller(environment=None):
+    """Locomotion controller chosen by the operator's start entry; custom when unset."""
+    controller = (os.environ if environment is None else environment).get("G1_CONTROLLER", "") or "custom"
+    if controller not in CONTROLLER_PARAMETERS:
+        raise RuntimeError("G1_CONTROLLER must be custom or official: " + controller)
+    return controller
+
+
+def sdk_command(executable, values, fusion, controller):
+    """Command line of the SDK outlet process for one parameter file."""
+    dds = values["dds"]
+    sink = str(values.get("sink", "stick"))
+    if sink != CONTROLLER_SINKS[controller]:
+        # A joystick output with nobody reading it, or velocity sent to a
+        # controller that was not selected, would both look like a working robot.
+        raise RuntimeError("navigation_bridge parameters select sink " + sink + " but the controller is " + controller)
+    command = [
+        executable,
+        "--socket", str(values["ipc"]["socket_path"]),
+        "--domain", str(dds["domain_id"]),
+        "--interface", str(dds["network_interface"]),
+        "--topic", str(values["dds_output_topic"]),
+        "--timeout", str(values["input_timeout_s"]),
+        "--fusion", str(fusion).lower(),
+        "--remote-topic", "rt/wirelesscontroller",
+    ]
+    # The joystick output is the SDK node's default and takes no extra options,
+    # so the custom controller's command line is the same as before this option existed.
+    if sink == "loco":
+        encoder, loco = values["encoder"], values["loco"]
+        command += ["--sink", sink]
+        # The same scales the ROS adapter encodes with, so velocity survives the joystick hop unchanged.
+        command += [
+            "--loco-deadband", str(encoder["deadband"]),
+            "--loco-forward", str(encoder["forward_speed_mps"]),
+            "--loco-backward", str(encoder["backward_speed_mps"]),
+            "--loco-lateral", str(encoder["lateral_speed_mps"]),
+            "--loco-yaw", str(encoder["yaw_speed_rad_s"]),
+            "--loco-send-rate", str(loco["send_rate_hz"]),
+            "--loco-duration", str(loco["command_duration_s"]),
+            "--loco-neutral-duration", str(loco["neutral_duration_s"]),
+            "--loco-poll-period", str(loco["poll_period_s"]),
+            "--rpc-timeout", str(loco["rpc_timeout_s"]),
+            "--loco-walking-fsm", ",".join(str(int(item)) for item in loco["walking_fsm_ids"]),
+        ]
+        if loco.get("walking_fsm_modes"):
+            command += ["--loco-walking-modes", ",".join(str(int(item)) for item in loco["walking_fsm_modes"])]
+    return command
+
+
 def _start_processes(context):
-    parameters = Path(LaunchConfiguration("parameters").perform(context)).resolve()
+    controller = selected_controller()
+    explicit = LaunchConfiguration("parameters").perform(context)
+    parameters = Path(explicit or os.path.join(
+        get_package_share_directory("navigation_bridge"), "config", CONTROLLER_PARAMETERS[controller])).resolve()
     with parameters.open(encoding="utf-8") as stream:
         values = yaml.safe_load(stream)["/**"]["ros__parameters"]
-    dds = values["dds"]
     ipc = values["ipc"]
     fusion = LaunchConfiguration("fusion_mode").perform(context).lower() == "true"
-    lease = _claim_bridge_socket(ipc["socket_path"])
     sdk_executable = os.path.join(
         get_package_prefix("navigation_bridge"), "lib", "navigation_bridge", "navigation_bridge_sdk_node")
-    sdk = ExecuteProcess(
-        cmd=[
-            sdk_executable,
-            "--socket", str(ipc["socket_path"]),
-            "--domain", str(dds["domain_id"]),
-            "--interface", str(dds["network_interface"]),
-            "--topic", str(values["dds_output_topic"]),
-            "--timeout", str(values["input_timeout_s"]),
-            "--fusion", str(fusion).lower(),
-            "--remote-topic", "rt/wirelesscontroller",
-        ],
-        output="screen",
-    )
+    command = sdk_command(sdk_executable, values, fusion, controller)
+    lease = _claim_bridge_socket(ipc["socket_path"])
+    sdk = ExecuteProcess(cmd=command, output="screen")
     ros = Node(
         package="navigation_bridge",
         executable="navigation_bridge_node",
@@ -92,13 +137,11 @@ def _start_processes(context):
 
 
 def generate_launch_description():
-    share = get_package_share_directory("navigation_bridge")
     return LaunchDescription([
         DeclareLaunchArgument(
             "fusion_mode", default_value="false", description="Give handheld input priority and release automatically at neutral"),
         DeclareLaunchArgument(
-            "parameters",
-            default_value=os.path.join(share, "config", "navigation_bridge.yaml"),
-            description="Remote-authoritative bridge parameter file"),
+            "parameters", default_value="",
+            description="Bridge parameter file; empty selects the file of the controller in G1_CONTROLLER"),
         OpaqueFunction(function=_start_processes),
     ])

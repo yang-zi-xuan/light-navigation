@@ -83,6 +83,72 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         entry = (Path(__file__).with_name('fusion_control.sh')).read_text()
         self.assertIn('--companion "ros2 launch navigation_bridge navigation_bridge.launch.py fusion_mode:=true"', entry)
 
+    def bridge_values(self, name):
+        import yaml
+        path = Path(__file__).resolve().parents[1] / 'src/g1_navigation/navigation_bridge/config' / name
+        with path.open(encoding='utf-8') as stream:
+            return yaml.safe_load(stream)['/**']['ros__parameters']
+
+    def test_custom_controller_outlet_command_is_unchanged_and_names_no_sink(self):
+        command = self.bridge.sdk_command('/sdk', self.bridge_values('navigation_bridge.yaml'), True, 'custom')
+        self.assertEqual(command, ['/sdk', '--socket', '/tmp/g1_navigation_bridge.sock', '--domain', '0',
+                                   '--interface', 'eth0', '--topic', 'rt/vln/stick', '--timeout', '0.2',
+                                   '--fusion', 'true', '--remote-topic', 'rt/wirelesscontroller'])
+
+    def test_official_controller_outlet_gets_the_same_scales_as_the_ros_encoder(self):
+        values = self.bridge_values('navigation_bridge_official.yaml')
+        command = self.bridge.sdk_command('/sdk', values, True, 'official')
+        options = dict(zip(command[1::2], command[2::2]))
+        self.assertEqual(options['--sink'], 'loco')
+        encoder = values['encoder']
+        self.assertEqual(float(options['--loco-deadband']), 0.0)
+        for option, key in (('--loco-forward', 'forward_speed_mps'), ('--loco-backward', 'backward_speed_mps'),
+                            ('--loco-lateral', 'lateral_speed_mps'), ('--loco-yaw', 'yaw_speed_rad_s')):
+            self.assertEqual(float(options[option]), encoder[key])
+        self.assertEqual(options['--loco-walking-fsm'], '500,501,801')
+        self.assertNotIn('--loco-walking-modes', options)
+        # A command must outlive the interval between two commands, or the robot stutters.
+        self.assertGreater(float(options['--loco-duration']), 2.0 / float(options['--loco-send-rate']))
+        values['loco']['walking_fsm_modes'] = [0, 3]
+        self.assertIn('--loco-walking-modes', self.bridge.sdk_command('/sdk', values, True, 'official'))
+
+    def test_outlet_parameters_must_match_the_selected_controller(self):
+        with self.assertRaises(RuntimeError):
+            self.bridge.sdk_command('/sdk', self.bridge_values('navigation_bridge_official.yaml'), True, 'custom')
+        with self.assertRaises(RuntimeError):
+            self.bridge.sdk_command('/sdk', self.bridge_values('navigation_bridge.yaml'), True, 'official')
+        self.assertEqual(self.bridge.selected_controller({}), 'custom')
+        self.assertEqual(self.bridge.selected_controller({'G1_CONTROLLER': 'official'}), 'official')
+        with self.assertRaises(RuntimeError):
+            self.bridge.selected_controller({'G1_CONTROLLER': 'vendor'})
+
+    def test_tracker_limits_follow_the_selected_controller(self):
+        def files(nodes):
+            return [Path(item).name for item in nodes['forward_path_tracking'].parameters if isinstance(item, str)]
+        with patch.dict(os.environ, {}):
+            os.environ.pop('G1_CONTROLLER', None)
+            self.assertEqual(files(self.nodes(True)), ['gcopter_param.yaml', 'g1_mpc.yaml', 'mpc_param.yaml',
+                                                       'navigation_bridge.yaml', 'forward_tracking.yaml'])
+        with patch.dict(os.environ, {'G1_CONTROLLER': 'official'}):
+            self.assertEqual(files(self.nodes(True)), [
+                'gcopter_param.yaml', 'g1_mpc.yaml', 'mpc_param.yaml', 'navigation_bridge_official.yaml',
+                'forward_tracking.yaml', 'forward_tracking_official.yaml'])
+        with patch.dict(os.environ, {'G1_CONTROLLER': 'vendor'}), self.assertRaises(ValueError):
+            self.nodes(True)
+
+    def test_official_tracker_requests_stay_inside_the_official_speed_scale(self):
+        import yaml
+        root = Path(__file__).resolve().parents[1] / 'src/g1_navigation'
+        forward = {}
+        for name in ('forward_tracking.yaml', 'forward_tracking_official.yaml'):
+            with (root / 'mpc_tracking/config' / name).open(encoding='utf-8') as stream:
+                forward.update(yaml.safe_load(stream)['/**']['ros__parameters']['forward'])
+        encoder = self.bridge_values('navigation_bridge_official.yaml')['encoder']
+        self.assertLessEqual(forward['cruise_speed_m_s'], encoder['forward_speed_mps'])
+        self.assertLessEqual(forward['turn_speed_m_s'], forward['cruise_speed_m_s'])
+        self.assertLessEqual(forward['max_yaw_command_rad_s'], encoder['yaw_speed_rad_s'])
+        self.assertLessEqual(forward['min_rotation_command_rad_s'], forward['max_yaw_command_rad_s'])
+
     def test_duplicate_bridge_pair_does_not_acquire_same_launch_socket(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / 'bridge.sock')

@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 
-def requirements(actuate):
+def requirements(actuate, controller='custom'):
     """Packages and files used by the default Codex navigation launch."""
     packages = {
         'launch': ((), ()),
@@ -30,9 +30,17 @@ def requirements(actuate):
     return packages
 
 
-def check_install(actuate, get_prefix, expected_install=None):
+def configuration(actuate, controller='custom'):
+    """Parameter files the selected controller needs, per package."""
+    if actuate and controller == 'official':
+        return {'navigation_bridge': ('navigation_bridge_official.yaml',),
+                'mpc_tracking': ('forward_tracking_official.yaml',)}
+    return {}
+
+
+def check_install(actuate, get_prefix, expected_install=None, controller='custom'):
     problems = []
-    for package, (executables, launches) in requirements(actuate).items():
+    for package, (executables, launches) in requirements(actuate, controller).items():
         try:
             prefix = Path(get_prefix(package))
         except LookupError:
@@ -54,12 +62,17 @@ def check_install(actuate, get_prefix, expected_install=None):
             path = prefix / 'share' / package / 'launch' / launch
             if not path.is_file():
                 problems.append('缺少 launch 文件：' + str(path))
+        for name in configuration(actuate, controller).get(package, ()):
+            path = prefix / 'share' / package / 'config' / name
+            if not path.is_file():
+                problems.append('缺少配置文件：' + str(path))
     return problems
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--actuate', choices=('true', 'false'), required=True)
+    parser.add_argument('--controller', choices=('custom', 'official'), default='custom')
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
     try:
@@ -67,7 +80,7 @@ def main(argv=None):
     except ImportError:
         problems = ['缺少 ament_index_python；当前环境未加载完整 ROS 安装']
     else:
-        problems = check_install(args.actuate == 'true', get_package_prefix, root / 'install')
+        problems = check_install(args.actuate == 'true', get_package_prefix, root / 'install', args.controller)
     if problems:
         print('雷达安装检查失败，未启动导航：', file=sys.stderr)
         for problem in problems:

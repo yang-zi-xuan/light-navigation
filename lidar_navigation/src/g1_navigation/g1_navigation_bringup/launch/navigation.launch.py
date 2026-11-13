@@ -47,12 +47,21 @@ def _navigation_nodes(context):
         ]
     if backend != "classic":
         raise ValueError("navigation_backend must be classic or legacy")
+    # The operator's start entry names the locomotion controller; its speed
+    # limits bound what the tracker may request.
+    controller = os.environ.get("G1_CONTROLLER", "") or "custom"
+    if controller not in ("custom", "official"):
+        raise ValueError("G1_CONTROLLER must be custom or official")
+    official = controller == "official"
+    bridge_share = get_package_share_directory("navigation_bridge")
     parameters = [
         os.path.join(share, "config", "gcopter_param.yaml"),
         os.path.join(mpc_share, "config", "g1_mpc.yaml"),
         os.path.join(mpc_share, "config", "mpc_param.yaml"),
-        os.path.join(get_package_share_directory("navigation_bridge"), "config", "navigation_bridge.yaml"),
+        os.path.join(bridge_share, "config",
+                     "navigation_bridge_official.yaml" if official else "navigation_bridge.yaml"),
         os.path.join(mpc_share, "config", "forward_tracking.yaml"),
+    ] + ([os.path.join(mpc_share, "config", "forward_tracking_official.yaml")] if official else []) + [
         {"queue.enabled": queue_enabled},
     ]
     return [relative] + ([

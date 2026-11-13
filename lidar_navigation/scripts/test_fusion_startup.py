@@ -33,6 +33,7 @@ class FusionStartupTests(unittest.TestCase):
         self.entry = scripts/'fusion_control.sh'
         self.entry.write_text(original)
         shutil.copy2(Path(__file__).with_name('g1_process_lifecycle.py'), scripts/'g1_process_lifecycle.py')
+        shutil.copy2(Path(__file__).with_name('controller_selection.py'), scripts/'controller_selection.py')
         # Installation validation has separate fixtures; this suite exercises lifecycle only.
         (scripts/'check_navigation_install.py').write_text('import os, sys\nsys.exit(int(os.environ.get("TEST_INSTALL_RESULT", "0")))\n')
         # Console preflight has separate tests; never start a server in lifecycle fixtures.
@@ -50,7 +51,7 @@ echo guard >> "$TEST_EVENTS"
         (binaries/'ros2').write_text('''#!/usr/bin/python3
 import os, signal, sys, time
 from pathlib import Path
-with open(os.environ['TEST_EVENTS'], 'a') as log: log.write('ros2 '+' '.join(sys.argv[1:])+' store='+os.environ.get('G1_QUEUE_STORE', '')+'\\n')
+with open(os.environ['TEST_EVENTS'], 'a') as log: log.write('ros2 '+' '.join(sys.argv[1:])+' store='+os.environ.get('G1_QUEUE_STORE', '')+' controller='+os.environ.get('G1_CONTROLLER', '')+' end_effector='+os.environ.get('G1_END_EFFECTOR', '')+'\\n')
 if sys.argv[1] == 'launch' and sys.argv[2] == 'navigation_bridge':
   # Actuator bridge companion: record its PID and run until stopped.
   with open(os.environ['TEST_BRIDGE'], 'a') as log: log.write(str(os.getpid())+' ')
@@ -309,10 +310,87 @@ if sys.argv[1] == 'launch':
         self.assertNotIn('guard', self.events.read_text().splitlines())
 
     def test_invalid_start_arguments_do_not_cleanup(self):
-        for args in (('start', '--bad'), ('start', '--actuate', 'unexpected')):
-            result = self.run_entry(*args)
-            self.assertNotEqual(result.returncode, 0)
+        for args in (('start', '--bad'), ('start', '--actuate', 'unexpected'),
+                     ('start', '--actuate', '--no-actuate'), ('start', '--controller'),
+                     ('start', '--controller', 'vendor'), ('start', '--end-effector', 'gripper'),
+                     # Observation mode starts no actuator outlet, so there is no controller to choose.
+                     ('start', '--no-actuate', '--controller', 'official')):
+            with self.subTest(args=args):
+                result = self.run_entry(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('--controller custom|official', result.stderr)
         self.assertFalse(self.events.exists())
+        self.assertFalse((self.root/'runtime/controller.json').exists())
+
+    def selection(self):
+        return json.loads((self.root/'runtime/controller.json').read_text(encoding='utf-8'))
+
+    def test_default_start_selects_the_custom_controller(self):
+        self.launch('--actuate')
+        stored = self.selection()
+        self.assertEqual((stored['controller'], stored['end_effector'], stored['actuate']),
+                         ('custom', 'rubber_hand', True))
+        self.assertEqual(stored['owner_pid'], self.child.pid, 'the selection is not tied to the lifecycle owner')
+        self.assertIn('controller=custom end_effector=rubber_hand', self.events.read_text())
+
+    def test_official_controller_is_recorded_exported_to_both_trees_and_forgotten_on_exit(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('selection_probe', Path(__file__).with_name('controller_selection.py'))
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        if probe.custom_controller_pids():
+            self.skipTest('a real custom controller is running on this machine')
+        first = self.launch('--actuate', '--controller', 'official', '--end-effector', 'dex3')
+        deadline = time.monotonic()+5
+        while not self.bridge_pids() and time.monotonic()<deadline:
+            time.sleep(.02)
+        stored = self.selection()
+        self.assertEqual((stored['controller'], stored['end_effector'], stored['actuate']), ('official', 'dex3', True))
+        events = self.events.read_text().splitlines()
+        for prefix in ('ros2 launch navigation_bridge', 'ros2 launch g1_navigation_bringup'):
+            lines = [line for line in events if line.startswith(prefix)]
+            self.assertTrue(lines and all(line.endswith('controller=official end_effector=dex3') for line in lines), lines)
+        # An automatic relaunch of the lidar tree keeps the operator's selection.
+        os.kill(first, signal.SIGKILL)
+        deadline = time.monotonic()+6
+        while int(self.launched.read_text()) == first and time.monotonic()<deadline:
+            time.sleep(.02)
+        self.assertNotEqual(int(self.launched.read_text()), first)
+        relaunched = [line for line in self.events.read_text().splitlines()
+                      if line.startswith('ros2 launch g1_navigation_bringup')]
+        self.assertEqual(len(relaunched), 2)
+        self.assertTrue(relaunched[-1].endswith('controller=official end_effector=dex3'))
+        self.assertEqual(self.selection()['controller'], 'official')
+        self.assertEqual(self.run_entry('shutdown').returncode, 0)
+        self.assertEqual(self.child.wait(timeout=5), 0)
+        self.assertFalse((self.root/'runtime/controller.json').exists(), 'shutdown kept the controller selection')
+
+    def test_a_new_start_replaces_the_previous_selection(self):
+        self.launch('--actuate')
+        first = self.child
+        self.launch('--no-actuate')
+        first.communicate(timeout=2)
+        stored = self.selection()
+        self.assertEqual((stored['controller'], stored['actuate'], stored['owner_pid']),
+                         ('custom', False, self.child.pid))
+
+    def test_official_start_is_refused_while_the_custom_controller_sends_motor_commands(self):
+        script = self.root/'g1_multi_policy.py'
+        script.write_text('import time\ntime.sleep(30)\n')
+        controller = subprocess.Popen(['/usr/bin/python3', str(script), '--nodryrun'])
+        try:
+            time.sleep(.2)
+            result = self.run_entry('start', '--actuate', '--controller', 'official')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('自研运控仍在运行', result.stderr)
+            self.assertIn(str(controller.pid), result.stderr)
+            self.assertFalse(self.events.exists(), 'a refused start cleaned up or launched something')
+            self.assertFalse(self.launched.exists())
+            self.assertFalse((self.root/'runtime/controller.json').exists())
+            self.assertFalse((self.root/'.cache/g1-debug-locks').exists())
+        finally:
+            controller.kill()
+            controller.wait(timeout=2)
 
 
 if __name__ == '__main__':

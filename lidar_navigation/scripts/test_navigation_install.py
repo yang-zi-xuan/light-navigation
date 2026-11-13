@@ -87,6 +87,20 @@ class NavigationInstallTests(unittest.TestCase):
         path.unlink()
         self.assertEqual(check.check_install(True, self.get_prefix), ['缺少 launch 文件：' + str(path)])
 
+    def test_official_controller_needs_its_parameter_files(self):
+        self.install(True)
+        self.assertEqual(check.check_install(True, self.get_prefix, controller='custom'), [])
+        bridge = self.prefix/'share/navigation_bridge/config/navigation_bridge_official.yaml'
+        tracking = self.prefix/'share/mpc_tracking/config/forward_tracking_official.yaml'
+        self.assertCountEqual(check.check_install(True, self.get_prefix, controller='official'),
+                              ['缺少配置文件：' + str(bridge), '缺少配置文件：' + str(tracking)])
+        for path in (bridge, tracking):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('# fixture\n')
+        self.assertEqual(check.check_install(True, self.get_prefix, controller='official'), [])
+        # Observation mode starts no outlet and needs none of them.
+        self.assertEqual(check.configuration(False, 'official'), {})
+
     def test_passive_install_does_not_require_sdk_but_requires_native_queue(self):
         self.install(False)
         self.assertEqual(check.check_install(False, self.get_prefix), [])

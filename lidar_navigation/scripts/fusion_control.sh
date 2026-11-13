@@ -3,11 +3,33 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 action="${1:-start}"
 actuate=true
+# Locomotion controller the actuator outlet drives, chosen by the operator for
+# the whole run: the custom policy (default) or Unitree's official controller.
+controller=custom
+end_effector=rubber_hand
 if [[ "$action" == start || "$action" == restart ]]; then
-  if (( $# > 2 )) || [[ -n "${2:-}" && "${2:-}" != --actuate && "${2:-}" != --no-actuate ]]; then
-    echo "用法：$0 $action [--actuate|--no-actuate]" >&2; exit 2
+  usage="用法：$0 $action [--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3]"
+  mode_given=false
+  shift
+  while (( $# > 0 )); do
+    case "$1" in
+      --actuate|--no-actuate)
+        [[ "$mode_given" == false ]] || { echo "$usage" >&2; exit 2; }
+        mode_given=true
+        [[ "$1" != --no-actuate ]] || actuate=false
+        shift ;;
+      --controller)
+        [[ "${2:-}" == custom || "${2:-}" == official ]] || { echo "$usage" >&2; exit 2; }
+        controller="$2"; shift 2 ;;
+      --end-effector)
+        [[ "${2:-}" == rubber_hand || "${2:-}" == dex3 ]] || { echo "$usage" >&2; exit 2; }
+        end_effector="$2"; shift 2 ;;
+      *) echo "$usage" >&2; exit 2 ;;
+    esac
+  done
+  if [[ "$actuate" == false && "$controller" != custom ]]; then
+    echo "观察模式不启动运控出口，不能选择运控。$usage" >&2; exit 2
   fi
-  [[ "${2:-}" != --no-actuate ]] || actuate=false
   # Validate before restart stops a healthy instance. Canonical decimal domain
   # also gives the owner and every launch child the same /proc identity.
   ros_domain=${G1_ROS_DOMAIN_ID:-${ROS_DOMAIN_ID:-0}}
@@ -26,6 +48,7 @@ case "$action" in
     status=$?
     # An explicit shutdown discards the persisted route; the next start begins empty.
     rm -f "$ROOT/runtime/goal_queue.json" "$ROOT/runtime/goal_queue.json.tmp"
+    /usr/bin/python3 "$ROOT/scripts/controller_selection.py" clear --root "$ROOT"
     exit "$status"
     ;;
   restart)
@@ -51,7 +74,9 @@ export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-${G1_ROS_DOMAIN_ID:-0}}"
 case "$action" in
   start)
     # Fail incomplete installations once, before an owner can enter its restart loop.
-    /usr/bin/python3 "$ROOT/scripts/check_navigation_install.py" --actuate "$actuate"
+    /usr/bin/python3 "$ROOT/scripts/check_navigation_install.py" --actuate "$actuate" --controller "$controller"
+    # The official controller cannot walk while the custom one owns the motors.
+    /usr/bin/python3 "$ROOT/scripts/controller_selection.py" check --root "$ROOT" --controller "$controller"
     export G1_CONSOLE_LAUNCHER="$ROOT/scripts/run_jiarun_console.sh"
     export G1_CONSOLE_WORKSPACE="${G1_CONSOLE_WORKSPACE:-$HOME/jiarun/G1_of_Astra_ws}"
     export G1_CONSOLE_ENABLE_GOALS="$actuate"
@@ -123,6 +148,11 @@ PY
     mkdir -p "$ROOT/runtime"
     rm -f "$ROOT/runtime/goal_queue.json" "$ROOT/runtime/goal_queue.json.tmp"
     export G1_QUEUE_STORE="$ROOT/runtime/goal_queue.json"
+    # Both process trees read the selection from the environment; the tool layer
+    # reads the file. An automatic relaunch inherits the same selection.
+    export G1_CONTROLLER="$controller" G1_END_EFFECTOR="$end_effector"
+    /usr/bin/python3 "$ROOT/scripts/controller_selection.py" write --root "$ROOT" \
+      --controller "$controller" --end-effector "$end_effector" --actuate "$actuate"
     # The actuator bridge is a companion tree of the same owner: it starts first
     # and is not restarted when localization/planning restart, so direct moves
     # keep working while the lidar group comes back.
@@ -146,5 +176,5 @@ PY
       exec timeout 5 ros2 service call /g1/navigation/bridge_resume std_srvs/srv/Trigger '{}'
     ;;
   status) exec ros2 topic echo /g1/navigation/state ;;
-  *) echo "用法：$0 {build|start [--actuate|--no-actuate]|restart [--actuate|--no-actuate]|shutdown|lifecycle-status|pause|stop|resume|status}" >&2; exit 2 ;;
+  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status}；选项：[--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3]" >&2; exit 2 ;;
 esac

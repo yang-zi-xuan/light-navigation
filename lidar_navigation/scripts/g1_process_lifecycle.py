@@ -184,6 +184,16 @@ def shutdown_owned(root):
     print('本工作区雷达实例已停止。', flush=True)
 
 
+def clear_controller_selection(root):
+    """Forget the controller this owner was started with (see controller_selection.py)."""
+    path = Path(root).resolve() / 'runtime' / 'controller.json'
+    try:
+        if json.loads(path.read_text(encoding='utf-8')).get('owner_pid') == os.getpid():
+            path.unlink()
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def run_owned(root, command, startup_lock_fd=None, companion=None):
     if command and command[0] == '--':
         command = command[1:]
@@ -327,6 +337,7 @@ def run_owned(root, command, startup_lock_fd=None, companion=None):
         current = read_owned_state(root)
         if current and current['token'] == state['token']:
             owned_state_path(root).unlink(missing_ok=True)
+        clear_controller_selection(root)
     return result
 
 

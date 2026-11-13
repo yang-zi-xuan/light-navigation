@@ -17,6 +17,7 @@ for package in gcopter navigation_bridge mpc_tracking rog_map map_bridge; do
 done
 python3 scripts/test_navigation_launch_config.py
 python3 scripts/test_navigation_install.py
+python3 scripts/test_controller_selection.py
 python3 -m unittest discover -s src/g1_navigation/lidar_fusion/test -v
 ROS_DOMAIN_ID=191 RUN_ROS_NATIVE_QUEUE_TESTS=1 \
   python3 src/g1_navigation/lidar_fusion/test/test_native_queue_pipeline.py -v
