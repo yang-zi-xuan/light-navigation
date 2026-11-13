@@ -1,0 +1,280 @@
+"""Straight-line hand moves: inverse kinematics, timing and refusals; pure numpy."""
+import math
+import unittest
+
+import numpy as np
+
+from agent_harness.arm_kinematics import ARM, JOINTS, WAIST, ArmModel
+from agent_harness.arm_plan import (DEFAULT_SPEED_M_S, JOINT_SPEED_SHARE, MAX_SPEED_M_S, POSITION_TOLERANCE_M,
+                                    ArmPlanError, check_path, interpolate, plan_arm_move, ready_point,
+                                    rest_posture, solve_position)
+
+MIRROR = np.array([1, -1, -1, 1, -1, 1, -1])
+
+
+def pose(model, **joints):
+    q = np.zeros(JOINTS)
+    for name, value in joints.items():
+        q[model.motor_order.index(name)] = value
+    return q
+
+
+def full(plan):
+    """The plan's waypoints as 17-joint configurations (the waist is held)."""
+    waist = np.array(plan['q_start'][:WAIST])
+    return [np.concatenate([waist, np.array(point)]) for point in plan['points']]
+
+
+def line_distance(point, a, b):
+    ab = b - a
+    t = min(1.0, max(0.0, float((point - a) @ ab) / float(ab @ ab)))
+    return float(np.linalg.norm(point - (a + t * ab)))
+
+
+class ArmPlanTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.model = ArmModel.load()
+        # Forearms forward, elbows at the sides: clear of every body volume.
+        cls.forward = np.zeros(JOINTS)
+        # Arms hanging beside the hips, as the robot stands.
+        cls.hanging = pose(cls.model, left_shoulder_pitch=.115, left_shoulder_roll=.084, left_elbow=1.353,
+                           right_shoulder_pitch=.076, right_shoulder_roll=-.088, right_elbow=1.365)
+
+    def test_hand_follows_a_straight_line_to_the_target(self):
+        target = np.array([0.35, 0.2, 0.3])
+        plan = plan_arm_move(self.model, self.forward, 'left', target)
+        start = self.model.tool_position(self.forward, 'left')
+        points = full(plan)
+        self.assertNotIn('via', plan)
+        self.assertEqual(plan['side'], 'left')
+        self.assertEqual(plan['target'], [0.35, 0.2, 0.3])
+        np.testing.assert_allclose(plan['start'], start, atol=6e-4)
+        self.assertAlmostEqual(plan['distance_m'], float(np.linalg.norm(target - start)), places=3)
+        np.testing.assert_allclose(plan['q_end'], points[-1])
+        self.assertLessEqual(float(np.linalg.norm(self.model.tool_position(points[-1], 'left') - target)),
+                             POSITION_TOLERANCE_M)
+        previous, progress = self.forward, 0.0
+        for q, seconds in zip(points, plan['dt']):
+            hand = self.model.tool_position(q, 'left')
+            self.assertLess(line_distance(hand, start, target), 0.003, 'the hand left the straight line')
+            along = float((hand - start) @ (target - start)) / float(np.linalg.norm(target - start))
+            self.assertGreater(along, progress, 'the hand moved backwards along the line')
+            progress = along
+            self.assertTrue(self.model.within_limits(q))
+            # Between waypoints too: sampled joint-linear, as the outlet executes it.
+            for between in interpolate(previous, q, 0.02):
+                self.assertLess(line_distance(self.model.tool_position(between, 'left'), start, target), 0.004)
+            self.assertLessEqual(float(np.max(np.abs(q - previous))) / seconds,
+                                 self.model.data['limits']['max_joint_speed_rad_s'] * JOINT_SPEED_SHARE + 1e-6)
+            previous = q
+        self.assertLessEqual(len(points), self.model.data['limits']['max_points'])
+        self.assertAlmostEqual(sum(plan['dt']), plan['duration_s'], places=2)
+        self.assertEqual(check_path(self.model, self.forward, points), (None, None))
+
+    def test_only_the_commanded_arm_moves(self):
+        plan = plan_arm_move(self.model, self.hanging, 'left', [0.3, 0.25, 0.1])
+        right = self.model.arm_slice('right')
+        for q in full(plan):
+            np.testing.assert_array_equal(q[right], self.hanging[right])
+            np.testing.assert_array_equal(q[:WAIST], self.hanging[:WAIST])
+        self.assertEqual(len(plan['points'][0]), 2 * ARM)
+        np.testing.assert_array_equal(plan['q_start'], self.hanging)
+
+    def test_relative_moves_offset_the_commanded_hand_position(self):
+        start = self.model.tool_position(self.forward, 'right')
+        plan = plan_arm_move(self.model, self.forward, 'right', [0.0, -0.05, 0.08], relative=True)
+        np.testing.assert_allclose(plan['target'], start + [0.0, -0.05, 0.08], atol=6e-4)
+        np.testing.assert_allclose(self.model.tool_position(np.array(plan['q_end']), 'right'),
+                                   start + [0.0, -0.05, 0.08], atol=POSITION_TOLERANCE_M)
+        # A second relative step starts where the first one was commanded to end.
+        again = plan_arm_move(self.model, plan['q_end'], 'right', [0.0, -0.05, 0.08], relative=True)
+        np.testing.assert_allclose(again['target'], start + [0.0, -0.10, 0.16], atol=2.5e-3)
+
+    def test_speed_is_the_hands_speed_and_is_bounded(self):
+        target = [0.3, 0.3, 0.2]
+        default = plan_arm_move(self.model, self.forward, 'left', target)
+        self.assertLessEqual(default['speed_m_s'], DEFAULT_SPEED_M_S + 1e-3)
+        self.assertGreater(default['speed_m_s'], DEFAULT_SPEED_M_S * 0.5)
+        slow = plan_arm_move(self.model, self.forward, 'left', target, speed_m_s=0.05)
+        self.assertAlmostEqual(slow['speed_m_s'], 0.05, places=2)
+        self.assertGreater(slow['duration_s'], 2 * default['duration_s'])
+        self.assertEqual(slow['points'], default['points'], 'speed changes the timing, not the path')
+        fast = plan_arm_move(self.model, self.forward, 'left', target, speed_m_s=5.0)
+        self.assertIn('speed_limited', fast['warnings'])
+        self.assertLessEqual(fast['speed_m_s'], MAX_SPEED_M_S + 1e-3)
+        for bad in (0, -0.1, float('nan'), float('inf')):
+            with self.subTest(speed=bad), self.assertRaises(ArmPlanError) as raised:
+                plan_arm_move(self.model, self.forward, 'left', target, speed_m_s=bad)
+            self.assertEqual(raised.exception.code, 'invalid_arm_speed')
+
+    def test_out_of_reach_reports_the_farthest_point_on_the_line(self):
+        start = self.model.tool_position(self.forward, 'left')
+        target = np.array([0.6, 0.5, 0.5])
+        with self.assertRaises(ArmPlanError) as raised:
+            plan_arm_move(self.model, self.forward, 'left', target)
+        error = raised.exception
+        self.assertEqual(error.code, 'target_unreachable')
+        nearest = np.array(error.facts['nearest_reachable'])
+        self.assertLess(line_distance(nearest, start, target), 0.002)
+        self.assertLess(float(np.linalg.norm(target - nearest)), float(np.linalg.norm(target - start)) - 0.05)
+        # What the refusal names as reachable is reachable.
+        plan = plan_arm_move(self.model, self.forward, 'left', nearest)
+        np.testing.assert_allclose(self.model.tool_position(np.array(plan['q_end']), 'left'), nearest,
+                                   atol=POSITION_TOLERANCE_M)
+
+    def test_a_target_inside_the_body_is_refused_with_the_volume_named(self):
+        for target, volumes in (([0.12, 0.0, 0.25], {'torso', 'chest_devices'}),   # on the chest
+                                ([0.05, 0.05, 0.50], {'head', 'torso', 'chest_devices'}),
+                                ([0.10, 0.0, -0.20], {'lower_body', 'torso'})):      # between the legs
+            with self.subTest(target=target), self.assertRaises(ArmPlanError) as raised:
+                plan_arm_move(self.model, self.forward, 'left', target)
+            self.assertEqual(raised.exception.code, 'path_through_body')
+            self.assertIn(raised.exception.facts['blocking'], volumes)
+            self.assertEqual(len(raised.exception.facts['nearest_reachable']), 3)
+
+    def test_the_two_hands_are_kept_apart(self):
+        # The right hand waits in front of the body; the left hand is sent onto it.
+        right_out = plan_arm_move(self.model, self.forward, 'right', [0.33, -0.08, 0.15])
+        with self.assertRaises(ArmPlanError) as raised:
+            plan_arm_move(self.model, right_out['q_end'], 'left', [0.33, -0.02, 0.15])
+        self.assertEqual(raised.exception.code, 'path_through_body')
+        self.assertIn(raised.exception.facts['blocking'], {'other_arm', 'chest_devices', 'torso'})
+
+    def test_a_line_blocked_by_the_body_goes_through_the_ready_point(self):
+        target = np.array([0.30, 0.10, 0.40])
+        plan = plan_arm_move(self.model, self.hanging, 'left', target)
+        ready = ready_point(self.model, self.hanging, 'left')
+        np.testing.assert_allclose(plan['via'], ready, atol=6e-4)
+        points = full(plan)
+        hands = [self.model.tool_position(q, 'left') for q in points]
+        self.assertLess(min(float(np.linalg.norm(hand - ready)) for hand in hands), 0.003,
+                        'the hand did not pass the ready point')
+        start = self.model.tool_position(self.hanging, 'left')
+        for hand in hands:
+            self.assertLess(min(line_distance(hand, start, ready), line_distance(hand, ready, target)), 0.003)
+        np.testing.assert_allclose(hands[-1], target, atol=POSITION_TOLERANCE_M)
+        self.assertGreater(plan['path_m'], plan['distance_m'])
+        self.assertEqual(check_path(self.model, self.hanging, points), (None, None))
+        self.assertLessEqual(len(points), self.model.data['limits']['max_points'])
+        # From the ready point itself the same target needs no detour.
+        direct = plan_arm_move(self.model, self.forward, 'left', target)
+        self.assertNotIn('via', direct)
+
+    def test_ready_point_turns_with_the_waist(self):
+        turned = self.hanging.copy()
+        turned[0] = 0.5
+        a, b = ready_point(self.model, self.hanging, 'left'), ready_point(self.model, turned, 'left')
+        np.testing.assert_allclose([b[0], b[1]], [a[0] * math.cos(.5) - a[1] * math.sin(.5),
+                                                  a[0] * math.sin(.5) + a[1] * math.cos(.5)], atol=5e-3)
+        left, right = ready_point(self.model, self.hanging, 'left'), ready_point(self.model, self.hanging, 'right')
+        np.testing.assert_allclose(left * [1, -1, 1], right, atol=1e-9)
+        # The waist is held: a plan with the waist turned still reaches its target.
+        plan = plan_arm_move(self.model, turned, 'left', b + [0.05, 0.05, 0.1])
+        self.assertEqual(plan['q_start'][0], 0.5)
+        np.testing.assert_allclose(self.model.tool_position(np.array(plan['q_end']), 'left'),
+                                   b + [0.05, 0.05, 0.1], atol=POSITION_TOLERANCE_M)
+
+    def test_an_arm_that_starts_inside_a_volume_may_only_move_out(self):
+        # Left hand pressed against the front of the pelvis: inside two volumes at once,
+        # as an arm can be after a push or when the estimated volumes are too generous.
+        inside = pose(self.model, left_shoulder_roll=-0.25, left_shoulder_yaw=-0.5, left_elbow=1.1)
+        before = self.model.clearances(inside)
+        self.assertLess(before['lower_body'], -0.005)
+        self.assertLess(before['torso'], -0.005)
+        hand = self.model.tool_position(inside, 'left')
+        out = plan_arm_move(self.model, inside, 'left', hand + [0.10, 0.12, 0.05])
+        self.assertNotIn('via', out)
+        self.assertGreaterEqual(min(self.model.clearances(np.array(out['q_end'])).values()), 0.0)
+        for deeper in ([-0.03, -0.03, 0.0], [0.0, -0.04, 0.0]):
+            with self.subTest(offset=deeper), self.assertRaises(ArmPlanError) as raised:
+                plan_arm_move(self.model, inside, 'left', hand + deeper)
+            self.assertEqual(raised.exception.code, 'path_through_body')
+            self.assertIn(raised.exception.facts['blocking'], {'lower_body', 'torso'})
+        # Once out, the way back in is closed.
+        with self.assertRaises(ArmPlanError) as raised:
+            plan_arm_move(self.model, out['q_end'], 'left', hand)
+        self.assertEqual(raised.exception.code, 'path_through_body')
+
+    def test_small_and_malformed_requests_are_refused(self):
+        hand = self.model.tool_position(self.forward, 'left')
+        cases = [(dict(side='left', target=hand + [0.001, 0, 0]), 'empty_arm_move'),
+                 (dict(side='left', target=[0, 0, 0.002], relative=True), 'empty_arm_move'),
+                 (dict(side='both', target=[0.3, 0.2, 0.2]), 'invalid_arm_side'),
+                 (dict(side='left', target=[0.3, 0.2]), 'invalid_arm_target'),
+                 (dict(side='left', target=[0.3, 0.2, float('nan')]), 'invalid_arm_target'),
+                 (dict(side='left', target=['a', 0, 0]), 'invalid_arm_target'),
+                 (dict(side='left', target=[3.0, 0.0, 0.0]), 'invalid_arm_target')]
+        for arguments, code in cases:
+            with self.subTest(code=code, arguments=str(arguments)[:60]), self.assertRaises(ArmPlanError) as raised:
+                plan_arm_move(self.model, self.forward, **arguments)
+            self.assertEqual(raised.exception.code, code)
+        for bad in (np.zeros(16), np.full(JOINTS, float('nan'))):
+            with self.assertRaises(ArmPlanError) as raised:
+                plan_arm_move(self.model, bad, 'left', [0.3, 0.2, 0.2])
+            self.assertEqual(raised.exception.code, 'arm_state_invalid')
+
+    def test_right_arm_plans_mirror_left_arm_plans(self):
+        left = plan_arm_move(self.model, self.forward, 'left', [0.33, 0.22, 0.25])
+        right = plan_arm_move(self.model, self.forward, 'right', [0.33, -0.22, 0.25])
+        self.assertEqual(len(left['points']), len(right['points']))
+        for a, b in zip(left['points'], right['points']):
+            np.testing.assert_allclose(np.array(a[:ARM]) * MIRROR, b[ARM:], atol=2e-3)
+        self.assertAlmostEqual(left['duration_s'], right['duration_s'], places=1)
+
+    def test_the_end_effector_profile_sets_which_point_reaches_the_target(self):
+        dex3 = ArmModel.load('dex3')
+        target = [0.33, 0.2, 0.2]
+        plan = plan_arm_move(dex3, self.forward, 'left', target)
+        end = np.array(plan['q_end'])
+        np.testing.assert_allclose(dex3.tool_position(end, 'left'), target, atol=POSITION_TOLERANCE_M)
+        self.assertGreater(float(np.linalg.norm(self.model.tool_position(end, 'left') - target)), 0.003)
+
+    def test_the_wrist_stays_quiet_and_plans_are_repeatable(self):
+        plan = plan_arm_move(self.model, self.hanging, 'left', [0.3, 0.25, 0.15])
+        end = np.array(plan['q_end'])[self.model.arm_slice('left')]
+        start = self.hanging[self.model.arm_slice('left')]
+        self.assertLess(float(np.max(np.abs(end[4:] - start[4:]))), 0.35, 'the wrist did most of the reaching')
+        self.assertGreater(float(np.max(np.abs(end[:4] - start[:4]))), 0.3)
+        self.assertEqual(plan, plan_arm_move(self.model, self.hanging, 'left', [0.3, 0.25, 0.15]))
+        np.testing.assert_allclose(rest_posture('right'), rest_posture('left') * MIRROR)
+
+    def test_inverse_kinematics_reaches_nearby_points_from_random_configurations(self):
+        rng = np.random.default_rng(5)
+        solved = 0
+        for _ in range(60):
+            side = 'left' if rng.random() < .5 else 'right'
+            index = self.model.arm_slice(side)
+            low, high = self.model.arm_limits(side)
+            q = np.zeros(JOINTS)
+            q[index] = rng.uniform(low + 0.3, high - 0.3)
+            nearby = q.copy()
+            nearby[index] = np.clip(q[index] + rng.uniform(-0.15, 0.15, ARM), low, high)
+            target = self.model.tool_position(nearby, side)
+            result, reached = solve_position(self.model, q, side, target)
+            self.assertTrue(self.model.within_limits(result))
+            if reached:
+                solved += 1
+                self.assertLessEqual(float(np.linalg.norm(self.model.tool_position(result, side) - target)),
+                                     POSITION_TOLERANCE_M)
+        self.assertGreaterEqual(solved, 57, 'inverse kinematics failed on reachable nearby points')
+
+    def test_check_path_is_the_planners_own_test(self):
+        clear = pose(self.model, left_shoulder_pitch=-0.6, left_elbow=0.4)
+        into_chest = pose(self.model, left_shoulder_yaw=-1.3, left_elbow=-0.6)
+        self.assertEqual(check_path(self.model, self.forward, [clear]), (None, None))
+        index, blocking = check_path(self.model, self.forward, [clear, into_chest, clear])
+        self.assertEqual(index, 1)
+        self.assertIn(blocking, {'torso', 'chest_devices'})
+        # Both ends clear but the joint-linear path between them is not: caught by sampling.
+        mirrored_out = pose(self.model, left_shoulder_yaw=-1.3, left_shoulder_roll=0.9, left_elbow=0.3)
+        self.assertGreaterEqual(min(self.model.clearances(mirrored_out).values()), 0.0)
+        across = pose(self.model, left_shoulder_yaw=-1.3, left_shoulder_roll=-0.9, left_shoulder_pitch=-1.0,
+                      left_elbow=-0.9)
+        if min(self.model.clearances(across).values()) >= 0.0:
+            index, _ = check_path(self.model, mirrored_out, [across])
+            self.assertEqual(index, 0)
+
+
+if __name__ == '__main__':
+    unittest.main()
