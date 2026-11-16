@@ -1,0 +1,42 @@
+body_odometry:
+  ros__parameters:
+    lowstate_topic: /lowstate  # Unitree LowState 输入，需含有效的 DDS source timestamp。
+    torso_topic: /lf/secondary_imu  # 低频躯干 IMU，只做时间配对的倾斜检查。空字符串关闭。
+    publish_tf: false  # 是否发布 body_odom 到 pelvis，启用前确认该边的唯一发布者。
+    input_history_depth: 32  # DDS 输入历史和每轮读取上限，范围 8 到 128 帧。饱和时报告诊断。
+    input_poll_hz: 250.0  # C++ 输入线程批量取帧频率，Hz，范围 1 到 500。
+    output_hz: 100.0  # 有新状态时 Odometry 的最大发布频率，单位 Hz，范围 1 到 200。
+    status_hz: 10.0  # 诊断心跳频率，单位 Hz，范围 1 到 100。
+    gyro_bias_prior: [-0.002870, 0.003148, 0.004985]  # 15 号已有静置记录三轴先验，rad/s。
+    gyro_bias_prior_sigma: 0.0003  # 三轴先验标准差，rad/s，正值。
+    gyro_bias_limit: 0.005  # 在线陀螺偏置距先验的单轴限幅，rad/s，正值。
+    gyro_noise_density: [0.000146, 0.000172, 0.000150]  # 15 号骨盆陀螺三轴噪声密度，rad/s/sqrt(Hz)。
+    accel_noise_density: [0.00143, 0.00172, 0.00174]  # 15 号骨盆加速度计三轴噪声密度，m/s²/sqrt(Hz)。
+    gyro_bias_random_walk: 0.000005  # 陀螺偏置过程噪声，rad/s/sqrt(s)，上界。
+    accel_bias_limit: 0.15  # 综合加速度偏置单轴限幅，m/s²，正值。
+    gravity: 9.7947  # 重力模长，m/s²。
+    static_window_s: 0.5  # 静止认定持续时间，s。运行中的自然驻停窗口。
+    static_gyro_mean: 0.002  # 去偏后静止窗口平均角速度上限，rad/s。
+    static_gyro_sample: 0.03  # 去偏后静止瞬时角速度上限，rad/s。
+    static_accel_margin: 0.3  # 静止比力模长相对重力的容差，m/s²。
+    static_dq_rms: 0.05  # 静止腿部关节速度 RMS 上限，rad/s。
+    min_dt_s: 0.0002  # 可接受的最小源时间间隔，s。
+    short_gap_s: 0.010  # 使用子步的间隔起点，s。
+    bridge_gap_s: 0.050  # 进入惯性桥接的时间缺口起点，s。
+    reject_gap_s: 0.200  # 不跨越积分的时间缺口上限，s。
+    bridge_limit_s: 0.300  # 无约束可连续积分的最长期限，s。
+    stale_timeout_s: 0.250  # 距最后接受输入超过该时间即视为过期，s。
+    fault_timeout_s: 1.0  # 断流进入 FAULT 的时限，s，必须大于 stale_timeout_s。
+    speed_limit: 2.5  # 平移输出速度包络，m/s，正值。
+    contact_speed: 0.1  # 足端接触候选速度上限，m/s。
+    contact_point_height: 0.015  # 同脚相对最低点的候选高度容差，m。
+    contact_foot_height: 0.020  # 双脚相对最低足的候选高度容差，m。
+    contact_dwell_s: 0.030  # 新接触候选的确认时长，s。
+    contact_cooldown_s: 0.100  # 接触失效后的再创建冷却期，s。
+    contact_position_sigma: 0.003  # 锚点位置观测初始标准差，m。
+    contact_velocity_sigma: 0.05  # 支撑速度初始化的观测标准差，m/s。
+    contact_gate: 14.2  # 三自由度位置观测马氏距离平方门限，无量纲。
+    upright_limit_rad: 0.80  # 允许使用足底支撑的骨盆倾角上限，rad，范围 0 到 pi/2。
+    impact_accel: 18.0  # 比力模长超过该值触发动态保护，m/s²。
+    impact_gyro: 4.0  # 骨盆角速度超过该值触发动态保护，rad/s。
+    torso_tilt_limit_rad: 0.25  # 匹配时刻的两路重力轴差异门限，rad。
