@@ -83,6 +83,43 @@ private:
   bool seen_{false};std::uint32_t tick_{0};std::int64_t stamp_ns_{0};
 };
 
+struct ArmProbeLowStateSnapshot {
+  bool seen{false};std::int64_t stamp_ns{0};std::uint32_t tick{0};
+  std::uint8_t mode_pr{0}, mode_machine{0};
+  std::array<double, 17> q{};std::array<double, 12> leg_q{};
+};
+
+// Probe-only observation cache. CRC is checked before advancing its separate
+// tick clock; neither bad packets nor duplicates can refresh any cached field
+// or its age. All fields used for a probe frame come from one accepted sample.
+class ArmProbeLowState {
+public:
+  bool accept(ArmProbeLowStateSnapshot sample, bool crc_ok, std::int64_t now) {
+    ++received_;last_crc_ok_ = crc_ok;last_tick_accepted_ = false;
+    if (!crc_ok) {++crc_rejected_;return false;}
+    if (!clock_.accept(sample.tick, now)) {++tick_rejected_;return false;}
+    sample.seen = true;sample.stamp_ns = now;snapshot_ = sample;
+    ++accepted_;last_tick_accepted_ = true;return true;
+  }
+  bool fresh(std::int64_t now) const {
+    return snapshot_.seen && now >= snapshot_.stamp_ns && now - snapshot_.stamp_ns <= 100000000LL;
+  }
+  std::int64_t ageNs(std::int64_t now) const {
+    return snapshot_.seen && now >= snapshot_.stamp_ns ? now - snapshot_.stamp_ns : -1;
+  }
+  const ArmProbeLowStateSnapshot &snapshot() const {return snapshot_;}
+  bool lastCrcOk() const {return last_crc_ok_;}
+  bool lastTickAccepted() const {return last_tick_accepted_;}
+  std::uint64_t received() const {return received_;}
+  std::uint64_t accepted() const {return accepted_;}
+  std::uint64_t crcRejected() const {return crc_rejected_;}
+  std::uint64_t tickRejected() const {return tick_rejected_;}
+private:
+  NativeBodyClock clock_;ArmProbeLowStateSnapshot snapshot_;
+  bool last_crc_ok_{false}, last_tick_accepted_{false};
+  std::uint64_t received_{0}, accepted_{0}, crc_rejected_{0}, tick_rejected_{0};
+};
+
 struct NativeStabilitySample {
   bool reference_valid{false}, body_valid{false};
   std::int64_t reference_ns{0}, body_ns{0};

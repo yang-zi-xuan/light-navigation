@@ -55,6 +55,37 @@ int main() {
   assert(!body_clock.accept(0xffffffffU, 50) && body_clock.stampNs() == 30);
   assert(body_clock.accept(1, 60) && body_clock.stampNs() == 60);
 
+  ArmProbeLowState probe_state;
+  assert(!probe_state.fresh(1000000000LL) && probe_state.ageNs(1000000000LL) == -1);
+  ArmProbeLowStateSnapshot frame;
+  frame.tick = 100;frame.mode_pr = 0;frame.mode_machine = 5;frame.q[0] = 1.2;frame.leg_q[0] = 0.3;
+  assert(probe_state.accept(frame, true, 1000000000LL));
+  auto rejected = frame;rejected.mode_pr = 1;rejected.mode_machine = 9;rejected.q[0] = 5;rejected.leg_q[0] = 4;
+  assert(!probe_state.accept(rejected, true, 1020000000LL));  // duplicate tick
+  assert(probe_state.lastCrcOk() && !probe_state.lastTickAccepted());
+  assert(probe_state.snapshot().stamp_ns == 1000000000LL && probe_state.snapshot().q[0] == 1.2);
+  assert(probe_state.snapshot().mode_pr == 0 && probe_state.snapshot().mode_machine == 5);
+  assert(probe_state.snapshot().leg_q[0] == 0.3 && probe_state.fresh(1099000000LL));
+  rejected.tick = 1000000;
+  assert(!probe_state.accept(rejected, false, 1060000000LL));  // bad CRC must not poison tick clock
+  assert(!probe_state.lastCrcOk() && !probe_state.lastTickAccepted());
+  assert(probe_state.snapshot().stamp_ns == 1000000000LL && probe_state.snapshot().tick == 100);
+  assert(probe_state.ageNs(1099000000LL) == 99000000LL && probe_state.fresh(1100000000LL));
+  assert(!probe_state.fresh(1100000001LL));
+  frame.tick = 101;frame.q[0] = 1.3;frame.leg_q[0] = 0.4;
+  assert(probe_state.accept(frame, true, 1110000000LL));
+  assert(probe_state.lastTickAccepted() && probe_state.fresh(1110000000LL));
+  assert(probe_state.snapshot().stamp_ns == 1110000000LL && probe_state.snapshot().q[0] == 1.3);
+  assert(probe_state.snapshot().leg_q[0] == 0.4 && probe_state.snapshot().tick == 101);
+  assert(!probe_state.accept(rejected, false, 1120000000LL));
+  frame.tick = 102;
+  assert(probe_state.accept(frame, true, 1130000000LL));
+  frame.tick = 101;
+  assert(!probe_state.accept(frame, true, 1140000000LL));
+  assert(probe_state.snapshot().tick == 102 && probe_state.snapshot().stamp_ns == 1130000000LL);
+  assert(probe_state.received() == 7 && probe_state.accepted() == 3 &&
+         probe_state.crcRejected() == 2 && probe_state.tickRejected() == 2);
+
   std::array<std::uint8_t, 17> modes{};modes.fill(1);
   assert(validNativeArmFrame(true, true, 0, 5, 0, 5, modes));
   assert(!validNativeArmFrame(false, true, 0, 5, 0, 5, modes));

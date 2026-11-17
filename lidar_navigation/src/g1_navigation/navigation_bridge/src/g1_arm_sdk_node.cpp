@@ -264,7 +264,7 @@ int main(int argc, char **argv)
     Feedback feedback;
     Conditions conditions;
     std::uint8_t mode_pr = 0, mode_machine = 0;
-    bool state_crc_ok = false;
+    ArmProbeLowState probe_lowstate;
     NativeBodyClock native_body_clock;
     std::array<double, kJoints> kp_caps{}, kd_caps{};
     for (int i = 0; i < kJoints; ++i) {
@@ -304,6 +304,13 @@ int main(int argc, char **argv)
       const bool crc_ok = message.crc() == crc32(message);
       const auto now = steadyNs();
       std::lock_guard<std::mutex> guard(mutex);
+      if (options.probe_only) {
+        ArmProbeLowStateSnapshot sample;
+        sample.tick = message.tick();sample.mode_pr = message.mode_pr();sample.mode_machine = message.mode_machine();
+        for (int i = 0; i < kJoints; ++i) sample.q[i] = message.motor_state()[model.firstMotor() + i].q();
+        for (int i = 0; i < 12; ++i) sample.leg_q[i] = message.motor_state()[i].q();
+        probe_lowstate.accept(sample, crc_ok, now);
+      }
       latch_native_header();
       for (int i = 0; i < kJoints; ++i) {
         feedback.q[i] = message.motor_state()[model.firstMotor() + i].q();
@@ -324,7 +331,6 @@ int main(int argc, char **argv)
       if (!feedback.body_seen || !feedback.seen || mode_pr != message.mode_pr() || mode_machine != message.mode_machine())
         feedback.native.valid = false;
       feedback.seen = true; feedback.stamp_ns = now;
-      state_crc_ok = crc_ok;
       mode_pr = message.mode_pr(); mode_machine = message.mode_machine();
       gate.remote(remote, RemoteSource::LowState, now);
       update_native_stability(now);
@@ -380,7 +386,7 @@ int main(int argc, char **argv)
       std::string error;
       std::uint64_t attempted = 0;
       bool all_weights_zero = true, all_frame_crcs_valid = true, observed = false;
-      Feedback first_observation, last_observation;
+      ArmProbeLowStateSnapshot first_observation, last_observation;
       std::unique_ptr<ChannelPublisher<LowCmd_>> probe_publisher;
       const auto timeout_ns = 2000000000LL + static_cast<std::int64_t>(options.probe_count * 1e9 / model.control().rate_hz);
       ZeroWeightRelease probe(steadyNs(), timeout_ns + 2000000000LL, armProbeMinimumFrames(options.probe_count));
@@ -395,25 +401,21 @@ int main(int argc, char **argv)
           probe_publisher->InitChannel();
           auto next_probe = std::chrono::steady_clock::now();
           while (!probe.done() && !probe.failed() && error.empty()) {
-            const auto now = steadyNs();
-            Feedback current;
-            std::uint8_t current_pr = 0, current_machine = 0;
-            bool source_crc_ok = false;
-            std::int64_t body_ns = 0;
+            auto now = steadyNs();
+            ArmProbeLowStateSnapshot current;
+            bool fresh = false;
             {
               std::lock_guard<std::mutex> guard(mutex);
-              current = feedback;current_pr = mode_pr;current_machine = mode_machine;
-              source_crc_ok = state_crc_ok;body_ns = native_body_clock.stampNs();
+              now = steadyNs();
+              current = probe_lowstate.snapshot();fresh = probe_lowstate.fresh(now);
             }
-            bool fresh = current.seen && current.body_seen && source_crc_ok && now >= body_ns &&
-              now - body_ns <= 100000000LL;
             for (const auto q : current.q) fresh = fresh && std::isfinite(q) && std::abs(q) <= 6.3;
             const auto step = probe.next(now, fresh);
             if (!running.load(std::memory_order_acquire)) error = "operator_signal";
             else if (step.publish) {
               Output zero;
               zero.publish = true;zero.q = current.q;zero.weight = step.weight;zero.native_pd = true;
-              const auto command = armCommand(model, zero, current_pr, current_machine);
+              const auto command = armCommand(model, zero, current.mode_pr, current.mode_machine);
               const bool zero_weight = command.motor_cmd()[model.weightMotor()].q() == 0.0F;
               const bool valid_crc = command.crc() == crc32(command);
               all_weights_zero = all_weights_zero && zero_weight;
@@ -422,7 +424,7 @@ int main(int argc, char **argv)
               else {
                 if (!observed) {
                   first_observation = current;observed = true;
-                  report["mode_pr"] = current_pr;report["mode_machine"] = current_machine;
+                  report["mode_pr"] = current.mode_pr;report["mode_machine"] = current.mode_machine;
                 }
                 ++attempted;
                 const bool sent = probe_publisher->Write(command);probe.wrote(steadyNs(), sent);
@@ -439,12 +441,28 @@ int main(int argc, char **argv)
           }
         }
       }
+      // Freeze diagnostics at probe completion, before the after-RPC delay can
+      // hide the transient that caused a failure by receiving newer packets.
+      {
+        std::lock_guard<std::mutex> guard(mutex);
+        const auto age = probe_lowstate.ageNs(steadyNs());
+        Json::Value diagnostics;
+        diagnostics["last_fresh_age_s"] = age < 0 ? -1.0 : age * 1e-9;
+        diagnostics["last_crc_ok"] = probe_lowstate.lastCrcOk();
+        diagnostics["last_tick_accepted"] = probe_lowstate.lastTickAccepted();
+        diagnostics["received"] = Json::UInt64(probe_lowstate.received());
+        diagnostics["accepted"] = Json::UInt64(probe_lowstate.accepted());
+        diagnostics["crc_rejected"] = Json::UInt64(probe_lowstate.crcRejected());
+        diagnostics["tick_rejected"] = Json::UInt64(probe_lowstate.tickRejected());
+        diagnostics["last_accepted_tick"] = probe_lowstate.snapshot().tick;
+        report["lowstate_at_probe_exit"] = diagnostics;
+      }
       if (read_before) {
         const auto after = readOfficialProbeState();report["after"] = after.json();
         if (!after.valid() && error.empty()) error = "official_state_after_not_ai_802_mode0";
       }
       {
-        std::lock_guard<std::mutex> guard(mutex);last_observation = feedback;
+        std::lock_guard<std::mutex> guard(mutex);last_observation = probe_lowstate.snapshot();
       }
       if (observed) {
         Json::Value upper_delta(Json::arrayValue), leg_delta(Json::arrayValue);
@@ -546,6 +564,7 @@ int main(int argc, char **argv)
       std::uint8_t output_pr = 0, output_machine = 0;
       {
         std::lock_guard<std::mutex> guard(mutex);
+        now = steadyNs();
         if (have_status) applyStatus(outlet_status, now, conditions);
         gate.tick(now);
         conditions.takeover = !gate.ready(now);
