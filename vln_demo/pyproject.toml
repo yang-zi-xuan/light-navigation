@@ -11,6 +11,7 @@ legacy = ["openai-agents", "socksio>=1.0,<2"]
 [project.scripts]
 longan-codex = "agent_harness.codex_cli:main"
 longan-codex-mcp = "agent_harness.codex_mcp:main"
+longan-inspire-hand-mcp = "agent_harness.inspire_hand_mcp:main"
 vln-agent = "agent_harness.agent:main"
 vln-sensor-bridge = "agent_harness.ros_sensor_bridge:main"
 vln-sensors-mcp = "agent_harness.mcp_server:main"

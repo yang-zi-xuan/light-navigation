@@ -1,0 +1,24 @@
+# Independent hand-only server. Merge this block into the MCP client's config.
+# This initial configuration only lists USB/serial devices; it cannot move a hand.
+# Do not infer hand sides from ttyUSB numbering. Confirm the wiring first.
+[mcp_servers.inspire_hand]
+command = "/home/unitree/astra-navigation/vln_demo/.venv-codex/bin/python"
+args = ["-m", "agent_harness.inspire_hand_mcp"]
+cwd = "/home/unitree/astra-navigation/vln_demo"
+startup_timeout_sec = 20
+tool_timeout_sec = 30
+
+# After confirming each port's hand mapping, add --left-port and --right-port
+# with distinct real /dev/serial/by-id/... or /dev/serial/by-path/... devices.
+# Add --left-id / --right-id only for the actual configured hand IDs (default 1).
+# Keep --actuate absent while checking state. Add it only for supervised motion.
+# Optional: --state-dir /absolute/path/to/persistent-hand-receipts
+# Once this directory has write-request history, its hand ports and IDs are bound.
+# Use a separate receipt directory for another mapping; preserve the old receipts.
+# Raw --force-limit and --speed-limit default to 100; they are not newtons/rad/s.
+# A board exposing several UARTs over one USB cable still requires two distinct
+# confirmed UART ports. This version does not support two IDs on one real UART.
+# The operator must first stop any other HAND bridge owning these UARTs.
+# TIOCEXCL cannot remove an existing owner. Do not stop robot locomotion services.
+# Process exit cancels interpolation and waits for receipts; it sends no new pose
+# or release command. The hand may retain its last target and holding force.
