@@ -734,8 +734,12 @@ class RobotRuntime:
         if arm.get("hold") not in (None, "none"):
             result["hold"] = arm["hold"]
         controller = arm.get("controller")
-        if isinstance(controller, dict) and controller.get("walking") is False:
-            result["controller_walking"] = False
+        if isinstance(controller, dict):
+            result["arm_sdk_available"] = controller.get("arm_sdk_available", controller.get("walking")) is True
+            if controller.get("walking") is False:
+                result["controller_walking"] = False
+            if controller.get("state") == "arms_only":
+                result["scope"] = "stationary"
         # Hand positions from the commanded pose while the arms are held, else from the measured one.
         joints = arm.get("q_cmd") if arm.get("engaged") else arm.get("q")
         try:

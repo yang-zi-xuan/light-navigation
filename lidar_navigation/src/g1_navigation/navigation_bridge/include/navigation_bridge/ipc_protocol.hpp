@@ -62,7 +62,9 @@ enum class SinkKind : std::uint8_t {None = 0, Stick = 1, Loco = 2};
 // What an observing sink last learned about its controller. Unobserved: a sink
 // that cannot see its consumer (the joystick topic of the custom policy).
 enum class ControllerState : std::uint8_t {
-  Unknown = 0, Walking = 1, NotWalking = 2, Released = 3, Unreachable = 4, Unobserved = 5
+  Unknown = 0, Walking = 1, NotWalking = 2, Released = 3, Unreachable = 4, Unobserved = 5,
+  // The arm SDK is verified in this mode; velocity commands remain disabled.
+  ArmsOnly = 6
 };
 struct IpcOutput
 {
@@ -85,7 +87,9 @@ inline bool validIpcCommand(const IpcCommand &command)
 
 inline bool validIpcStatus(const IpcStatus &p)
 {
-  return p.magic == kIpcMagic && p.version == kIpcVersion && p.size == sizeof(p);
+  return p.magic == kIpcMagic && p.version == kIpcVersion && p.size == sizeof(p) &&
+         p.sink <= static_cast<std::uint8_t>(SinkKind::Loco) &&
+         p.controller_state <= static_cast<std::uint8_t>(ControllerState::ArmsOnly);
 }
 inline const char *gateReasonName(GateReason reason)
 {
@@ -106,6 +110,7 @@ inline const char *controllerStateName(std::uint8_t state)
     case ControllerState::Released: return "released";
     case ControllerState::Unreachable: return "unreachable";
     case ControllerState::Unobserved: return "unobserved";
+    case ControllerState::ArmsOnly: return "arms_only";
     case ControllerState::Unknown: break;
   }
   return "unknown";

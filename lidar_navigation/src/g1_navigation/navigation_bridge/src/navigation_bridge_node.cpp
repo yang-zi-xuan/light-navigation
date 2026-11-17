@@ -378,9 +378,14 @@ private:
          << ",\"sdk_status_age_s\":" << age
          // A controller hold stops the route exactly like a pause: queues clear and wait for resume.
          << ",\"sdk_paused\":" << ((status_.flags & (Paused | Holding)) ? "true" : "false")
+         << ",\"sdk_explicitly_paused\":" << ((status_.flags & Paused) ? "true" : "false")
          << ",\"controller_holding\":" << ((status_.flags & Holding) ? "true" : "false")
          << ",\"sink\":\"" << sinkName(seen ? status_.sink : 0) << "\""
          << ",\"controller_state\":\"" << controllerStateName(seen ? status_.controller_state : 0) << "\""
+         << ",\"outlet_arm_sdk_available\":" << (seen && age <= 1.0 &&
+              status_.sink == static_cast<std::uint8_t>(SinkKind::Loco) &&
+              (status_.controller_state == static_cast<std::uint8_t>(ControllerState::Walking) ||
+               status_.controller_state == static_cast<std::uint8_t>(ControllerState::ArmsOnly)) ? "true" : "false")
          << ",\"fsm_id\":" << status_.fsm_id << ",\"fsm_mode\":" << status_.fsm_mode
          << ",\"control_enabled\":" << (control_enabled_ ? "true" : "false")
          << ",\"fusion_mode\":" << (fusion_mode_ ? "true" : "false")

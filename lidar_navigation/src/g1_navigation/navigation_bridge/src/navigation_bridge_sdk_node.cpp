@@ -135,6 +135,8 @@ Options parseOptions(int argc, char **argv)
     else if (key == "--loco-poll-period") out.loco.poll_period_s = number(key, value);
     else if (key == "--loco-walking-fsm") out.loco.walking_fsm_ids = integers(key, value);
     else if (key == "--loco-walking-modes") out.loco.walking_fsm_modes = integers(key, value);
+    else if (key == "--loco-arm-only-fsm") out.loco.arm_only_fsm_ids = integers(key, value);
+    else if (key == "--loco-arm-only-modes") out.loco.arm_only_fsm_modes = integers(key, value);
     else throw std::invalid_argument("Unknown option " + key);
   }
   if ((out.sink == "loco" || out.probe_only) &&

@@ -90,6 +90,14 @@ class SelectionTests(unittest.TestCase):
         recorded = robot_controller.read_selection(writer.selection_path(root))
         self.assertEqual((recorded['controller'], recorded['end_effector']), ('official', 'dex3'))
 
+    def test_inspire_dfq_is_selected_from_environment_and_start_record(self):
+        self.assertEqual(robot_controller.active_end_effector({'LONGAN_END_EFFECTOR': 'inspire_dfq'}),
+                         'inspire_dfq')
+        self.record(end_effector='inspire_dfq')
+        selection = robot_controller.active_selection({'LONGAN_CONTROLLER_FILE': str(self.path)})
+        self.assertEqual((selection['controller'], selection['end_effector']), ('official', 'inspire_dfq'))
+        self.assertEqual(robot_controller.active_end_effector({}), 'rubber_hand')
+
 
 class CalibrationTests(unittest.TestCase):
     def test_each_table_matches_the_outlet_parameters_of_its_controller(self):

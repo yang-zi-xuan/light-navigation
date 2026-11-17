@@ -123,6 +123,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_arm_outlet_core jsoncpp_lib)
   add_test(NAME test_arm_outlet_core COMMAND test_arm_outlet_core
     ${CMAKE_CURRENT_SOURCE_DIR}/config/g1_arm_model.json)
+  add_executable(test_arm_sdk_startup test/test_arm_sdk_startup.cpp)
+  target_compile_features(test_arm_sdk_startup PRIVATE cxx_std_17)
+  target_compile_options(test_arm_sdk_startup PRIVATE -UNDEBUG)
+  target_include_directories(test_arm_sdk_startup PRIVATE include)
+  add_test(NAME test_arm_sdk_startup COMMAND test_arm_sdk_startup)
   # The arm outlet's core and protocol with a simulated robot, for tests of the tool layer.
   add_executable(g1_arm_outlet_sim test/g1_arm_outlet_sim.cpp)
   target_compile_features(g1_arm_outlet_sim PRIVATE cxx_std_17)

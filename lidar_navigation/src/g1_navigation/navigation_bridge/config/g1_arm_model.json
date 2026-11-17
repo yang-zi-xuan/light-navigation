@@ -59,6 +59,13 @@
       "radius": 0.07,
       "confirmed_on_robot": false,
       "basis": "按手掌网格估计：假定安装偏移同橡胶手 0.0415，手掌长 0.087，tool 取掌心；tip 含伸直的手指约 0.10；radius 含拇指侧伸"
+    },
+    "inspire_dfq": {
+      "tool": [0.112275, 0.0, -0.002017],
+      "tip": [0.27, 0.0, 0.0],
+      "radius": 0.15,
+      "confirmed_on_robot": false,
+      "basis": "宇树官方 unitree_ros/robots/g1_description/g1_29dof_rev_1_0_with_inspire_hand_DFQ.urdf 及其左右手 26 个碰撞 STL；commit 157ff950351e5f535e03c5d85a16b7d594b3dbcc，URDF SHA256 e2b2d6bfe58f6b8d57b9f28df9ad9e5e5d0ea728f562e925b8b1482a902b6ff3。腕偏航连杆坐标，含 0.0415 米安装偏移；全手指限位按最大 0.02 rad 网格对局部网格 AABB 角点作 FK，并以关节路径长度导数界补齐连续间隙；覆盖拇指 mimic 原值与各自夹到限位的组合，连续包络 x 最大 0.261488 米、距腕 +x 半轴最大 0.138746 米，向外取整为 tip 0.27 和 radius 0.15。tool 仅为掌部碰撞网格 AABB 中心虚拟点，不是实测抓取 TCP；未覆盖线缆、负载或安装误差，未实机验证 Cartesian 运动"
     }
   },
   "arm_capsules": {

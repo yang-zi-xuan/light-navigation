@@ -19,7 +19,7 @@ import os
 from pathlib import Path
 
 CONTROLLERS = ("custom", "official")
-END_EFFECTORS = ("rubber_hand", "dex3")
+END_EFFECTORS = ("rubber_hand", "dex3", "inspire_dfq")
 DEFAULT_CONTROLLER = "custom"
 DEFAULT_END_EFFECTOR = "rubber_hand"
 _OFF = {"0", "false", "no", "off"}

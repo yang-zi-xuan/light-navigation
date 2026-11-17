@@ -117,16 +117,31 @@ class LidarRosBridge:
         if value is None or received is None:
             return {"available": False, "reason": "actuator_bridge_not_seen"}
         age = time.monotonic() - received
-        available = bool(age <= 1.0 and value.get("sdk_status_fresh") and value.get("ready")
+        fresh = bool(age <= 1.0 and value.get("sdk_status_fresh"))
+        available = bool(fresh and value.get("ready")
                          and not value.get("manual_latched") and not value.get("remote_active")
                          and not value.get("sdk_paused") and value.get("control_enabled", True))
         result = {"available": available, "age_s": round(age, 2), "manual_step": value.get("manual_step"),
                   "controller": outlet_controller(value)}
         if result["controller"] == "official":
-            # The official controller walks only in some states of its own state
-            # machine; the operator changes them with the handheld.
-            result["official"] = {"walking": not value.get("controller_holding"),
+            state = value.get("controller_state")
+            walking = bool(fresh and state == "walking")
+            available = available and walking
+            result["available"] = available
+            # ArmsOnly deliberately keeps the velocity outlet's Holding/paused
+            # flags. Its separate capability never enables locomotion.
+            arm_mode = (state == "arms_only" or
+                        (state == "walking" and not value.get("controller_holding")))
+            arm_capability = value.get("outlet_arm_sdk_available", state == "walking") is True
+            arm_available = bool(fresh and arm_mode and arm_capability
+                                 and not value.get("sdk_explicitly_paused", value.get("sdk_paused"))
+                                 and not value.get("manual_latched") and not value.get("remote_active")
+                                 and value.get("control_enabled", True))
+            result["official"] = {"walking": walking, "velocity_available": available,
+                                  "arm_sdk_available": arm_available,
                                   "fsm_id": value.get("fsm_id"), "fsm_mode": value.get("fsm_mode")}
+            if state == "arms_only":
+                result["official"]["scope"] = "stationary"
         if not available:
             result["reason"] = ("actuator_bridge_stale" if age > 1.0 else
                                 "manual_takeover" if value.get("manual_latched") or value.get("remote_active") else

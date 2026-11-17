@@ -9,14 +9,16 @@
 // pose and clearance from the robot's own body, and it decides alone what
 // happens when something goes wrong:
 //   handheld input, pause, cancel      -> slow to a stop and keep holding
-//   official controller stops walking  -> hand the arms back at once
+//   official controller loses arm capability -> hand the arms back at once
 //   joint feedback or outlet status lost -> hand the arms back
 //   arm not following its command      -> hold where the arm actually is
 // A move is "finished" only when the measured joints have reached the last
 // waypoint, not when the command has.
 #include "navigation_bridge/arm_kinematics.hpp"
 #include "navigation_bridge/ipc_protocol.hpp"
+#include "navigation_bridge/arm_sdk_startup.hpp"
 
+#include <array>
 #include <cstdint>
 #include <deque>
 
@@ -26,11 +28,25 @@ constexpr std::size_t kMaxRecords=256;
 constexpr int kReleaseTailTicks=10;      // weight 0 is repeated this often before going silent
 constexpr int kTrackingResetLimit=5;     // consecutive holds at the measured pose before giving the arms back
 constexpr double kMinRate=0.1;           // slowest approach to the last waypoint, as a share of planned speed
+constexpr double kNativeFreshS=0.1;
+constexpr double kNativeAnchorLimit=0.05;
+constexpr double kNativeTrackingLimit=0.05;
 
+struct NativeArmReference {
+  bool seen{false},valid{false};
+  std::int64_t stamp_ns{0};
+  std::int64_t stable_for_ns{0};  // consecutive qualified native/body observations, from the SDK tracker
+  Config q{},dq{},kp{},kd{},tau{};
+};
 struct Feedback {
   bool seen{false};
   std::int64_t stamp_ns{0};  // monotonic time the last joint state arrived
   Config q{},dq{};
+  NativeArmReference native;
+  Config tau_est{};
+  bool body_seen{false};
+  std::array<double,12> leg_q{},leg_dq{};
+  std::array<double,3> imu_rpy{},imu_gyro{};
 };
 // What the outlet knows about the operator and the official controller.
 struct Conditions {
@@ -41,7 +57,10 @@ struct Conditions {
   std::uint8_t sink{0},controller_state{0};
   int fsm_id{0},fsm_mode{0};
 };
-struct Output {bool publish{false};double weight{0};Config q{};};
+struct Output {
+  bool publish{false};double weight{0};Config q{};
+  bool native_pd{false};Config kp{},kd{},tau{};
+};
 
 inline std::string compactJson(const Json::Value &value) {
   Json::StreamWriterBuilder builder;builder["indentation"]="";
@@ -62,10 +81,20 @@ public:
     if(state_==State::Releasing)error="arm_releasing";
     else if(state_!=State::Released){result["ok"]=true;result["accepted"]=true;result["already_engaged"]=true;return result;}
     else if(!feedbackFresh(feedback,now))error="joint_state_unavailable";
-    else if(!controllerWalking(conditions,now))error="controller_not_ready";
+    else if(!controllerArmReady(conditions,now))error="controller_not_ready";
     else if(!(error=blocked(conditions,now)).empty()) {}
     else if(!sane(feedback.q))error="joint_state_invalid";
+    Config candidate_kp{},candidate_kd{},candidate_tau{};
+    const bool stationary=conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly);
+    if(error.empty()&&state_==State::Released&&stationary)
+      error=nativeReferenceProblem(feedback,now,feedback.q,candidate_kp,candidate_kd,candidate_tau);
     if(!error.empty()){result["ok"]=false;result["accepted"]=false;result["error"]=error;return result;}
+    native_pd_=stationary;
+    if(native_pd_) {
+      native_anchor_=feedback.q;native_kp_=candidate_kp;native_kd_=candidate_kd;native_tau_=candidate_tau;
+      native_reference_=feedback.native;
+      native_conditions_=conditions;native_leg_anchor_=feedback.leg_q;native_rpy_anchor_=feedback.imu_rpy;
+    }
     q_cmd_=feedback.q;weight_=0;state_=State::Engaging;fault_.clear();
     over_since_=clean_since_=-1;resets_=0;last_tick_=now;
     result["ok"]=true;result["accepted"]=true;
@@ -106,9 +135,11 @@ public:
     if(state_==State::Released||state_==State::Releasing)error="arm_not_engaged";
     else if(state_==State::Engaging)error="arm_engaging";
     else if(state_==State::Moving)error="arm_move_active";
-    else if(!controllerWalking(conditions,now))error="controller_not_ready";
+    else if(!controllerArmReady(conditions,now))error="controller_not_ready";
     else if(!(error=blocked(conditions,now)).empty()) {}
     else if(!feedbackFresh(feedback,now))error="joint_state_unavailable";
+    else if(native_pd_&&!(error=stationaryProblem(feedback,conditions,now)).empty()) {}
+    else if(!native_pd_&&conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly))error="controller_scope_changed";
     else error=admit(request,points,times,detail);
     if(!error.empty()) {
       record.result["ok"]=false;record.result["accepted"]=false;record.result["status"]="rejected";
@@ -164,6 +195,15 @@ public:
     finishActive("interrupted","arm_outlet_stopping",wall_ns);
     beginRelease(model_.control().release_s,"");
   }
+  // Adapter-side publication failure: never restart or lengthen a hand-back.
+  void faultRelease(const std::string &reason,std::int64_t wall_ns) {
+    if(state_==State::Released)return;
+    finishActive("interrupted",reason,wall_ns);
+    if(state_==State::Releasing) {
+      release_duration_=std::min(release_duration_,model_.control().fast_release_s);
+      if(!reason.empty())fault_=reason;
+    } else beginRelease(model_.control().fast_release_s,reason);
+  }
   // A previous instance died while holding the arms: take them where they are
   // and blend out, instead of leaving the last command in effect.
   bool recover(const Feedback &feedback,std::int64_t now) {
@@ -182,8 +222,15 @@ public:
     if(state_==State::Released)return out;
     if(state_!=State::Releasing) {
       // Conditions under which the arms must go back to the official controller.
-      if(!statusFresh(conditions,now)){finishActive("interrupted","controller_status_lost",wall_ns);beginRelease(model_.control().release_s,"controller_status_lost");}
-      else if(!controllerWalking(conditions,now)){finishActive("interrupted","controller_not_ready",wall_ns);beginRelease(model_.control().fast_release_s,"controller_not_ready");}
+      if(!statusFresh(conditions,now)){finishActive("interrupted","controller_status_lost",wall_ns);
+        beginRelease(native_pd_?model_.control().fast_release_s:model_.control().release_s,"controller_status_lost");}
+      else if(!controllerArmReady(conditions,now)){finishActive("interrupted","controller_not_ready",wall_ns);beginRelease(model_.control().fast_release_s,"controller_not_ready");}
+      else if(native_pd_) {
+        const std::string problem=stationaryProblem(feedback,conditions,now);
+        if(!problem.empty()){finishActive("interrupted",problem,wall_ns);beginRelease(model_.control().fast_release_s,problem);}
+      } else if(conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly)) {
+        finishActive("interrupted","controller_scope_changed",wall_ns);beginRelease(model_.control().fast_release_s,"controller_scope_changed");
+      }
       else if(!feedback.seen||now-feedback.stamp_ns>ns(model_.control().lowstate_release_s)) {
         finishActive("interrupted","joint_state_lost",wall_ns);beginRelease(model_.control().release_s,"joint_state_lost");
       }
@@ -192,13 +239,27 @@ public:
       weight_=std::min(1.0,weight_+dt/model_.control().engage_s);
       if(weight_>=1.0)state_=State::Holding;
     } else if(state_==State::Moving) {
+      const Config before=q_cmd_;
       advance(feedback,conditions,now,wall_ns,dt);
+      if(native_pd_) {
+        const std::string problem=stationaryOutputProblem(feedback,q_cmd_);
+        if(!problem.empty()) {
+          q_cmd_=before;finishActive("interrupted",problem,wall_ns);
+          beginRelease(model_.control().fast_release_s,problem);
+        }
+      }
     } else if(state_==State::Releasing) {
       weight_=std::max(0.0,weight_-dt/release_duration_);
-      if(weight_<=0.0&&--tail_ticks_<0){state_=State::Released;return out;}
+      if(weight_<=0.0&&--tail_ticks_<0){state_=State::Released;native_pd_=false;return out;}
     }
-    if(state_==State::Holding||state_==State::Moving)watchTracking(feedback,now,wall_ns);
+    if(!native_pd_&&(state_==State::Holding||state_==State::Moving))watchTracking(feedback,now,wall_ns);
     out.publish=true;out.weight=weight_;out.q=q_cmd_;
+    out.native_pd=native_pd_;
+    for(int i=0;i<kJoints;++i) {
+      out.kp[i]=native_pd_?native_kp_[i]:model_.control().kp[i];
+      out.kd[i]=native_pd_?native_kd_[i]:model_.control().kd[i];
+    }
+    out.tau=native_pd_?native_tau_:Config{};
     return out;
   }
 
@@ -207,16 +268,31 @@ public:
     Json::Value out(Json::objectValue);
     out["state"]=stateName();out["engaged"]=engaged();out["weight"]=round6(weight_);
     out["end_effector"]=model_.endEffector();
-    const std::string hold=blocked(conditions,now);
+    std::string hold=blocked(conditions,now);
+    if(hold.empty()&&conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly)&&
+       conditions.sink==static_cast<std::uint8_t>(SinkKind::Loco)) {
+      if(native_pd_)hold=stationaryProblem(feedback,conditions,now);
+      else {Config kp{},kd{},tau{};hold=nativeReferenceProblem(feedback,now,feedback.q,kp,kd,tau);}
+    }
     out["hold"]=hold.empty()?"none":hold;
     if(!fault_.empty())out["fault"]=fault_;
     Json::Value controller(Json::objectValue);
     controller["walking"]=controllerWalking(conditions,now);
+    controller["arm_sdk_available"]=controllerArmReady(conditions,now)&&hold.empty()&&feedbackFresh(feedback,now);
+    controller["scope"]=conditions.sink==static_cast<std::uint8_t>(SinkKind::Loco)&&
+      conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly)?"stationary":
+      (controllerWalking(conditions,now)?"walking":"unavailable");
     controller["sink"]=sinkName(conditions.status_seen?conditions.sink:0);
     controller["state"]=controllerStateName(conditions.status_seen?conditions.controller_state:0);
     controller["fsm_id"]=conditions.fsm_id;controller["fsm_mode"]=conditions.fsm_mode;
     controller["status_age_s"]=conditions.status_seen?round6((now-conditions.status_ns)*1e-9):-1.0;
     out["controller"]=controller;
+    out["native_pd"]=nativePdActive();
+    if(nativePdActive()) {
+      out["engage_anchor"]=array(native_anchor_);
+      out["native_kp"]=array(native_kp_);out["native_kd"]=array(native_kd_);out["native_ff"]=array(native_tau_);
+      out["anchor_limit_rad"]=kNativeAnchorLimit;out["tracking_limit_rad"]=kNativeTrackingLimit;
+    }
     out["joint_state_age_s"]=feedback.seen?round6((now-feedback.stamp_ns)*1e-9):-1.0;
     if(feedback.seen)out["q"]=array(feedback.q);
     if(state_!=State::Released) {
@@ -240,6 +316,7 @@ public:
   bool engaged() const {return state_==State::Engaging||state_==State::Holding||state_==State::Moving;}
   // True while a command of this process may still be in effect on the robot.
   bool holdsArms() const {return state_!=State::Released;}
+  bool nativePdActive() const {return native_pd_&&state_!=State::Released;}
   const char *stateName() const {
     switch(state_) {
       case State::Released: return "released";
@@ -270,10 +347,95 @@ private:
   bool statusFresh(const Conditions &c,std::int64_t now) const {
     return c.status_seen&&now-c.status_ns<=ns(model_.control().status_stale_s);
   }
+  static double nativeTorqueLimit(int joint) {
+    return joint>=kWaist&&(joint-kWaist)%kArm>=4?3.0:5.0;
+  }
+  std::string nativeReferenceProblem(const Feedback &f,std::int64_t now,const Config &anchor,
+                                     Config &kp,Config &kd,Config &ff) const {
+    if(!f.seen||f.stamp_ns>now||now-f.stamp_ns>ns(kNativeFreshS))return "joint_state_stale";
+    if(!f.body_seen)return "body_state_unavailable";
+    double gyro_squared=0;
+    for(std::size_t i=0;i<f.leg_q.size();++i) {
+      if(!std::isfinite(f.leg_q[i])||!std::isfinite(f.leg_dq[i]))return "body_state_invalid";
+      if(std::abs(f.leg_dq[i])>0.15)return "body_leg_velocity";
+    }
+    for(std::size_t i=0;i<f.imu_rpy.size();++i) {
+      if(!std::isfinite(f.imu_rpy[i])||!std::isfinite(f.imu_gyro[i]))return "body_state_invalid";
+      if(i<2&&std::abs(f.imu_rpy[i])>0.3)return "body_attitude_invalid";
+      gyro_squared+=f.imu_gyro[i]*f.imu_gyro[i];
+    }
+    if(!std::isfinite(gyro_squared)||gyro_squared>0.35*0.35)return "body_angular_velocity";
+    if(!f.native.seen)return "native_reference_unavailable";
+    if(!f.native.valid)return "native_reference_invalid";
+    if(f.native.stamp_ns>now||now-f.native.stamp_ns>ns(kNativeFreshS))return "native_reference_stale";
+    if(std::abs(f.stamp_ns-f.native.stamp_ns)>ns(0.005))return "native_reference_unsynchronized";
+    if(f.native.stable_for_ns<ns(kNativeStableS))return "native_reference_unstable";
+    if(!sane(f.q)||!sane(f.native.q)||!sane(anchor))return "joint_state_invalid";
+    for(int i=0;i<kJoints;++i) {
+      const auto &reference=f.native;
+      if(!std::isfinite(f.dq[i])||!std::isfinite(f.tau_est[i])||!std::isfinite(reference.dq[i])||
+         !std::isfinite(reference.tau[i]))return "native_reference_invalid";
+      if(std::abs(f.dq[i])>0.15)return "joint_velocity_not_stationary";
+      const double kd_limit=i<kWaist?3.0:model_.control().kd[i];
+      if(!std::isfinite(reference.kp[i])||reference.kp[i]<=0||reference.kp[i]>model_.control().kp[i]||
+         !std::isfinite(reference.kd[i])||reference.kd[i]<=0||reference.kd[i]>kd_limit)
+        return "native_gains_invalid";
+      kp[i]=reference.kp[i];kd[i]=reference.kd[i];
+      // dq_out is exactly zero. This preserves the native law at q_cmd=anchor,
+      // including native position-error and velocity-target holding torques.
+      ff[i]=reference.tau[i]+kp[i]*(reference.q[i]-anchor[i])+kd[i]*reference.dq[i];
+      const double predicted=reference.tau[i]+kp[i]*(reference.q[i]-f.q[i])+
+        kd[i]*(reference.dq[i]-f.dq[i]);
+      if(!std::isfinite(ff[i])||std::abs(ff[i])>nativeTorqueLimit(i))return "native_feedforward_limit";
+      if(!std::isfinite(predicted)||std::abs(predicted)>nativeTorqueLimit(i))return "native_total_torque_limit";
+      if(std::abs(predicted-f.tau_est[i])>0.5)return "native_torque_mismatch";
+    }
+    return "";
+  }
+  std::string stationaryOutputProblem(const Feedback &f,const Config &command) const {
+    for(int i=0;i<kJoints;++i) {
+      if(!std::isfinite(command[i])||std::abs(command[i]-native_anchor_[i])>kNativeAnchorLimit+1e-9)
+        return "stationary_anchor_limit";
+      if(!std::isfinite(f.q[i])||std::abs(command[i]-f.q[i])>kNativeTrackingLimit)
+        return "stationary_tracking_error";
+      const double predicted=native_tau_[i]+native_kp_[i]*(command[i]-f.q[i])-native_kd_[i]*f.dq[i];
+      if(!std::isfinite(predicted)||std::abs(predicted)>nativeTorqueLimit(i))return "native_total_torque_limit";
+    }
+    return "";
+  }
+  std::string stationaryProblem(const Feedback &f,const Conditions &c,std::int64_t now) const {
+    const auto operator_problem=blocked(c,now);
+    if(!operator_problem.empty())return operator_problem;
+    if(c.sink!=native_conditions_.sink||c.controller_state!=native_conditions_.controller_state||
+       c.fsm_id!=native_conditions_.fsm_id||c.fsm_mode!=native_conditions_.fsm_mode)
+      return "stationary_mode_changed";
+    Config kp{},kd{},tau{};
+    const auto reference_problem=nativeReferenceProblem(f,now,native_anchor_,kp,kd,tau);
+    if(!reference_problem.empty())return reference_problem;
+    for(int i=0;i<kJoints;++i) {
+      if(std::abs(f.native.q[i]-native_reference_.q[i])>kNativeReferenceQDrift||
+         std::abs(f.native.dq[i]-native_reference_.dq[i])>kNativeReferenceDqDrift||
+         std::abs(f.native.tau[i]-native_reference_.tau[i])>kNativeReferenceTauDrift||
+         std::abs(f.native.kp[i]-native_reference_.kp[i])>kNativeReferenceGainDrift||
+         std::abs(f.native.kd[i]-native_reference_.kd[i])>kNativeReferenceGainDrift)
+        return "native_reference_changed";
+    }
+    for(std::size_t i=0;i<f.leg_q.size();++i)
+      if(std::abs(f.leg_q[i]-native_leg_anchor_[i])>0.08)return "body_leg_displacement";
+    constexpr double pi=3.14159265358979323846;
+    for(std::size_t i=0;i<2;++i)
+      if(std::abs(std::remainder(f.imu_rpy[i]-native_rpy_anchor_[i],2*pi))>0.05)return "body_attitude_changed";
+    return stationaryOutputProblem(f,q_cmd_);
+  }
   // The official controller is the one driven and it is in a walking state.
   bool controllerWalking(const Conditions &c,std::int64_t now) const {
     return statusFresh(c,now)&&c.sink==static_cast<std::uint8_t>(SinkKind::Loco)&&
            c.controller_state==static_cast<std::uint8_t>(ControllerState::Walking);
+  }
+  bool controllerArmReady(const Conditions &c,std::int64_t now) const {
+    return controllerWalking(c,now)||
+      (statusFresh(c,now)&&c.sink==static_cast<std::uint8_t>(SinkKind::Loco)&&
+       c.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly));
   }
   // Why new motion is refused and running motion stops, or empty.
   std::string blocked(const Conditions &c,std::int64_t now) const {
@@ -281,12 +443,15 @@ private:
     if(!statusFresh(c,now))return "";
     if(c.flags&(ManualLatched|RemoteActive))return "manual_takeover";
     if(c.flags&Paused)return "paused";
-    if(c.flags&Holding)return "controller_not_ready";
+    // ArmsOnly's Holding flag closes the velocity outlet, not the verified
+    // stationary arm SDK. Operator pause and takeover above still take priority.
+    if((c.flags&Holding)&&!(controllerArmReady(c,now)&&
+       c.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly)))return "controller_not_ready";
     return "";
   }
   double trackingError(const Feedback &feedback) const {
     double worst=0;
-    for(int i=kWaist;i<kJoints;++i)worst=std::max(worst,std::abs(q_cmd_[i]-feedback.q[i]));
+    for(int i=native_pd_?0:kWaist;i<kJoints;++i)worst=std::max(worst,std::abs(q_cmd_[i]-feedback.q[i]));
     return worst;
   }
 
@@ -311,6 +476,9 @@ private:
       for(int i=0;i<2*kArm;++i)q[kWaist+i]=raw[index][i].asDouble();
       detail["waypoint"]=static_cast<Json::UInt>(index);
       for(int i=kWaist;i<kJoints;++i) {
+        if(native_pd_&&std::abs(q[i]-native_anchor_[i])>kNativeAnchorLimit+1e-9) {
+          detail["joint"]=model_.jointName(i);return "stationary_anchor_limit";
+        }
         if(q[i]<model_.lower(i)-1e-6||q[i]>model_.upper(i)+1e-6){detail["joint"]=model_.jointName(i);return "joint_limit";}
         if(std::abs(q[i]-points.back()[i])>limits.max_joint_speed*seconds+1e-6){detail["joint"]=model_.jointName(i);return "joint_speed";}
       }
@@ -370,7 +538,8 @@ private:
     else if(!stopping_&&arrived) {
       // The command is at the last waypoint. The move is finished when the arm is.
       if(settle_since_<0)settle_since_=now;
-      if(feedbackFresh(feedback,now)&&trackingError(feedback)<=model_.control().arrival_error_rad) {
+      const double arrival_tolerance=native_pd_?std::min(0.01,model_.control().arrival_error_rad):model_.control().arrival_error_rad;
+      if(feedbackFresh(feedback,now)&&trackingError(feedback)<=arrival_tolerance) {
         finishActive("finished","arrived",wall_ns);state_=State::Holding;clearTrajectory();
         if(fault_=="tracking_error")fault_.clear();
       } else if(now-settle_since_>ns(model_.control().arrival_wait_s)) {
@@ -408,7 +577,8 @@ private:
   }
 
   void beginRelease(double duration,const std::string &fault) {
-    state_=State::Releasing;release_duration_=duration;tail_ticks_=kReleaseTailTicks;
+    state_=State::Releasing;release_duration_=duration;
+    tail_ticks_=native_pd_?std::max(kReleaseTailTicks,static_cast<int>(std::ceil(0.22*model_.control().rate_hz))+1):kReleaseTailTicks;
     clearTrajectory();
     if(!fault.empty())fault_=fault;
   }
@@ -441,6 +611,12 @@ private:
   }
 
   const Model &model_;
+  bool native_pd_{false};
+  Config native_anchor_{},native_kp_{},native_kd_{},native_tau_{};
+  NativeArmReference native_reference_;
+  Conditions native_conditions_;
+  std::array<double,12> native_leg_anchor_{};
+  std::array<double,3> native_rpy_anchor_{};
   State state_{State::Released};
   double weight_{0},release_duration_{1},tau_{0},rate_{0};
   int tail_ticks_{0},resets_{0};

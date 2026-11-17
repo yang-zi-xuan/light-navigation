@@ -46,6 +46,12 @@ int main()
   check(!validLocoConfig(bad), "a command must outlive the send period");
   bad = config; bad.walking_fsm_ids.clear();
   check(!validLocoConfig(bad), "at least one walking state is required");
+  check(config.arm_only_fsm_ids.empty() && config.arm_only_fsm_modes == std::vector<int>{0},
+        "stationary arm support is disabled by default and restricted to submode zero");
+  bad = config; bad.arm_only_fsm_ids = {802}; bad.arm_only_fsm_modes.clear();
+  check(!validLocoConfig(bad), "an enabled arm-only state needs explicit submodes");
+  bad = config; bad.arm_only_fsm_ids = {802}; bad.walking_fsm_ids.push_back(802);
+  check(!validLocoConfig(bad), "walking and arm-only state allowlists must not overlap");
 
   // Axes to body velocity: linear without a deadband, signs of the handheld.
   auto v = decodeAxes(axes(0, 1, 0), config);
@@ -181,6 +187,86 @@ int main()
     api.fsm_mode = 3;
     seen = driver.step(t + 510 * kMs, api, sink);
     check(seen && seen->walking, "a configured mode is walking");
+  }
+  {
+    // An unverified 802 must not acquire either walking or stationary arm capability.
+    FakeApi api; api.fsm_id = 802;
+    LocoSink sink(config); LocoDriver driver(config);
+    const auto seen = driver.step(t, api, sink);
+    check(seen && seen->state == ControllerState::NotWalking && !seen->walking,
+          "802 remains unavailable without an explicit arm-only opt-in");
+    sink.write(axes(0, 1, 0)); driver.step(t + 10 * kMs, api, sink);
+    sink.neutral(); driver.finish(api, sink);
+    check(api.sent.empty(), "unverified 802 receives neither motion nor shutdown zero velocity");
+  }
+  {
+    LocoConfig stationary = config; stationary.arm_only_fsm_ids = {802};
+    FakeApi api; api.fsm_id = 802;
+    LocoSink sink(stationary); LocoDriver driver(stationary);
+    auto seen = driver.step(t, api, sink);
+    check(seen && seen->state == ControllerState::ArmsOnly && !seen->walking,
+          "verified ai/802/0 has stationary arm capability, not walking capability");
+    sink.write(axes(1, 1, 1)); driver.step(t + 10 * kMs, api, sink);
+    sink.neutral(); driver.step(t + 20 * kMs, api, sink);
+    sink.neutral(); driver.finish(api, sink);
+    check(api.sent.empty(), "arms-only never sends velocity, including neutral and shutdown");
+    api.fsm_mode = 1;
+    seen = driver.step(t + 510 * kMs, api, sink);
+    check(seen && seen->state == ControllerState::NotWalking && !seen->walking,
+          "an unverified 802 submode has no arm capability");
+    api.fsm_mode = 0; api.name = "normal";
+    seen = driver.step(t + 1020 * kMs, api, sink);
+    check(seen && seen->state == ControllerState::NotWalking,
+          "arm-only requires the ai controller mode name");
+    api.name = "ai"; api.fsm_id = 803;
+    seen = driver.step(t + 1530 * kMs, api, sink);
+    check(seen && seen->state == ControllerState::NotWalking,
+          "an unverified neighbouring state cannot use stationary arm support");
+    api.fsm_id = 802;
+    seen = driver.step(t + 2040 * kMs, api, sink);
+    check(seen && seen->state == ControllerState::ArmsOnly, "a verified arm-only state returns");
+    api.mode_code = 3104;
+    seen = driver.step(t + 2550 * kMs, api, sink);
+    check(seen && seen->state == ControllerState::Unreachable && !seen->walking,
+          "the first lost mode RPC immediately revokes stationary arm capability");
+    driver.step(t + 3060 * kMs, api, sink);
+    seen = driver.step(t + 3570 * kMs, api, sink);
+    check(seen && seen->state == ControllerState::Unreachable && !seen->walking,
+          "stationary arm capability stays revoked during further RPC failures");
+    check(api.sent.empty(), "a lost arm-only controller never triggers a velocity command");
+    api.mode_code = 0;
+    seen = driver.step(t + 4080 * kMs, api, sink);
+    check(seen && seen->state == ControllerState::ArmsOnly && !seen->walking,
+          "only a successful current mode and FSM poll restores stationary capability");
+    api.fsm_code = 7301;
+    seen = driver.step(t + 4590 * kMs, api, sink);
+    check(seen && seen->state == ControllerState::Unreachable && !seen->walking,
+          "the first lost FSM RPC also immediately revokes stationary arm capability");
+    api.fsm_code = 0;
+    seen = driver.step(t + 5100 * kMs, api, sink);
+    driver.step(t + 5110 * kMs, api, sink); sink.neutral(); driver.finish(api, sink);
+    check(seen && seen->state == ControllerState::ArmsOnly && !seen->walking && api.sent.empty(),
+          "recovered stationary capability never replays a queued body command or shutdown zero");
+  }
+  {
+    // Resume can clear an explicit arm pause, but never opens body velocity.
+    LocoConfig stationary = config; stationary.arm_only_fsm_ids = {802};
+    FakeApi api; api.fsm_id = 802;
+    LocoSink sink(stationary); LocoDriver driver(stationary);
+    OutletCore outlet(300, true, sink, 0.2, SinkKind::Loco, true);
+    const auto seen = driver.step(t, api, sink);
+    outlet.observe(seen->walking, seen->fsm_id, seen->fsm_mode, seen->state);
+    IpcCommand operation; operation.kind = IpcKind::Pause;
+    IpcStatus reply;
+    outlet.packet(operation, t, reply);
+    operation.kind = IpcKind::Resume;
+    outlet.packet(operation, t + kMs, reply);
+    check((reply.flags & OperationAccepted) && (reply.flags & Holding) && !(reply.flags & Ready) &&
+          !(reply.flags & Paused), "an explicit arms-only resume clears pause while velocity stays held");
+    IpcCommand movement; movement.sequence = 1; movement.ly = 1;
+    outlet.packet(movement, t + 2 * kMs, reply); outlet.flush(t + 2 * kMs);
+    driver.step(t + 10 * kMs, api, sink); driver.finish(api, sink);
+    check(api.sent.empty(), "paused and resumed stationary arm mode still sends zero velocity RPCs");
   }
   std::cout << "loco_sink checks=" << checks << "\n";
 }

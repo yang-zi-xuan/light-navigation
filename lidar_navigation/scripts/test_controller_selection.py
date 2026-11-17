@@ -97,6 +97,14 @@ class ControllerSelectionTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             selection.main(['write', *root, '--controller', 'vendor'])
 
+    def test_inspire_dfq_selection_is_preserved_without_changing_the_default(self):
+        root = ['--root', str(self.root)]
+        self.assertEqual(selection.main(['write', *root, '--controller', 'official',
+                                        '--end-effector', 'inspire_dfq']), 0)
+        self.assertEqual(selection.read(self.root)['end_effector'], 'inspire_dfq')
+        self.assertEqual(selection.main(['write', *root]), 0)
+        self.assertEqual(selection.read(self.root)['end_effector'], 'rubber_hand')
+
 
 if __name__ == '__main__':
     unittest.main()

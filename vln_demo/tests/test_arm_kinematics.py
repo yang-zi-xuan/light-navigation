@@ -34,7 +34,7 @@ class ArmKinematicsTests(unittest.TestCase):
         self.assertEqual((data['first_motor_index'], data['weight_motor_index']), (12, 29))
         self.assertEqual(data['motor_order'][:4], ['waist_yaw', 'waist_roll', 'waist_pitch', 'left_shoulder_pitch'])
         self.assertEqual(data['motor_order'][-1], 'right_wrist_yaw')
-        self.assertEqual(set(data['end_effectors']), {'rubber_hand', 'dex3'})
+        self.assertEqual(set(data['end_effectors']), {'rubber_hand', 'dex3', 'inspire_dfq'})
         # Nothing in this file has been checked against the real robot yet; it says so itself.
         self.assertFalse(data['end_effectors']['dex3']['confirmed_on_robot'])
         for volume in data['keep_out']:
@@ -112,6 +112,29 @@ class ArmKinematicsTests(unittest.TestCase):
         low, high = self.model.arm_limits('right')
         self.assertEqual((len(low), len(high)), (ARM, ARM))
         self.assertAlmostEqual(low[1], -2.2515 + 0.03)       # right shoulder roll mirrors the left
+
+    def test_inspire_dfq_uses_its_own_unconfirmed_conservative_hand_envelope(self):
+        inspire = ArmModel.load('inspire_dfq')
+        profile = inspire.data['end_effectors']['inspire_dfq']
+        self.assertFalse(profile['confirmed_on_robot'])
+        self.assertIn('inspire_hand_DFQ.urdf', profile['basis'])
+        self.assertIn('157ff950351e5f535e03c5d85a16b7d594b3dbcc', profile['basis'])
+        self.assertIn('不是实测抓取 TCP', profile['basis'])
+        # The complete continuous hand envelope is larger than either existing
+        # profile; selecting DFQ must not silently inherit a smaller capsule.
+        self.assertGreaterEqual(inspire.tip[0], .261488)
+        self.assertGreaterEqual(inspire.hand_radius, .138746)
+        q = pose(left_elbow=.8, right_elbow=.8)
+        for side in SIDES:
+            arm, original = inspire.arm(q, side), self.model.arm(q, side)
+            np.testing.assert_allclose(arm['wrist'], original['wrist'])
+            capsule = inspire.capsules(q, side)[1]
+            self.assertAlmostEqual(np.linalg.norm(capsule[1] - capsule[0]), .27)
+            self.assertAlmostEqual(capsule[2], .15)
+            self.assertAlmostEqual(np.linalg.norm(arm['tool'] - arm['wrist']),
+                                   np.linalg.norm([.112275, 0, -.002017]))
+        np.testing.assert_allclose(inspire.lower, self.model.lower)
+        np.testing.assert_allclose(inspire.upper, self.model.upper)
 
     def test_geometry_helpers(self):
         a, b = np.array([0., 0., 0.]), np.array([1., 0., 0.])

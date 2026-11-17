@@ -1,6 +1,7 @@
 #include "navigation_bridge/outlet_core.hpp"
 #include <cstdlib>
 #include <iostream>
+#include <string>
 #include <vector>
 
 using namespace navigation_bridge;
@@ -139,6 +140,46 @@ int main()
         (reply.flags & Ready), "the operator resumes a walking controller");
   loco.packet(command(4), t + 7 * kMs, reply);
   check(loco.flush(t + 7 * kMs) && loco_sink.written.size() == 2, "output continues after the resume");
+
+  // An explicitly verified stationary arm state must never admit body commands.
+  FakeSink arm_sink;
+  OutletCore arms(201, true, arm_sink, 0.2, SinkKind::Loco, true);
+  arms.observe(false, 802, 0, ControllerState::ArmsOnly);
+  check(arms.packet(operation(IpcKind::Status, 100), t, reply) && (reply.flags & Holding) &&
+        !(reply.flags & Ready) && reply.controller_state == static_cast<std::uint8_t>(ControllerState::ArmsOnly) &&
+        arms.output().walking == 0 && validIpcStatus(reply), "arms-only is a valid 64-byte status with velocity held");
+  check(std::string(controllerStateName(reply.controller_state)) == "arms_only", "arms-only has its own state name");
+  IpcStatus invalid = reply; invalid.controller_state = 7;
+  check(!validIpcStatus(invalid), "unknown controller states are refused");
+  invalid = reply; invalid.sink = 3;
+  check(!validIpcStatus(invalid), "unknown sink states are refused");
+  arms.packet(command(1), t + kMs, reply); arms.flush(t + kMs);
+  check(arm_sink.written.empty(), "no body command is forwarded in arms-only state");
+  arms.packet(operation(IpcKind::Pause, 101), t + 2 * kMs, reply);
+  check((reply.flags & Paused) && (reply.flags & Holding), "arms-only keeps an explicit pause visible");
+  arms.packet(operation(IpcKind::Resume, 102), t + 3 * kMs, reply);
+  check((reply.flags & OperationAccepted) && !(reply.flags & Paused) && (reply.flags & Holding) &&
+        !(reply.flags & Ready), "operator resume clears arm pause without enabling walking");
+  arms.packet(command(2), t + 4 * kMs, reply); arms.flush(t + 4 * kMs);
+  check(arm_sink.written.empty(), "resume cannot make arms-only body velocity available");
+  arms.remote({0, .5F, 0, 0, 0}, RemoteSource::WirelessController, t + 5 * kMs);
+  arms.packet(operation(IpcKind::Resume, 103), t + 6 * kMs, reply);
+  check(!(reply.flags & OperationAccepted) && (reply.flags & ManualLatched) && (reply.flags & RemoteActive) &&
+        (reply.flags & Holding) && !(reply.flags & Ready), "arms-only resume never overrides an active handheld");
+  arms.remote({}, RemoteSource::WirelessController, t + 7 * kMs);
+  arms.packet(operation(IpcKind::Resume, 104), t + 8 * kMs, reply);
+  check((reply.flags & OperationAccepted) && (reply.flags & Holding) && !(reply.flags & Ready),
+        "after handheld neutral an explicit arm resume still leaves body velocity disabled");
+  for(const auto state:{ControllerState::Unknown,ControllerState::NotWalking}) {
+    arms.observe(false, 802, 0, state);
+    arms.packet(operation(IpcKind::Resume, 105), t + 9 * kMs, reply);
+    check(!(reply.flags & OperationAccepted) && (reply.flags & Holding), "an unknown 802 cannot use arm-only resume");
+  }
+  FakeSink other_sink;
+  OutletCore wrong_sink(202, true, other_sink, 0.2, SinkKind::Stick, true);
+  wrong_sink.observe(false, 802, 0, ControllerState::ArmsOnly);
+  wrong_sink.packet(operation(IpcKind::Resume, 106), t + 10 * kMs, reply);
+  check(!(reply.flags & OperationAccepted) && (reply.flags & Holding), "arm-only resume requires the official sink");
 
   // Output failures are reported to the process, which decides how to stop.
   FakeSink broken; broken.accept_write = false;

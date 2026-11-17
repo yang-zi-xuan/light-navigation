@@ -47,6 +47,7 @@ class LidarSensorBridgeTests(unittest.TestCase):
         bridge.lock = threading.Lock()
         bridge.control_cache = {"sdk_status_fresh": True, "ready": True, "manual_latched": False,
                                 "remote_active": False, "sdk_paused": False, "control_enabled": True,
+                                "controller_state": "walking",
                                 "manual_step": None, **state}
         bridge.received = {"control": time.monotonic()}
         return bridge.control_status()
@@ -59,20 +60,66 @@ class LidarSensorBridgeTests(unittest.TestCase):
         official = self.control(sink="loco", controller_holding=False, fsm_id=500, fsm_mode=0)
         self.assertTrue(official["available"])
         self.assertEqual(official["controller"], "official")
-        self.assertEqual(official["official"], {"walking": True, "fsm_id": 500, "fsm_mode": 0})
+        self.assertEqual(official["official"], {"walking": True, "velocity_available": True,
+                                              "arm_sdk_available": True, "fsm_id": 500, "fsm_mode": 0})
         # An outlet built before the sink was reported.
         self.assertEqual(self.control()["controller"], "unknown")
 
     def test_a_controller_that_cannot_walk_is_the_reported_reason(self):
         held = self.control(sink="loco", controller_holding=True, sdk_paused=True, ready=False,
-                            fsm_id=1, fsm_mode=0)
+                            controller_state="not_walking", fsm_id=1, fsm_mode=0)
         self.assertFalse(held["available"])
         self.assertEqual(held["reason"], "controller_not_ready")
-        self.assertEqual(held["official"], {"walking": False, "fsm_id": 1, "fsm_mode": 0})
+        self.assertEqual(held["official"], {"walking": False, "velocity_available": False,
+                                          "arm_sdk_available": False, "fsm_id": 1, "fsm_mode": 0})
         paused = self.control(sink="loco", controller_holding=False, sdk_paused=True, ready=False)
         self.assertEqual(paused["reason"], "paused")
         taken = self.control(sink="loco", controller_holding=True, sdk_paused=True, manual_latched=True)
         self.assertEqual(taken["reason"], "manual_takeover")
+
+    def test_stationary_arm_capability_does_not_enable_velocity_or_override_operator(self):
+        arm_only = dict(sink="loco", controller_state="arms_only", controller_holding=True,
+                        sdk_paused=True, sdk_explicitly_paused=False, ready=False,
+                        outlet_arm_sdk_available=True, fsm_id=802, fsm_mode=0)
+        result = self.control(**arm_only)
+        self.assertFalse(result["available"])
+        self.assertEqual(result["official"], {"walking": False, "velocity_available": False,
+            "arm_sdk_available": True, "scope": "stationary", "fsm_id": 802, "fsm_mode": 0})
+        for blocked in ({"manual_latched": True}, {"remote_active": True},
+                        {"sdk_explicitly_paused": True}, {"control_enabled": False},
+                        {"sdk_status_fresh": False}, {"outlet_arm_sdk_available": False}):
+            with self.subTest(blocked=blocked):
+                status = self.control(**{**arm_only, **blocked})
+                self.assertFalse(status["available"])
+                self.assertFalse(status["official"]["arm_sdk_available"])
+        old_status = dict(arm_only)
+        old_status.pop("sdk_explicitly_paused")
+        self.assertFalse(self.control(**old_status)["official"]["arm_sdk_available"])
+        unknown_capability = dict(arm_only)
+        unknown_capability.pop("outlet_arm_sdk_available")
+        self.assertFalse(self.control(**unknown_capability)["official"]["arm_sdk_available"])
+
+    def test_fresh_controller_state_is_required_instead_of_not_holding(self):
+        unknown = self.control(sink="loco", controller_state=None, controller_holding=False)
+        self.assertFalse(unknown["available"])
+        self.assertFalse(unknown["official"]["walking"])
+        self.assertFalse(unknown["official"]["arm_sdk_available"])
+        stale_sdk = self.control(sink="loco", controller_state="walking", sdk_status_fresh=False)
+        self.assertFalse(stale_sdk["official"]["walking"])
+        self.assertFalse(stale_sdk["official"]["velocity_available"])
+        self.assertFalse(stale_sdk["official"]["arm_sdk_available"])
+        held = self.control(sink="loco", controller_holding=True, sdk_paused=True,
+                            sdk_explicitly_paused=False, outlet_arm_sdk_available=True)
+        self.assertTrue(held["official"]["walking"])
+        self.assertFalse(held["official"]["arm_sdk_available"])
+        bridge = object.__new__(LidarRosBridge)
+        bridge.lock = threading.Lock()
+        bridge.control_cache = {"sink": "loco", "controller_state": "arms_only",
+            "sdk_status_fresh": True, "outlet_arm_sdk_available": True, "sdk_explicitly_paused": False}
+        bridge.received = {"control": time.monotonic() - 2}
+        status = bridge.control_status()
+        self.assertEqual(status["reason"], "actuator_bridge_stale")
+        self.assertFalse(status["official"]["arm_sdk_available"])
 
     def test_a_direct_move_planned_for_the_other_controller_is_never_sent(self):
         def bridge_for(sink):

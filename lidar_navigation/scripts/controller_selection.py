@@ -13,7 +13,7 @@ import sys
 import time
 
 CONTROLLERS = ('custom', 'official')
-END_EFFECTORS = ('rubber_hand', 'dex3')
+END_EFFECTORS = ('rubber_hand', 'dex3', 'inspire_dfq')
 # The custom policy controller: releases the official mode and writes every motor.
 CUSTOM_CONTROLLER_PROGRAMS = {'g1_four_policies'}
 CUSTOM_CONTROLLER_SCRIPTS = {'g1_multi_policy.py'}

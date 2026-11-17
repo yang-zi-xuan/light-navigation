@@ -2,11 +2,13 @@
 // rt/arm_sdk, executes joint trajectories it has checked itself, and hands the
 // arms back. Pure Unitree SDK2, no ROS. All decisions are in arm_outlet_core.hpp.
 #include "navigation_bridge/arm_service.hpp"
+#include "navigation_bridge/arm_sdk_startup.hpp"
 #include "navigation_bridge/manual_gate.hpp"
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -16,7 +18,9 @@
 #include <stdexcept>
 #include <string>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 
 #include <unitree/idl/go2/WirelessController_.hpp>
 #include <unitree/idl/hg/LowCmd_.hpp>
@@ -24,6 +28,7 @@
 #include <unitree/robot/channel/channel_factory.hpp>
 #include <unitree/robot/channel/channel_publisher.hpp>
 #include <unitree/robot/channel/channel_subscriber.hpp>
+#include <unitree/robot/g1/loco/g1_loco_client.hpp>
 
 using unitree::robot::ChannelFactory;
 using unitree::robot::ChannelPublisher;
@@ -75,6 +80,7 @@ Options parseOptions(int argc, char **argv)
     } else throw std::invalid_argument("Unknown option " + key);
   }
   if (out.model_path.empty()) throw std::invalid_argument("--model is required");
+  if (out.topic != "rt/arm_sdk") throw std::invalid_argument("The arm outlet may publish only rt/arm_sdk");
   if (out.socket_path.empty() || out.socket_path.size() >= sizeof(sockaddr_un::sun_path))
     throw std::invalid_argument("Invalid socket path");
   if (out.marker_path.empty()) out.marker_path = "/tmp/g1_arm_outlet_" + std::to_string(::getuid()) + ".engaged";
@@ -105,14 +111,34 @@ class Marker
 {
 public:
   explicit Marker(std::string path) : path_(std::move(path)) {}
-  bool present() const {return ::access(path_.c_str(), F_OK) == 0;}
-  void set(bool held)
+  ArmMarkerKind kind() const
+  {
+    const int fd = ::open(path_.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return errno == ENOENT ? ArmMarkerKind::Missing : ArmMarkerKind::Unknown;
+    struct stat info{};
+    char contents[64]{};
+    const bool regular = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode);
+    const auto count = regular ? ::read(fd, contents, sizeof(contents)) : -1;
+    ::close(fd);
+    if (count == 0) return ArmMarkerKind::Legacy;
+    if (count == static_cast<ssize_t>(std::strlen(kNativePdMarker)) &&
+        std::memcmp(contents, kNativePdMarker, count) == 0) return ArmMarkerKind::NativePd;
+    return ArmMarkerKind::Unknown;
+  }
+  void set(bool held, bool native_pd = false)
   {
     if (held == set_) return;
     if (held) {
-      const int fd = ::open(path_.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
-      if (fd >= 0) ::close(fd);
-    } else ::unlink(path_.c_str());
+      const int fd = ::open(path_.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+      if (fd < 0) throw std::runtime_error("Cannot create arm marker; operator handback required");
+      const auto size = native_pd ? std::strlen(kNativePdMarker) : 0;
+      const bool written = size == 0 || ::write(fd, kNativePdMarker, size) == static_cast<ssize_t>(size);
+      const bool durable = written && ::fsync(fd) == 0;
+      ::close(fd);
+      // Preserve even a partial marker: an unknown marker also fails closed.
+      if (!durable) throw std::runtime_error("Cannot persist arm marker; operator handback required");
+    } else if (::unlink(path_.c_str()) != 0 && errno != ENOENT)
+      throw std::runtime_error("Cannot remove arm marker after handback");
     set_ = held;
   }
   void adopt() {set_ = true;}
@@ -134,6 +160,20 @@ std::uint32_t crc32(const LowCmd_ &command)
   }
   return result;
 }
+
+bool readOfficialFsm(int &fsm)
+{
+  try {
+    unitree::robot::g1::LocoClient client;
+    client.SetTimeout(0.5F); client.Init();
+    const auto code = client.GetFsmId(fsm);
+    if (code == 0) return true;
+    std::fprintf(stderr, "g1_arm_sdk: read-only GetFsmId failed: %d\n", code);
+  } catch (const std::exception &error) {
+    std::fprintf(stderr, "g1_arm_sdk: read-only GetFsmId failed: %s\n", error.what());
+  }
+  return false;
+}
 }
 
 int main(int argc, char **argv)
@@ -154,24 +194,90 @@ int main(int argc, char **argv)
     std::mutex mutex;
     Feedback feedback;
     Conditions conditions;
-    std::uint8_t mode_machine = 0;
+    std::uint8_t mode_pr = 0, mode_machine = 0;
+    NativeBodyClock native_body_clock;
+    std::array<double, kJoints> kp_caps{}, kd_caps{};
+    for (int i = 0; i < kJoints; ++i) {
+      kp_caps[i] = model.control().kp[i];kd_caps[i] = i < kWaist ? 3.0 : model.control().kd[i];
+    }
+    NativeReferenceStability native_stability(kp_caps, kd_caps);
+    bool native_session_latched = false;
+    std::uint8_t native_session_pr = 0, native_session_machine = 0;
+    NativeHandbackEvidence native_handback;
+    // Called only with mutex held, including before any callback can replace
+    // the header observed by engage. Keep it through all native release frames.
+    const auto latch_native_header = [&] {
+      if (core.nativePdActive() && !native_session_latched) {
+        native_session_pr = mode_pr;native_session_machine = mode_machine;
+        native_session_latched = true;native_handback = NativeHandbackEvidence{};
+      }
+    };
+    const auto update_native_stability = [&](std::int64_t now) {
+      NativeStabilitySample sample;
+      sample.reference_valid = feedback.native.seen && feedback.native.valid;
+      sample.body_valid = feedback.seen && feedback.body_seen;
+      sample.reference_ns = feedback.native.stamp_ns;sample.body_ns = native_body_clock.stampNs();
+      sample.q = feedback.native.q;sample.dq = feedback.native.dq;
+      sample.kp = feedback.native.kp;sample.kd = feedback.native.kd;sample.tau = feedback.native.tau;
+      sample.measured_q = feedback.q;sample.measured_dq = feedback.dq;sample.tau_est = feedback.tau_est;
+      sample.leg_q = feedback.leg_q;sample.leg_dq = feedback.leg_dq;
+      sample.rpy = feedback.imu_rpy;sample.gyro = feedback.imu_gyro;
+      feedback.native.stable_for_ns = native_stability.observe(now, sample);
+    };
     // Handheld activity as this process sees it, independent of the navigation outlet.
     ManualGate gate(1, true);
 
-    auto publisher = std::make_unique<ChannelPublisher<LowCmd_>>(options.topic);
-    publisher->InitChannel();
     auto state = std::make_unique<ChannelSubscriber<LowState_>>(options.state_topic);
     state->InitChannel([&](const void *data) {
       const auto &message = *static_cast<const LowState_ *>(data);
       const auto remote = decodeG1Remote(message.wireless_remote());
       const auto now = steadyNs();
       std::lock_guard<std::mutex> guard(mutex);
+      latch_native_header();
       for (int i = 0; i < kJoints; ++i) {
         feedback.q[i] = message.motor_state()[model.firstMotor() + i].q();
         feedback.dq[i] = message.motor_state()[model.firstMotor() + i].dq();
+        feedback.tau_est[i] = message.motor_state()[model.firstMotor() + i].tau_est();
       }
-      feedback.seen = true; feedback.stamp_ns = now; mode_machine = message.mode_machine();
+      feedback.body_seen = native_body_clock.accept(message.tick(), now);
+      if (feedback.body_seen) {
+        for (int i = 0; i < 12; ++i) {
+          feedback.leg_q[i] = message.motor_state()[i].q();
+          feedback.leg_dq[i] = message.motor_state()[i].dq();
+        }
+        for (int i = 0; i < 3; ++i) {
+          feedback.imu_rpy[i] = message.imu_state().rpy()[i];
+          feedback.imu_gyro[i] = message.imu_state().gyroscope()[i];
+        }
+      }
+      if (!feedback.body_seen || !feedback.seen || mode_pr != message.mode_pr() || mode_machine != message.mode_machine())
+        feedback.native.valid = false;
+      feedback.seen = true; feedback.stamp_ns = now;
+      mode_pr = message.mode_pr(); mode_machine = message.mode_machine();
       gate.remote(remote, RemoteSource::LowState, now);
+      update_native_stability(now);
+    }, 1);
+    // Pure observation of the official controller's output. No rt/lowcmd writer
+    // is created by this process, including recovery and direct handback.
+    auto native = std::make_unique<ChannelSubscriber<LowCmd_>>("rt/lowcmd");
+    native->InitChannel([&](const void *data) {
+      const auto &message = *static_cast<const LowCmd_ *>(data);
+      const bool crc_ok = message.crc() == crc32(message);
+      const auto now = steadyNs();
+      std::lock_guard<std::mutex> guard(mutex);
+      latch_native_header();
+      std::array<std::uint8_t, kJoints> modes{};
+      for (int i = 0; i < kJoints; ++i) {
+        const auto &motor = message.motor_cmd()[model.firstMotor() + i];
+        modes[i] = motor.mode();
+        feedback.native.q[i] = motor.q(); feedback.native.dq[i] = motor.dq();
+        feedback.native.kp[i] = motor.kp(); feedback.native.kd[i] = motor.kd();
+        feedback.native.tau[i] = motor.tau();
+      }
+      feedback.native.seen = true; feedback.native.stamp_ns = now;
+      feedback.native.valid = validNativeArmFrame(crc_ok, feedback.seen && feedback.body_seen,
+        message.mode_pr(), message.mode_machine(), mode_pr, mode_machine, modes);
+      update_native_stability(now);
     }, 1);
     auto remote = std::make_unique<ChannelSubscriber<WirelessController_>>(options.remote_topic);
     remote->InitChannel([&](const void *data) {
@@ -183,31 +289,115 @@ int main(int argc, char **argv)
     OutletStatusClient status_client(options.status_socket);
     Marker marker(options.marker_path);
     const auto period = std::chrono::nanoseconds(static_cast<std::int64_t>(1e9 / model.control().rate_hz));
-    const bool leftover = marker.present();
+    const auto marker_kind = marker.kind();
+    const bool leftover = marker_kind != ArmMarkerKind::Missing;
     if (leftover) marker.adopt();
+    int official_fsm = 0;
+    bool fsm_query_ok = false;
+    if ((leftover || options.release_and_exit) &&
+        !(marker_kind == ArmMarkerKind::NativePd && !options.release_and_exit))
+      fsm_query_ok = readOfficialFsm(official_fsm);
+    const auto startup = armStartupPlan(marker_kind, options.release_and_exit, fsm_query_ok, official_fsm);
+    if (startup.action == ArmStartupAction::Refuse)
+      throw std::runtime_error(std::string(startup.reason) + "; marker retained; arm publisher not created");
+    // Only a reviewed startup branch may create the arm publisher. In
+    // particular a native/802 predecessor cannot reach weight-one Recovery.
+    auto publisher = std::make_unique<ChannelPublisher<LowCmd_>>(options.topic);
+    publisher->InitChannel();
+    if (startup.action == ArmStartupAction::ZeroWeightRelease) {
+      if (!leftover) marker.set(true, true);
+      ZeroWeightRelease handback(steadyNs());
+      auto next_release = std::chrono::steady_clock::now();
+      while (!handback.done() && !handback.failed()) {
+        const auto now = steadyNs();
+        Feedback current;
+        std::uint8_t current_pr = 0, current_machine = 0;
+        {
+          std::lock_guard<std::mutex> guard(mutex);
+          current = feedback; current_pr = mode_pr; current_machine = mode_machine;
+        }
+        bool fresh = current.seen && now >= current.stamp_ns && now - current.stamp_ns <= 100000000LL;
+        for (const auto q : current.q) fresh = fresh && std::isfinite(q) && std::abs(q) <= 6.3;
+        const auto step = handback.next(now, fresh);
+        if (step.publish) {
+          LowCmd_ command{};
+          command.mode_pr() = current_pr; command.mode_machine() = current_machine;
+          for (int i = 0; i < kJoints; ++i) {
+            auto &motor = command.motor_cmd()[model.firstMotor() + i];
+            motor.mode() = static_cast<std::uint8_t>(model.control().motor_mode);
+            motor.q() = static_cast<float>(current.q[i]);
+            motor.dq() = 0.0F; motor.tau() = 0.0F; motor.kp() = 0.0F; motor.kd() = 0.0F;
+          }
+          command.motor_cmd()[model.weightMotor()].q() = static_cast<float>(step.weight);
+          command.crc() = crc32(command);
+          const bool sent = publisher->Write(command);
+          handback.wrote(steadyNs(), sent);
+        }
+        if (!handback.done() && !handback.failed()) {
+          next_release += period;
+          if (next_release < std::chrono::steady_clock::now()) next_release = std::chrono::steady_clock::now();
+          std::this_thread::sleep_until(next_release);
+        }
+      }
+      if (handback.done()) {
+        marker.set(false);
+        std::fprintf(stderr, "g1_arm_sdk: %d zero-weight frames published for at least .22s; hardware handback is not confirmed\n",
+                     handback.successes());
+      } else std::fprintf(stderr, "g1_arm_sdk: %s\n", handback.error());
+      remote.reset(); native.reset(); state.reset(); publisher.reset();
+      ChannelFactory::Instance()->Release();
+      return handback.done() ? 0 : 1;
+    }
     // Arms a dead predecessor may still hold, or that the operator wants back now.
     Recovery recovery(leftover, options.release_and_exit, steadyNs());
     std::string reported;
     auto next = std::chrono::steady_clock::now();
     bool stopping = false;
     while (true) {
-      const auto now = steadyNs();
+      auto now = steadyNs();
       status_client.query(now);
       IpcStatus outlet_status;
-      const bool have_status = status_client.receive(outlet_status);
+      bool have_status = status_client.receive(outlet_status);
+      bool recovery_fsm_ok = false;int recovery_fsm = 0;
+      if (recovery.pending()) {
+        // Recheck at the point of positive takeover, after startup. Drain IPC
+        // again after the RPC so a newly observed 802/manual state wins.
+        recovery_fsm_ok = readOfficialFsm(recovery_fsm);
+        IpcStatus newest;
+        if (status_client.receive(newest)) {outlet_status = newest;have_status = true;}
+        now = steadyNs();
+      }
       Output output;
+      std::uint8_t output_pr = 0, output_machine = 0;
       {
         std::lock_guard<std::mutex> guard(mutex);
         if (have_status) applyStatus(outlet_status, now, conditions);
         gate.tick(now);
         conditions.takeover = !gate.ready(now);
         const bool exiting = !running.load(std::memory_order_acquire);
+        if (recovery.pending()) {
+          const bool observed_conflict = exiting || conditions.takeover ||
+            (conditions.status_seen && ((conditions.flags & (ManualLatched | RemoteActive | Paused | Holding)) ||
+              conditions.fsm_id == 802 ||
+              conditions.controller_state == static_cast<std::uint8_t>(ControllerState::ArmsOnly)));
+          if (!legacyRecoveryAllowed(recovery_fsm_ok, recovery_fsm, observed_conflict))
+            throw std::runtime_error("legacy recovery no longer safe: operator handback required; marker retained");
+        }
+        latch_native_header();
+        update_native_stability(now);
         recovery.step(core, feedback, now, exiting);
         if (exiting && !stopping) {
           stopping = true; core.shutdown(wallNs());
         }
         output = core.tick(feedback, conditions, now, wallNs());
-        marker.set(core.holdsArms() || recovery.pending() || recovery.keepMarker());
+        if (native_session_latched && !core.nativePdActive()) {
+          if (!native_handback.confirmed())
+            throw std::runtime_error("native handback publication unconfirmed: operator handback required; marker retained");
+          native_session_latched = false;
+        }
+        marker.set(core.holdsArms() || recovery.pending() || recovery.keepMarker(), core.nativePdActive());
+        output_pr = output.native_pd ? native_session_pr : 0;
+        output_machine = output.native_pd ? native_session_machine : mode_machine;
         const std::string line = std::string(core.stateName()) + (core.fault().empty() ? "" : " fault=" + core.fault()) +
           (recovery.waiting() ? " waiting for joint state to take the arms back" : "") +
           (recovery.failed() ? " could not take the arms back: no joint state" : "");
@@ -215,16 +405,24 @@ int main(int argc, char **argv)
       }
       if (output.publish) {
         LowCmd_ command{};
-        command.mode_pr() = 0; command.mode_machine() = mode_machine;
+        command.mode_pr() = output_pr; command.mode_machine() = output_machine;
         for (int i = 0; i < kJoints; ++i) {
           auto &motor = command.motor_cmd()[model.firstMotor() + i];
           motor.mode() = static_cast<std::uint8_t>(model.control().motor_mode);
-          motor.q() = static_cast<float>(output.q[i]); motor.dq() = 0.0F; motor.tau() = 0.0F;
-          motor.kp() = static_cast<float>(model.control().kp[i]); motor.kd() = static_cast<float>(model.control().kd[i]);
+          motor.q() = static_cast<float>(output.q[i]); motor.dq() = 0.0F;
+          motor.tau() = output.native_pd ? static_cast<float>(output.tau[i]) : 0.0F;
+          motor.kp() = static_cast<float>(output.native_pd ? output.kp[i] : model.control().kp[i]);
+          motor.kd() = static_cast<float>(output.native_pd ? output.kd[i] : model.control().kd[i]);
         }
         command.motor_cmd()[model.weightMotor()].q() = static_cast<float>(output.weight);
         command.crc() = crc32(command);
-        if (!publisher->Write(command)) std::fprintf(stderr, "g1_arm_sdk: arm command not published\n");
+        const bool sent = publisher->Write(command);
+        if (output.native_pd) {
+          std::lock_guard<std::mutex> guard(mutex);
+          native_handback.wrote(steadyNs(), output.weight, sent);
+          if (!sent) core.faultRelease("arm_publication_failed", wallNs());
+        }
+        if (!sent) std::fprintf(stderr, "g1_arm_sdk: arm command not published\n");
       }
       if ((stopping || options.release_and_exit) && !recovery.pending() && !output.publish) break;
       next += period;
@@ -237,7 +435,7 @@ int main(int argc, char **argv)
     // A hand-back that never happened keeps the predecessor's marker for the next start.
     if (!recovery.keepMarker()) marker.set(false);
     // Subscribers own callbacks capturing local state: destroy them first.
-    remote.reset(); state.reset(); publisher.reset();
+    remote.reset(); native.reset(); state.reset(); publisher.reset();
     ChannelFactory::Instance()->Release();
     return options.release_and_exit && recovery.failed() ? 1 : 0;
   } catch (const std::exception &error) {

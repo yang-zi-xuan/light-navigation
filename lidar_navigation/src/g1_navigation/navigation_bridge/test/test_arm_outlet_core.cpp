@@ -1,5 +1,6 @@
 #include "navigation_bridge/arm_outlet_core.hpp"
 #include <iostream>
+#include <functional>
 
 using namespace navigation_bridge;
 using namespace navigation_bridge::arm;
@@ -16,7 +17,7 @@ struct Rig {
   Feedback feedback;
   Conditions conditions;
   std::int64_t now{100*kS},wall{5000};
-  bool follow{true},feedback_alive{true},status_alive{true};
+  bool follow{true},feedback_alive{true},status_alive{true},native_alive{true};
   Output last;
   double fastest{0},largest_weight_step{0};
   int published{0};
@@ -33,6 +34,7 @@ struct Rig {
     for(int i=0;i<count;++i) {
       now+=kTick;wall+=kTick;
       if(feedback_alive)feedback.stamp_ns=now;
+      if(native_alive)feedback.native.stamp_ns=now;
       if(status_alive)conditions.status_ns=now;
       const Output out=core.tick(feedback,conditions,now,wall);
       if(out.publish) {
@@ -69,6 +71,20 @@ struct Rig {
   }
   Json::Value move(const Json::Value &value){return core.move(value,feedback,conditions,now,wall);}
 };
+void stationary(Rig &rig) {
+  rig.conditions.controller_state=static_cast<std::uint8_t>(ControllerState::ArmsOnly);
+  rig.conditions.fsm_id=802;rig.conditions.fsm_mode=0;
+  rig.conditions.flags=Fusion|Holding;  // the body velocity outlet stays closed
+  rig.feedback.body_seen=true;
+  auto &reference=rig.feedback.native;
+  reference.seen=true;reference.valid=true;reference.stamp_ns=rig.now;
+  reference.stable_for_ns=25*kS;
+  for(int i=0;i<kJoints;++i) {
+    reference.q[i]=rig.feedback.q[i]+0.01;reference.dq[i]=0.02;
+    reference.kp[i]=5.0;reference.kd[i]=0.2;reference.tau[i]=0.05;
+    rig.feedback.tau_est[i]=0.104;  // native PD at the measured pose, not just its tau field
+  }
+}
 }
 
 int main(int argc,char **argv) {
@@ -117,6 +133,294 @@ int main(int argc,char **argv) {
     rig.feedback.stamp_ns=rig.now;rig.feedback.q[4]=std::nan("");
     check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["error"]=="joint_state_invalid","non-finite joint state");
     check(!rig.core.holdsArms(),"no refusal takes the arms");
+  }
+  {  // ---- verified stationary arm SDK, without a walking claim ----------------
+    Rig rig(model);stationary(rig);
+    auto status=rig.core.status(rig.feedback,rig.conditions,rig.now);
+    check(!status["controller"]["walking"].asBool()&&status["controller"]["arm_sdk_available"].asBool()&&
+          status["controller"]["scope"]=="stationary"&&status["hold"]=="none",
+          "ArmsOnly reports stationary arm capability while body velocity remains unavailable");
+    check(rig.engage(),"stationary arm SDK can hold the measured posture despite velocity Holding");
+    check(rig.fastest==0&&rig.last.weight==1.0,"stationary engagement changes weight without moving joints");
+    check(rig.move(rig.request("stationary",0.02,1.0))["accepted"].asBool(),"stationary arm move accepted");
+    rig.seconds(2.0);
+    check(rig.core.query("stationary")["status"]=="finished"&&rig.core.state()==ArmOutletCore::State::Holding,
+          "stationary arm trajectory finishes against measured feedback");
+    status=rig.core.status(rig.feedback,rig.conditions,rig.now);
+    check(!status["controller"]["walking"].asBool()&&status["controller"]["state"]=="arms_only"&&
+          status["controller"]["arm_sdk_available"].asBool(),"arm movement never changes the walking report");
+  }
+  {  // ---- ArmsOnly does not bypass any other admission protection -------------
+    Rig rig(model);stationary(rig);
+    for(const auto sink:{SinkKind::None,SinkKind::Stick}) {
+      rig.conditions.sink=static_cast<std::uint8_t>(sink);
+      check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["error"]=="controller_not_ready",
+            "ArmsOnly requires the official locomotion sink");
+    }
+    rig.conditions.sink=static_cast<std::uint8_t>(SinkKind::Loco);
+    for(const auto state:{ControllerState::Unknown,ControllerState::NotWalking,ControllerState::Released,
+                          ControllerState::Unreachable,ControllerState::Unobserved}) {
+      rig.conditions.controller_state=static_cast<std::uint8_t>(state);
+      check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["error"]=="controller_not_ready",
+            "an 802 id alone cannot grant arm capability");
+    }
+    stationary(rig);
+    for(const auto &item:{std::make_pair(std::uint32_t(Paused),std::string("paused")),
+                          std::make_pair(std::uint32_t(ManualLatched),std::string("manual_takeover")),
+                          std::make_pair(std::uint32_t(RemoteActive),std::string("manual_takeover"))}) {
+      rig.conditions.flags=Fusion|Holding|item.first;
+      check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["error"]==item.second,
+            "stationary mode preserves operator priority: "+item.second);
+      const auto status=rig.core.status(rig.feedback,rig.conditions,rig.now);
+      check(!status["controller"]["arm_sdk_available"].asBool()&&status["controller"]["scope"]=="stationary",
+            "blocked stationary arm capability is reported unavailable");
+    }
+    stationary(rig);rig.conditions.takeover=true;
+    check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["error"]=="manual_takeover",
+          "independently observed handheld input still refuses stationary engagement");
+    rig.conditions.takeover=false;rig.conditions.status_ns=rig.now-3*kS;
+    check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["error"]=="controller_not_ready"&&
+          !rig.core.status(rig.feedback,rig.conditions,rig.now)["controller"]["arm_sdk_available"].asBool(),
+          "stale controller status cannot grant stationary arm capability");
+    rig.conditions.status_ns=rig.now;rig.feedback.stamp_ns=rig.now-200*kMs;
+    check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["error"]=="joint_state_unavailable"&&
+          !rig.core.status(rig.feedback,rig.conditions,rig.now)["controller"]["arm_sdk_available"].asBool(),
+          "stationary engagement and availability still require fresh joint feedback");
+  }
+  {  // ---- stationary motion yields on pause/takeover and never resumes itself ---
+    for(const auto &item:{std::make_pair(std::uint32_t(Paused),std::string("paused")),
+                          std::make_pair(std::uint32_t(ManualLatched),std::string("manual_takeover")),
+                          std::make_pair(std::uint32_t(RemoteActive),std::string("manual_takeover"))}) {
+      Rig rig(model);stationary(rig);
+      check(rig.engage(),"stationary engaged");
+      check(rig.move(rig.request("stationary-stop",0.04,2.0))["accepted"].asBool(),"stationary move started");
+      rig.seconds(0.3);rig.conditions.flags|=item.first;rig.tick();
+      check(rig.core.query("stationary-stop")["status"]=="interrupted"&&
+            rig.core.query("stationary-stop")["reason"]==item.second&&
+            rig.core.state()==ArmOutletCore::State::Releasing&&rig.last.weight<1.0,
+            "stationary motion immediately hands control back: "+item.second);
+      rig.seconds(0.6);
+      check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["error"]==item.second,
+            "stationary re-engagement is still blocked by the operator priority");
+      rig.conditions.flags=Fusion|Holding;
+      const Config stopped=rig.core.command();rig.seconds(0.3);
+      check(rig.core.command()==stopped&&rig.core.state()==ArmOutletCore::State::Released&&
+            rig.core.query("stationary-stop")["status"]=="interrupted",
+            "clearing the operator block never restarts the interrupted stationary trajectory");
+      check(rig.engage()&&rig.move(rig.request("new-stationary",0.01,1.0))["accepted"].asBool(),
+            "only a fresh qualified engage and new move follow the cleared operator gate");
+    }
+  }
+  {  // ---- stationary capability still ends on mode changes and lost feedback ---
+    Rig changed(model);stationary(changed);check(changed.engage(),"stationary engaged");
+    changed.conditions.controller_state=static_cast<std::uint8_t>(ControllerState::NotWalking);
+    changed.tick();
+    check(changed.core.state()==ArmOutletCore::State::Releasing&&changed.core.fault()=="controller_not_ready",
+          "leaving the verified stationary mode hands the arms back on the next tick");
+    Rig lost(model);stationary(lost);check(lost.engage(),"stationary engaged");
+    lost.status_alive=false;lost.seconds(model.control().status_stale_s+0.1);
+    check(lost.core.state()==ArmOutletCore::State::Releasing&&lost.core.fault()=="controller_status_lost",
+          "stationary mode preserves controller status loss release");
+    Rig blind(model);stationary(blind);check(blind.engage(),"stationary engaged");
+    blind.feedback_alive=false;blind.seconds(0.14);
+    check(blind.core.state()==ArmOutletCore::State::Releasing&&blind.core.fault()=="native_reference_unsynchronized",
+          "stationary mode releases as soon as joint and native samples lose synchronization");
+  }
+  {  // ---- native PD preserves the complete original law, not just native tau ---
+    Rig rig(model);stationary(rig);
+    const Config anchor=rig.feedback.q;
+    for(int i=0;i<kJoints;++i) {
+      rig.feedback.native.kp[i]=18.0;rig.feedback.native.kd[i]=0.8;
+      rig.feedback.native.q[i]=anchor[i]+0.03;rig.feedback.native.dq[i]=0.12;
+      rig.feedback.native.tau[i]=0.1;rig.feedback.dq[i]=0.01;
+      rig.feedback.tau_est[i]=0.1+18*0.03+0.8*(0.12-0.01);
+    }
+    check(rig.engage()&&rig.core.nativePdActive()&&rig.last.native_pd,"qualified native PD is active");
+    for(int i=0;i<kJoints;++i) {
+      check(rig.last.q[i]==anchor[i]&&rig.last.kp[i]==18&&rig.last.kd[i]==0.8,
+            "the command begins at measured q and copies native gains without clipping");
+      check(std::abs(rig.last.tau[i]-0.736)<1e-12,"feedforward includes native position and velocity-target torque");
+    }
+    // Change only the observation, not the frozen law; torque remains equivalent
+    // for different measured positions and velocities at the same anchor command.
+    const Config frozen_kp=rig.last.kp,frozen_kd=rig.last.kd,frozen_tau=rig.last.tau;
+    for(int sample=0;sample<7;++sample) {
+      Config measured{},velocity{};
+      for(int i=0;i<kJoints;++i) {
+        measured[i]=anchor[i]+0.002*(sample-3);velocity[i]=0.01*(sample-3);
+        rig.feedback.q[i]=measured[i];rig.feedback.dq[i]=velocity[i];
+        rig.feedback.tau_est[i]=rig.feedback.native.tau[i]+18*(rig.feedback.native.q[i]-measured[i])+
+          0.8*(rig.feedback.native.dq[i]-velocity[i]);
+      }
+      rig.tick();
+      check(rig.core.state()==ArmOutletCore::State::Holding,"qualified native PD remains held");
+      for(int i=0;i<kJoints;++i) {
+        const double output=rig.last.tau[i]+rig.last.kp[i]*(rig.last.q[i]-measured[i])-rig.last.kd[i]*velocity[i];
+        check(std::abs(output-rig.feedback.tau_est[i])<1e-12,"reparameterized output equals the native law");
+      }
+    }
+    rig.core.release("alice","test",true,rig.wall);rig.tick();
+    check(rig.last.native_pd&&rig.last.kp==frozen_kp&&rig.last.kd==frozen_kd&&rig.last.tau==frozen_tau,
+          "release retains frozen native gains and holding torque");
+    rig.seconds(1.5);
+    check(!rig.core.nativePdActive()&&!rig.last.publish,"native policy clears only after release and its tail");
+    Rig walking(model);check(walking.engage()&&!walking.last.native_pd,"Walking needs no native/body data");
+    for(int i=0;i<kJoints;++i)
+      check(walking.last.kp[i]==model.control().kp[i]&&walking.last.kd[i]==model.control().kd[i]&&walking.last.tau[i]==0,
+            "Walking output keeps its original gains and zero feedforward");
+  }
+  {  // ---- absent, unstable, invalid and over-budget references never engage ----
+    const auto rejects=[&](const std::function<void(Rig&)> &change,const std::string &reason) {
+      Rig rig(model);stationary(rig);change(rig);
+      const auto reply=rig.core.engage(rig.feedback,rig.conditions,rig.now);
+      check(!reply["accepted"].asBool()&&reply["error"]==reason,"native qualification rejects "+reason);
+      check(!rig.core.holdsArms()&&!rig.core.nativePdActive(),"failed qualification never takes the arms");
+      check(!rig.core.status(rig.feedback,rig.conditions,rig.now)["controller"]["arm_sdk_available"].asBool(),
+            "failed native qualification is unavailable in status");
+    };
+    rejects([](Rig&r){r.feedback.native.seen=false;},"native_reference_unavailable");
+    rejects([](Rig&r){r.feedback.native.valid=false;},"native_reference_invalid");
+    rejects([](Rig&r){r.feedback.body_seen=false;},"body_state_unavailable");
+    rejects([](Rig&r){r.feedback.native.stamp_ns=r.now-101*kMs;},"native_reference_stale");
+    rejects([](Rig&r){r.feedback.native.stamp_ns=r.now+1;},"native_reference_stale");
+    rejects([](Rig&r){r.feedback.native.stamp_ns=r.now-5*kMs-1;},"native_reference_unsynchronized");
+    rejects([](Rig&r){r.feedback.native.stable_for_ns=25*kS-1;},"native_reference_unstable");
+    rejects([](Rig&r){r.feedback.native.stable_for_ns=0;},"native_reference_unstable");
+    rejects([](Rig&r){r.feedback.native.kp[3]=0;},"native_gains_invalid");
+    rejects([](Rig&r){r.feedback.native.kp[3]=-1;},"native_gains_invalid");
+    rejects([&](Rig&r){r.feedback.native.kp[8]=model.control().kp[8]+0.001;},"native_gains_invalid");
+    rejects([](Rig&r){r.feedback.native.kd[0]=3.001;},"native_gains_invalid");
+    rejects([&](Rig&r){r.feedback.native.kd[3]=model.control().kd[3]+0.001;},"native_gains_invalid");
+    rejects([](Rig&r){r.feedback.native.kp[3]=std::nan("");},"native_gains_invalid");
+    rejects([](Rig&r){r.feedback.tau_est[3]=std::nan("");},"native_reference_invalid");
+    rejects([](Rig&r){r.feedback.tau_est[3]+=0.50001;},"native_torque_mismatch");
+    rejects([](Rig&r){r.feedback.dq[3]=0.15001;},"joint_velocity_not_stationary");
+    rejects([](Rig&r){r.feedback.leg_dq[2]=0.15001;},"body_leg_velocity");
+    rejects([](Rig&r){r.feedback.imu_gyro[1]=0.35001;},"body_angular_velocity");
+    rejects([](Rig&r){r.feedback.imu_rpy[0]=std::nan("");},"body_state_invalid");
+    rejects([](Rig&r){r.feedback.imu_rpy[1]=0.30001;},"body_attitude_invalid");
+    for(const int joint:{0,3,7,8,9,14,15,16})
+      rejects([&](Rig&r){r.feedback.native.q[joint]=r.feedback.q[joint];r.feedback.native.dq[joint]=0;
+        r.feedback.native.tau[joint]=((joint>=7&&joint<=9)||joint>=14?3.0:5.0)+0.001;},"native_feedforward_limit");
+    rejects([](Rig&r){const int i=7;r.feedback.native.q[i]=r.feedback.q[i];r.feedback.native.dq[i]=0;
+      r.feedback.native.tau[i]=2.9;r.feedback.native.kd[i]=1;r.feedback.dq[i]=-0.14;},"native_total_torque_limit");
+    Rig allowed(model);stationary(allowed);allowed.feedback.native.kd[0]=3.0;
+    allowed.feedback.tau_est[0]=0.05+5*0.01+3*0.02;
+    check(allowed.engage(),"waist native damping up to three remains qualified");
+  }
+  {  // ---- the engage anchor cannot drift through repeated small trajectories --
+    Rig rig(model);stationary(rig);check(rig.engage(),"native PD engaged");
+    check(rig.move(rig.request("anchor-first",0.04,1.0))["accepted"].asBool(),"first small native move admitted");
+    rig.seconds(2.0);
+    const auto reply=rig.move(rig.request("anchor-escape",0.02,1.0));
+    check(reply["error"]=="stationary_anchor_limit"&&rig.core.state()==ArmOutletCore::State::Holding,
+          "a second small move cannot exceed the original engage anchor");
+    check(std::abs(rig.core.command()[6]-0.34)<1e-9,"rejected anchor escape changes no command");
+  }
+  {  // ---- a .04 native request must visibly reach, inside its .01 tolerance ---
+    Rig immobile(model);stationary(immobile);check(immobile.engage(),"native PD engaged");
+    immobile.follow=false;
+    check(immobile.move(immobile.request("native-immobile",0.04,0.4))["accepted"].asBool(),"small native move admitted");
+    immobile.seconds(0.9);
+    check(immobile.core.query("native-immobile")["status"]=="executing"&&
+          std::abs(immobile.core.command()[6]-immobile.feedback.q[6]-0.04)<1e-9,
+          "an entirely immobile arm inside the old .1 tolerance is not a native arrival");
+    immobile.seconds(model.control().arrival_wait_s);
+    check(immobile.core.query("native-immobile")["status"]=="interrupted"&&
+          !immobile.core.query("native-immobile")["ok"].asBool(),"native arrival timeout cannot become finished");
+    Rig lagging(model);stationary(lagging);check(lagging.engage(),"native PD engaged");
+    lagging.follow=false;
+    check(lagging.move(lagging.request("native-lagging",0.04,0.4))["accepted"].asBool(),"small native move admitted");
+    lagging.seconds(0.9);
+    check(lagging.core.query("native-lagging")["status"]=="executing","native move waits for measured motion");
+    lagging.follow=true;lagging.seconds(0.2);
+    check(lagging.core.query("native-lagging")["status"]=="finished"&&
+          std::abs(lagging.core.command()[6]-lagging.feedback.q[6])<=0.01,
+          "native move finishes only after actual joints catch up within .01 rad");
+  }
+  {  // ---- every native guard releases on the very next tick, without a reset ---
+    const auto releases=[&](const std::function<void(Rig&)> &change,const std::string &reason) {
+      Rig rig(model);stationary(rig);check(rig.engage(),"native PD engaged");
+      const Config kp=rig.last.kp,kd=rig.last.kd,tau=rig.last.tau;
+      check(rig.move(rig.request("native-guard",0.02,1.0))["accepted"].asBool(),"native guard move started");
+      change(rig);rig.tick();
+      check(rig.core.state()==ArmOutletCore::State::Releasing&&rig.core.fault()==reason,
+            "immediate native handback: "+reason);
+      check(rig.core.query("native-guard")["status"]=="interrupted"&&rig.last.weight<1.0,
+            "native guard closes the receipt and starts fast weight release");
+      check(rig.last.kp==kp&&rig.last.kd==kd&&rig.last.tau==tau&&rig.last.native_pd,
+            "native guard never replaces holding torque or gains with zeros");
+      check(rig.core.status(rig.feedback,rig.conditions,rig.now)["tracking_resets"]==0,
+            "native guard never invokes Walking tracking resets");
+    };
+    releases([](Rig&r){r.feedback.q[6]-=0.05001;},"stationary_tracking_error");
+    releases([](Rig&r){r.feedback.leg_dq[0]=0.15001;},"body_leg_velocity");
+    releases([](Rig&r){r.feedback.leg_q[0]+=0.08001;},"body_leg_displacement");
+    releases([](Rig&r){r.feedback.imu_gyro[2]=0.35001;},"body_angular_velocity");
+    releases([](Rig&r){r.feedback.imu_rpy[0]+=0.05001;},"body_attitude_changed");
+    releases([](Rig&r){r.feedback.native.valid=false;},"native_reference_invalid");
+    releases([](Rig&r){r.feedback.native.stable_for_ns=0;},"native_reference_unstable");
+    releases([](Rig&r){r.native_alive=false;r.feedback.native.stamp_ns=r.now-101*kMs;},"native_reference_stale");
+    releases([](Rig&r){r.feedback.native.q[1]+=0.01001;},"native_reference_changed");
+    releases([](Rig&r){r.feedback.native.dq[1]+=0.05001;},"native_reference_changed");
+    releases([](Rig&r){r.feedback.native.tau[1]+=0.10001;},"native_reference_changed");
+    releases([](Rig&r){r.feedback.native.kp[1]+=0.00010001;},"native_reference_changed");
+    releases([](Rig&r){r.feedback.native.kd[1]+=0.00010001;},"native_reference_changed");
+    releases([](Rig&r){r.conditions.fsm_id=803;},"stationary_mode_changed");
+    releases([](Rig&r){r.conditions.fsm_mode=1;},"stationary_mode_changed");
+    releases([](Rig&r){r.conditions.controller_state=static_cast<std::uint8_t>(ControllerState::Walking);
+      r.conditions.flags=Fusion|Ready;},"stationary_mode_changed");
+    Rig walking(model);check(walking.engage(),"Walking engaged without native qualification");
+    stationary(walking);walking.tick();
+    check(walking.core.state()==ArmOutletCore::State::Releasing&&walking.core.fault()=="controller_scope_changed",
+          "Walking gains cannot be inherited by a newly entered stationary mode");
+  }
+  {  // ---- native Engaging, Holding and Moving all yield to operator input -----
+    for(int phase=0;phase<3;++phase)for(int block=0;block<4;++block) {
+      Rig rig(model);stationary(rig);
+      if(phase==0) {
+        check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"native engaging");rig.tick();
+      } else {
+        check(rig.engage(),"native held");
+        if(phase==2)check(rig.move(rig.request("operator-native",0.02,1.0))["accepted"].asBool(),"native moving");
+      }
+      if(block==0)rig.conditions.flags|=Paused;
+      else if(block==1)rig.conditions.flags|=ManualLatched;
+      else if(block==2)rig.conditions.flags|=RemoteActive;
+      else rig.conditions.takeover=true;
+      rig.tick();
+      check(rig.core.state()==ArmOutletCore::State::Releasing&&
+            rig.core.fault()==(block==0?"paused":"manual_takeover"),
+            "all active native states promptly yield to pause and both handheld sources");
+    }
+  }
+  {  // ---- adapter write faults fast-release and native zero tails are evidenced
+    Rig rig(model);stationary(rig);check(rig.engage(),"native PD engaged");
+    check(rig.move(rig.request("write-fault",0.02,1.0))["accepted"].asBool(),"native move started");
+    rig.core.faultRelease("arm_command_not_published",rig.wall);
+    check(rig.core.state()==ArmOutletCore::State::Releasing&&rig.core.query("write-fault")["status"]=="interrupted",
+          "an adapter write fault ends native motion before the next control tick");
+    const auto kp=rig.last.kp,kd=rig.last.kd,tau=rig.last.tau;
+    int zeros=0;std::int64_t first_zero=0,last_zero=0;
+    for(int tick=0;tick<100&&rig.core.state()!=ArmOutletCore::State::Released;++tick) {
+      rig.tick();
+      if(rig.last.publish&&rig.last.weight==0) {
+        if(!first_zero)first_zero=rig.now;
+        last_zero=rig.now;++zeros;
+        check(rig.last.native_pd&&rig.last.kp==kp&&rig.last.kd==kd&&rig.last.tau==tau,
+              "zero-weight native tail retains its exact frozen PD law");
+      }
+    }
+    check(zeros>=12&&last_zero-first_zero>=220*kMs&&!rig.core.nativePdActive(),
+          "50Hz native handback provides at least twelve zero frames spanning .22 seconds");
+    Rig shortening(model);stationary(shortening);check(shortening.engage(),"native PD engaged");
+    shortening.core.release("alice","ordinary",true,shortening.wall);shortening.tick();
+    const double before=shortening.last.weight;
+    shortening.core.faultRelease("arm_command_not_published",shortening.wall);
+    shortening.core.faultRelease("arm_command_not_published",shortening.wall);
+    shortening.tick();
+    check(before-shortening.last.weight>=0.02/model.control().fast_release_s-1e-9,
+          "a write failure during a slow release shortens it without restarting its weight");
   }
   {  // ---- a move: follows the waypoints, within the speed limit, ends at rest --
     Rig rig(model);

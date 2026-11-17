@@ -8,7 +8,7 @@ actuate=true
 controller=custom
 end_effector=rubber_hand
 if [[ "$action" == start || "$action" == restart ]]; then
-  usage="用法：$0 $action [--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3]"
+  usage="用法：$0 $action [--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3|inspire_dfq]"
   mode_given=false
   shift
   while (( $# > 0 )); do
@@ -22,7 +22,7 @@ if [[ "$action" == start || "$action" == restart ]]; then
         [[ "${2:-}" == custom || "${2:-}" == official ]] || { echo "$usage" >&2; exit 2; }
         controller="$2"; shift 2 ;;
       --end-effector)
-        [[ "${2:-}" == rubber_hand || "${2:-}" == dex3 ]] || { echo "$usage" >&2; exit 2; }
+        [[ "${2:-}" == rubber_hand || "${2:-}" == dex3 || "${2:-}" == inspire_dfq ]] || { echo "$usage" >&2; exit 2; }
         end_effector="$2"; shift 2 ;;
       *) echo "$usage" >&2; exit 2 ;;
     esac
@@ -220,5 +220,5 @@ print(dds["network_interface"], dds["domain_id"])' "$share/config/navigation_bri
     exec "$node" --model "$share/config/g1_arm_model.json" --interface "$interface" --domain "$domain" \
       --release-and-exit true
     ;;
-  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status|controller-probe [次数]|arm-status|arm-release [--direct]}；选项：[--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3]" >&2; exit 2 ;;
+  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status|controller-probe [次数]|arm-status|arm-release [--direct]}；选项：[--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3|inspire_dfq]" >&2; exit 2 ;;
 esac

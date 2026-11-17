@@ -104,17 +104,20 @@ def sdk_command(executable, values, fusion, controller):
         ]
         if loco.get("walking_fsm_modes"):
             command += ["--loco-walking-modes", ",".join(str(int(item)) for item in loco["walking_fsm_modes"])]
+        if loco.get("arm_only_fsm_ids"):
+            command += ["--loco-arm-only-fsm", ",".join(str(int(item)) for item in loco["arm_only_fsm_ids"])]
+            command += ["--loco-arm-only-modes", ",".join(str(int(item)) for item in loco.get("arm_only_fsm_modes", [0]))]
     return command
 
 
-END_EFFECTORS = ("rubber_hand", "dex3")
+END_EFFECTORS = ("rubber_hand", "dex3", "inspire_dfq")
 ARM_SOCKET = "/tmp/g1_arm_outlet.sock"
 
 
 def arm_command(executable, model, values, end_effector):
     """Command line of the arm outlet: the official controller's arms through rt/arm_sdk."""
     if end_effector not in END_EFFECTORS:
-        raise RuntimeError("G1_END_EFFECTOR must be rubber_hand or dex3: " + end_effector)
+        raise RuntimeError("G1_END_EFFECTOR must be rubber_hand, dex3 or inspire_dfq: " + end_effector)
     dds = values["dds"]
     return [
         executable,

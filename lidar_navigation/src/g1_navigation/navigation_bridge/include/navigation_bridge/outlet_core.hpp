@@ -68,9 +68,19 @@ public:
   {
     bool accepted = false;
     if (packet.kind == IpcKind::Resume) {
-      // Only the operator ends a controller hold, and only once it can walk again.
-      if (output_.walking) gate_.setHolding(false);
-      accepted = gate_.resume(now);
+      if (output_.sink == static_cast<std::uint8_t>(SinkKind::Loco) &&
+          output_.state == static_cast<std::uint8_t>(ControllerState::ArmsOnly)) {
+        // Explicit operator resume may clear a pause/takeover for arm control,
+        // while the velocity gate remains closed throughout every output step.
+        // The caller holds the output lock across this whole operation.
+        gate_.setHolding(false);
+        accepted = gate_.resume(now);
+        gate_.setHolding(true);
+      } else {
+        // Only the operator ends a controller hold, and only once it can walk again.
+        if (output_.walking) gate_.setHolding(false);
+        accepted = gate_.resume(now);
+      }
     }
     else if (packet.kind == IpcKind::Pause) {
       gate_.setEnabled(false); pending_ = false; neutral(); accepted = true;

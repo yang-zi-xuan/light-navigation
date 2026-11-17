@@ -41,17 +41,24 @@ struct LocoConfig
   int failure_limit{3};
   std::vector<int> walking_fsm_ids{500, 501, 801};
   std::vector<int> walking_fsm_modes{};  // empty: any mode of a walking state
+  // Explicit opt-in after an arm SDK probe; never authorizes body velocity.
+  std::vector<int> arm_only_fsm_ids{};
+  std::vector<int> arm_only_fsm_modes{0};
 };
 
 inline bool validLocoConfig(const LocoConfig &c)
 {
   const auto positive = [](double value) {return std::isfinite(value) && value > 0.0;};
+  const bool disjoint = std::none_of(c.arm_only_fsm_ids.begin(), c.arm_only_fsm_ids.end(), [&](int id) {
+    return std::find(c.walking_fsm_ids.begin(), c.walking_fsm_ids.end(), id) != c.walking_fsm_ids.end();
+  });
   return std::isfinite(c.deadband) && c.deadband >= 0.0 && c.deadband < 1.0 &&
          positive(c.forward_speed_mps) && positive(c.backward_speed_mps) &&
          positive(c.lateral_speed_mps) && positive(c.yaw_speed_rad_s) &&
          positive(c.send_period_s) && positive(c.command_duration_s) && positive(c.neutral_duration_s) &&
          positive(c.poll_period_s) && c.command_duration_s > c.send_period_s &&
-         c.failure_limit > 0 && !c.walking_fsm_ids.empty();
+         c.failure_limit > 0 && !c.walking_fsm_ids.empty() &&
+         (c.arm_only_fsm_ids.empty() || !c.arm_only_fsm_modes.empty()) && disjoint;
 }
 
 struct LocoVelocity {float vx{0.0F}, vy{0.0F}, omega{0.0F};};
@@ -145,7 +152,8 @@ public:
   {
     LocoVelocity target; bool neutral = false;
     sink.take(target, neutral);
-    if (sending_ || neutral) api.setVelocity(0.0F, 0.0F, 0.0F, static_cast<float>(config_.neutral_duration_s));
+    if (sending_ || (neutral && walking_))
+      api.setVelocity(0.0F, 0.0F, 0.0F, static_cast<float>(config_.neutral_duration_s));
     sending_ = false;
   }
   unsigned long sendFailures() const {return send_failures_total_;}
@@ -159,6 +167,12 @@ private:
     return std::find(ids.begin(), ids.end(), fsm_id) != ids.end() &&
            (modes.empty() || std::find(modes.begin(), modes.end(), fsm_mode) != modes.end());
   }
+  bool armOnlyState(int fsm_id, int fsm_mode, const std::string &mode_name) const
+  {
+    const auto &ids = config_.arm_only_fsm_ids; const auto &modes = config_.arm_only_fsm_modes;
+    return mode_name == "ai" && std::find(ids.begin(), ids.end(), fsm_id) != ids.end() &&
+           std::find(modes.begin(), modes.end(), fsm_mode) != modes.end();
+  }
   LocoObservation poll(LocoApi &api)
   {
     LocoObservation out;
@@ -170,6 +184,10 @@ private:
       // A released controller answers the mode query but has no state machine.
       if (mode_ok && out.mode_name.empty()) {
         poll_failures_ = 0; out.state = ControllerState::Released;
+      } else if (last_.state == ControllerState::ArmsOnly) {
+        // The stationary arm qualification must describe a successful current
+        // observation. Never refresh its IPC lifetime from a cached RPC result.
+        ++poll_failures_; out.state = ControllerState::Unreachable;
       } else if (++poll_failures_ < config_.failure_limit && last_.state != ControllerState::Unknown) {
         return last_;  // one lost reply does not stop a walking robot
       } else {
@@ -179,6 +197,7 @@ private:
       poll_failures_ = 0;
       out.fsm_id = fsm_id; out.fsm_mode = fsm_mode;
       if (out.mode_name.empty()) out.state = ControllerState::Released;
+      else if (armOnlyState(fsm_id, fsm_mode, out.mode_name)) out.state = ControllerState::ArmsOnly;
       else if (!walkingState(fsm_id, fsm_mode)) out.state = ControllerState::NotWalking;
       else if (send_failures_ >= config_.failure_limit) out.state = ControllerState::Unreachable;
       else out.state = ControllerState::Walking;

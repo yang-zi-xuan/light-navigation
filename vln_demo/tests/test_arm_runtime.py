@@ -43,6 +43,23 @@ def move(request_id, side='left', x=0.33, y=0.22, z=0.25, **extra):
 
 
 class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stationary_arm_summary_keeps_walking_unavailable(self):
+        from unittest.mock import patch
+        backend = ArmBackend()
+        runtime = RobotRuntime(request=backend.request, controller='official')
+        try:
+            raw = {'state': 'released', 'engaged': False, 'end_effector': 'rubber_hand',
+                   'controller': {'state': 'arms_only', 'walking': False, 'arm_sdk_available': True}}
+            with patch.object(runtime, 'load_arm_model', side_effect=ValueError('no joints')):
+                result = runtime.arm_summary(raw)
+                self.assertTrue(result['arm_sdk_available'])
+                self.assertFalse(result['controller_walking'])
+                self.assertEqual(result['scope'], 'stationary')
+                raw['controller']['arm_sdk_available'] = False
+                self.assertFalse(runtime.arm_summary(raw)['arm_sdk_available'])
+        finally:
+            await runtime.close()
+
     def test_arm_tools_exist_only_under_the_official_controller(self):
         custom, official = catalogue('pocket4', 'custom')[1], catalogue('pocket4', 'official')[1]
         self.assertFalse({'robot_arm_move', 'robot_arm_release'} & set(custom))

@@ -107,10 +107,21 @@ class NavigationLaunchConfigTests(unittest.TestCase):
             self.assertEqual(float(options[option]), encoder[key])
         self.assertEqual(options['--loco-walking-fsm'], '500,501,801')
         self.assertNotIn('--loco-walking-modes', options)
+        self.assertNotIn('--loco-arm-only-fsm', options)
         # A command must outlive the interval between two commands, or the robot stutters.
         self.assertGreater(float(options['--loco-duration']), 2.0 / float(options['--loco-send-rate']))
         values['loco']['walking_fsm_modes'] = [0, 3]
         self.assertIn('--loco-walking-modes', self.bridge.sdk_command('/sdk', values, True, 'official'))
+
+    def test_upper_body_qualification_does_not_extend_velocity_states(self):
+        values = self.bridge_values('navigation_bridge_official.yaml')
+        values['loco']['arm_only_fsm_ids'] = [802]
+        values['loco']['arm_only_fsm_modes'] = [0]
+        command = self.bridge.sdk_command('/sdk', values, True, 'official')
+        options = dict(zip(command[1::2], command[2::2]))
+        self.assertEqual(options['--loco-arm-only-fsm'], '802')
+        self.assertEqual(options['--loco-arm-only-modes'], '0')
+        self.assertEqual(options['--loco-walking-fsm'], '500,501,801')
 
     def test_outlet_parameters_must_match_the_selected_controller(self):
         with self.assertRaises(RuntimeError):
@@ -129,6 +140,8 @@ class NavigationLaunchConfigTests(unittest.TestCase):
                                    '--status-socket', '/tmp/g1_navigation_bridge.sock',
                                    '--model', '/share/g1_arm_model.json', '--end-effector', 'dex3',
                                    '--domain', '0', '--interface', 'eth0'])
+        dfq = self.bridge.arm_command('/arm', '/share/g1_arm_model.json', values, 'inspire_dfq')
+        self.assertEqual(dfq[dfq.index('--end-effector') + 1], 'inspire_dfq')
         with self.assertRaises(RuntimeError):
             self.bridge.arm_command('/arm', '/share/g1_arm_model.json', values, 'gripper')
         self.assertNotEqual(self.bridge.ARM_SOCKET, values['ipc']['socket_path'])
