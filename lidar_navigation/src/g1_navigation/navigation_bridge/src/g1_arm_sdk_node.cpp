@@ -311,24 +311,26 @@ int main(int argc, char **argv)
         for (int i = 0; i < 12; ++i) sample.leg_q[i] = message.motor_state()[i].q();
         probe_lowstate.accept(sample, crc_ok, now);
       }
+      // Preserve the last complete valid observation on duplicates/corruption.
+      // Its original timestamp still expires normally; rejected packets grant
+      // neither fresh joint data nor LowState handheld priority.
+      if (!crc_ok || !native_body_clock.accept(message.tick(), now)) return;
       latch_native_header();
       for (int i = 0; i < kJoints; ++i) {
         feedback.q[i] = message.motor_state()[model.firstMotor() + i].q();
         feedback.dq[i] = message.motor_state()[model.firstMotor() + i].dq();
         feedback.tau_est[i] = message.motor_state()[model.firstMotor() + i].tau_est();
       }
-      feedback.body_seen = native_body_clock.accept(message.tick(), now);
-      if (feedback.body_seen) {
-        for (int i = 0; i < 12; ++i) {
-          feedback.leg_q[i] = message.motor_state()[i].q();
-          feedback.leg_dq[i] = message.motor_state()[i].dq();
-        }
-        for (int i = 0; i < 3; ++i) {
-          feedback.imu_rpy[i] = message.imu_state().rpy()[i];
-          feedback.imu_gyro[i] = message.imu_state().gyroscope()[i];
-        }
+      feedback.body_seen = true;
+      for (int i = 0; i < 12; ++i) {
+        feedback.leg_q[i] = message.motor_state()[i].q();
+        feedback.leg_dq[i] = message.motor_state()[i].dq();
       }
-      if (!feedback.body_seen || !feedback.seen || mode_pr != message.mode_pr() || mode_machine != message.mode_machine())
+      for (int i = 0; i < 3; ++i) {
+        feedback.imu_rpy[i] = message.imu_state().rpy()[i];
+        feedback.imu_gyro[i] = message.imu_state().gyroscope()[i];
+      }
+      if (!feedback.seen || mode_pr != message.mode_pr() || mode_machine != message.mode_machine())
         feedback.native.valid = false;
       feedback.seen = true; feedback.stamp_ns = now;
       mode_pr = message.mode_pr(); mode_machine = message.mode_machine();
