@@ -41,8 +41,12 @@
       rpc_timeout_s: 0.3
       # 速度出口原有白名单；编号含义及本机执行能力仍须分别实测确认。
       walking_fsm_ids: [500, 501, 801]
-      # 独立上身通路，必须先完成本机接管/移动/交还验收；不授权速度 RPC。
-      # 默认关闭，不能仅凭 FSM 编号或 DDS 发布成功启用。
-      arm_only_fsm_ids: []
+      # 原地上身接入测试：仅匹配 ai/802/0，不授权速度 RPC。
+      # 接入可用不代表运动效果已验收；由操作员继续实机验证。
+      arm_only_fsm_ids: [802]
       arm_only_fsm_modes: [0]
       # 进一步限定这些状态下允许的 fsm_mode 时，加一行 walking_fsm_modes: [0, 3]；不写表示不限定。
+    arm_sdk:
+      # integration 跳过25秒参考稳定验收，保留实时状态、限位和回交保护。
+      # qualified 恢复25秒稳定验收；两种模式都保留接管后的原参考漂移保护。
+      admission_mode: integration

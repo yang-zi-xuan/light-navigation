@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <string>
 
 namespace navigation_bridge::arm {
 
@@ -59,6 +60,13 @@ inline bool validNativeArmFrame(bool crc_ok, bool lowstate_seen,
 inline bool legacyRecoveryAllowed(bool fsm_query_ok, int fsm, bool observed_conflict) {
   return fsm_query_ok && legacyWalkingFsm(fsm) && !observed_conflict;
 }
+
+inline bool validArmProbeOfficialState(const std::string &mode, int fsm, int fsm_mode,
+                                      int mode_code, int fsm_code, int fsm_mode_code) {
+  return mode_code == 0 && fsm_code == 0 && fsm_mode_code == 0 &&
+    mode == "ai" && fsm == 802 && fsm_mode == 0;
+}
+inline int armProbeMinimumFrames(int requested) {return requested < 12 ? 12 : requested;}
 
 // Only native qualification uses this clock; legacy Walking observations keep
 // their original arrival-time behavior. Duplicate/backwards packets never
@@ -172,8 +180,9 @@ private:
 class ZeroWeightRelease {
 public:
   struct Step {bool publish{false};double weight{0.0};};
-  explicit ZeroWeightRelease(std::int64_t started_ns, std::int64_t timeout_ns = 2000000000LL)
-  : started_ns_(started_ns), timeout_ns_(timeout_ns) {}
+  explicit ZeroWeightRelease(std::int64_t started_ns, std::int64_t timeout_ns = 2000000000LL,
+                             int minimum_successes = 10)
+  : started_ns_(started_ns), timeout_ns_(timeout_ns), minimum_successes_(minimum_successes < 10 ? 10 : minimum_successes) {}
 
   Step next(std::int64_t now, bool fresh_state) {
     if (done_ || failed_) return {};
@@ -191,17 +200,19 @@ public:
     if (done_ || failed_) return;
     if (!success) {fail("zero-weight publication failed; marker retained"); return;}
     if (successes_ == 0) first_success_ns_ = now;
+    last_success_ns_ = now;
     ++successes_;
-    if (successes_ >= 10 && now - first_success_ns_ >= 220000000LL) done_ = true;
+    if (successes_ >= minimum_successes_ && now - first_success_ns_ >= 220000000LL) done_ = true;
   }
   bool done() const {return done_;}
   bool failed() const {return failed_;}
   int successes() const {return successes_;}
+  std::int64_t publicationSpanNs() const {return successes_ > 0 ? last_success_ns_ - first_success_ns_ : 0;}
   const char *error() const {return error_;}
 private:
   void fail(const char *message) {failed_ = true;error_ = message;}
-  std::int64_t started_ns_, timeout_ns_, first_success_ns_{0};
-  int successes_{0};
+  std::int64_t started_ns_, timeout_ns_, first_success_ns_{0}, last_success_ns_{0};
+  int minimum_successes_, successes_{0};
   bool done_{false}, failed_{false};
   const char *error_{""};
 };

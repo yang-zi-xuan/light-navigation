@@ -1,10 +1,10 @@
 # 官方运控与独立上身能力
 
-官方控制器的速度接口与 `rt/arm_sdk` 是两条不同通路。查询版本、读取状态成功或 DDS 发布成功，都不能证明运动已执行。新增的独立上身能力默认关闭，启用前必须完成本机的接管、实测关节跟随、返回和交还验收。
+官方控制器的速度接口与 `rt/arm_sdk` 是两条不同通路。查询版本、读取状态成功或 DDS 发布成功，都不能证明运动已执行。本机官方配置开放 `ai/802/0` 的原地上身接入，使用 `integration` 模式，由操作员继续验证实际运动效果；状态明确报告 `motion_validated=false`。
 
 ## 状态与配置
 
-`navigation_bridge_official.yaml` 的 `loco.walking_fsm_ids` 只决定速度出口。`arm_only_fsm_ids` 和 `arm_only_fsm_modes` 独立决定原地上身通路；两份编号列表不能重叠。默认上身列表为空，不能仅凭设备返回 `802` 就把它加入行走列表。
+`navigation_bridge_official.yaml` 的 `loco.walking_fsm_ids` 只决定速度出口。`arm_only_fsm_ids: [802]` 和 `arm_only_fsm_modes: [0]` 独立决定原地上身通路；两份编号列表不能重叠。底层 `LocoConfig` 的上身列表仍默认为空，官方配置显式开放本机状态，不能把 `802` 加入行走列表。
 
 显式配置的上身状态仅在官方 `ai` 模式、FSM 与子模式均匹配时报告 `controller_state=arms_only`。SDK 速度门仍为 `Holding=true`、`Ready=false`，不会发送速度 RPC，包括退出时的零速度。它不切换官方模式，也不释放官方本体运控。
 
@@ -14,11 +14,32 @@
 
 ## 原地接管保护
 
-原地上身候选通路必须读取带有效 CRC、模式一致且新鲜的官方 `rt/lowcmd`，并通过连续 25 秒的参考稳定检查。它保留接管前的 PD 保持力矩：冻结原增益，以原目标误差及速度目标计算前馈；不能直接用实测角和零前馈替换原输出，也不在线追随可能已经混入自身命令的参考。
+原地上身通路必须读取带有效 CRC、模式一致且新鲜的官方 `rt/lowcmd`。`arm_sdk.admission_mode: integration` 只跳过接管前连续 25 秒的参考稳定验收；`qualified` 保留该门槛，也是直接运行 SDK 节点时的默认模式。两种模式都保留接管后的原参考漂移保护。
+
+接管保留原有 PD 保持力矩：冻结原增益，以原目标误差及速度目标计算前馈；不能直接用实测角和零前馈替换原输出，也不在线追随可能已经混入自身命令的参考。
 
 单次接管内所有关节目标都受同一实测锚点约束，累计偏移不超过 0.05 rad。原参考漂移、跟随误差、机身活动、反馈失效或官方状态变化都会触发快速交还。该限制只用于原地小幅资格验证，不授权行走、跑步或 Cartesian 操作。通过这些软件检查仍不能替代本机完整动作验收。
 
 原地候选通路的遗留标记阻止重启后直接以权重 1 恢复。显式 `--release-and-exit` 仅连续发布权重 0 的交还帧；它能确认本进程的发布结果，不能代替硬件接管确认。
+
+## 调用与现场验证
+
+构建后可单独验证真实 SDK 发布，无需启动导航：
+
+```bash
+bash lidar_navigation/scripts/fusion_control.sh arm-probe 12
+```
+
+探针只发送零权重帧，查询前后的官方 `ai/802/0` 状态，报告成功发布次数及 `sdk_call_validated`。它不会调用 `engage`，也不把发布成功报告成运动到位；已有手臂出口或遗留接管标记会阻止探针运行。
+
+操作员现场测试时，使用已有官方入口选择实际末端：
+
+```bash
+bash lidar_navigation/scripts/fusion_control.sh start --controller official --end-effector inspire_dfq
+bash lidar_navigation/scripts/fusion_control.sh arm-status
+```
+
+上身状态应报告 `admission_mode=integration`、`controller.state=arms_only`、`walking=false`。之后可以请求原地小幅手臂动作；实时保护拒绝或中断时会返回具体原因。运动效果及更大范围的动作仍由操作员验证。
 
 ## 因时 DFQ 末端
 

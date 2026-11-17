@@ -55,6 +55,11 @@ case "$action" in
     # Local socket only: works without the ROS environment.
     exec /usr/bin/python3 "$ROOT/scripts/g1_arm_ctl.py" status
     ;;
+  arm-probe)
+    [[ $# -le 2 && "${2:-12}" =~ ^[0-9]{1,3}$ ]] && \
+      (( 10#${2:-12} >= 10 && 10#${2:-12} <= 100 )) || {
+        echo "用法：$0 arm-probe [10..100]" >&2; exit 2; }
+    ;;
   arm-release)
     # Give the arms back to the official controller, whatever a model session left behind.
     if [[ "${2:-}" != --direct ]]; then
@@ -205,6 +210,21 @@ print(dds["network_interface"], dds["domain_id"])' "$share/config/navigation_bri
     exec "$node" --probe-only true --probe-count "${2:-5}" --interface "$interface" --domain "$domain" \
       --rpc-timeout 1.0
     ;;
+  arm-probe)
+    # Calls the arm SDK with zero weight only. It never starts an arm trajectory
+    # or switches the official controller, and refuses an active arm lease.
+    share="$ROOT/install/navigation_bridge/share/navigation_bridge"
+    node="$ROOT/install/navigation_bridge/lib/navigation_bridge/g1_arm_sdk_node"
+    [[ -x "$node" && -f "$share/config/g1_arm_model.json" ]] || {
+      echo "手臂出口尚未构建：bash $ROOT/scripts/fusion_control.sh build" >&2; exit 1; }
+    read -r interface domain admission_mode < <(/usr/bin/python3 -c 'import sys, yaml
+values = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["/**"]["ros__parameters"]
+dds = values["dds"]
+print(dds["network_interface"], dds["domain_id"], values.get("arm_sdk", {}).get("admission_mode", "qualified"))' "$share/config/navigation_bridge_official.yaml")
+    exec "$node" --model "$share/config/g1_arm_model.json" \
+      --end-effector "${G1_END_EFFECTOR:-rubber_hand}" --admission-mode "$admission_mode" \
+      --interface "$interface" --domain "$domain" --probe-only true --probe-count "${2:-12}"
+    ;;
   arm-release)
     # --direct: no arm outlet is running (the stack is down or was killed) but the
     # arms may still be held by its last command. Start the arm outlet for this one
@@ -220,5 +240,5 @@ print(dds["network_interface"], dds["domain_id"])' "$share/config/navigation_bri
     exec "$node" --model "$share/config/g1_arm_model.json" --interface "$interface" --domain "$domain" \
       --release-and-exit true
     ;;
-  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status|controller-probe [次数]|arm-status|arm-release [--direct]}；选项：[--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3|inspire_dfq]" >&2; exit 2 ;;
+  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status|controller-probe [次数]|arm-status|arm-probe [10..100]|arm-release [--direct]}；选项：[--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3|inspire_dfq]" >&2; exit 2 ;;
 esac

@@ -740,6 +740,10 @@ class RobotRuntime:
                 result["controller_walking"] = False
             if controller.get("state") == "arms_only":
                 result["scope"] = "stationary"
+            if controller.get("admission_mode") in ("qualified", "integration"):
+                result["admission_mode"] = controller["admission_mode"]
+            if controller.get("motion_validated") is False:
+                result["motion_validated"] = False
         # Hand positions from the commanded pose while the arms are held, else from the measured one.
         joints = arm.get("q_cmd") if arm.get("engaged") else arm.get("q")
         try:

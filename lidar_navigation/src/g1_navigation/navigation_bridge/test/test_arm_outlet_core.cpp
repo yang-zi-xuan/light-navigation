@@ -21,7 +21,7 @@ struct Rig {
   Output last;
   double fastest{0},largest_weight_step{0};
   int published{0};
-  explicit Rig(const Model &m) : model(m),core(m) {
+  explicit Rig(const Model &m,ArmAdmissionMode admission_mode=ArmAdmissionMode::Qualified) : model(m),core(m,admission_mode) {
     feedback.seen=true;feedback.stamp_ns=now;
     conditions.status_seen=true;conditions.status_ns=now;
     conditions.flags=Fusion|Ready;
@@ -316,6 +316,74 @@ int main(int argc,char **argv) {
     check(reply["error"]=="stationary_anchor_limit"&&rig.core.state()==ArmOutletCore::State::Holding,
           "a second small move cannot exceed the original engage anchor");
     check(std::abs(rig.core.command()[6]-0.34)<1e-9,"rejected anchor escape changes no command");
+  }
+  {  // ---- explicit Integration relaxes only continuous reference qualification
+    Rig qualified(model);stationary(qualified);qualified.feedback.native.stable_for_ns=0;
+    check(qualified.core.engage(qualified.feedback,qualified.conditions,qualified.now)["error"]=="native_reference_unstable"&&
+          qualified.core.status(qualified.feedback,qualified.conditions,qualified.now)["controller"]["admission_mode"]=="qualified",
+          "Qualified remains the default and requires the continuous reference qualification");
+    Rig integration(model,ArmAdmissionMode::Integration);stationary(integration);
+    integration.feedback.native.stable_for_ns=0;
+    check(integration.engage(),"explicit Integration admits a currently safe native reference without waiting 25 seconds");
+    const auto kp=integration.last.kp,kd=integration.last.kd,tau=integration.last.tau;
+    integration.feedback.native.q[1]+=0.005;integration.feedback.native.dq[1]+=0.02;
+    integration.feedback.native.tau[1]+=0.04;integration.feedback.native.kp[1]+=0.00005;
+    integration.feedback.native.kd[1]+=0.00005;integration.tick();
+    check(integration.core.state()==ArmOutletCore::State::Holding&&integration.last.kp==kp&&
+          integration.last.kd==kd&&integration.last.tau==tau,
+          "Integration holds with zero stable time and bounded reference noise without adapting its frozen law");
+    const auto status=integration.core.status(integration.feedback,integration.conditions,integration.now);
+    check(status["controller"]["admission_mode"]=="integration"&&
+          status["controller"]["arm_sdk_available"].asBool()&&
+          !status["controller"]["motion_validated"].asBool()&&!status["controller"]["walking"].asBool(),
+          "Integration reports current SDK availability separately from unvalidated motion and walking");
+    check(integration.move(integration.request("integration-anchor",0.05001,1.0))["error"]=="stationary_anchor_limit",
+          "Integration cannot bypass the original .05 engage anchor");
+    Rig walking(model,ArmAdmissionMode::Integration);
+    check(walking.engage()&&!walking.last.native_pd&&walking.last.tau==Config{},
+          "Integration configuration never changes Walking admission or its zero feedforward");
+    bool invalid=false;
+    try{ArmOutletCore bad(model,static_cast<ArmAdmissionMode>(99));}catch(const std::invalid_argument&){invalid=true;}
+    check(invalid,"an invalid admission enum cannot silently disable qualification");
+  }
+  {  // ---- Integration preserves all native live protection and hand-back paths
+    const auto guarded=[&](const std::function<void(Rig&)> &change,const std::string &reason) {
+      Rig rig(model,ArmAdmissionMode::Integration);stationary(rig);rig.feedback.native.stable_for_ns=0;
+      check(rig.engage(),"Integration native PD engaged");change(rig);rig.tick();
+      check(rig.core.state()==ArmOutletCore::State::Releasing&&rig.core.fault()==reason,
+            "Integration still fast-releases for "+reason);
+    };
+    guarded([](Rig&r){r.feedback.native.valid=false;},"native_reference_invalid");
+    guarded([](Rig&r){r.native_alive=false;r.feedback.native.stamp_ns=r.now-101*kMs;},"native_reference_stale");
+    guarded([](Rig&r){r.conditions.takeover=true;},"manual_takeover");
+    guarded([](Rig&r){r.conditions.flags|=ManualLatched;},"manual_takeover");
+    guarded([](Rig&r){r.conditions.flags|=Paused;},"paused");
+    guarded([](Rig&r){r.feedback.q[6]-=0.05001;},"stationary_tracking_error");
+    guarded([](Rig&r){r.feedback.leg_dq[0]=0.15001;},"body_leg_velocity");
+    guarded([](Rig&r){r.feedback.leg_q[0]+=0.08001;},"body_leg_displacement");
+    guarded([](Rig&r){r.feedback.imu_rpy[0]+=0.05001;},"body_attitude_changed");
+    guarded([](Rig&r){r.feedback.native.tau[7]=3.001;},"native_feedforward_limit");
+    guarded([](Rig&r){r.feedback.native.kp[3]=0;},"native_gains_invalid");
+    guarded([](Rig&r){r.feedback.tau_est[3]+=0.50001;},"native_torque_mismatch");
+    guarded([](Rig&r){r.feedback.native.q[1]+=0.01001;},"native_reference_changed");
+    guarded([](Rig&r){r.feedback.native.dq[1]+=0.05001;},"native_reference_changed");
+    guarded([](Rig&r){r.feedback.native.tau[1]+=0.10001;},"native_reference_changed");
+    guarded([](Rig&r){r.feedback.native.kp[1]+=0.00010001;},"native_reference_changed");
+    guarded([](Rig&r){r.feedback.native.kd[1]+=0.00010001;},"native_reference_changed");
+    guarded([](Rig&r){r.conditions.fsm_id=803;},"stationary_mode_changed");
+    Rig unsynchronized(model,ArmAdmissionMode::Integration);stationary(unsynchronized);
+    unsynchronized.feedback.native.stable_for_ns=0;unsynchronized.feedback.native.stamp_ns-=5*kMs+1;
+    check(unsynchronized.core.engage(unsynchronized.feedback,unsynchronized.conditions,unsynchronized.now)["error"]==
+          "native_reference_unsynchronized","Integration still rejects unsynchronized samples before engagement");
+    Rig tilted(model,ArmAdmissionMode::Integration);stationary(tilted);tilted.feedback.native.stable_for_ns=0;
+    tilted.feedback.imu_rpy[0]=0.30001;
+    check(tilted.core.engage(tilted.feedback,tilted.conditions,tilted.now)["error"]=="body_attitude_invalid",
+          "Integration still rejects an unsafe initial tilt");
+    Rig torque(model,ArmAdmissionMode::Integration);stationary(torque);torque.feedback.native.stable_for_ns=0;
+    torque.feedback.native.q[7]=torque.feedback.q[7];torque.feedback.native.dq[7]=0;
+    torque.feedback.native.tau[7]=2.9;torque.feedback.native.kd[7]=1;torque.feedback.dq[7]=-0.14;
+    check(torque.core.engage(torque.feedback,torque.conditions,torque.now)["error"]=="native_total_torque_limit",
+          "Integration preserves the full PD torque budget, beyond its feedforward-only budget");
   }
   {  // ---- a .04 native request must visibly reach, inside its .01 tolerance ---
     Rig immobile(model);stationary(immobile);check(immobile.engage(),"native PD engaged");

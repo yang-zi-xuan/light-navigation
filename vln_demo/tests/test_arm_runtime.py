@@ -49,12 +49,15 @@ class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
         runtime = RobotRuntime(request=backend.request, controller='official')
         try:
             raw = {'state': 'released', 'engaged': False, 'end_effector': 'rubber_hand',
-                   'controller': {'state': 'arms_only', 'walking': False, 'arm_sdk_available': True}}
+                   'controller': {'state': 'arms_only', 'walking': False, 'arm_sdk_available': True,
+                                  'admission_mode': 'integration', 'motion_validated': False}}
             with patch.object(runtime, 'load_arm_model', side_effect=ValueError('no joints')):
                 result = runtime.arm_summary(raw)
                 self.assertTrue(result['arm_sdk_available'])
                 self.assertFalse(result['controller_walking'])
                 self.assertEqual(result['scope'], 'stationary')
+                self.assertEqual(result['admission_mode'], 'integration')
+                self.assertFalse(result['motion_validated'])
                 raw['controller']['arm_sdk_available'] = False
                 self.assertFalse(runtime.arm_summary(raw)['arm_sdk_available'])
         finally:
@@ -135,7 +138,8 @@ class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
                          (False, 'released', 'rubber_hand', 'body'))
         np.testing.assert_allclose([arm['left'][k] for k in 'xyz'], self.hand('left', False), atol=6e-4)
         self.assertAlmostEqual(arm['left']['y'], -arm['right']['y'], places=2)
-        self.assertNotIn('q', json.dumps(arm), 'raw joint vectors do not belong in the model-facing status')
+        self.assertNotIn('q', arm, 'raw joint vectors do not belong in the model-facing status')
+        self.assertNotIn('q_cmd', arm, 'raw commanded joints do not belong in the model-facing status')
         self.assertLess(len(json.dumps(arm)), 400)
         # A healthy idle arm block must not make the status look like a failure to the compactor.
         self.assertTrue(status['ok'])

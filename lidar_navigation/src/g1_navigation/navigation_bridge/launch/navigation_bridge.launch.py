@@ -118,6 +118,9 @@ def arm_command(executable, model, values, end_effector):
     """Command line of the arm outlet: the official controller's arms through rt/arm_sdk."""
     if end_effector not in END_EFFECTORS:
         raise RuntimeError("G1_END_EFFECTOR must be rubber_hand, dex3 or inspire_dfq: " + end_effector)
+    admission_mode = values.get("arm_sdk", {}).get("admission_mode", "qualified")
+    if admission_mode not in ("qualified", "integration"):
+        raise RuntimeError("arm_sdk.admission_mode must be qualified or integration: " + str(admission_mode))
     dds = values["dds"]
     return [
         executable,
@@ -127,6 +130,7 @@ def arm_command(executable, model, values, end_effector):
         "--status-socket", str(values["ipc"]["socket_path"]),
         "--model", model,
         "--end-effector", end_effector,
+        "--admission-mode", admission_mode,
         "--domain", str(dds["domain_id"]),
         "--interface", str(dds["network_interface"]),
     ]

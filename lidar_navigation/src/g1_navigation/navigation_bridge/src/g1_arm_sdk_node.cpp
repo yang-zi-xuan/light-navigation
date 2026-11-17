@@ -28,6 +28,7 @@
 #include <unitree/robot/channel/channel_factory.hpp>
 #include <unitree/robot/channel/channel_publisher.hpp>
 #include <unitree/robot/channel/channel_subscriber.hpp>
+#include <unitree/robot/b2/motion_switcher/motion_switcher_client.hpp>
 #include <unitree/robot/g1/loco/g1_loco_client.hpp>
 
 using unitree::robot::ChannelFactory;
@@ -51,7 +52,9 @@ struct Options
   std::string topic{"rt/arm_sdk"}, state_topic{"rt/lowstate"}, remote_topic{"rt/wirelesscontroller"};
   std::string marker_path;
   int domain_id{0};
-  bool release_and_exit{false};
+  int probe_count{12};
+  bool release_and_exit{false}, probe_only{false};
+  ArmAdmissionMode admission_mode{ArmAdmissionMode::Qualified};
 };
 Options parseOptions(int argc, char **argv)
 {
@@ -69,6 +72,21 @@ Options parseOptions(int argc, char **argv)
     else if (key == "--state-topic") out.state_topic = value;
     else if (key == "--remote-topic") out.remote_topic = value;
     else if (key == "--marker") out.marker_path = value;
+    else if (key == "--admission-mode") {
+      const std::string mode(value);
+      if (mode == "qualified") out.admission_mode = ArmAdmissionMode::Qualified;
+      else if (mode == "integration") out.admission_mode = ArmAdmissionMode::Integration;
+      else throw std::invalid_argument("--admission-mode must be qualified or integration");
+    } else if (key == "--probe-count") {
+      char *end = nullptr; const long parsed = std::strtol(value, &end, 10);
+      if (*end || end == value || parsed < 10 || parsed > 100)
+        throw std::invalid_argument("--probe-count must be an integer from 10 to 100");
+      out.probe_count = static_cast<int>(parsed);
+    } else if (key == "--probe-only") {
+      if (std::string(value) != "true" && std::string(value) != "false")
+        throw std::invalid_argument("--probe-only must be true or false");
+      out.probe_only = std::string(value) == "true";
+    }
     else if (key == "--domain") {
       char *end = nullptr; const long parsed = std::strtol(value, &end, 10);
       if (*end || end == value || parsed < 0 || parsed > 232) throw std::invalid_argument("Invalid domain");
@@ -80,6 +98,8 @@ Options parseOptions(int argc, char **argv)
     } else throw std::invalid_argument("Unknown option " + key);
   }
   if (out.model_path.empty()) throw std::invalid_argument("--model is required");
+  if (out.probe_only && out.release_and_exit)
+    throw std::invalid_argument("--probe-only and --release-and-exit are mutually exclusive");
   if (out.topic != "rt/arm_sdk") throw std::invalid_argument("The arm outlet may publish only rt/arm_sdk");
   if (out.socket_path.empty() || out.socket_path.size() >= sizeof(sockaddr_un::sun_path))
     throw std::invalid_argument("Invalid socket path");
@@ -147,7 +167,8 @@ private:
   bool set_{false};
 };
 // Same CRC32 as the rest of the Unitree low-level interface (see dds_wrapper/common/crc.h).
-std::uint32_t crc32(const LowCmd_ &command)
+template <typename Message>
+std::uint32_t crc32(const Message &command)
 {
   std::uint32_t result = 0xffffffff;
   const auto *bytes = reinterpret_cast<const unsigned char *>(&command);
@@ -159,6 +180,53 @@ std::uint32_t crc32(const LowCmd_ &command)
     }
   }
   return result;
+}
+
+// The service, direct handback, and SDK probe all use this serialization path.
+LowCmd_ armCommand(const Model &model, const Output &output, std::uint8_t mode_pr, std::uint8_t mode_machine)
+{
+  LowCmd_ command{};
+  command.mode_pr() = mode_pr;command.mode_machine() = mode_machine;
+  for (int i = 0; i < kJoints; ++i) {
+    auto &motor = command.motor_cmd()[model.firstMotor() + i];
+    motor.mode() = static_cast<std::uint8_t>(model.control().motor_mode);
+    motor.q() = static_cast<float>(output.q[i]);motor.dq() = 0.0F;
+    motor.tau() = output.native_pd ? static_cast<float>(output.tau[i]) : 0.0F;
+    motor.kp() = static_cast<float>(output.native_pd ? output.kp[i] : model.control().kp[i]);
+    motor.kd() = static_cast<float>(output.native_pd ? output.kd[i] : model.control().kd[i]);
+  }
+  command.motor_cmd()[model.weightMotor()].q() = static_cast<float>(output.weight);
+  command.crc() = crc32(command);
+  return command;
+}
+
+struct OfficialProbeState {
+  std::string mode, form, error;
+  int mode_code{-1}, fsm_code{-1}, fsm_mode_code{-1}, fsm{0}, fsm_mode{0};
+  bool valid() const {
+    return validArmProbeOfficialState(mode, fsm, fsm_mode, mode_code, fsm_code, fsm_mode_code);
+  }
+  Json::Value json() const {
+    Json::Value out;
+    out["mode"] = mode;out["form"] = form;out["fsm_id"] = fsm;out["fsm_mode"] = fsm_mode;
+    out["rpc_return_codes"] = Json::Value(Json::arrayValue);
+    for (int code : {mode_code, fsm_code, fsm_mode_code}) out["rpc_return_codes"].append(code);
+    if (!error.empty()) out["error"] = error;
+    return out;
+  }
+};
+
+OfficialProbeState readOfficialProbeState()
+{
+  OfficialProbeState out;
+  try {
+    unitree::robot::g1::LocoClient loco;
+    unitree::robot::b2::MotionSwitcherClient switcher;
+    loco.SetTimeout(0.5F);switcher.SetTimeout(0.5F);loco.Init();switcher.Init();
+    out.mode_code = switcher.CheckMode(out.form, out.mode);
+    out.fsm_code = loco.GetFsmId(out.fsm);out.fsm_mode_code = loco.GetFsmMode(out.fsm_mode);
+  } catch (const std::exception &error) {out.error = error.what();}
+  return out;
 }
 
 bool readOfficialFsm(int &fsm)
@@ -185,16 +253,18 @@ int main(int argc, char **argv)
     ArmLease lease;
     // --release-and-exit is an operator action that works without the service socket.
     std::unique_ptr<UnixDatagramReceiver> receiver;
-    if (!options.release_and_exit) receiver = std::make_unique<UnixDatagramReceiver>(options.socket_path);
+    if (!options.release_and_exit && !options.probe_only)
+      receiver = std::make_unique<UnixDatagramReceiver>(options.socket_path);
     std::signal(SIGINT, stopHandler); std::signal(SIGTERM, stopHandler);
     ChannelFactory::Instance()->Init(options.domain_id, options.network_interface);
     initialized = true;
 
-    ArmOutletCore core(model);
+    ArmOutletCore core(model, options.admission_mode);
     std::mutex mutex;
     Feedback feedback;
     Conditions conditions;
     std::uint8_t mode_pr = 0, mode_machine = 0;
+    bool state_crc_ok = false;
     NativeBodyClock native_body_clock;
     std::array<double, kJoints> kp_caps{}, kd_caps{};
     for (int i = 0; i < kJoints; ++i) {
@@ -231,6 +301,7 @@ int main(int argc, char **argv)
     state->InitChannel([&](const void *data) {
       const auto &message = *static_cast<const LowState_ *>(data);
       const auto remote = decodeG1Remote(message.wireless_remote());
+      const bool crc_ok = message.crc() == crc32(message);
       const auto now = steadyNs();
       std::lock_guard<std::mutex> guard(mutex);
       latch_native_header();
@@ -253,6 +324,7 @@ int main(int argc, char **argv)
       if (!feedback.body_seen || !feedback.seen || mode_pr != message.mode_pr() || mode_machine != message.mode_machine())
         feedback.native.valid = false;
       feedback.seen = true; feedback.stamp_ns = now;
+      state_crc_ok = crc_ok;
       mode_pr = message.mode_pr(); mode_machine = message.mode_machine();
       gate.remote(remote, RemoteSource::LowState, now);
       update_native_stability(now);
@@ -291,6 +363,117 @@ int main(int argc, char **argv)
     const auto period = std::chrono::nanoseconds(static_cast<std::int64_t>(1e9 / model.control().rate_hz));
     const auto marker_kind = marker.kind();
     const bool leftover = marker_kind != ArmMarkerKind::Missing;
+    if (options.probe_only) {
+      // This branch never reaches service requests, engage(), Recovery, or
+      // marker mutation. A zero-weight write is still an SDK publication.
+      Json::Value report;
+      report["probe_only"] = true;report["topic"] = options.topic;
+      report["admission_mode"] = options.admission_mode == ArmAdmissionMode::Integration ? "integration" : "qualified";
+      report["motion_validated"] = false;report["hardware_execution_confirmed"] = false;
+      report["robot_command_acceptance_confirmed"] = false;
+      report["velocity_calls"] = 0;report["mode_change_calls"] = 0;
+      report["requested_minimum_frames"] = options.probe_count;
+      report["matched_subscribers"] = Json::Value();
+      report["matched_subscribers_available"] = false;
+      report["matched_subscribers_reason"] = "ChannelPublisher exposes no writer-status API in this SDK; count is unknown";
+      report["before"] = Json::Value();report["after"] = Json::Value();
+      std::string error;
+      std::uint64_t attempted = 0;
+      bool all_weights_zero = true, all_frame_crcs_valid = true, observed = false;
+      Feedback first_observation, last_observation;
+      std::unique_ptr<ChannelPublisher<LowCmd_>> probe_publisher;
+      const auto timeout_ns = 2000000000LL + static_cast<std::int64_t>(options.probe_count * 1e9 / model.control().rate_hz);
+      ZeroWeightRelease probe(steadyNs(), timeout_ns + 2000000000LL, armProbeMinimumFrames(options.probe_count));
+      bool read_before = false;
+      if (leftover) error = "arm_marker_present_operator_handback_required";
+      else {
+        const auto before = readOfficialProbeState();read_before = true;report["before"] = before.json();
+        if (!before.valid()) error = "official_state_before_not_ai_802_mode0";
+        else {
+          // Same publisher class and frame builder as the normal arm outlet.
+          probe_publisher = std::make_unique<ChannelPublisher<LowCmd_>>(options.topic);
+          probe_publisher->InitChannel();
+          auto next_probe = std::chrono::steady_clock::now();
+          while (!probe.done() && !probe.failed() && error.empty()) {
+            const auto now = steadyNs();
+            Feedback current;
+            std::uint8_t current_pr = 0, current_machine = 0;
+            bool source_crc_ok = false;
+            std::int64_t body_ns = 0;
+            {
+              std::lock_guard<std::mutex> guard(mutex);
+              current = feedback;current_pr = mode_pr;current_machine = mode_machine;
+              source_crc_ok = state_crc_ok;body_ns = native_body_clock.stampNs();
+            }
+            bool fresh = current.seen && current.body_seen && source_crc_ok && now >= body_ns &&
+              now - body_ns <= 100000000LL;
+            for (const auto q : current.q) fresh = fresh && std::isfinite(q) && std::abs(q) <= 6.3;
+            const auto step = probe.next(now, fresh);
+            if (!running.load(std::memory_order_acquire)) error = "operator_signal";
+            else if (step.publish) {
+              Output zero;
+              zero.publish = true;zero.q = current.q;zero.weight = step.weight;zero.native_pd = true;
+              const auto command = armCommand(model, zero, current_pr, current_machine);
+              const bool zero_weight = command.motor_cmd()[model.weightMotor()].q() == 0.0F;
+              const bool valid_crc = command.crc() == crc32(command);
+              all_weights_zero = all_weights_zero && zero_weight;
+              all_frame_crcs_valid = all_frame_crcs_valid && valid_crc;
+              if (!zero_weight || !valid_crc) error = "invalid_zero_weight_probe_frame";
+              else {
+                if (!observed) {
+                  first_observation = current;observed = true;
+                  report["mode_pr"] = current_pr;report["mode_machine"] = current_machine;
+                }
+                ++attempted;
+                const bool sent = probe_publisher->Write(command);probe.wrote(steadyNs(), sent);
+                if (!sent) error = "arm_sdk_publish_failed";
+              }
+            }
+            if (probe.failed() && error.empty())
+              error = probe.successes() == 0 ? "fresh_crc_valid_lowstate_unavailable" : "probe_lowstate_lost_or_timed_out";
+            if (!probe.done() && !probe.failed() && error.empty()) {
+              next_probe += period;
+              if (next_probe < std::chrono::steady_clock::now()) next_probe = std::chrono::steady_clock::now();
+              std::this_thread::sleep_until(next_probe);
+            }
+          }
+        }
+      }
+      if (read_before) {
+        const auto after = readOfficialProbeState();report["after"] = after.json();
+        if (!after.valid() && error.empty()) error = "official_state_after_not_ai_802_mode0";
+      }
+      {
+        std::lock_guard<std::mutex> guard(mutex);last_observation = feedback;
+      }
+      if (observed) {
+        Json::Value upper_delta(Json::arrayValue), leg_delta(Json::arrayValue);
+        double maximum_upper = 0, maximum_leg = 0;
+        for (int i = 0; i < kJoints; ++i) {
+          const double delta = last_observation.q[i] - first_observation.q[i];upper_delta.append(delta);
+          maximum_upper = std::max(maximum_upper, std::abs(delta));
+        }
+        for (int i = 0; i < 12; ++i) {
+          const double delta = last_observation.leg_q[i] - first_observation.leg_q[i];leg_delta.append(delta);
+          maximum_leg = std::max(maximum_leg, std::abs(delta));
+        }
+        report["observed_joint_delta_12_28_rad"] = upper_delta;report["observed_leg_delta_0_11_rad"] = leg_delta;
+        report["observed_max_upper_delta_rad"] = maximum_upper;report["observed_max_leg_delta_rad"] = maximum_leg;
+        report["observation_note"] = "Joint differences are observations only, not evidence of executing an arm command";
+      }
+      report["write_attempts"] = Json::UInt64(attempted);report["write_returned_true"] = probe.successes();
+      report["successful_publication_span_s"] = probe.publicationSpanNs() * 1e-9;
+      report["all_published_weights_zero"] = all_weights_zero;
+      report["generated_frame_crcs_valid"] = attempted > 0 && all_frame_crcs_valid;
+      report["sdk_call_validated"] = error.empty() && probe.done() && all_weights_zero && all_frame_crcs_valid;
+      report["ok"] = report["sdk_call_validated"];
+      report["validation_scope"] = "real ChannelPublisher::Write calls on rt/arm_sdk only; no robot acceptance or motion confirmation";
+      if (!error.empty()) report["error"] = error;
+      std::puts(compactJson(report).c_str());
+      remote.reset();native.reset();state.reset();probe_publisher.reset();
+      ChannelFactory::Instance()->Release();
+      return report["ok"].asBool() ? 0 : 1;
+    }
     if (leftover) marker.adopt();
     int official_fsm = 0;
     bool fsm_query_ok = false;
@@ -320,16 +503,8 @@ int main(int argc, char **argv)
         for (const auto q : current.q) fresh = fresh && std::isfinite(q) && std::abs(q) <= 6.3;
         const auto step = handback.next(now, fresh);
         if (step.publish) {
-          LowCmd_ command{};
-          command.mode_pr() = current_pr; command.mode_machine() = current_machine;
-          for (int i = 0; i < kJoints; ++i) {
-            auto &motor = command.motor_cmd()[model.firstMotor() + i];
-            motor.mode() = static_cast<std::uint8_t>(model.control().motor_mode);
-            motor.q() = static_cast<float>(current.q[i]);
-            motor.dq() = 0.0F; motor.tau() = 0.0F; motor.kp() = 0.0F; motor.kd() = 0.0F;
-          }
-          command.motor_cmd()[model.weightMotor()].q() = static_cast<float>(step.weight);
-          command.crc() = crc32(command);
+          Output zero;zero.publish = true;zero.q = current.q;zero.weight = step.weight;zero.native_pd = true;
+          const auto command = armCommand(model, zero, current_pr, current_machine);
           const bool sent = publisher->Write(command);
           handback.wrote(steadyNs(), sent);
         }
@@ -404,18 +579,7 @@ int main(int argc, char **argv)
         if (line != reported) {std::fprintf(stderr, "g1_arm_sdk: %s\n", line.c_str()); reported = line;}
       }
       if (output.publish) {
-        LowCmd_ command{};
-        command.mode_pr() = output_pr; command.mode_machine() = output_machine;
-        for (int i = 0; i < kJoints; ++i) {
-          auto &motor = command.motor_cmd()[model.firstMotor() + i];
-          motor.mode() = static_cast<std::uint8_t>(model.control().motor_mode);
-          motor.q() = static_cast<float>(output.q[i]); motor.dq() = 0.0F;
-          motor.tau() = output.native_pd ? static_cast<float>(output.tau[i]) : 0.0F;
-          motor.kp() = static_cast<float>(output.native_pd ? output.kp[i] : model.control().kp[i]);
-          motor.kd() = static_cast<float>(output.native_pd ? output.kd[i] : model.control().kd[i]);
-        }
-        command.motor_cmd()[model.weightMotor()].q() = static_cast<float>(output.weight);
-        command.crc() = crc32(command);
+        const auto command = armCommand(model, output, output_pr, output_machine);
         const bool sent = publisher->Write(command);
         if (output.native_pd) {
           std::lock_guard<std::mutex> guard(mutex);

@@ -38,6 +38,14 @@ int main() {
   assert(!legacyRecoveryAllowed(true, 802, false));
   assert(!legacyRecoveryAllowed(false, 500, false));
   assert(!legacyRecoveryAllowed(true, 500, true));
+  assert(validArmProbeOfficialState("ai", 802, 0, 0, 0, 0));
+  assert(!validArmProbeOfficialState("ai", 801, 0, 0, 0, 0));
+  assert(!validArmProbeOfficialState("ai", 802, 1, 0, 0, 0));
+  assert(!validArmProbeOfficialState("normal", 802, 0, 0, 0, 0));
+  assert(!validArmProbeOfficialState("ai", 802, 0, 1, 0, 0));
+  assert(!validArmProbeOfficialState("ai", 802, 0, 0, -1, 0));
+  assert(!validArmProbeOfficialState("ai", 802, 0, 0, 0, -1));
+  assert(armProbeMinimumFrames(10) == 12 && armProbeMinimumFrames(12) == 12 && armProbeMinimumFrames(24) == 24);
 
   NativeBodyClock body_clock;
   assert(body_clock.accept(0xfffffffeU, 10));
@@ -88,6 +96,13 @@ int main() {
   assert(write_failed.next(0, true).publish);write_failed.wrote(0, false);
   assert(write_failed.failed() && !write_failed.done() && write_failed.successes() == 0);
   assert(!write_failed.next(20000000LL, true).publish);
+  ZeroWeightRelease probe_count(0, 4000000000LL, armProbeMinimumFrames(24));
+  for (int i = 0; i < 24; ++i) {
+    const auto now = i * 20000000LL;const auto step = probe_count.next(now, true);
+    assert(step.publish && step.weight == 0.0);probe_count.wrote(now, true);
+    assert(probe_count.done() == (i == 23));
+  }
+  assert(probe_count.successes() == 24 && probe_count.publicationSpanNs() == 460000000LL);
 
   std::array<double, 17> kp_caps{}, kd_caps{};kp_caps.fill(60);kd_caps.fill(1.5);
   NativeStabilitySample sample;

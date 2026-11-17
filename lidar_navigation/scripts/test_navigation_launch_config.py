@@ -107,7 +107,8 @@ class NavigationLaunchConfigTests(unittest.TestCase):
             self.assertEqual(float(options[option]), encoder[key])
         self.assertEqual(options['--loco-walking-fsm'], '500,501,801')
         self.assertNotIn('--loco-walking-modes', options)
-        self.assertNotIn('--loco-arm-only-fsm', options)
+        self.assertEqual(options['--loco-arm-only-fsm'], '802')
+        self.assertEqual(options['--loco-arm-only-modes'], '0')
         # A command must outlive the interval between two commands, or the robot stutters.
         self.assertGreater(float(options['--loco-duration']), 2.0 / float(options['--loco-send-rate']))
         values['loco']['walking_fsm_modes'] = [0, 3]
@@ -122,6 +123,8 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         self.assertEqual(options['--loco-arm-only-fsm'], '802')
         self.assertEqual(options['--loco-arm-only-modes'], '0')
         self.assertEqual(options['--loco-walking-fsm'], '500,501,801')
+        values['loco']['arm_only_fsm_ids'] = []
+        self.assertNotIn('--loco-arm-only-fsm', self.bridge.sdk_command('/sdk', values, True, 'official'))
 
     def test_outlet_parameters_must_match_the_selected_controller(self):
         with self.assertRaises(RuntimeError):
@@ -139,12 +142,22 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         self.assertEqual(command, ['/arm', '--socket', '/tmp/g1_arm_outlet.sock',
                                    '--status-socket', '/tmp/g1_navigation_bridge.sock',
                                    '--model', '/share/g1_arm_model.json', '--end-effector', 'dex3',
+                                   '--admission-mode', 'integration',
                                    '--domain', '0', '--interface', 'eth0'])
         dfq = self.bridge.arm_command('/arm', '/share/g1_arm_model.json', values, 'inspire_dfq')
         self.assertEqual(dfq[dfq.index('--end-effector') + 1], 'inspire_dfq')
         with self.assertRaises(RuntimeError):
             self.bridge.arm_command('/arm', '/share/g1_arm_model.json', values, 'gripper')
         self.assertNotEqual(self.bridge.ARM_SOCKET, values['ipc']['socket_path'])
+
+    def test_arm_admission_mode_is_explicit_and_defaults_to_qualified(self):
+        values = self.bridge_values('navigation_bridge_official.yaml')
+        values.pop('arm_sdk')
+        command = self.bridge.arm_command('/arm', '/model', values, 'inspire_dfq')
+        self.assertEqual(command[command.index('--admission-mode') + 1], 'qualified')
+        values['arm_sdk'] = {'admission_mode': 'bypass'}
+        with self.assertRaises(RuntimeError):
+            self.bridge.arm_command('/arm', '/model', values, 'inspire_dfq')
 
     def started(self, **environment):
         """Process command lines the outlet launch would start for one environment."""

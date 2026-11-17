@@ -31,6 +31,7 @@ constexpr double kMinRate=0.1;           // slowest approach to the last waypoin
 constexpr double kNativeFreshS=0.1;
 constexpr double kNativeAnchorLimit=0.05;
 constexpr double kNativeTrackingLimit=0.05;
+enum class ArmAdmissionMode {Qualified,Integration};
 
 struct NativeArmReference {
   bool seen{false},valid{false};
@@ -71,7 +72,11 @@ class ArmOutletCore {
 public:
   enum class State {Released,Engaging,Holding,Moving,Releasing};
 
-  explicit ArmOutletCore(const Model &model) : model_(model) {}
+  explicit ArmOutletCore(const Model &model,ArmAdmissionMode admission_mode=ArmAdmissionMode::Qualified)
+  : model_(model),admission_mode_(admission_mode) {
+    if(admission_mode!=ArmAdmissionMode::Qualified&&admission_mode!=ArmAdmissionMode::Integration)
+      throw std::invalid_argument("invalid arm admission mode");
+  }
 
   // ---- commands -------------------------------------------------------------
   // Take the arms: hold the measured pose and blend the weight in.
@@ -277,6 +282,8 @@ public:
     out["hold"]=hold.empty()?"none":hold;
     if(!fault_.empty())out["fault"]=fault_;
     Json::Value controller(Json::objectValue);
+    controller["admission_mode"]=admission_mode_==ArmAdmissionMode::Integration?"integration":"qualified";
+    controller["motion_validated"]=false;  // configuration/reference checks never establish real motion acceptance
     controller["walking"]=controllerWalking(conditions,now);
     controller["arm_sdk_available"]=controllerArmReady(conditions,now)&&hold.empty()&&feedbackFresh(feedback,now);
     controller["scope"]=conditions.sink==static_cast<std::uint8_t>(SinkKind::Loco)&&
@@ -369,7 +376,8 @@ private:
     if(!f.native.valid)return "native_reference_invalid";
     if(f.native.stamp_ns>now||now-f.native.stamp_ns>ns(kNativeFreshS))return "native_reference_stale";
     if(std::abs(f.stamp_ns-f.native.stamp_ns)>ns(0.005))return "native_reference_unsynchronized";
-    if(f.native.stable_for_ns<ns(kNativeStableS))return "native_reference_unstable";
+    if(admission_mode_==ArmAdmissionMode::Qualified&&f.native.stable_for_ns<ns(kNativeStableS))
+      return "native_reference_unstable";
     if(!sane(f.q)||!sane(f.native.q)||!sane(anchor))return "joint_state_invalid";
     for(int i=0;i<kJoints;++i) {
       const auto &reference=f.native;
@@ -611,6 +619,7 @@ private:
   }
 
   const Model &model_;
+  const ArmAdmissionMode admission_mode_;
   bool native_pd_{false};
   Config native_anchor_{},native_kp_{},native_kd_{},native_tau_{};
   NativeArmReference native_reference_;
