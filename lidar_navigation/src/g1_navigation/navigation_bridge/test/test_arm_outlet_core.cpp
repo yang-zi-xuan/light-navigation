@@ -486,6 +486,76 @@ int main(int argc,char **argv) {
           qualified.core.status(qualified.feedback,qualified.conditions,qualified.now)["fault_detail"]["joint"]==model.jointName(3),
           "Qualified still guards all seventeen source joints with its original limits");
   }
+  {  // ---- first native exit diagnostics do not depend on a later hold reason
+    Rig rig(planned_only_model,ArmAdmissionMode::Integration);stationary(rig);
+    rig.feedback.native.stable_for_ns=0;
+    const auto idle=rig.core.status(rig.feedback,rig.conditions,rig.now);
+    const auto limits=idle["protection_limits"];
+    check(limits["scope"]=="stationary_native_pd"&&
+          limits["body_leg_velocity_rad_s"]==0.15&&limits["body_leg_displacement_rad"]==0.08&&
+          limits["body_roll_pitch_absolute_rad"]==0.3&&limits["body_roll_pitch_change_rad"]==0.05&&
+          limits["body_gyro_norm_rad_s"]==0.35&&limits["body_guard_duration_s"]==0.0,
+          "effective body limits expose their instantaneous engineering thresholds before engagement");
+    check(limits["engage_joint_velocity_rad_s"]==0.15&&
+          limits["active_joint_velocity_rad_s"].asDouble()==model.limits().max_joint_speed&&
+          limits["native_tracking_error_rad"].asDouble()==model.control().tracking_error_rad&&
+          limits["native_feedback_fresh_s"]==0.1&&limits["native_pair_skew_s"]==0.005&&
+          limits["native_torque_mismatch_nm"]==0.5&&!idle.isMember("fault_snapshot"),
+          "native limits and the absence of an exit snapshot are observable without writing");
+    check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"native engagement begins");
+    rig.tick();const double weight=rig.last.weight;
+    rig.feedback.leg_dq[3]=0.15;rig.feedback.leg_dq[7]=-0.16;
+    const auto observed=rig.core.status(rig.feedback,rig.conditions,rig.now);
+    check(observed["hold"]=="body_leg_velocity"&&!observed.isMember("fault_snapshot")&&
+          rig.core.faultSnapshot().isNull(),"status detection never creates a fault snapshot");
+    rig.tick();
+    const auto snapshot=rig.core.faultSnapshot();
+    check(snapshot["reason"]=="body_leg_velocity"&&snapshot["phase"]=="engaging"&&
+          snapshot["weight"].asDouble()==weight&&snapshot["now_ns"].asInt64()==rig.now&&
+          rig.core.state()==ArmOutletCore::State::Releasing,
+          "a real exit freezes its phase, weight and time before reducing ownership");
+    check(snapshot["q"].size()==17&&snapshot["dq"].size()==17&&snapshot["tau_est"].size()==17&&
+          snapshot["leg_q"].size()==12&&snapshot["leg_dq"].size()==12&&
+          snapshot["imu_rpy"].size()==3&&snapshot["imu_gyro"].size()==3&&snapshot["anchor"].size()==17,
+          "the first snapshot retains every reported joint and body input");
+    check(snapshot["leg_dq"][7]==-0.16&&snapshot["trigger"]["field"]=="leg_dq"&&
+          snapshot["trigger"]["motor_index"]==7&&snapshot["trigger"]["actual"]==-0.16&&
+          snapshot["trigger"]["absolute_actual"]==0.16&&snapshot["trigger"]["limit"]==0.15&&
+          snapshot["protection_limits"]==limits,
+          "leg speed diagnosis identifies the triggering raw feedback index and effective limit");
+    rig.feedback.leg_dq.fill(0);rig.feedback.dq[3]=model.limits().max_joint_speed+0.01;
+    check(rig.core.status(rig.feedback,rig.conditions,rig.now)["hold"]=="joint_velocity_limit"&&
+          rig.core.faultSnapshot()==snapshot,"a later different hold reason cannot overwrite the first exit");
+    rig.feedback.dq.fill(0);
+    check(rig.core.status(rig.feedback,rig.conditions,rig.now)["hold"]=="none"&&
+          rig.core.faultSnapshot()==snapshot,"cleared live feedback does not erase the historical cause");
+    rig.core.faultRelease("later_publication_failure",rig.wall);
+    check(rig.core.fault()=="later_publication_failure"&&rig.core.faultSnapshot()==snapshot,
+          "a later adapter fault cannot replace the first native guard snapshot");
+    rig.seconds(1.0);
+    check(rig.core.state()==ArmOutletCore::State::Released&&
+          rig.core.status(rig.feedback,rig.conditions,rig.now)["fault_snapshot"]==snapshot,
+          "the released service still exposes its first exit evidence");
+    check(rig.engage()&&rig.core.faultSnapshot().isNull()&&
+          !rig.core.status(rig.feedback,rig.conditions,rig.now).isMember("fault_snapshot"),
+          "a newly accepted engagement clears the prior session snapshot");
+    for(const bool manual:{false,true}) {
+      Rig guarded(planned_only_model,ArmAdmissionMode::Integration);stationary(guarded);
+      check(guarded.engage(),"native session begins for an independent guard");
+      if(manual)guarded.conditions.takeover=true;
+      else {guarded.feedback_alive=false;guarded.feedback.stamp_ns=guarded.now-101*kMs;}
+      guarded.tick();const std::string reason=manual?"manual_takeover":"joint_state_stale";
+      check(guarded.core.state()==ArmOutletCore::State::Releasing&&guarded.core.fault()==reason&&
+            guarded.core.faultSnapshot()["reason"]==reason,
+            "diagnostics preserve the existing "+reason+" handback protection");
+    }
+    Rig qualified(model);stationary(qualified);
+    const auto qualified_limits=qualified.core.status(qualified.feedback,qualified.conditions,qualified.now)["protection_limits"];
+    check(qualified_limits["active_joint_velocity_rad_s"]==0.15&&
+          qualified_limits["native_tracking_error_rad"]==0.05&&qualified_limits["anchor_limit_rad"]==0.05&&
+          qualified_limits["requires_qualified_stability"].asBool(),
+          "diagnostics report Qualified limits without changing their behavior");
+  }
   {  // ---- actual Integration paths are checked independently of planned paths
     const Model &model=monitored_model;
     for(const std::string phase:{"engaging","holding","moving","releasing"}) {

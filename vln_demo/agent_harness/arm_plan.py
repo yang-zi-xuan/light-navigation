@@ -35,11 +35,13 @@ _MIRROR = np.array([1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
 # forward at waist height, clear of the hip and of the chest.
 _READY_LEFT = np.array([0.25, 0.2, 0.06])
 # Fixed operation budgets, independent of wall-clock scheduling and request speed.
-_IK_SEEDS = 64
-_MAX_GOALS = 10
-_SEARCH_ITERATIONS = 260
-_MAX_NODES = 160
-_CLEARANCE_BUDGET = 4200
+# More branches may be explored without changing edge checks, output timing,
+# or the direct/ready fast paths; every search still stops at these bounds.
+_IK_SEEDS = 128
+_MAX_GOALS = 20
+_SEARCH_ITERATIONS = 520
+_MAX_NODES = 320
+_CLEARANCE_BUDGET = 8400
 _TREE_STEP_RAD = 0.4
 _OUTPUT_STEP_RAD = 0.15
 _PRIMES = (2, 3, 5, 7, 11, 13, 17)

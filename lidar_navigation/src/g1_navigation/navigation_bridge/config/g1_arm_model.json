@@ -103,12 +103,12 @@
   "limits": {
     "joint_margin_rad": 0.03,
     "max_joint_speed_rad_s": 0.5,
-    "max_points": 64,
-    "max_duration_s": 60.0,
+    "max_points": 128,
+    "max_duration_s": 180.0,
     "min_segment_s": 0.02,
     "start_tolerance_rad": 0.05,
     "max_check_step_rad": 0.05,
-    "basis": "关节速度上限 0.5 rad/s 取自宇树 g1_arm7_sdk_dds_example 的 max_joint_velocity；其余为本工程取值"
+    "basis": "关节速度上限 0.5 rad/s 取自宇树 g1_arm7_sdk_dds_example 的 max_joint_velocity；其余为本工程取值。轨迹点数从 64 扩至 128、总时长从 60 扩至 180 秒，允许更长或更细分的慢速路径，不提高速度、力矩或放宽实际状态保护；到位误差、起点连续性与失联交还要求保持原值"
   },
   "control": {
     "rate_hz": 50.0,

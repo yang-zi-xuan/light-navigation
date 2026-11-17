@@ -385,6 +385,27 @@ class ArmPlanTests(unittest.TestCase):
         into_chest = pose(self.dfq, left_shoulder_yaw=-1.3, left_elbow=-.6)
         self.assertIsNotNone(check_path(self.dfq, np.zeros(JOINTS), [into_chest])[1])
 
+    def test_requested_dfq_motion_fits_five_seconds_without_raising_joint_limits(self):
+        start = np.array([.012334,-.030821,-.089831,.257613,.192059,.025203,1.204475,
+                          -.045049,.001019,.101015,.23543,-.154932,.02132,1.25228,
+                          .077214,.014429,-.126793])
+        slow = plan_arm_move(self.dfq, start, 'left', [.1, 0, .2], relative=True, speed_m_s=.02)
+        faster = plan_arm_move(self.dfq, start, 'left', [.1, 0, .2], relative=True, speed_m_s=.08)
+        self.assertGreater(slow['duration_s'], 10.)
+        self.assertLess(faster['duration_s'], 5.)
+        self.assertEqual(slow['points'], faster['points'])
+        self.assertEqual(check_path(self.dfq, start, full(faster)), (None, None))
+        previous = start
+        for point, seconds in zip(full(faster), faster['dt']):
+            velocity = (point - previous) / seconds
+            self.assertLessEqual(float(np.max(np.abs(velocity))),
+                                 self.dfq.data['limits']['max_joint_speed_rad_s'] * JOINT_SPEED_SHARE + 1e-9)
+            for fraction in np.linspace(0., 1., 11):
+                q = previous + fraction * (point - previous)
+                tip_speed = np.linalg.norm(self.dfq.jacobian(q, 'left') @ velocity[self.dfq.arm_slice('left')])
+                self.assertLessEqual(float(tip_speed), .08 + 1e-9)
+            previous = point
+
     def test_joint_tree_routes_around_an_obstacle_and_shortcuts_keep_the_history(self):
         # A planar configuration obstacle isolates the tree algorithm from IK.
         # The direct edge intersects a radius-.5 forbidden disk; the side
@@ -425,6 +446,67 @@ class ArmPlanTests(unittest.TestCase):
             self.assertIsNone(path)
             self.assertTrue(reached)
             self.assertLessEqual(calls.call_count, 80 + arm_plan._IK_SEEDS + 1)
+
+    def test_cartesian_fast_paths_do_not_spend_the_detour_search_budget(self):
+        with patch.object(arm_plan, '_joint_detour', side_effect=AssertionError('unexpected tree search')):
+            direct = plan_arm_move(self.model, self.forward, 'left', [0.35, 0.2, 0.3])
+            ready = plan_arm_move(self.model, self.hanging, 'left', [0.30, 0.10, 0.40])
+        self.assertEqual(direct['detour_kind'], 'none')
+        self.assertEqual(ready['detour_kind'], 'ready')
+
+    def test_unreachable_ik_search_exhausts_its_finite_seed_list(self):
+        with patch.object(arm_plan, 'solve_position', return_value=(self.forward, False)) as solve:
+            path, reached, blocking = arm_plan._joint_detour(self.model, self.forward, 'left', np.zeros(3))
+        self.assertIsNone(path)
+        self.assertFalse(reached)
+        self.assertIsNone(blocking)
+        self.assertEqual(solve.call_count, arm_plan._IK_SEEDS)
+
+    def test_goal_collection_and_failed_tree_expansion_have_separate_bounds(self):
+        # Every IK solve yields a distinct valid goal. The edge checker rejects
+        # every connection, so neither a goal nor a new tree node can finish it.
+        goals = []
+        for number in range(arm_plan._MAX_GOALS):
+            q = self.forward.copy()
+            q[WAIST] = .1 + .07 * number
+            self.assertTrue(self.model.within_limits(q))
+            goals.append(q)
+        iterations = 9
+        with patch.object(arm_plan, 'solve_position', side_effect=[(q, True) for q in goals]) as solve, \
+                patch.object(arm_plan, '_endpoint_blocking', return_value=None), \
+                patch.object(arm_plan, '_moving_clearances', return_value={'torso': 1.0}), \
+                patch.object(arm_plan._SearchChecks, 'edge', return_value=None) as edges, \
+                patch.object(arm_plan, '_SEARCH_ITERATIONS', iterations):
+            path, reached, _ = arm_plan._joint_detour(self.model, self.forward, 'left', np.zeros(3))
+        self.assertIsNone(path)
+        self.assertTrue(reached)
+        self.assertEqual(solve.call_count, arm_plan._MAX_GOALS)
+        self.assertEqual(edges.call_count, arm_plan._MAX_GOALS + iterations)
+
+    def test_tree_stops_at_its_node_bound_even_with_unused_iterations(self):
+        # Partial expansions always succeed, while the final connection is
+        # blocked. This consumes nodes without exhausting collision queries.
+        start = self.forward.copy()
+        start[WAIST] = -1.0
+        goal = start.copy()
+        goal[WAIST] = 1.0
+        accepted = []
+        def edge(previous, point, history):
+            if np.array_equal(point, goal):
+                return None
+            accepted.append(point.copy())
+            return history
+        nodes = 8
+        with patch.object(arm_plan, 'solve_position', return_value=(goal, True)), \
+                patch.object(arm_plan, '_endpoint_blocking', return_value=None), \
+                patch.object(arm_plan, '_moving_clearances', return_value={'torso': 1.0}), \
+                patch.object(arm_plan._SearchChecks, 'edge', side_effect=edge), \
+                patch.object(arm_plan, '_MAX_NODES', nodes), \
+                patch.object(arm_plan, '_SEARCH_ITERATIONS', 100):
+            path, reached, _ = arm_plan._joint_detour(self.model, start, 'left', np.zeros(3))
+        self.assertIsNone(path)
+        self.assertTrue(reached)
+        self.assertEqual(len(accepted), nodes - 1)
 
     def test_detour_edges_preserve_the_initial_overlap_escape_history(self):
         start = np.zeros(JOINTS)

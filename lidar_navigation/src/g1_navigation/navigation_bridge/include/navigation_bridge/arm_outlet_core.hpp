@@ -106,6 +106,7 @@ public:
     }
     q_cmd_=feedback.q;weight_=0;state_=State::Engaging;fault_.clear();
     source_reference_change_detail_=Json::Value();
+    fault_snapshot_=Json::Value();
     over_since_=clean_since_=-1;resets_=0;last_tick_=now;
     result["ok"]=true;result["accepted"]=true;
     return result;
@@ -247,12 +248,16 @@ public:
     if(state_!=State::Releasing) {
       // Conditions under which the arms must go back to the official controller.
       if(!statusFresh(conditions,now)){finishActive("interrupted","controller_status_lost",wall_ns);
+        captureNativeFault("controller_status_lost",feedback,conditions,now);
         beginRelease(native_pd_?model_.control().fast_release_s:model_.control().release_s,"controller_status_lost");}
-      else if(!controllerArmReady(conditions,now)){finishActive("interrupted","controller_not_ready",wall_ns);beginRelease(model_.control().fast_release_s,"controller_not_ready");}
+      else if(!controllerArmReady(conditions,now)){finishActive("interrupted","controller_not_ready",wall_ns);
+        captureNativeFault("controller_not_ready",feedback,conditions,now);
+        beginRelease(model_.control().fast_release_s,"controller_not_ready");}
       else if(native_pd_) {
         std::string problem=stationaryProblem(feedback,conditions,now);
         if(problem.empty())problem=measured_collision;
         if(!problem.empty()) {
+          captureNativeFault(problem,feedback,conditions,now);
           if(problem=="native_reference_changed"&&source_reference_change_detail_.isNull())
             source_reference_change_detail_=sourceReferenceChange(feedback);
           finishActive("interrupted",problem,wall_ns);beginRelease(model_.control().fast_release_s,problem);
@@ -264,7 +269,10 @@ public:
         finishActive("interrupted","joint_state_lost",wall_ns);beginRelease(model_.control().release_s,"joint_state_lost");
       }
     }
-    if(releasing_at_start&&!measured_collision.empty())faultRelease(measured_collision,wall_ns);
+    if(releasing_at_start&&!measured_collision.empty()) {
+      captureNativeFault(measured_collision,feedback,conditions,now);
+      faultRelease(measured_collision,wall_ns);
+    }
     if(state_==State::Engaging) {
       weight_=std::min(1.0,weight_+dt/model_.control().engage_s);
       if(weight_>=1.0)state_=State::Holding;
@@ -274,6 +282,7 @@ public:
       if(native_pd_) {
         const std::string problem=stationaryOutputProblem(feedback,q_cmd_);
         if(!problem.empty()) {
+          captureNativeFault(problem,feedback,conditions,now);
           q_cmd_=before;finishActive("interrupted",problem,wall_ns);
           beginRelease(model_.control().fast_release_s,problem);
         }
@@ -306,6 +315,8 @@ public:
     }
     out["hold"]=hold.empty()?"none":hold;
     if(!fault_.empty())out["fault"]=fault_;
+    out["protection_limits"]=protectionLimits();
+    if(!fault_snapshot_.isNull())out["fault_snapshot"]=fault_snapshot_;
     const auto reference_limits=sourceReferenceChangeLimits();
     Json::Value source_limits(Json::objectValue);
     source_limits["q_rad"]=reference_limits.q_rad;source_limits["dq_rad_s"]=reference_limits.dq_rad_s;
@@ -373,6 +384,7 @@ public:
   // True while a command of this process may still be in effect on the robot.
   bool holdsArms() const {return state_!=State::Released;}
   bool nativePdActive() const {return native_pd_&&state_!=State::Released;}
+  const Json::Value &faultSnapshot() const {return fault_snapshot_;}
   const char *stateName() const {
     switch(state_) {
       case State::Released: return "released";
@@ -413,6 +425,84 @@ private:
   }
   double nativeTrackingLimit() const {
     return qualifiedAdmission()?kNativeTrackingLimit:model_.control().tracking_error_rad;
+  }
+  Json::Value protectionLimits() const {
+    Json::Value out(Json::objectValue);
+    out["scope"]="stationary_native_pd";
+    out["admission_mode"]=qualifiedAdmission()?"qualified":"integration";
+    out["body_leg_velocity_rad_s"]=0.15;out["body_leg_displacement_rad"]=0.08;
+    out["body_roll_pitch_absolute_rad"]=0.3;out["body_roll_pitch_change_rad"]=0.05;
+    out["body_gyro_norm_rad_s"]=0.35;out["body_guard_duration_s"]=0.0;
+    out["engage_joint_velocity_rad_s"]=0.15;
+    out["active_joint_velocity_rad_s"]=qualifiedAdmission()?0.15:model_.limits().max_joint_speed;
+    out["native_tracking_error_rad"]=nativeTrackingLimit();
+    out["native_feedback_fresh_s"]=kNativeFreshS;out["native_pair_skew_s"]=0.005;
+    out["native_torque_mismatch_nm"]=0.5;out["qualified_stable_s"]=kNativeStableS;
+    out["requires_qualified_stability"]=qualifiedAdmission();
+    out["anchor_limit_rad"]=qualifiedAdmission()?Json::Value(kNativeAnchorLimit):Json::Value();
+    out["measured_collision_check_enabled"]=integrationMeasuredCollisionCheck();
+    out["command_joint_speed_rad_s"]=model_.limits().max_joint_speed;
+    out["start_tolerance_rad"]=model_.limits().start_tolerance;
+    out["max_points"]=model_.limits().max_points;out["max_duration_s"]=model_.limits().max_duration_s;
+    out["min_segment_s"]=model_.limits().min_segment_s;
+    out["path_check_step_rad"]=model_.limits().max_check_step;
+    out["status_stale_s"]=model_.control().status_stale_s;
+    out["engage_s"]=model_.control().engage_s;out["release_s"]=model_.control().release_s;
+    out["fast_release_s"]=model_.control().fast_release_s;
+    out["native_zero_evidence_min_s"]=0.22;out["native_zero_evidence_min_frames"]=10;
+    out["native_arrival_error_rad"]=std::min(0.01,model_.control().arrival_error_rad);
+    out["arrival_wait_s"]=model_.control().arrival_wait_s;
+    Config torque{},kp{},kd{},lower{},upper{};
+    for(int i=0;i<kJoints;++i) {
+      torque[i]=nativeTorqueLimit(i);kp[i]=model_.control().kp[i];
+      kd[i]=i<kWaist?3.0:model_.control().kd[i];lower[i]=model_.lower(i);upper[i]=model_.upper(i);
+    }
+    out["native_torque_limits_nm"]=array(torque);out["native_kp_upper"]=array(kp);
+    out["native_kd_upper"]=array(kd);out["joint_lower_rad"]=array(lower);out["joint_upper_rad"]=array(upper);
+    const auto reference=sourceReferenceChangeLimits();Json::Value limits(Json::objectValue);
+    limits["q_rad"]=reference.q_rad;limits["dq_rad_s"]=reference.dq_rad_s;
+    limits["tau_nm"]=reference.tau_nm;limits["kp"]=reference.kp;limits["kd"]=reference.kd;
+    out["source_reference_change_limits"]=limits;
+    return out;
+  }
+  template<std::size_t N> static Json::Value snapshotArray(const std::array<double,N> &values) {
+    Json::Value out(Json::arrayValue);
+    for(const double value:values)out.append(std::isfinite(value)?Json::Value(value):Json::Value());
+    return out;
+  }
+  void captureNativeFault(const std::string &reason,const Feedback &f,const Conditions &c,std::int64_t now) {
+    if(!native_pd_||!fault_snapshot_.isNull())return;
+    Json::Value snapshot(Json::objectValue);
+    snapshot["reason"]=reason;snapshot["phase"]=stateName();snapshot["weight"]=weight_;
+    snapshot["now_ns"]=Json::Int64(now);snapshot["feedback_stamp_ns"]=Json::Int64(f.stamp_ns);
+    snapshot["native_stamp_ns"]=Json::Int64(f.native.stamp_ns);
+    snapshot["status_stamp_ns"]=Json::Int64(c.status_ns);
+    snapshot["q"]=snapshotArray(f.q);snapshot["dq"]=snapshotArray(f.dq);
+    snapshot["tau_est"]=snapshotArray(f.tau_est);
+    snapshot["leg_q"]=snapshotArray(f.leg_q);snapshot["leg_dq"]=snapshotArray(f.leg_dq);
+    snapshot["imu_rpy"]=snapshotArray(f.imu_rpy);snapshot["imu_gyro"]=snapshotArray(f.imu_gyro);
+    snapshot["anchor"]=snapshotArray(native_anchor_);snapshot["q_cmd"]=snapshotArray(q_cmd_);
+    snapshot["leg_anchor"]=snapshotArray(native_leg_anchor_);snapshot["imu_rpy_anchor"]=snapshotArray(native_rpy_anchor_);
+    snapshot["fsm_id"]=c.fsm_id;snapshot["fsm_mode"]=c.fsm_mode;
+    snapshot["protection_limits"]=protectionLimits();
+    Json::Value detail(Json::objectValue);
+    if(reason=="body_leg_velocity")for(std::size_t i=0;i<f.leg_dq.size();++i) {
+      if(std::abs(f.leg_dq[i])<=0.15)continue;
+      detail["field"]="leg_dq";detail["motor_index"]=static_cast<int>(i);
+      detail["actual"]=f.leg_dq[i];detail["absolute_actual"]=std::abs(f.leg_dq[i]);detail["limit"]=0.15;break;
+    }
+    if(reason=="joint_velocity_limit"||reason=="joint_velocity_not_stationary") {
+      const double limit=reason=="joint_velocity_not_stationary"?0.15:
+        (qualifiedAdmission()?0.15:model_.limits().max_joint_speed);
+      for(int i=0;i<kJoints;++i) {
+        if(std::abs(f.dq[i])<=limit)continue;
+        detail["field"]="dq";detail["joint"]=model_.jointName(i);
+        detail["joint_index"]=i;detail["motor_index"]=model_.firstMotor()+i;
+        detail["actual"]=f.dq[i];detail["absolute_actual"]=std::abs(f.dq[i]);detail["limit"]=limit;break;
+      }
+    }
+    if(!detail.empty())snapshot["trigger"]=detail;
+    fault_snapshot_=std::move(snapshot);
   }
   Control::ReferenceChangeLimits sourceReferenceChangeLimits() const {
     if(!qualifiedAdmission())return model_.control().integration_reference_limits;
@@ -719,6 +809,7 @@ private:
   Config native_anchor_{},native_kp_{},native_kd_{},native_tau_{};
   NativeArmReference native_reference_;
   Json::Value source_reference_change_detail_;
+  Json::Value fault_snapshot_;
   std::array<std::optional<PathClearance>,2> measured_clearance_;
   Conditions native_conditions_;
   std::array<double,12> native_leg_anchor_{};
