@@ -50,7 +50,8 @@ class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
         try:
             raw = {'state': 'released', 'engaged': False, 'end_effector': 'rubber_hand',
                    'controller': {'state': 'arms_only', 'walking': False, 'arm_sdk_available': True,
-                                  'admission_mode': 'integration', 'motion_validated': False}}
+                                  'admission_mode': 'integration', 'motion_validated': False,
+                                  'motion_range': 'model_joint_limits'}}
             with patch.object(runtime, 'load_arm_model', side_effect=ValueError('no joints')):
                 result = runtime.arm_summary(raw)
                 self.assertTrue(result['arm_sdk_available'])
@@ -58,6 +59,7 @@ class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result['scope'], 'stationary')
                 self.assertEqual(result['admission_mode'], 'integration')
                 self.assertFalse(result['motion_validated'])
+                self.assertEqual(result['motion_range'], 'model_joint_limits')
                 raw['controller']['arm_sdk_available'] = False
                 self.assertFalse(runtime.arm_summary(raw)['arm_sdk_available'])
         finally:
@@ -244,6 +246,10 @@ class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
         receipt, _ = await self.runtime.call('robot_arm_move', move('up', x=target[0], y=target[1], z=target[2]))
         self.assertTrue(receipt['arrived'], receipt)
         self.assertEqual(receipt['via'], expected['via'])
+        self.assertEqual(receipt['path_m'], expected['path_m'])
+        self.assertEqual(receipt['speed_m_s'], expected['speed_m_s'])
+        self.assertTrue(receipt['detour'])
+        self.assertEqual(receipt['detour_kind'], expected['detour_kind'])
         np.testing.assert_allclose(receipt['reached'], target, atol=3e-3)
         # A target whose straight line is clear reports no detour.
         direct, _ = await self.runtime.call('robot_arm_move', move('side', x=0.0, y=0.05, z=0.0, relative=True))
@@ -276,6 +282,63 @@ class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
         again, _ = await self.runtime.call('robot_arm_move', move('next', x=0.0, y=0.0, z=0.03, relative=True))
         self.assertTrue(again['arrived'], again)
         self.assertEqual(self.backend.arm_ops().count('arm_engage'), 1)
+
+    async def test_stop_remains_responsive_during_path_search_and_fences_its_result(self):
+        import threading
+        from unittest.mock import patch
+        from agent_harness.arm_plan import plan_arm_move
+        searching, finish = threading.Event(), threading.Event()
+        def delayed_plan(*args, **kwargs):
+            searching.set()
+            if not finish.wait(3):
+                raise AssertionError('test did not release path search')
+            return plan_arm_move(*args, **kwargs)
+        arguments = move('searching', x=0, y=0.02, z=0, relative=True)
+        with patch('agent_harness.arm_plan.plan_arm_move', side_effect=delayed_plan):
+            task = asyncio.create_task(self.runtime.call('robot_arm_move', arguments))
+            try:
+                deadline = time.monotonic() + 3
+                while not searching.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                self.assertTrue(searching.is_set(), 'path search never started')
+                started = time.monotonic()
+                stopped, _ = await self.runtime.call('robot_stop', {'reason': 'cancel path search'})
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertTrue(stopped['ok'], stopped)
+            finally:
+                finish.set()
+            result, _ = await task
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertFalse(result['dispatched'])
+        self.assertEqual(self.backend.arm_ops().count('arm_move'), 0)
+        replayed, _ = await self.runtime.call('robot_arm_move', arguments)
+        self.assertEqual(replayed['status'], 'cancelled')
+        self.assertEqual(self.backend.arm_ops().count('arm_move'), 0)
+
+    async def test_stop_during_engage_hands_back_a_late_acknowledgement(self):
+        from unittest.mock import patch
+        acknowledged, deliver = asyncio.Event(), asyncio.Event()
+        original_rpc = self.runtime.rpc
+        async def delayed_engage(payload, *args, **kwargs):
+            reply = await original_rpc(payload, *args, **kwargs)
+            if payload.get('op') == 'arm_engage':
+                acknowledged.set()
+                await deliver.wait()
+            return reply
+        with patch.object(self.runtime, 'rpc', side_effect=delayed_engage):
+            task = asyncio.create_task(self.runtime.call('robot_arm_move', move('late_engage')))
+            try:
+                await asyncio.wait_for(acknowledged.wait(), timeout=3)
+                stopped, _ = await self.runtime.call('robot_stop', {'reason': 'stop while engaging'})
+                self.assertTrue(stopped['ok'], stopped)
+            finally:
+                deliver.set()
+            result, _ = await task
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertTrue(result['handback']['accepted'])
+        self.assertEqual(self.backend.arm_ops().count('arm_move'), 0)
+        self.assertEqual(self.backend.arm_ops().count('arm_release'), 1)
+        self.sim.wait(lambda arm: arm['state'] == 'released')
 
     async def test_a_long_move_returns_while_still_moving_and_query_follows_it(self):
         from unittest.mock import patch

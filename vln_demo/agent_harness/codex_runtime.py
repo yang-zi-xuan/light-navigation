@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import hashlib
 import json
 import math
@@ -112,6 +113,7 @@ class RobotRuntime:
         # Arm moves wait for arrival under their own lock, so a stop, a query or a
         # walking command is never held up behind a moving arm.
         self.arm_lock = asyncio.Lock()
+        self.arm_stop_generation = 0
         self.arm_model = None
         self.arm_end_effector = None
         self.arm_engaged = saved.get("arm_engaged", False)
@@ -744,6 +746,8 @@ class RobotRuntime:
                 result["admission_mode"] = controller["admission_mode"]
             if controller.get("motion_validated") is False:
                 result["motion_validated"] = False
+            if controller.get("motion_range") in ("model_joint_limits", "engage_anchor"):
+                result["motion_range"] = controller["motion_range"]
         # Hand positions from the commanded pose while the arms are held, else from the measured one.
         joints = arm.get("q_cmd") if arm.get("engaged") else arm.get("q")
         try:
@@ -801,6 +805,7 @@ class RobotRuntime:
         from .arm_plan import ArmPlanError, plan_arm_move
         rid = args["request_id"]
         signature = json.dumps(["robot_arm_move", args], sort_keys=True, allow_nan=False)
+        stop_generation = self.arm_stop_generation
         async with self.arm_lock:
             if rid in self.records:
                 if self.records[rid]["signature"] != signature:
@@ -810,9 +815,20 @@ class RobotRuntime:
                 return failure("unresolved_arm_motion: query it or call robot_stop before a new arm command")
             if len(self.records) >= 4096:
                 return failure("session_receipt_limit: stop and start a new session")
+            def cancelled_before_dispatch():
+                receipt = {**failure("arm_move_cancelled_before_dispatch", dispatched=False),
+                           "request_id": rid, "status": "cancelled", "arrived": False}
+                self.records[rid] = {"signature": signature, "owner": self.owner, "backend": "arm",
+                                     "receipt": receipt}
+                self.save()
+                return receipt
+            if stop_generation != self.arm_stop_generation:
+                return cancelled_before_dispatch()
             arm = await self.arm_state()
             if "unavailable" in arm:
                 return failure("arm_unavailable", reason=arm["unavailable"], dispatched=False)
+            if stop_generation != self.arm_stop_generation:
+                return cancelled_before_dispatch()
             if not arm.get("engaged"):
                 # Take the arms where they are; the plan then starts from a pose that holds still.
                 taken = await self.rpc({"op": "arm_engage", "owner": self.arm_owner()}, 1500)
@@ -821,6 +837,16 @@ class RobotRuntime:
                                    dispatched=False)
                 self.arm_engaged = True
                 self.save()
+                if stop_generation != self.arm_stop_generation:
+                    # A stop may precede the acknowledgement of a newly sent
+                    # engage. Give that late ownership back before returning.
+                    handback = await self.arm_handback("stopped_during_engage")
+                    receipt = cancelled_before_dispatch()
+                    receipt["handback"] = handback
+                    if handback and not (handback.get("accepted") or handback.get("ok")):
+                        receipt["arm_outcome_unknown"] = True
+                    self.save()
+                    return receipt
                 arm = taken.get("arm") if isinstance(taken.get("arm"), dict) else await self.arm_state()
             if arm.get("state") == "engaging":
                 # Taken a moment ago, by this call or the previous one: wait for the blend-in.
@@ -835,13 +861,24 @@ class RobotRuntime:
             self.arm_engaged = True
             try:
                 model = self.load_arm_model(arm.get("end_effector") or active_end_effector())
-                plan = plan_arm_move(model, arm.get("q_cmd"), args["side"], [args["x"], args["y"], args["z"]],
-                                     relative=bool(args.get("relative", False)), speed_m_s=args.get("speed_m_s"))
+                # Search can take longer than a direct path. Keep stop/query
+                # responsive, and fence its result if a stop arrives meanwhile.
+                plan = await asyncio.get_running_loop().run_in_executor(None, functools.partial(
+                    plan_arm_move, model, copy.deepcopy(arm.get("q_cmd")), args["side"],
+                    [args["x"], args["y"], args["z"]], relative=bool(args.get("relative", False)),
+                    speed_m_s=args.get("speed_m_s")))
             except ArmPlanError as exc:
                 # Nothing was sent: the arm keeps holding where it is.
+                if stop_generation != self.arm_stop_generation:
+                    return cancelled_before_dispatch()
                 return failure(exc.code, detail=str(exc), dispatched=False, side=args["side"], **exc.facts)
+            if stop_generation != self.arm_stop_generation:
+                return cancelled_before_dispatch()
             wire_id = hashlib.sha256((self.arm_owner() + ":" + rid).encode()).hexdigest()[:32]
             summary = {key: plan[key] for key in ("side", "target", "start", "distance_m", "duration_s", "warnings")}
+            for key in ("path_m", "speed_m_s", "detour", "detour_kind"):
+                if key in plan:
+                    summary[key] = plan[key]
             if "via" in plan:
                 summary["via"] = plan["via"]
             record = {"signature": signature, "wire_id": wire_id, "owner": self.owner, "backend": "arm",
@@ -893,6 +930,9 @@ class RobotRuntime:
                    "duration_s": plan["duration_s"], "arm_outcome_unknown": False}
         if "via" in plan:
             receipt["via"] = plan["via"]
+        for key in ("path_m", "speed_m_s", "detour", "detour_kind"):
+            if key in plan:
+                receipt[key] = plan[key]
         if plan.get("warnings"):
             receipt["warnings"] = plan["warnings"]
         if status == "executing":
@@ -947,6 +987,7 @@ class RobotRuntime:
 
     async def arm_stop(self, reason):
         """Stop a moving arm of this session; the arms stay held. None when the arms were never used."""
+        self.arm_stop_generation += 1
         records = [record for record in self.records.values() if record["backend"] == "arm" and record.get("wire_id")]
         if not self.arm_engaged and not records:
             return None

@@ -91,6 +91,7 @@ struct Capsule {Vec3 a,b;double radius{0};};
 struct ArmPoints {Vec3 shoulder,elbow,wrist,tool,tip;};
 struct Control {
   double rate_hz{50},kp[kJoints]{},kd[kJoints]{};
+  Config torque_limit{};
   int motor_mode{1};
   double engage_s{1},release_s{0.8},fast_release_s{0.2},rate_ramp_s{0.25},lowstate_hold_s{0.1},
          lowstate_release_s{1},status_stale_s{2},tracking_error_rad{0.3},tracking_error_s{0.5},
@@ -165,10 +166,15 @@ public:
     control_.arrival_error_rad=positive(control["arrival_error_rad"]);control_.arrival_wait_s=positive(control["arrival_wait_s"]);
     std::vector<std::string> wrists;
     for(const auto &item:control["wrist_joints"])wrists.push_back(item.asString());
+    const auto &torques=control["torque_limit_nm"];
+    if(!torques.isNull()&&(!torques.isArray()||torques.size()!=kJoints))
+      throw std::runtime_error("arm model torque limits must list 17 joints");
     for(int i=0;i<kJoints;++i) {
       const bool wrist=std::find(wrists.begin(),wrists.end(),joints_[i].name)!=wrists.end();
       const char *group=i<kWaist?"waist":(wrist?"wrist":"arm");
       control_.kp[i]=positive(control["kp"][group]);control_.kd[i]=positive(control["kd"][group]);
+      // Old model files retain their original conservative operating bounds.
+      control_.torque_limit[i]=torques.isNull()?(i>=kWaist&&(i-kWaist)%kArm>=4?3.0:5.0):positive(torques[i]);
     }
   }
 
@@ -207,7 +213,8 @@ public:
   // Smallest gap between both forearms and hands and each volume; negative is
   // how far inside, margin included. The last entry, "other_arm", is the gap
   // between the two arms.
-  std::vector<std::pair<std::string,double>> clearances(const Config &q) const {
+  std::vector<std::pair<std::string,double>> clearances(const Config &q,int selected_side=-1) const {
+    if(selected_side < -1 || selected_side > 1)throw std::invalid_argument("invalid clearance arm");
     Mat3 torso_rotation;Vec3 torso_origin;torso(q,torso_rotation,torso_origin);
     std::array<std::array<Capsule,2>,2> capsule{capsules(q,0),capsules(q,1)};
     std::array<std::vector<std::pair<Vec3,double>>,2> samples;
@@ -219,6 +226,7 @@ public:
     for(const auto &volume:volumes_) {
       double best=std::numeric_limits<double>::infinity();
       for(int side=0;side<2;++side)for(const auto &sample:samples[side]) {
+        if(selected_side>=0&&side!=selected_side)continue;
         const Vec3 local=volume.torso_frame?torso_rotation.inverse(sample.first-torso_origin):sample.first;
         double gap=0;
         if(volume.shape==Volume::Capsule)gap=pointSegment(local,volume.a,volume.b)-volume.radius;
@@ -229,8 +237,9 @@ public:
       out.push_back({volume.name,best});
     }
     double best=std::numeric_limits<double>::infinity();
-    for(int side=0;side<2;++side)for(const auto &sample:samples[side])for(const auto &other:capsule[1-side])
+    for(int side=0;side<2;++side)for(const auto &sample:samples[side])for(const auto &other:capsule[1-side]) {
       best=std::min(best,pointSegment(sample.first,other.a,other.b)-sample.second-other.radius-margin_);
+    }
     out.push_back({"other_arm",best});
     return out;
   }

@@ -88,6 +88,15 @@ class ArmModel:
         margin = float(data["limits"]["joint_margin_rad"])
         self.lower = np.array([low for low, _ in ranges]) + margin
         self.upper = np.array([high for _, high in ranges]) - margin
+        fallback_torques = [3.0 if i >= WAIST and (i - WAIST) % ARM >= 4 else 5.0 for i in range(JOINTS)]
+        torques = data["control"].get("torque_limit_nm", fallback_torques)
+        if (not isinstance(torques, list) or len(torques) != JOINTS
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in torques)):
+            raise ValueError("arm model torque limits must be 17 finite positive numbers")
+        self.torque_limits = np.asarray(torques, dtype=float)
+        if (self.torque_limits.shape != (JOINTS,) or not np.all(np.isfinite(self.torque_limits))
+                or np.any(self.torque_limits <= 0)):
+            raise ValueError("arm model torque limits must be 17 finite positive numbers")
         tool = data["end_effectors"][end_effector]
         self.tool = np.array(tool["tool"], dtype=float)
         self.tip = np.array(tool["tip"], dtype=float)
@@ -176,12 +185,15 @@ class ArmModel:
         start = arm["elbow"] + along * (min(self.forearm_start, length) / length if length > 1e-9 else 0.0)
         return [(start, arm["wrist"], self.forearm_radius), (arm["wrist"], arm["tip"], self.hand_radius)]
 
-    def clearances(self, q):
+    def clearances(self, q, side=None):
         """Smallest gap in metres between both forearms and hands and each volume.
 
         A negative value is how far inside (margin included) the arms are. The
         key ``other_arm`` is the gap between the two arms themselves.
         """
+        if side is not None and side not in SIDES:
+            raise ValueError("invalid clearance arm: " + str(side))
+        selected = SIDES if side is None else (side,)
         q = np.asarray(q, dtype=float)
         torso_rotation, torso_origin = self.torso(q)
         capsules = {side: self.capsules(q, side) for side in SIDES}
@@ -191,8 +203,8 @@ class ArmModel:
                        for point in segment_samples(a, b, self.spacing)]
             points[side] = np.array([point for point, _ in sampled])
             radii[side] = np.array([radius for _, radius in sampled])
-        everything = np.vstack([points[side] for side in SIDES])
-        reach = np.concatenate([radii[side] for side in SIDES]) + self.margin
+        everything = np.vstack([points[side] for side in selected])
+        reach = np.concatenate([radii[side] for side in selected]) + self.margin
         # Row vectors: (p - origin) @ R is R^T (p - origin), the point in the torso frame.
         in_torso = (everything - torso_origin) @ torso_rotation
         result = {}

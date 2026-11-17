@@ -1,5 +1,6 @@
 """Arm forward kinematics and body clearances; pure numpy, no hardware."""
 import json
+import copy
 import math
 from pathlib import Path
 import unittest
@@ -112,6 +113,32 @@ class ArmKinematicsTests(unittest.TestCase):
         low, high = self.model.arm_limits('right')
         self.assertEqual((len(low), len(high)), (ARM, ARM))
         self.assertAlmostEqual(low[1], -2.2515 + 0.03)       # right shoulder roll mirrors the left
+
+    def test_effort_limits_follow_motor_order_and_reject_invalid_models(self):
+        np.testing.assert_array_equal(self.model.torque_limits,
+            [88, 35, 35, 25, 25, 25, 25, 25, 5, 5, 25, 25, 25, 25, 25, 5, 5])
+        old = copy.deepcopy(self.model.data)
+        old['control'].pop('torque_limit_nm')
+        np.testing.assert_array_equal(ArmModel(old).torque_limits,
+            [5, 5, 5, 5, 5, 5, 5, 3, 3, 3, 5, 5, 5, 5, 3, 3, 3])
+        for values in ([1.0] * 16, [0.0] * 17, [float('nan')] * 17, [float('inf')] * 17,
+                       ['25'] * 17, [True] * 17):
+            data = copy.deepcopy(self.model.data)
+            data['control']['torque_limit_nm'] = values
+            with self.assertRaises(ValueError):
+                ArmModel(data)
+
+    def test_side_clearance_cannot_be_masked_by_the_other_arm(self):
+        model = ArmModel.load('inspire_dfq')
+        q = np.array([.012388,-.035987,-.088245,.258224,.195834,-.015436,1.203312,
+                      -.044989,.002888,.100703,.231547,-.168954,.021991,1.253119,.09404,.015783,-.119686])
+        left, right, combined = model.clearances(q, 'left'), model.clearances(q, 'right'), model.clearances(q)
+        self.assertLess(right['lower_body'], left['lower_body'])
+        self.assertAlmostEqual(combined['lower_body'], right['lower_body'])
+        for key in combined:
+            self.assertAlmostEqual(combined[key], min(left[key], right[key]))
+        with self.assertRaises(ValueError):
+            model.clearances(q, 'both')
 
     def test_inspire_dfq_uses_its_own_unconfirmed_conservative_hand_envelope(self):
         inspire = ArmModel.load('inspire_dfq')

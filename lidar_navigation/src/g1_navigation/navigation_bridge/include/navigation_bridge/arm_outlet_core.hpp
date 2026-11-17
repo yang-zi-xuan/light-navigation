@@ -21,6 +21,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <optional>
 
 namespace navigation_bridge::arm {
 
@@ -95,10 +96,13 @@ public:
       error=nativeReferenceProblem(feedback,now,feedback.q,candidate_kp,candidate_kd,candidate_tau);
     if(!error.empty()){result["ok"]=false;result["accepted"]=false;result["error"]=error;return result;}
     native_pd_=stationary;
+    for(auto &history:measured_clearance_)history.reset();
     if(native_pd_) {
       native_anchor_=feedback.q;native_kp_=candidate_kp;native_kd_=candidate_kd;native_tau_=candidate_tau;
       native_reference_=feedback.native;
       native_conditions_=conditions;native_leg_anchor_=feedback.leg_q;native_rpy_anchor_=feedback.imu_rpy;
+      if(!qualifiedAdmission())for(int side=0;side<2;++side)
+        measured_clearance_[side].emplace(model_.clearances(feedback.q,side));
     }
     q_cmd_=feedback.q;weight_=0;state_=State::Engaging;fault_.clear();
     over_since_=clean_since_=-1;resets_=0;last_tick_=now;
@@ -225,13 +229,28 @@ public:
     last_tick_=now;
     Output out;
     if(state_==State::Released)return out;
+    const bool releasing_at_start=state_==State::Releasing;
+    // Preserve the measured path's escape history across the whole Integration
+    // session, independently of planned command clearances and tracking error.
+    // Each arm has its own history so the other arm's pre-existing overlap
+    // cannot conceal a newly entered or deepened overlap on this arm.
+    std::string measured_collision;
+    if(native_pd_&&!qualifiedAdmission()&&feedbackFresh(feedback,now)&&sane(feedback.q)) {
+      for(int side=0;side<2;++side) {
+        const std::string volume=measured_clearance_[side]?
+          measured_clearance_[side]->step(model_.clearances(feedback.q,side)):"history_unavailable";
+        if(measured_collision.empty()&&!volume.empty())
+          measured_collision="measured_path_through_body:"+std::string(side==0?"left:":"right:")+volume;
+      }
+    }
     if(state_!=State::Releasing) {
       // Conditions under which the arms must go back to the official controller.
       if(!statusFresh(conditions,now)){finishActive("interrupted","controller_status_lost",wall_ns);
         beginRelease(native_pd_?model_.control().fast_release_s:model_.control().release_s,"controller_status_lost");}
       else if(!controllerArmReady(conditions,now)){finishActive("interrupted","controller_not_ready",wall_ns);beginRelease(model_.control().fast_release_s,"controller_not_ready");}
       else if(native_pd_) {
-        const std::string problem=stationaryProblem(feedback,conditions,now);
+        std::string problem=stationaryProblem(feedback,conditions,now);
+        if(problem.empty())problem=measured_collision;
         if(!problem.empty()){finishActive("interrupted",problem,wall_ns);beginRelease(model_.control().fast_release_s,problem);}
       } else if(conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly)) {
         finishActive("interrupted","controller_scope_changed",wall_ns);beginRelease(model_.control().fast_release_s,"controller_scope_changed");
@@ -240,6 +259,7 @@ public:
         finishActive("interrupted","joint_state_lost",wall_ns);beginRelease(model_.control().release_s,"joint_state_lost");
       }
     }
+    if(releasing_at_start&&!measured_collision.empty())faultRelease(measured_collision,wall_ns);
     if(state_==State::Engaging) {
       weight_=std::min(1.0,weight_+dt/model_.control().engage_s);
       if(weight_>=1.0)state_=State::Holding;
@@ -283,6 +303,8 @@ public:
     if(!fault_.empty())out["fault"]=fault_;
     Json::Value controller(Json::objectValue);
     controller["admission_mode"]=admission_mode_==ArmAdmissionMode::Integration?"integration":"qualified";
+    controller["motion_range"]=qualifiedAdmission()&&
+      conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly)?"engage_anchor":"model_joint_limits";
     controller["motion_validated"]=false;  // configuration/reference checks never establish real motion acceptance
     controller["walking"]=controllerWalking(conditions,now);
     controller["arm_sdk_available"]=controllerArmReady(conditions,now)&&hold.empty()&&feedbackFresh(feedback,now);
@@ -298,7 +320,14 @@ public:
     if(nativePdActive()) {
       out["engage_anchor"]=array(native_anchor_);
       out["native_kp"]=array(native_kp_);out["native_kd"]=array(native_kd_);out["native_ff"]=array(native_tau_);
-      out["anchor_limit_rad"]=kNativeAnchorLimit;out["tracking_limit_rad"]=kNativeTrackingLimit;
+      out["anchor_limit_rad"]=qualifiedAdmission()?Json::Value(kNativeAnchorLimit):Json::Value(Json::nullValue);
+      out["motion_range"]=qualifiedAdmission()?"engage_anchor":"model_joint_limits";
+      out["tracking_limit_rad"]=nativeTrackingLimit();
+      out["active_joint_speed_limit_rad_s"]=qualifiedAdmission()?0.15:model_.limits().max_joint_speed;
+      out["native_source_guard"]=qualifiedAdmission()?"full_reference":"waist_reference";
+      out["torque_guard"]=qualifiedAdmission()?"native_reference_and_output":"sdk_output_and_measured";
+      Config torque_limits{};for(int i=0;i<kJoints;++i)torque_limits[i]=nativeTorqueLimit(i);
+      out["torque_limits_nm"]=array(torque_limits);
     }
     out["joint_state_age_s"]=feedback.seen?round6((now-feedback.stamp_ns)*1e-9):-1.0;
     if(feedback.seen)out["q"]=array(feedback.q);
@@ -354,11 +383,21 @@ private:
   bool statusFresh(const Conditions &c,std::int64_t now) const {
     return c.status_seen&&now-c.status_ns<=ns(model_.control().status_stale_s);
   }
-  static double nativeTorqueLimit(int joint) {
+  bool qualifiedAdmission() const {return admission_mode_==ArmAdmissionMode::Qualified;}
+  double nativeTorqueLimit(int joint) const {
+    if(!qualifiedAdmission())return model_.control().torque_limit[joint];
     return joint>=kWaist&&(joint-kWaist)%kArm>=4?3.0:5.0;
   }
+  double nativeTrackingLimit() const {
+    return qualifiedAdmission()?kNativeTrackingLimit:model_.control().tracking_error_rad;
+  }
   std::string nativeReferenceProblem(const Feedback &f,std::int64_t now,const Config &anchor,
-                                     Config &kp,Config &kd,Config &ff) const {
+                                     Config &kp,Config &kd,Config &ff,bool active=false) const {
+    // Qualification establishes that the native law matches the measured
+    // holding torque at handover. Once Integration is driving an arm, the old
+    // native arm target is no longer the law producing its measured torque.
+    // Its live validity/gain bounds remain checked; output gains and FF stay frozen.
+    const bool validate_native_law=!active||qualifiedAdmission();
     if(!f.seen||f.stamp_ns>now||now-f.stamp_ns>ns(kNativeFreshS))return "joint_state_stale";
     if(!f.body_seen)return "body_state_unavailable";
     double gyro_squared=0;
@@ -376,19 +415,23 @@ private:
     if(!f.native.valid)return "native_reference_invalid";
     if(f.native.stamp_ns>now||now-f.native.stamp_ns>ns(kNativeFreshS))return "native_reference_stale";
     if(std::abs(f.stamp_ns-f.native.stamp_ns)>ns(0.005))return "native_reference_unsynchronized";
-    if(admission_mode_==ArmAdmissionMode::Qualified&&f.native.stable_for_ns<ns(kNativeStableS))
+    if(qualifiedAdmission()&&f.native.stable_for_ns<ns(kNativeStableS))
       return "native_reference_unstable";
     if(!sane(f.q)||!sane(f.native.q)||!sane(anchor))return "joint_state_invalid";
+    if(!qualifiedAdmission()&&!model_.withinLimits(f.q,1e-6))return "joint_limit";
     for(int i=0;i<kJoints;++i) {
       const auto &reference=f.native;
       if(!std::isfinite(f.dq[i])||!std::isfinite(f.tau_est[i])||!std::isfinite(reference.dq[i])||
          !std::isfinite(reference.tau[i]))return "native_reference_invalid";
-      if(std::abs(f.dq[i])>0.15)return "joint_velocity_not_stationary";
+      const double speed_limit=active&&!qualifiedAdmission()?model_.limits().max_joint_speed:0.15;
+      if(std::abs(f.dq[i])>speed_limit)return active?"joint_velocity_limit":"joint_velocity_not_stationary";
       const double kd_limit=i<kWaist?3.0:model_.control().kd[i];
       if(!std::isfinite(reference.kp[i])||reference.kp[i]<=0||reference.kp[i]>model_.control().kp[i]||
          !std::isfinite(reference.kd[i])||reference.kd[i]<=0||reference.kd[i]>kd_limit)
         return "native_gains_invalid";
       kp[i]=reference.kp[i];kd[i]=reference.kd[i];
+      if(!qualifiedAdmission()&&std::abs(f.tau_est[i])>nativeTorqueLimit(i))return "measured_torque_limit";
+      if(!validate_native_law)continue;
       // dq_out is exactly zero. This preserves the native law at q_cmd=anchor,
       // including native position-error and velocity-target holding torques.
       ff[i]=reference.tau[i]+kp[i]*(reference.q[i]-anchor[i])+kd[i]*reference.dq[i];
@@ -402,9 +445,12 @@ private:
   }
   std::string stationaryOutputProblem(const Feedback &f,const Config &command) const {
     for(int i=0;i<kJoints;++i) {
-      if(!std::isfinite(command[i])||std::abs(command[i]-native_anchor_[i])>kNativeAnchorLimit+1e-9)
+      if(!std::isfinite(command[i]))return "joint_state_invalid";
+      if(qualifiedAdmission()&&std::abs(command[i]-native_anchor_[i])>kNativeAnchorLimit+1e-9)
         return "stationary_anchor_limit";
-      if(!std::isfinite(f.q[i])||std::abs(command[i]-f.q[i])>kNativeTrackingLimit)
+      if(!qualifiedAdmission()&&(command[i]<model_.lower(i)-1e-6||command[i]>model_.upper(i)+1e-6))
+        return "joint_limit";
+      if(!std::isfinite(f.q[i])||std::abs(command[i]-f.q[i])>nativeTrackingLimit())
         return "stationary_tracking_error";
       const double predicted=native_tau_[i]+native_kp_[i]*(command[i]-f.q[i])-native_kd_[i]*f.dq[i];
       if(!std::isfinite(predicted)||std::abs(predicted)>nativeTorqueLimit(i))return "native_total_torque_limit";
@@ -418,9 +464,12 @@ private:
        c.fsm_id!=native_conditions_.fsm_id||c.fsm_mode!=native_conditions_.fsm_mode)
       return "stationary_mode_changed";
     Config kp{},kd{},tau{};
-    const auto reference_problem=nativeReferenceProblem(f,now,native_anchor_,kp,kd,tau);
+    const auto reference_problem=nativeReferenceProblem(f,now,native_anchor_,kp,kd,tau,true);
     if(!reference_problem.empty())return reference_problem;
-    for(int i=0;i<kJoints;++i) {
+    // Waist remains held and is absent from client arm trajectories. Changes
+    // to its source reference still mean that stationary ownership has changed.
+    const int frozen_reference_joints=qualifiedAdmission()?kJoints:kWaist;
+    for(int i=0;i<frozen_reference_joints;++i) {
       if(std::abs(f.native.q[i]-native_reference_.q[i])>kNativeReferenceQDrift||
          std::abs(f.native.dq[i]-native_reference_.dq[i])>kNativeReferenceDqDrift||
          std::abs(f.native.tau[i]-native_reference_.tau[i])>kNativeReferenceTauDrift||
@@ -484,7 +533,7 @@ private:
       for(int i=0;i<2*kArm;++i)q[kWaist+i]=raw[index][i].asDouble();
       detail["waypoint"]=static_cast<Json::UInt>(index);
       for(int i=kWaist;i<kJoints;++i) {
-        if(native_pd_&&std::abs(q[i]-native_anchor_[i])>kNativeAnchorLimit+1e-9) {
+        if(native_pd_&&qualifiedAdmission()&&std::abs(q[i]-native_anchor_[i])>kNativeAnchorLimit+1e-9) {
           detail["joint"]=model_.jointName(i);return "stationary_anchor_limit";
         }
         if(q[i]<model_.lower(i)-1e-6||q[i]>model_.upper(i)+1e-6){detail["joint"]=model_.jointName(i);return "joint_limit";}
@@ -623,6 +672,7 @@ private:
   bool native_pd_{false};
   Config native_anchor_{},native_kp_{},native_kd_{},native_tau_{};
   NativeArmReference native_reference_;
+  std::array<std::optional<PathClearance>,2> measured_clearance_;
   Conditions native_conditions_;
   std::array<double,12> native_leg_anchor_{};
   std::array<double,3> native_rpy_anchor_{};

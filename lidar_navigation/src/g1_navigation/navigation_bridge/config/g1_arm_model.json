@@ -97,6 +97,8 @@
   },
   "control": {
     "rate_hz": 50.0,
+    "torque_limit_nm": [88, 35, 35, 25, 25, 25, 25, 25, 5, 5, 25, 25, 25, 25, 25, 5, 5],
+    "torque_limit_basis": "逐项抄录宇树官方 unitree_ros commit 157ff950351e5f535e03c5d85a16b7d594b3dbcc 的 g1_29dof_rev_1_0_with_inspire_hand_DFQ.urdf，各关节 limit.effort，顺序同 motor_order。它们是模型的力矩上限，不能据此认定本机负载或接管效果已经验证；命令仍受关节速度、跟随、避碰和实时状态检查。",
     "kp": {"waist": 60.0, "arm": 60.0, "wrist": 40.0},
     "kd": {"waist": 1.5, "arm": 1.5, "wrist": 1.5},
     "wrist_joints": ["left_wrist_pitch", "left_wrist_yaw", "right_wrist_pitch", "right_wrist_yaw"],

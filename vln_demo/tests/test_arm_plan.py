@@ -1,6 +1,7 @@
 """Straight-line hand moves: inverse kinematics, timing and refusals; pure numpy."""
 import math
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -8,6 +9,7 @@ from agent_harness.arm_kinematics import ARM, JOINTS, WAIST, ArmModel
 from agent_harness.arm_plan import (DEFAULT_SPEED_M_S, JOINT_SPEED_SHARE, MAX_SPEED_M_S, POSITION_TOLERANCE_M,
                                     ArmPlanError, check_path, interpolate, plan_arm_move, ready_point,
                                     rest_posture, solve_position)
+from agent_harness import arm_plan
 
 MIRROR = np.array([1, -1, -1, 1, -1, 1, -1])
 
@@ -40,6 +42,10 @@ class ArmPlanTests(unittest.TestCase):
         # Arms hanging beside the hips, as the robot stands.
         cls.hanging = pose(cls.model, left_shoulder_pitch=.115, left_shoulder_roll=.084, left_elbow=1.353,
                            right_shoulder_pitch=.076, right_shoulder_roll=-.088, right_elbow=1.365)
+        cls.dfq = ArmModel.load('inspire_dfq')
+        cls.dfq_start = np.array([.012388, -.035987, -.088245, .258224, .195834, -.015436, 1.203312,
+                                  -.044989, .002888, .100703, .231547, -.168954, .021991, 1.253119,
+                                  .09404, .015783, -.119686])
 
     def test_hand_follows_a_straight_line_to_the_target(self):
         target = np.array([0.35, 0.2, 0.3])
@@ -275,6 +281,146 @@ class ArmPlanTests(unittest.TestCase):
         if min(self.model.clearances(across).values()) >= 0.0:
             index, _ = check_path(self.model, mirrored_out, [across])
             self.assertEqual(index, 0)
+
+    def test_dfq_changes_ik_branch_when_both_cartesian_fast_paths_are_blocked(self):
+        model, start = self.dfq, self.dfq_start
+        hand = model.tool_position(start, 'left')
+        goal = hand + [0.1, 0.0, 0.2]
+        for wanted in (goal, ready_point(model, start, 'left')):
+            with self.assertRaises(ArmPlanError):
+                arm_plan._line(model, start, 'left', hand, wanted, DEFAULT_SPEED_M_S,
+                               arm_plan.PathClearance(arm_plan._moving_clearances(model, start, 'left')), 60)
+        plan = plan_arm_move(model, start, 'left', [0.1, 0.0, 0.2], relative=True)
+        self.assertTrue(plan['detour'])
+        self.assertEqual(plan['detour_kind'], 'joint_space')
+        self.assertGreater(plan['path_m'], plan['distance_m'] + 0.01)
+        self.assertGreater(float(np.max(np.abs(np.array(plan['q_end']) - start))), 0.5)
+        self.assertGreaterEqual(min(arm_plan._moving_clearances(model, np.array(plan['q_end']), 'left').values()), 0.0)
+        # The opposite arm's existing model overlap remains; it cannot conceal
+        # collision at the commanded arm's endpoint or be moved out of the way.
+        self.assertLess(model.clearances(np.array(plan['q_end']))['lower_body'], 0.0)
+        np.testing.assert_allclose(model.tool_position(np.array(plan['q_end']), 'left'), goal,
+                                   atol=POSITION_TOLERANCE_M)
+        self.assertEqual(check_path(model, start, full(plan)), (None, None))
+        for point in full(plan):
+            np.testing.assert_array_equal(point[:WAIST], start[:WAIST])
+            np.testing.assert_array_equal(point[model.arm_slice('right')], start[model.arm_slice('right')])
+        self.assertEqual(plan, plan_arm_move(model, start, 'left', [0.1, 0.0, 0.2], relative=True))
+
+    def test_dfq_detour_reports_actual_curve_length_and_obeys_speed_between_waypoints(self):
+        model, start = self.dfq, self.dfq_start
+        normal = plan_arm_move(model, start, 'left', [0.1, 0.0, 0.2], relative=True)
+        slow = plan_arm_move(model, start, 'left', [0.1, 0.0, 0.2], relative=True, speed_m_s=0.03)
+        self.assertEqual(normal['points'], slow['points'])
+        self.assertGreater(slow['duration_s'], normal['duration_s'])
+        self.assertLessEqual(slow['speed_m_s'], 0.03)
+        previous, measured_length = start, 0.0
+        for point, seconds in zip(full(slow), slow['dt']):
+            delta = point - previous
+            for fraction in np.linspace(0.0, 1.0, 31):
+                q = previous + fraction * delta
+                velocity = model.jacobian(q, 'left') @ (delta[model.arm_slice('left')] / seconds)
+                self.assertLessEqual(float(np.linalg.norm(velocity)), 0.03 + 1e-9)
+            self.assertLessEqual(float(np.max(np.abs(delta))) / seconds,
+                                 model.data['limits']['max_joint_speed_rad_s'] * JOINT_SPEED_SHARE + 1e-9)
+            before = model.tool_position(previous, 'left')
+            for q in interpolate(previous, point, 0.005):
+                after = model.tool_position(q, 'left')
+                measured_length += float(np.linalg.norm(after - before))
+                before = after
+            previous = point
+        self.assertAlmostEqual(slow['path_m'], measured_length, delta=0.0006)
+        self.assertAlmostEqual(slow['speed_m_s'], measured_length / sum(slow['dt']), delta=0.0006)
+        self.assertAlmostEqual(slow['duration_s'], sum(slow['dt']), delta=0.0006)
+
+    def test_dfq_colliding_endpoint_is_refused_even_with_an_existing_opposite_arm_overlap(self):
+        # This palm point lies inside the lower-body volume expanded by the
+        # unchanged DFQ radius, regardless of which IK wrist posture is chosen.
+        with self.assertRaises(ArmPlanError) as raised:
+            plan_arm_move(self.dfq, self.dfq_start, 'left', [0.03, 0.23, -0.15])
+        self.assertEqual(raised.exception.code, 'path_through_body')
+        self.assertIn(raised.exception.facts['blocking'], {'lower_body', 'torso'})
+        self.assertTrue(raised.exception.facts['endpoint_collision'])
+
+    def test_dfq_detour_mirrors_and_keeps_a_small_outlet_point_budget(self):
+        left = plan_arm_move(self.dfq, self.dfq_start, 'left', [0.1, 0, 0.2], relative=True)
+        mirrored = self.dfq_start.copy()
+        mirrored[:WAIST] *= [-1, -1, 1]
+        mirrored[self.dfq.arm_slice('left')] = self.dfq_start[self.dfq.arm_slice('right')] * MIRROR
+        mirrored[self.dfq.arm_slice('right')] = self.dfq_start[self.dfq.arm_slice('left')] * MIRROR
+        right = plan_arm_move(self.dfq, mirrored, 'right', [0.1, 0, 0.2], relative=True)
+        self.assertTrue(right['detour'])
+        self.assertEqual(len(left['points']), len(right['points']))
+        for a, b in zip(left['points'], right['points']):
+            np.testing.assert_allclose(np.array(a[:ARM]) * MIRROR, np.array(b[ARM:]), atol=0.002)
+        data = dict(self.dfq.data)
+        data['limits'] = {**data['limits'], 'max_points': 3}
+        small = ArmModel(data, 'inspire_dfq')
+        plan = plan_arm_move(small, self.dfq_start, 'left', [0.1, 0, 0.2], relative=True)
+        self.assertLessEqual(len(plan['points']), 3)
+        self.assertEqual(check_path(small, self.dfq_start, full(plan)), (None, None))
+        self.assertTrue(all(small.within_limits(q) for q in full(plan)))
+
+    def test_joint_tree_routes_around_an_obstacle_and_shortcuts_keep_the_history(self):
+        # A planar configuration obstacle isolates the tree algorithm from IK.
+        # The direct edge intersects a radius-.5 forbidden disk; the side
+        # postures must produce a real bend, including after shortcutting.
+        start = np.zeros(JOINTS)
+        start[WAIST] = -1.0
+        end = start.copy()
+        end[WAIST] = 1.0
+        def gaps(model, q, side):
+            return {'torso': float(np.hypot(q[WAIST], q[WAIST + 1])) - 0.5}
+        with patch.object(arm_plan, 'solve_position', return_value=(end, True)), \
+                patch.object(arm_plan, '_moving_clearances', side_effect=gaps):
+            path, reached, _ = arm_plan._joint_detour(self.model, start, 'left', np.zeros(3))
+            self.assertTrue(reached)
+            self.assertIsNotNone(path)
+            self.assertGreater(len(path), 1, 'a direct edge would pass through the obstacle')
+            self.assertTrue(arm_plan._SearchChecks(self.model, 'left').path(start, path))
+            previous = start
+            for point in path:
+                for q in interpolate(previous, point, 0.005):
+                    self.assertGreaterEqual(gaps(self.model, q, 'left')['torso'], -1e-9)
+                    np.testing.assert_array_equal(q[:WAIST], start[:WAIST])
+                    np.testing.assert_array_equal(q[WAIST + ARM:], start[WAIST + ARM:])
+                previous = point
+
+    def test_joint_tree_has_a_fixed_collision_query_budget(self):
+        start = np.zeros(JOINTS)
+        start[WAIST] = -1.0
+        end = start.copy()
+        end[WAIST] = 1.0
+        # An infinite separating wall cannot be circumvented by more samples.
+        def gaps(model, q, side):
+            return {'torso': abs(float(q[WAIST])) - 0.4}
+        with patch.object(arm_plan, 'solve_position', return_value=(end, True)), \
+                patch.object(arm_plan, '_moving_clearances', side_effect=gaps) as calls, \
+                patch.object(arm_plan, '_CLEARANCE_BUDGET', 80):
+            path, reached, _ = arm_plan._joint_detour(self.model, start, 'left', np.zeros(3))
+            self.assertIsNone(path)
+            self.assertTrue(reached)
+            self.assertLessEqual(calls.call_count, 80 + arm_plan._IK_SEEDS + 1)
+
+    def test_detour_edges_preserve_the_initial_overlap_escape_history(self):
+        start = np.zeros(JOINTS)
+        def gaps(model, q, side):
+            return {'torso': float(q[WAIST]) - 0.10}
+        improved = start.copy()
+        improved[WAIST] = 0.06
+        deeper_again = start.copy()
+        deeper_again[WAIST] = 0.03
+        escaped = start.copy()
+        escaped[WAIST] = 0.12
+        with patch.object(arm_plan, '_moving_clearances', side_effect=gaps):
+            checks = arm_plan._SearchChecks(self.model, 'left')
+            history = arm_plan.PathClearance(gaps(self.model, start, 'left'))
+            after = checks.edge(start, improved, history)
+            self.assertIsNotNone(after)
+            self.assertIsNone(checks.edge(improved, deeper_again, after))
+            self.assertTrue(checks.path(start, [improved, escaped]))
+            self.assertFalse(checks.path(start, [improved, deeper_again, escaped]))
+            self.assertFalse(checks.path(start, [escaped, improved]))
 
 
 if __name__ == '__main__':

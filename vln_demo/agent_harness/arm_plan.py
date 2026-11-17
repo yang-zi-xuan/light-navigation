@@ -1,19 +1,11 @@
-"""Plan a straight-line hand move: inverse kinematics along the line, then timing.
+"""Bounded one-arm planning with checked joint paths and Cartesian timing.
 
-The model names where a hand should go; this module turns that into a joint-space
-path the arm outlet can execute. The hand's tool point moves along a straight
-line in the body frame; each small step is solved from the previous solution, so
-the arm never jumps between configurations. Only the position of the tool point
-is controlled: the four spare degrees of freedom keep the arm near a relaxed
-posture and the wrist still.
-
-When the straight line would take the forearm or hand through the robot's own
-body, the hand goes first to a ready point in front of its shoulder and from
-there in a straight line to the target; the plan names that point as ``via``.
-A plan is refused, with the farthest point that can be reached, when the target
-is out of reach or inside the body. The outlet repeats the limit, speed and
-clearance checks on whatever it receives (arm_outlet_core.hpp); ``check_path``
-here is the same test.
+Straight Cartesian lines and the shoulder ready point are the fast paths. A
+deterministic multi-start IK and joint-space tree can go around an obstruction
+when those fail. Every edge uses the outlet's PathClearance sampling rule;
+search nodes retain the complete penetration/escape history. The waist and the
+other arm remain fixed throughout. A search failure is not a proof that no
+collision-free path exists.
 """
 from __future__ import annotations
 
@@ -42,6 +34,16 @@ _MIRROR = np.array([1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
 # Ready point of the left hand in the torso frame (the right mirrors it): forearm
 # forward at waist height, clear of the hip and of the chest.
 _READY_LEFT = np.array([0.25, 0.2, 0.06])
+# Fixed operation budgets, independent of wall-clock scheduling and request speed.
+_IK_SEEDS = 64
+_MAX_GOALS = 10
+_SEARCH_ITERATIONS = 260
+_MAX_NODES = 160
+_CLEARANCE_BUDGET = 4200
+_TREE_STEP_RAD = 0.4
+_OUTPUT_STEP_RAD = 0.15
+_PRIMES = (2, 3, 5, 7, 11, 13, 17)
+_GAUSS_X, _GAUSS_W = np.polynomial.legendre.leggauss(5)
 
 
 class ArmPlanError(ValueError):
@@ -136,6 +138,236 @@ def ready_point(model, q, side):
     return origin + rotation @ (_READY_LEFT if side == "left" else _READY_LEFT * np.array([1.0, -1.0, 1.0]))
 
 
+def _moving_clearances(model, q, side):
+    """Same capsule/volume test, retaining the moving arm's own body gaps.
+
+    The model's combined minimum can conceal this arm entering a volume in
+    which the fixed opposite arm already lies. Keep the same per-arm geometry
+    and spacing as the outlet, alongside the complete path's aggregate check.
+    """
+    return model.clearances(q, side)
+
+
+def _endpoint_blocking(model, q, side):
+    gaps = _moving_clearances(model, q, side)
+    return min(gaps, key=gaps.get) if min(gaps.values()) < 0.0 else None
+
+
+def _copy_clearance(clearance):
+    copied = PathClearance(clearance.best)
+    copied.escaped = dict(clearance.escaped)
+    return copied
+
+
+class _SearchExhausted(Exception):
+    pass
+
+
+class _SearchChecks:
+    def __init__(self, model, side):
+        self.model, self.side, self.remaining = model, side, _CLEARANCE_BUDGET
+
+    def edge(self, start, end, clearance):
+        if not self.model.within_limits(end):
+            return None
+        checked = _copy_clearance(clearance)
+        for q in interpolate(start, end, float(self.model.data["limits"]["max_check_step_rad"])):
+            if self.remaining <= 0:
+                raise _SearchExhausted()
+            self.remaining -= 1
+            if checked.step(_moving_clearances(self.model, q, self.side)) is not None:
+                return None
+        return checked
+
+    def path(self, start, points):
+        clearance = PathClearance(_moving_clearances(self.model, start, self.side))
+        previous = start
+        for point in points:
+            clearance = self.edge(previous, point, clearance)
+            if clearance is None:
+                return False
+            previous = point
+        return True
+
+
+def _halton(number):
+    values = []
+    for base in _PRIMES:
+        n, fraction, value = number, 1.0, 0.0
+        while n:
+            fraction /= base
+            value += fraction * (n % base)
+            n //= base
+        values.append(value)
+    return np.array(values)
+
+
+def _posture_seeds(model, q_start, side):
+    """Repeatable, mirror-symmetric local and wide IK/search initial postures."""
+    index = model.arm_slice(side)
+    lower, upper = model.arm_limits(side)
+    mirror = np.ones(ARM) if side == "left" else _MIRROR
+    canonical = q_start[index] * mirror
+    seeds = [q_start.copy()]
+    postures = [_REST_LEFT,
+                [0.2, 0.8, 0.0, 0.6, 0.0, 0.0, 0.0],
+                [-0.6, 0.6, 0.0, 0.6, 0.0, 0.0, 0.0],
+                [0.6, 0.6, 0.0, 0.3, 0.0, -0.6, 0.0],
+                [0.7, 0.4, 0.0, 0.1, 0.0, -0.6, 0.0],
+                [-0.5, 1.0, 0.5, 1.2, 0.0, 0.0, 0.0]]
+    for posture in postures:
+        q = q_start.copy()
+        q[index] = np.clip(np.asarray(posture) * mirror, lower, upper)
+        seeds.append(q)
+    for number in range(1, _IK_SEEDS - len(seeds) + 1):
+        q = q_start.copy()
+        if number % 3:
+            arm = canonical + (2 * _halton(number) - 1) * np.array([1.2, 0.9, 1.7, 1.2, 1.5, 1.2, 1.5])
+            q[index] = np.clip(arm * mirror, lower, upper)
+        else:
+            # Use canonical bounds, so right-arm exploration mirrors left.
+            a, b = np.minimum(lower * mirror, upper * mirror), np.maximum(lower * mirror, upper * mirror)
+            q[index] = np.clip((a + (b - a) * _halton(number)) * mirror, lower, upper)
+        seeds.append(q)
+    return seeds
+
+
+def _joint_detour(model, q_start, side, goal):
+    """Bounded goal-biased tree over this arm, followed by checked shortcuts."""
+    seeds = _posture_seeds(model, q_start, side)
+    index = model.arm_slice(side)
+    goals, reached_any, blocking = [], False, None
+    for seed in seeds:
+        solved, reached = solve_position(model, seed, side, goal)
+        if not reached or not model.within_limits(solved):
+            continue
+        reached_any = True
+        collision = _endpoint_blocking(model, solved, side)
+        if collision is not None:
+            blocking = collision
+        elif all(float(np.max(np.abs(solved[index] - other[index]))) > 0.05 for other in goals):
+            goals.append(solved)
+            if len(goals) == _MAX_GOALS:
+                break
+    if not goals:
+        return None, reached_any, blocking
+    goals.sort(key=lambda q: float(np.linalg.norm(q[index] - q_start[index])))
+    checks = _SearchChecks(model, side)
+    initial = PathClearance(_moving_clearances(model, q_start, side))
+    nodes = [(q_start, -1, initial)]
+
+    def reconstruct(number, end):
+        path = [end]
+        while number > 0:
+            point, number, _ = nodes[number]
+            path.append(point)
+        return list(reversed(path))
+
+    def shortcut(path):
+        # Replaying from the true start also checks how removing a waypoint
+        # changes penetration history; an edge-local reset would be unsafe.
+        for _ in range(2):
+            changed = False
+            for left in range(-1, len(path) - 1):
+                for right in range(len(path) - 1, left + 1, -1):
+                    candidate = path[:left + 1] + path[right:]
+                    if len(candidate) < len(path) and checks.path(q_start, candidate):
+                        path, changed = candidate, True
+                        break
+                if changed:
+                    break
+            if not changed:
+                break
+        return path
+
+    try:
+        # Alternate IK branches often already admit a safe joint-linear path.
+        for target in goals:
+            if checks.edge(q_start, target, initial) is not None:
+                return [target], True, None
+        samples = seeds[1:]
+        for iteration in range(_SEARCH_ITERATIONS):
+            if len(nodes) >= _MAX_NODES:
+                break
+            if iteration % 4 == 0:
+                wanted = goals[(iteration // 4) % len(goals)]
+            elif iteration < len(samples):
+                wanted = samples[iteration]
+            else:
+                wanted = seeds[(iteration * 13) % len(seeds)]
+            nearest = min(range(len(nodes)), key=lambda n: float(np.linalg.norm(nodes[n][0][index] - wanted[index])))
+            previous, _, history = nodes[nearest]
+            delta = wanted[index] - previous[index]
+            largest = float(np.max(np.abs(delta)))
+            if largest < 1e-6:
+                continue
+            point = previous.copy()
+            point[index] += delta * min(1.0, _TREE_STEP_RAD / largest)
+            checked = checks.edge(previous, point, history)
+            if checked is None:
+                continue
+            nodes.append((point, nearest, checked))
+            number = len(nodes) - 1
+            for target in sorted(goals, key=lambda q: float(np.linalg.norm(q[index] - point[index])))[:3]:
+                if checks.edge(point, target, checked) is not None:
+                    path = reconstruct(number, target)
+                    try:
+                        path = shortcut(path)
+                    except _SearchExhausted:
+                        pass  # The already validated tree path remains usable.
+                    return path, True, None
+    except _SearchExhausted:
+        pass
+    return None, True, None
+
+
+def _resample(points, start, budget):
+    if len(points) > budget:
+        raise ArmPlanError("arm_path_point_budget", "a checked path needs more waypoints than the outlet accepts")
+    counts, previous = [], start
+    for point in points:
+        counts.append(max(1, int(math.ceil(float(np.max(np.abs(point - previous))) / _OUTPUT_STEP_RAD))))
+        previous = point
+    while sum(counts) > budget:
+        largest = max(range(len(counts)), key=counts.__getitem__)
+        counts[largest] -= 1
+    result, previous = [], start
+    for point, count in zip(points, counts):
+        result.extend(previous + (point - previous) * (number / count) for number in range(1, count + 1))
+        previous = point
+    return result
+
+
+def _time_path(model, start, points, side, speed):
+    """Tool arc length and speed bounds for the actual joint-linear segments."""
+    joint_speed = float(model.data["limits"]["max_joint_speed_rad_s"]) * JOINT_SPEED_SHARE
+    durations, path_m, previous = [], 0.0, start
+    translations = [float(np.linalg.norm(item[0])) for item in model.chains[side]]
+    tool_length = float(np.linalg.norm(model.tool))
+    index = model.arm_slice(side)
+    for point in points:
+        delta = point[index] - previous[index]
+        integral = 0.0
+        for x, weight in zip(_GAUSS_X, _GAUSS_W):
+            q = previous + (point - previous) * ((x + 1) / 2)
+            integral += float(weight) * float(np.linalg.norm(model.jacobian(q, side) @ delta)) / 2
+        # p'' along a joint-linear segment is bounded by the sum of each link
+        # translation's length times its ancestor angular-speed sum squared.
+        # Three p' samples plus this Lipschitz remainder bound the entire edge.
+        cumulative = np.cumsum(np.abs(delta))
+        acceleration = tool_length * cumulative[-1] ** 2
+        acceleration += sum(length * cumulative[j - 1] ** 2 for j, length in enumerate(translations) if j)
+        sampled_speed = max(float(np.linalg.norm(model.jacobian(previous + (point - previous) * t, side) @ delta))
+                            for t in (0.0, 0.5, 1.0))
+        duration = max((sampled_speed + acceleration / 4) / speed,
+                       float(np.max(np.abs(delta))) / joint_speed,
+                       float(model.data["limits"]["min_segment_s"]))
+        durations.append(math.ceil(duration * 1e4 - 1e-9) / 1e4)
+        path_m += integral
+        previous = point
+    return durations, path_m
+
+
 def _line(model, q_from, side, start_tool, goal, speed, clearance, budget):
     """Joint waypoints taking the tool point straight from ``start_tool`` to ``goal``."""
     limits = model.data["limits"]
@@ -152,7 +384,7 @@ def _line(model, q_from, side, start_tool, goal, speed, clearance, budget):
             raise ArmPlanError("target_unreachable", "the hand cannot reach this far along the line",
                                target=_round(goal), nearest_reachable=_round(hand))
         for between in interpolate(q, solved, check_step):
-            blocking = clearance.step(model.clearances(between))
+            blocking = clearance.step(_moving_clearances(model, between, side))
             if blocking is not None:
                 raise ArmPlanError("path_through_body", "the straight line takes the arm into " + blocking,
                                    target=_round(goal), blocking=blocking, nearest_reachable=_round(hand))
@@ -169,15 +401,17 @@ def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None
 
     ``q_command`` is the 17-joint configuration the outlet is commanding now;
     ``target`` is in the body frame, or an offset from the commanded hand
-    position when ``relative``. The hand moves in a straight line, or through
-    the ready point when the line is blocked by the body. Returns the plan;
-    raises ArmPlanError.
+    position when ``relative``. Straight/ready Cartesian paths are preferred;
+    bounded joint-space detours are allowed when those are blocked. Returns the
+    actual path length and timing, or raises ArmPlanError.
     """
     if side not in SIDES:
         raise ArmPlanError("invalid_arm_side", "side must be left or right")
     q_start = np.array(q_command, dtype=float)
     if q_start.shape != (JOINTS,) or not np.all(np.isfinite(q_start)):
         raise ArmPlanError("arm_state_invalid", "the commanded configuration is not 17 finite angles")
+    if not model.within_limits(q_start):
+        raise ArmPlanError("arm_state_invalid", "the commanded configuration exceeds the joint limits")
     speed = DEFAULT_SPEED_M_S if speed_m_s is None else float(speed_m_s)
     if not math.isfinite(speed) or speed <= 0:
         raise ArmPlanError("invalid_arm_speed", "speed_m_s must be positive")
@@ -196,36 +430,88 @@ def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None
         raise ArmPlanError("empty_arm_move", "the hand is already within 5 mm of the target",
                            target=_round(goal), hand=_round(start_tool))
     limits = model.data["limits"]
-    budget = int(limits["max_points"]) - 4
-    start_clearance = model.clearances(q_start)
+    budget = int(limits["max_points"])
+    if budget < 1:
+        raise ArmPlanError("arm_path_point_budget", "the outlet accepts no waypoints")
+    start_clearance = _moving_clearances(model, q_start, side)
     via = None
+    detour_kind = "none"
+
+    def endpoint(points):
+        blocking = _endpoint_blocking(model, points[-1], side)
+        if blocking is not None:
+            raise ArmPlanError("path_through_body", "the endpoint collides with " + blocking,
+                               target=_round(goal), blocking=blocking,
+                               nearest_reachable=_round(start_tool), endpoint_collision=True)
+
     try:
         points, durations = _line(model, q_start, side, start_tool, goal, speed,
                                   PathClearance(start_clearance), budget)
+        endpoint(points)
     except ArmPlanError as direct:
-        if direct.code != "path_through_body":
+        if direct.code not in ("path_through_body", "target_unreachable"):
             raise
-        # The body is in the way of the straight line: go round through the ready point.
-        ready = ready_point(model, q_start, side)
-        clearance = PathClearance(start_clearance)
-        try:
-            points, durations = _line(model, q_start, side, start_tool, ready, speed, clearance, budget // 2)
-        except ArmPlanError:
-            raise direct from None
-        try:
-            second, second_durations = _line(model, points[-1], side, ready, goal, speed, clearance, budget // 2)
-        except ArmPlanError as detour:
-            # Report whichever attempt got the hand closer to the target.
-            def remaining(error):
-                return float(np.linalg.norm(goal - np.array(error.facts["nearest_reachable"])))
-            raise (detour if remaining(detour) < remaining(direct) else direct) from None
-        points, durations, via = points + second, durations + second_durations, ready
+        points = None
+        if direct.code == "path_through_body" and budget >= 2:
+            ready = ready_point(model, q_start, side)
+            clearance = PathClearance(start_clearance)
+            try:
+                first, _ = _line(model, q_start, side, start_tool, ready, speed, clearance, budget // 2)
+                second, _ = _line(model, first[-1], side, ready, goal, speed, clearance, budget - len(first))
+                endpoint(second)
+                points, via, detour_kind = first + second, ready, "ready"
+            except ArmPlanError:
+                pass
+        if points is None:
+            coarse, reached, blocking = _joint_detour(model, q_start, side, goal)
+            if coarse is None:
+                if reached and blocking is not None:
+                    raise ArmPlanError("path_through_body", "no collision-free endpoint was found within the IK budget",
+                                       target=_round(goal), blocking=blocking, nearest_reachable=direct.facts["nearest_reachable"],
+                                       search_exhausted=True, endpoint_collision=True) from None
+                direct.facts["search_exhausted"] = True
+                raise direct from None
+            points, detour_kind = _resample(coarse, q_start, budget), "joint_space"
+            # Report a point on the actual joint-linear detour, not the ready
+            # point or an invented Cartesian segment the hand never follows.
+            between = []
+            previous = q_start
+            for point in points:
+                between.extend(model.tool_position(q, side) for q in interpolate(previous, point, 0.05))
+                previous = point
+            axis = goal - start_tool
+            def departure(hand):
+                along = np.clip(float((hand - start_tool) @ axis) / float(axis @ axis), 0.0, 1.0)
+                return float(np.linalg.norm(hand - start_tool - along * axis))
+            via = max(between, key=departure)
+    # Recheck the complete output, including inactive joints, limits, endpoint,
+    # and the exact ordered clearance history the outlet uses.
+    active = model.arm_slice(side)
+    inactive = np.ones(JOINTS, dtype=bool)
+    inactive[active] = False
+    if len(points) > budget or any(not model.within_limits(q) or not np.array_equal(q[inactive], q_start[inactive])
+                                   for q in points):
+        raise ArmPlanError("arm_path_invalid", "the path exceeds its joint or waypoint limits")
+    endpoint(points)
+    blocked_index, blocking = check_path(model, q_start, points)
+    if blocked_index is not None:
+        raise ArmPlanError("path_through_body", "the complete path collides with " + blocking,
+                           target=_round(goal), blocking=blocking, nearest_reachable=_round(start_tool))
+    checks = _SearchChecks(model, side)
+    try:
+        valid = checks.path(q_start, points)
+    except _SearchExhausted:
+        valid = False
+    if not valid:
+        raise ArmPlanError("path_through_body", "the selected arm cannot leave its initial overlap along this path",
+                           target=_round(goal), blocking="body", nearest_reachable=_round(start_tool))
+    durations, path_m = _time_path(model, q_start, points, side, speed)
     duration = float(sum(durations))
     if duration > float(limits["max_duration_s"]):
         raise ArmPlanError("arm_move_too_long", "the move would take %.0f s" % duration)
-    path_m = distance if via is None else float(np.linalg.norm(via - start_tool) + np.linalg.norm(goal - via))
     plan = {"side": side, "target": _round(goal), "start": _round(start_tool), "distance_m": round(distance, 3),
             "path_m": round(path_m, 3), "speed_m_s": round(path_m / duration, 3), "duration_s": round(duration, 3),
+            "detour": detour_kind != "none", "detour_kind": detour_kind,
             "q_start": [float(value) for value in q_start],
             "points": [[float(value) for value in point[WAIST:]] for point in points],
             # Rounded up: a segment is never shorter than the speed limits allow.

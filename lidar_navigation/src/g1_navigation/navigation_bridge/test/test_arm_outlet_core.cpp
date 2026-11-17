@@ -18,6 +18,7 @@ struct Rig {
   Conditions conditions;
   std::int64_t now{100*kS},wall{5000};
   bool follow{true},feedback_alive{true},status_alive{true},native_alive{true};
+  bool simulate_native_dynamics{false},native_arm_reference_follows{false};
   Output last;
   double fastest{0},largest_weight_step{0};
   int published{0};
@@ -43,7 +44,19 @@ struct Rig {
           largest_weight_step=std::max(largest_weight_step,std::abs(out.weight-last.weight));
         }
         ++published;
-        if(follow)for(int j=kWaist;j<kJoints;++j)feedback.q[j]=out.q[j];
+        if(follow)for(int j=kWaist;j<kJoints;++j) {
+          const double previous=feedback.q[j];feedback.q[j]=out.q[j];
+          if(simulate_native_dynamics)feedback.dq[j]=(feedback.q[j]-previous)/0.02;
+        }
+        if(simulate_native_dynamics&&out.native_pd)for(int j=0;j<kJoints;++j) {
+          // The estimate belongs to the SDK law actually driving the measured
+          // arm, not to the official controller's now-unused arm target.
+          feedback.tau_est[j]=out.tau[j]+out.kp[j]*(out.q[j]-feedback.q[j])-out.kd[j]*feedback.dq[j];
+          if(native_arm_reference_follows&&j>=kWaist) {
+            feedback.native.q[j]=feedback.q[j];feedback.native.dq[j]=feedback.dq[j];
+            feedback.native.tau[j]=feedback.tau_est[j];
+          }
+        }
       }
       last=out;
     }
@@ -317,7 +330,7 @@ int main(int argc,char **argv) {
           "a second small move cannot exceed the original engage anchor");
     check(std::abs(rig.core.command()[6]-0.34)<1e-9,"rejected anchor escape changes no command");
   }
-  {  // ---- explicit Integration relaxes only continuous reference qualification
+  {  // ---- explicit Integration uses model motion limits, not qualification caps
     Rig qualified(model);stationary(qualified);qualified.feedback.native.stable_for_ns=0;
     check(qualified.core.engage(qualified.feedback,qualified.conditions,qualified.now)["error"]=="native_reference_unstable"&&
           qualified.core.status(qualified.feedback,qualified.conditions,qualified.now)["controller"]["admission_mode"]=="qualified",
@@ -337,8 +350,12 @@ int main(int argc,char **argv) {
           status["controller"]["arm_sdk_available"].asBool()&&
           !status["controller"]["motion_validated"].asBool()&&!status["controller"]["walking"].asBool(),
           "Integration reports current SDK availability separately from unvalidated motion and walking");
-    check(integration.move(integration.request("integration-anchor",0.05001,1.0))["error"]=="stationary_anchor_limit",
-          "Integration cannot bypass the original .05 engage anchor");
+    check(integration.move(integration.request("integration-range",0.05001,1.0))["accepted"].asBool(),
+          "Integration admits a model-safe arm target outside the qualification anchor");
+    check(status["anchor_limit_rad"].isNull()&&status["motion_range"]=="model_joint_limits"&&
+          status["tracking_limit_rad"].asDouble()==model.control().tracking_error_rad&&
+          status["native_source_guard"]=="waist_reference"&&status["torque_guard"]=="sdk_output_and_measured",
+          "status distinguishes allowed range, real tracking guard and active torque evidence");
     Rig walking(model,ArmAdmissionMode::Integration);
     check(walking.engage()&&!walking.last.native_pd&&walking.last.tau==Config{},
           "Integration configuration never changes Walking admission or its zero feedforward");
@@ -358,13 +375,12 @@ int main(int argc,char **argv) {
     guarded([](Rig&r){r.conditions.takeover=true;},"manual_takeover");
     guarded([](Rig&r){r.conditions.flags|=ManualLatched;},"manual_takeover");
     guarded([](Rig&r){r.conditions.flags|=Paused;},"paused");
-    guarded([](Rig&r){r.feedback.q[6]-=0.05001;},"stationary_tracking_error");
+    guarded([&](Rig&r){r.feedback.q[6]-=model.control().tracking_error_rad+0.00001;},"stationary_tracking_error");
     guarded([](Rig&r){r.feedback.leg_dq[0]=0.15001;},"body_leg_velocity");
     guarded([](Rig&r){r.feedback.leg_q[0]+=0.08001;},"body_leg_displacement");
     guarded([](Rig&r){r.feedback.imu_rpy[0]+=0.05001;},"body_attitude_changed");
-    guarded([](Rig&r){r.feedback.native.tau[7]=3.001;},"native_feedforward_limit");
+    guarded([&](Rig&r){r.feedback.tau_est[8]=model.control().torque_limit[8]+0.001;},"measured_torque_limit");
     guarded([](Rig&r){r.feedback.native.kp[3]=0;},"native_gains_invalid");
-    guarded([](Rig&r){r.feedback.tau_est[3]+=0.50001;},"native_torque_mismatch");
     guarded([](Rig&r){r.feedback.native.q[1]+=0.01001;},"native_reference_changed");
     guarded([](Rig&r){r.feedback.native.dq[1]+=0.05001;},"native_reference_changed");
     guarded([](Rig&r){r.feedback.native.tau[1]+=0.10001;},"native_reference_changed");
@@ -380,10 +396,184 @@ int main(int argc,char **argv) {
     check(tilted.core.engage(tilted.feedback,tilted.conditions,tilted.now)["error"]=="body_attitude_invalid",
           "Integration still rejects an unsafe initial tilt");
     Rig torque(model,ArmAdmissionMode::Integration);stationary(torque);torque.feedback.native.stable_for_ns=0;
-    torque.feedback.native.q[7]=torque.feedback.q[7];torque.feedback.native.dq[7]=0;
-    torque.feedback.native.tau[7]=2.9;torque.feedback.native.kd[7]=1;torque.feedback.dq[7]=-0.14;
+    torque.feedback.native.q[8]=torque.feedback.q[8];torque.feedback.native.dq[8]=0;
+    torque.feedback.native.tau[8]=model.control().torque_limit[8]-0.05;torque.feedback.native.kd[8]=1;torque.feedback.dq[8]=-0.14;
     check(torque.core.engage(torque.feedback,torque.conditions,torque.now)["error"]=="native_total_torque_limit",
           "Integration preserves the full PD torque budget, beyond its feedforward-only budget");
+  }
+  {  // ---- actual Integration paths are checked independently of planned paths
+    for(const std::string phase:{"engaging","holding","moving","releasing"}) {
+      Rig rig(model,ArmAdmissionMode::Integration);stationary(rig);
+      rig.feedback.native.stable_for_ns=0;
+      if(phase=="engaging")
+        check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"Integration begins engaging");
+      else check(rig.engage(),"Integration engaged for measured clearance "+phase);
+      if(phase=="moving")
+        check(rig.move(rig.request("measured-collision",0.02,1.0))["accepted"].asBool(),
+              "the commanded path is collision-free before measured deviation");
+      if(phase=="releasing")
+        check(rig.core.release("alice","test",false,rig.wall)["accepted"].asBool(),"ordinary release begins");
+      rig.follow=false;rig.feedback.q[4]=-0.1;
+      check(std::abs(rig.feedback.q[4]-rig.core.command()[4])<model.control().tracking_error_rad,
+            "measured torso entry remains inside the permitted tracking error");
+      const double before=rig.last.weight;
+      rig.tick();
+      check(rig.core.state()==ArmOutletCore::State::Releasing&&
+            rig.core.fault()=="measured_path_through_body:left:torso",
+            "actual torso entry fast-releases during "+phase);
+      if(phase=="moving")
+        check(rig.core.query("measured-collision")["status"]=="interrupted",
+              "measured collision cannot finish an otherwise safe planned move");
+      if(phase=="releasing")
+        check(before-rig.last.weight>=0.02/model.control().fast_release_s-1e-9,
+              "measured collision shortens an ordinary release to the fault ramp");
+    }
+  }
+  {  // ---- per-arm measured history cannot reset or hide behind the other arm
+    const auto gap=[](const std::vector<std::pair<std::string,double>> &gaps,const std::string &volume) {
+      for(const auto &item:gaps)if(item.first==volume)return item.second;
+      throw std::runtime_error("missing clearance volume "+volume);
+    };
+    for(const int side:{0,1})for(const bool escapes:{false,true}) {
+      Rig rig(model,ArmAdmissionMode::Integration);
+      const int joint=side==0?4:11,other=side==0?11:4;
+      const double sign=side==0?-1.0:1.0;
+      rig.feedback.q[joint]=sign*0.12;rig.feedback.q[other]=-sign*0.15;
+      stationary(rig);rig.feedback.native.stable_for_ns=0;
+      const double aggregate=gap(model.clearances(rig.feedback.q),"torso");
+      const double initial=gap(model.clearances(rig.feedback.q,side),"torso");
+      check(aggregate<initial&&initial<0,"the other arm starts deeper in the torso envelope");
+      check(rig.engage(),"an existing envelope overlap can be held at engagement");
+      rig.tick(100);
+      check(rig.core.state()==ArmOutletCore::State::Holding,
+            "an unchanged initial overlap never trips the measured history");
+      rig.follow=false;rig.feedback.q[joint]=sign*(escapes?0.08:0.10);rig.tick();
+      check(rig.core.state()==ArmOutletCore::State::Holding,
+            "the measured arm may monotonically leave an initial overlap");
+      check(std::abs(gap(model.clearances(rig.feedback.q),"torso")-aggregate)<1e-12,
+            "the other arm masks this improvement in aggregated clearances");
+      rig.feedback.q[joint]=sign*(escapes?0.10:0.115);
+      check(std::abs(gap(model.clearances(rig.feedback.q),"torso")-aggregate)<1e-12&&
+            gap(model.clearances(rig.feedback.q,side),"torso")>initial,
+            "regression is hidden by aggregation and remains shallower than the engagement overlap");
+      rig.tick();
+      check(rig.core.state()==ArmOutletCore::State::Releasing&&rig.core.fault()==
+            "measured_path_through_body:"+std::string(side==0?"left:":"right:")+"torso",
+            escapes?"an escaped measured arm cannot re-enter the volume":"measured history retains its best gap across ticks");
+    }
+    for(const bool walking:{false,true}) {
+      Rig rig(model);rig.feedback.q[4]=-0.12;rig.feedback.q[11]=0.15;
+      if(!walking)stationary(rig);
+      check(rig.engage(),"legacy scope engages with its original clearance behavior");
+      rig.follow=false;rig.feedback.q[4]=-0.10;rig.tick();rig.feedback.q[4]=-0.115;rig.tick();
+      check(rig.core.state()==ArmOutletCore::State::Holding,
+            "Qualified and Walking do not inherit the Integration measured-path guard");
+    }
+  }
+  {  // ---- normal-gain Integration moves through more than one radian offline --
+    for(const bool native_target_follows:{false,true}) {
+      Rig rig(model,ArmAdmissionMode::Integration);stationary(rig);
+      rig.feedback.native.stable_for_ns=0;
+      for(int i=0;i<kJoints;++i) {
+        rig.feedback.native.kp[i]=18.0;rig.feedback.native.kd[i]=0.8;
+        rig.feedback.native.q[i]=rig.feedback.q[i]+0.01;
+        rig.feedback.native.dq[i]=0;rig.feedback.native.tau[i]=0.1;
+        rig.feedback.tau_est[i]=0.28;
+      }
+      rig.simulate_native_dynamics=true;rig.native_arm_reference_follows=native_target_follows;
+      check(rig.engage(),"Integration engages a native law with normal 18/0.8 gains");
+      const Config anchor=rig.feedback.q;
+      const Config frozen_kp=rig.last.kp,frozen_kd=rig.last.kd,frozen_ff=rig.last.tau;
+      const auto shoulders=[&](const std::string &id,double delta) {
+        auto request=rig.request(id,0,3.0);
+        for(Json::ArrayIndex step=0;step<request["points"].size();++step) {
+          request["points"][step][0]=rig.core.command()[3]+delta*(step+1)/4;
+        }
+        return request;
+      };
+      const auto accepted=rig.move(shoulders("large-range",-1.2));
+      check(accepted["accepted"].asBool(),
+            "Integration admits a collision-checked 1.2 rad trajectory at model-safe speed: "+compactJson(accepted));
+      double highest_dq=0;
+      for(int step=0;step<250&&rig.core.query("large-range")["status"]=="executing";++step) {
+        rig.tick();
+        for(int i=0;i<kJoints;++i) {
+          highest_dq=std::max(highest_dq,std::abs(rig.feedback.dq[i]));
+          check(std::abs(rig.feedback.tau_est[i])<=model.control().torque_limit[i],
+                "large-range simulated feedback respects the real model torque budget");
+        }
+        check(rig.last.kp==frozen_kp&&rig.last.kd==frozen_kd&&rig.last.tau==frozen_ff,
+              "large-range movement never adapts frozen native gains or feedforward");
+      }
+      check(rig.core.query("large-range")["status"]=="finished"&&
+            std::abs(rig.feedback.q[3]-anchor[3]+1.2)<0.01&&
+            std::abs(rig.feedback.q[10]-anchor[10])<0.01,
+            "actual simulated joints reach the complete 1.2 rad requested displacement");
+      check(highest_dq>0.15&&highest_dq<=model.limits().max_joint_speed+1e-9,
+            "active measured velocity can exceed engage-only stationarity without exceeding the model limit");
+      check(rig.fastest<=model.limits().max_joint_speed*1.01+1e-6,
+            "large-range commanded steps remain bounded by the model speed");
+      const auto after=rig.core.status(rig.feedback,rig.conditions,rig.now);
+      check(after["anchor_limit_rad"].isNull()&&after["tracking_limit_rad"].asDouble()==model.control().tracking_error_rad,
+            "model range and tracking guard remain separately observable after full movement");
+      check(after["controller"]["motion_range"]=="model_joint_limits",
+            "controller summary exposes Integration range without requiring detailed native fields");
+      if(!native_target_follows) {
+        const double obsolete_native_torque=rig.feedback.native.tau[3]+
+          rig.feedback.native.kp[3]*(rig.feedback.native.q[3]-rig.feedback.q[3])+
+          rig.feedback.native.kd[3]*(rig.feedback.native.dq[3]-rig.feedback.dq[3]);
+        check(std::abs(obsolete_native_torque-rig.feedback.tau_est[3])>1.0,
+              "unused official arm targets are deliberately not mistaken for the active SDK torque law");
+      }
+      check(rig.move(shoulders("large-return",1.2))["accepted"].asBool(),"large-range return admitted");
+      rig.seconds(5.0);
+      check(rig.core.query("large-return")["status"]=="finished"&&
+            std::abs(rig.feedback.q[3]-anchor[3])<0.01,"Integration can return from the full simulated excursion");
+    }
+  }
+  {  // ---- model-range Integration retains trajectory, speed and physical guards
+    Rig rig(model,ArmAdmissionMode::Integration);stationary(rig);rig.feedback.native.stable_for_ns=0;
+    check(rig.engage(),"Integration engaged");
+    const auto outside=rig.move(rig.request("outside-model",2.0,8.0));
+    check(outside["error"]=="joint_limit","removing an anchor never removes physical joint limits");
+    const auto fast=rig.move(rig.request("too-fast",0.2,0.1));
+    check(fast["error"]=="joint_speed","Integration still rejects planned velocity beyond the model");
+    rig.feedback.dq[6]=0.3;rig.tick();
+    check(rig.core.state()==ArmOutletCore::State::Holding,"active velocity .3 is not engage-only instability");
+    rig.feedback.dq[6]=model.limits().max_joint_speed+0.00001;rig.tick();
+    check(rig.core.state()==ArmOutletCore::State::Releasing&&rig.core.fault()=="joint_velocity_limit",
+          "actual active velocity above the model causes immediate handback");
+    Rig stationary_start(model,ArmAdmissionMode::Integration);stationary(stationary_start);
+    stationary_start.feedback.native.stable_for_ns=0;stationary_start.feedback.dq[6]=0.3;
+    check(stationary_start.core.engage(stationary_start.feedback,stationary_start.conditions,stationary_start.now)["error"]==
+          "joint_velocity_not_stationary","Integration still requires stationary measured joints at engagement");
+    Rig output_torque(model,ArmAdmissionMode::Integration);stationary(output_torque);
+    output_torque.feedback.native.stable_for_ns=0;output_torque.feedback.native.kp[8]=18;
+    output_torque.feedback.tau_est[8]=0.234;
+    check(output_torque.engage(),"normal-gain wrist output engaged");
+    output_torque.feedback.q[8]-=0.29;output_torque.tick();
+    check(output_torque.core.state()==ArmOutletCore::State::Releasing&&output_torque.core.fault()=="native_total_torque_limit",
+          "a model-safe tracking error cannot bypass the tighter complete wrist torque budget");
+    Rig outside_measured(model,ArmAdmissionMode::Integration);stationary(outside_measured);
+    outside_measured.feedback.native.stable_for_ns=0;check(outside_measured.engage(),"Integration engaged");
+    outside_measured.feedback.q[6]=model.upper(6)+0.00001;outside_measured.tick();
+    check(outside_measured.core.state()==ArmOutletCore::State::Releasing&&outside_measured.core.fault()=="joint_limit",
+          "actual measured joints outside the model cause handback before the tracking guard can obscure it");
+    Rig qualified(model);stationary(qualified);check(qualified.engage(),"Qualified native engaged");
+    const auto qualified_status=qualified.core.status(qualified.feedback,qualified.conditions,qualified.now);
+    check(qualified_status["controller"]["motion_range"]=="engage_anchor"&&
+          qualified_status["anchor_limit_rad"]==0.05&&qualified_status["tracking_limit_rad"]==0.05,
+          "Qualified retains its distinct qualification range and tracking limits");
+    qualified.feedback.dq[6]=0.15001;qualified.tick();
+    check(qualified.core.state()==ArmOutletCore::State::Releasing&&qualified.core.fault()=="joint_velocity_limit",
+          "Qualified active reference qualification still rejects velocity above .15");
+    Rig inactive(model,ArmAdmissionMode::Integration);stationary(inactive);
+    inactive.feedback.native.stable_for_ns=0;
+    check(inactive.core.status(inactive.feedback,inactive.conditions,inactive.now)["controller"]["motion_range"]=="model_joint_limits",
+          "Integration model range is visible even before engagement");
+    Rig walking(model);check(walking.engage(),"Walking engaged");
+    check(walking.core.status(walking.feedback,walking.conditions,walking.now)["controller"]["motion_range"]=="model_joint_limits",
+          "Walking keeps full model range regardless of the native qualification default");
   }
   {  // ---- a .04 native request must visibly reach, inside its .01 tolerance ---
     Rig immobile(model);stationary(immobile);check(immobile.engage(),"native PD engaged");

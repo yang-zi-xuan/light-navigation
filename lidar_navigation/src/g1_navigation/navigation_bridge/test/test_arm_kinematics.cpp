@@ -47,6 +47,30 @@ int main(int argc,char **argv) {
         "joints follow the motor order");
   check(near(model.control().kp[0],60)&&near(model.control().kp[3],60)&&near(model.control().kp[8],40)&&
         near(model.control().kp[7],60)&&near(model.control().kd[16],1.5),"gains: wrist pitch and yaw are softer");
+  check(near(model.control().torque_limit[0],88)&&near(model.control().torque_limit[1],35)&&
+        near(model.control().torque_limit[3],25)&&near(model.control().torque_limit[7],25)&&
+        near(model.control().torque_limit[8],5)&&near(model.control().torque_limit[16],5),
+        "per-joint effort bounds follow the official model, including wrist roll");
+  Json::Value old_data=read(model_path);old_data["control"].removeMember("torque_limit_nm");
+  const Model old_model(old_data,"rubber_hand");
+  check(near(old_model.control().torque_limit[3],5)&&near(old_model.control().torque_limit[7],3),
+        "old model files keep their conservative torque bounds");
+  const Model dfq=Model::load(model_path,"inspire_dfq");
+  const Config observed{.012388,-.035987,-.088245,.258224,.195834,-.015436,1.203312,
+                        -.044989,.002888,.100703,.231547,-.168954,.021991,1.253119,.09404,.015783,-.119686};
+  const auto left=dfq.clearances(observed,0),right=dfq.clearances(observed,1),combined=dfq.clearances(observed);
+  for(std::size_t i=0;i<combined.size();++i)
+    check(near(combined[i].second,std::min(left[i].second,right[i].second)),
+          "a per-arm clearance retains each arm before taking the combined minimum");
+  for(int fault=0;fault<3;++fault) {
+    auto bad_data=read(model_path);
+    if(fault==0)bad_data["control"]["torque_limit_nm"].resize(16);
+    if(fault==1)bad_data["control"]["torque_limit_nm"][3]=0;
+    if(fault==2)bad_data["control"]["torque_limit_nm"][3]="25";
+    bool rejected=false;
+    try {const Model invalid(bad_data,"rubber_hand");}catch(const std::runtime_error &){rejected=true;}
+    check(rejected,"invalid per-joint torque bounds are refused");
+  }
   Config zero{};
   check(model.withinLimits(zero),"the zero pose is inside the limits");
   Config beyond=zero;beyond[6]=2.08;  // the elbow limit is 2.0944 minus the margin
