@@ -748,6 +748,10 @@ class RobotRuntime:
                 result["motion_validated"] = False
             if controller.get("motion_range") in ("model_joint_limits", "engage_anchor"):
                 result["motion_range"] = controller["motion_range"]
+            if controller.get("collision_policy") in ("planned_only", "runtime_checked"):
+                result["collision_policy"] = controller["collision_policy"]
+            if isinstance(controller.get("measured_collision_check_enabled"), bool):
+                result["measured_collision_check_enabled"] = controller["measured_collision_check_enabled"]
         # Hand positions from the commanded pose while the arms are held, else from the measured one.
         joints = arm.get("q_cmd") if arm.get("engaged") else arm.get("q")
         try:

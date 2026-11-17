@@ -88,7 +88,7 @@ struct Volume {
   std::string name;bool torso_frame{false};Shape shape{Capsule};Vec3 a,b;double radius{0};
 };
 struct Capsule {Vec3 a,b;double radius{0};};
-struct ArmPoints {Vec3 shoulder,elbow,wrist,tool,tip;};
+struct ArmPoints {Vec3 shoulder,elbow,wrist,tool,tip;Mat3 wrist_rotation;};
 struct Control {
   struct ReferenceChangeLimits {
     double q_rad{0.01},dq_rad_s{0.05},tau_nm{0.1},kp{1e-4},kd{1e-4};
@@ -96,6 +96,7 @@ struct Control {
   double rate_hz{50},kp[kJoints]{},kd[kJoints]{};
   Config torque_limit{};
   ReferenceChangeLimits integration_reference_limits;
+  bool integration_measured_collision_check{true};
   int motor_mode{1};
   double engage_s{1},release_s{0.8},fast_release_s{0.2},rate_ramp_s{0.25},lowstate_hold_s{0.1},
          lowstate_release_s{1},status_stale_s{2},tracking_error_rad{0.3},tracking_error_s{0.5},
@@ -141,6 +142,16 @@ public:
     if(data["motor_order"].size()!=static_cast<Json::ArrayIndex>(kJoints))throw std::runtime_error("arm model must list 17 joints");
     const auto &effector=data["end_effectors"][end_effector];
     tool_=vector(effector["tool"]);tip_=vector(effector["tip"]);hand_radius_=positive(effector["radius"]);
+    if(effector.isMember("collision_capsules")) {
+      const auto &capsules=effector["collision_capsules"];
+      if(!capsules.isArray()||capsules.empty()||capsules.size()>64)
+        throw std::runtime_error("hand collision capsules must contain 1 to 64 wrist-frame capsules");
+      for(const auto &item:capsules) {
+        if(!item.isObject()||item.size()!=3)
+          throw std::runtime_error("hand collision capsule must contain a_m, b_m, radius_m");
+        hand_capsules_.push_back({vector(item["a_m"]),vector(item["b_m"]),positive(item["radius_m"])});
+      }
+    }
     forearm_radius_=positive(data["arm_capsules"]["forearm_radius"]);
     forearm_start_=number(data["arm_capsules"]["forearm_from_elbow_m"]);
     margin_=number(data["clearance_margin_m"]);spacing_=positive(data["sample_spacing_m"]);
@@ -161,6 +172,11 @@ public:
     limits_.start_tolerance=positive(limits["start_tolerance_rad"]);limits_.max_check_step=positive(limits["max_check_step_rad"]);
     if(limits_.max_points<2)throw std::runtime_error("arm model max_points");
     const auto &control=data["control"];
+    if(control.isMember("integration_measured_collision_check")) {
+      if(!control["integration_measured_collision_check"].isBool())
+        throw std::runtime_error("integration measured collision check must be boolean");
+      control_.integration_measured_collision_check=control["integration_measured_collision_check"].asBool();
+    }
     control_.rate_hz=positive(control["rate_hz"]);control_.motor_mode=control["motor_mode"].asInt();
     control_.engage_s=positive(control["engage_s"]);control_.release_s=positive(control["release_s"]);
     control_.fast_release_s=positive(control["fast_release_s"]);control_.rate_ramp_s=positive(control["rate_ramp_s"]);
@@ -212,15 +228,21 @@ public:
       if(i==kWrist)out.wrist=origin;
       rotation=rotation*axisRotation(joint.axis,q[first+i]);
     }
-    out.tool=origin+rotation*tool_;out.tip=origin+rotation*tip_;
+    out.tool=origin+rotation*tool_;out.tip=origin+rotation*tip_;out.wrist_rotation=rotation;
     return out;
   }
-  // The forearm past the elbow, and the hand.
-  std::array<Capsule,2> capsules(const Config &q,int side) const {
+  // The forearm past the elbow and wrist-local hand link envelopes. Older
+  // profiles retain the single wrist-to-tip capsule.
+  std::vector<Capsule> capsules(const Config &q,int side) const {
     const ArmPoints points=arm(q,side);
     const Vec3 along=points.wrist-points.elbow;const double length=along.norm();
     const Vec3 start=points.elbow+along*(length>1e-9?std::min(forearm_start_,length)/length:0.0);
-    return {Capsule{start,points.wrist,forearm_radius_},Capsule{points.wrist,points.tip,hand_radius_}};
+    std::vector<Capsule> out{{start,points.wrist,forearm_radius_}};
+    if(hand_capsules_.empty())out.push_back({points.wrist,points.tip,hand_radius_});
+    else for(const auto &item:hand_capsules_)
+      out.push_back({points.wrist+points.wrist_rotation*item.a,
+                     points.wrist+points.wrist_rotation*item.b,item.radius});
+    return out;
   }
   // Smallest gap between both forearms and hands and each volume; negative is
   // how far inside, margin included. The last entry, "other_arm", is the gap
@@ -228,7 +250,7 @@ public:
   std::vector<std::pair<std::string,double>> clearances(const Config &q,int selected_side=-1) const {
     if(selected_side < -1 || selected_side > 1)throw std::invalid_argument("invalid clearance arm");
     Mat3 torso_rotation;Vec3 torso_origin;torso(q,torso_rotation,torso_origin);
-    std::array<std::array<Capsule,2>,2> capsule{capsules(q,0),capsules(q,1)};
+    std::array<std::vector<Capsule>,2> capsule{capsules(q,0),capsules(q,1)};
     std::array<std::vector<std::pair<Vec3,double>>,2> samples;
     for(int side=0;side<2;++side)for(const auto &item:capsule[side]) {
       const int count=std::max(1,static_cast<int>(std::ceil((item.b-item.a).norm()/spacing_-1e-9)));
@@ -288,6 +310,7 @@ private:
   Vec3 tool_,tip_;
   double hand_radius_{0},forearm_radius_{0},forearm_start_{0},margin_{0},spacing_{0.02};
   std::vector<Volume> volumes_;
+  std::vector<Capsule> hand_capsules_;
   Control control_;Limits limits_;
   int first_motor_{12},weight_motor_{29};
 };

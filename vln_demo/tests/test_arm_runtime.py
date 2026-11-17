@@ -51,7 +51,8 @@ class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
             raw = {'state': 'released', 'engaged': False, 'end_effector': 'rubber_hand',
                    'controller': {'state': 'arms_only', 'walking': False, 'arm_sdk_available': True,
                                   'admission_mode': 'integration', 'motion_validated': False,
-                                  'motion_range': 'model_joint_limits'}}
+                                  'motion_range': 'model_joint_limits', 'collision_policy': 'planned_only',
+                                  'measured_collision_check_enabled': False}}
             with patch.object(runtime, 'load_arm_model', side_effect=ValueError('no joints')):
                 result = runtime.arm_summary(raw)
                 self.assertTrue(result['arm_sdk_available'])
@@ -60,6 +61,8 @@ class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result['admission_mode'], 'integration')
                 self.assertFalse(result['motion_validated'])
                 self.assertEqual(result['motion_range'], 'model_joint_limits')
+                self.assertEqual(result['collision_policy'], 'planned_only')
+                self.assertFalse(result['measured_collision_check_enabled'])
                 raw['controller']['arm_sdk_available'] = False
                 self.assertFalse(runtime.arm_summary(raw)['arm_sdk_available'])
         finally:

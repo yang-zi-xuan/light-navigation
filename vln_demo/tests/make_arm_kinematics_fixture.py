@@ -13,7 +13,7 @@ path = MODEL_PATH.parents[1] / 'test/fixtures/arm_kinematics_cases.json'
 path.parent.mkdir(parents=True, exist_ok=True)
 rng = np.random.default_rng(20261113)
 cases = []
-for end_effector in ('rubber_hand', 'dex3'):
+for end_effector in ('rubber_hand', 'dex3', 'inspire_dfq'):
     model = ArmModel.load(end_effector)
     poses = [np.zeros(JOINTS)]
     bent = np.zeros(JOINTS); bent[3], bent[4], bent[6] = 0.35, 0.18, 0.87; bent[10], bent[11], bent[13] = 0.35, -0.18, 0.87

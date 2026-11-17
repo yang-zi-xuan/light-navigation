@@ -101,7 +101,7 @@ public:
       native_anchor_=feedback.q;native_kp_=candidate_kp;native_kd_=candidate_kd;native_tau_=candidate_tau;
       native_reference_=feedback.native;
       native_conditions_=conditions;native_leg_anchor_=feedback.leg_q;native_rpy_anchor_=feedback.imu_rpy;
-      if(!qualifiedAdmission())for(int side=0;side<2;++side)
+      if(integrationMeasuredCollisionCheck())for(int side=0;side<2;++side)
         measured_clearance_[side].emplace(model_.clearances(feedback.q,side));
     }
     q_cmd_=feedback.q;weight_=0;state_=State::Engaging;fault_.clear();
@@ -236,7 +236,7 @@ public:
     // Each arm has its own history so the other arm's pre-existing overlap
     // cannot conceal a newly entered or deepened overlap on this arm.
     std::string measured_collision;
-    if(native_pd_&&!qualifiedAdmission()&&feedbackFresh(feedback,now)&&sane(feedback.q)) {
+    if(native_pd_&&integrationMeasuredCollisionCheck()&&feedbackFresh(feedback,now)&&sane(feedback.q)) {
       for(int side=0;side<2;++side) {
         const std::string volume=measured_clearance_[side]?
           measured_clearance_[side]->step(model_.clearances(feedback.q,side)):"history_unavailable";
@@ -326,6 +326,11 @@ public:
     controller["scope"]=conditions.sink==static_cast<std::uint8_t>(SinkKind::Loco)&&
       conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly)?"stationary":
       (controllerWalking(conditions,now)?"walking":"unavailable");
+    const bool measured_collision_check=integrationMeasuredCollisionCheck()&&
+      conditions.sink==static_cast<std::uint8_t>(SinkKind::Loco)&&
+      conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly);
+    out["measured_collision_check_enabled"]=controller["measured_collision_check_enabled"]=measured_collision_check;
+    out["collision_policy"]=controller["collision_policy"]=measured_collision_check?"runtime_checked":"planned_only";
     controller["sink"]=sinkName(conditions.status_seen?conditions.sink:0);
     controller["state"]=controllerStateName(conditions.status_seen?conditions.controller_state:0);
     controller["fsm_id"]=conditions.fsm_id;controller["fsm_mode"]=conditions.fsm_mode;
@@ -399,6 +404,9 @@ private:
     return c.status_seen&&now-c.status_ns<=ns(model_.control().status_stale_s);
   }
   bool qualifiedAdmission() const {return admission_mode_==ArmAdmissionMode::Qualified;}
+  bool integrationMeasuredCollisionCheck() const {
+    return !qualifiedAdmission()&&model_.control().integration_measured_collision_check;
+  }
   double nativeTorqueLimit(int joint) const {
     if(!qualifiedAdmission())return model_.control().torque_limit[joint];
     return joint>=kWaist&&(joint-kWaist)%kArm>=4?3.0:5.0;

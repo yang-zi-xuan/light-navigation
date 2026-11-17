@@ -20,7 +20,9 @@ int main(int argc,char **argv) {
   if(argc!=3){std::cerr<<"usage: test_arm_kinematics MODEL.json CASES.json\n";return 2;}
   const std::string model_path=argv[1];
   const Json::Value fixture=read(argv[2]);
-  std::map<std::string,Model> models{{"rubber_hand",Model::load(model_path,"rubber_hand")},{"dex3",Model::load(model_path,"dex3")}};
+  std::map<std::string,Model> models{{"rubber_hand",Model::load(model_path,"rubber_hand")},
+                                 {"dex3",Model::load(model_path,"dex3")},
+                                 {"inspire_dfq",Model::load(model_path,"inspire_dfq")}};
   check(fixture["cases"].size()>=20,"the shared fixture has cases");
   for(const auto &item:fixture["cases"]) {
     const Model &model=models.at(item["end_effector"].asString());
@@ -80,8 +82,53 @@ int main(int argc,char **argv) {
   check(near(old_model.control().torque_limit[3],5)&&near(old_model.control().torque_limit[7],3),
         "old model files keep their conservative torque bounds");
   const Model dfq=Model::load(model_path,"inspire_dfq");
+  check(!dfq.control().integration_measured_collision_check,"official Integration uses planned collision checks");
+  auto collision_old_data=read(model_path);collision_old_data["control"].removeMember("integration_measured_collision_check");
+  check(Model(collision_old_data,"inspire_dfq").control().integration_measured_collision_check,
+        "older model files retain the measured collision check");
+  for(const auto &bad:std::vector<Json::Value>{Json::nullValue,1,"false"}) {
+    auto bad_data=read(model_path);bad_data["control"]["integration_measured_collision_check"]=bad;
+    bool rejected=false;
+    try {const Model invalid(bad_data,"inspire_dfq");}catch(const std::runtime_error &){rejected=true;}
+    check(rejected,"non-boolean collision policy is refused");
+  }
+  for(int fault=0;fault<11;++fault) {
+    auto bad_data=read(model_path);auto &bad=bad_data["end_effectors"]["inspire_dfq"]["collision_capsules"];
+    if(fault==0)bad=Json::nullValue;
+    if(fault==1)bad=Json::arrayValue;
+    if(fault==2)bad.resize(65);
+    if(fault==3)bad[0]["radius_m"]=0;
+    if(fault==4)bad[0]["radius_m"]=-.1;
+    if(fault==5)bad[0]["radius_m"]=true;
+    if(fault==6)bad[0]["a_m"][0]=std::numeric_limits<double>::quiet_NaN();
+    if(fault==7)bad[0]["b_m"][0]=std::numeric_limits<double>::infinity();
+    if(fault==8)bad[0]["a_m"].resize(2);
+    if(fault==9)bad[0].removeMember("radius_m");
+    if(fault==10)bad[0]["extra"]=1;
+    bool rejected=false;
+    try {const Model invalid(bad_data,"inspire_dfq");}catch(const std::runtime_error &){rejected=true;}
+    check(rejected,"malformed hand collision capsules are refused");
+  }
   const Config observed{.012388,-.035987,-.088245,.258224,.195834,-.015436,1.203312,
                         -.044989,.002888,.100703,.231547,-.168954,.021991,1.253119,.09404,.015783,-.119686};
+  const std::string fixture_path=argv[2];
+  const auto bounds=read(fixture_path.substr(0,fixture_path.find_last_of('/')+1)+"inspire_dfq_collision_bounds.json");
+  check(bounds["bounds"].size()==26,"coverage fixture contains all official hand collision links");
+  for(int side=0;side<2;++side) {
+    const auto points=dfq.arm(observed,side);const auto capsules=dfq.capsules(observed,side);
+    check(capsules.size()==14,"one forearm and all thirteen hand capsules are checked");
+    for(const auto &link:bounds["bounds"])for(const char *key:{"continuous_wrist_aabb_m",
+        "fine_sampled_wrist_aabb_m","fine_continuous_wrist_aabb_m"}) {
+      const auto &box=link[key];const auto &capsule=capsules.at(link["capsule_index"].asInt()+1);
+      for(int corner=0;corner<8;++corner) {
+        const Vec3 local{box[corner&1?1:0][0].asDouble(),box[corner&2?1:0][1].asDouble(),
+                         box[corner&4?1:0][2].asDouble()};
+        const Vec3 world=points.wrist+points.wrist_rotation*local;
+        check(pointSegment(world,capsule.a,capsule.b)<=capsule.radius+1e-10,
+              "local hand capsules cover every official swept link AABB corner after wrist transformation");
+      }
+    }
+  }
   const auto left=dfq.clearances(observed,0),right=dfq.clearances(observed,1),combined=dfq.clearances(observed);
   for(std::size_t i=0;i<combined.size();++i)
     check(near(combined[i].second,std::min(left[i].second,right[i].second)),

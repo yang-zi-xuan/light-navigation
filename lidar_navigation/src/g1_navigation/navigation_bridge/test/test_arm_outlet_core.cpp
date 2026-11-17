@@ -103,6 +103,12 @@ void stationary(Rig &rig) {
 int main(int argc,char **argv) {
   if(argc!=2){std::cerr<<"usage: test_arm_outlet_core MODEL.json\n";return 2;}
   const Model model=Model::load(argv[1],"rubber_hand");
+  std::ifstream model_stream(argv[1]);Json::Value model_data;Json::CharReaderBuilder builder;std::string errors;
+  if(!Json::parseFromStream(builder,model_stream,&model_data,&errors))throw std::runtime_error(errors);
+  model_data["control"]["integration_measured_collision_check"]=true;
+  const Model monitored_model(model_data,"rubber_hand");
+  model_data["control"]["integration_measured_collision_check"]=false;
+  const Model planned_only_model(model_data,"rubber_hand");
   const double limit=model.limits().max_joint_speed;
 
   {  // ---- taking the arms -------------------------------------------------
@@ -481,6 +487,7 @@ int main(int argc,char **argv) {
           "Qualified still guards all seventeen source joints with its original limits");
   }
   {  // ---- actual Integration paths are checked independently of planned paths
+    const Model &model=monitored_model;
     for(const std::string phase:{"engaging","holding","moving","releasing"}) {
       Rig rig(model,ArmAdmissionMode::Integration);stationary(rig);
       rig.feedback.native.stable_for_ns=0;
@@ -492,6 +499,10 @@ int main(int argc,char **argv) {
               "the commanded path is collision-free before measured deviation");
       if(phase=="releasing")
         check(rig.core.release("alice","test",false,rig.wall)["accepted"].asBool(),"ordinary release begins");
+      const auto policy=rig.core.status(rig.feedback,rig.conditions,rig.now);
+      check(policy["measured_collision_check_enabled"].asBool()&&policy["collision_policy"]=="runtime_checked"&&
+            policy["controller"]["measured_collision_check_enabled"].asBool(),
+            "explicitly monitored Integration reports its runtime clearance policy");
       rig.follow=false;rig.feedback.q[4]=-0.1;
       check(std::abs(rig.feedback.q[4]-rig.core.command()[4])<model.control().tracking_error_rad,
             "measured torso entry remains inside the permitted tracking error");
@@ -509,6 +520,7 @@ int main(int argc,char **argv) {
     }
   }
   {  // ---- per-arm measured history cannot reset or hide behind the other arm
+    const Model &model=monitored_model;
     const auto gap=[](const std::vector<std::pair<std::string,double>> &gaps,const std::string &volume) {
       for(const auto &item:gaps)if(item.first==volume)return item.second;
       throw std::runtime_error("missing clearance volume "+volume);
@@ -547,10 +559,60 @@ int main(int argc,char **argv) {
       rig.follow=false;rig.feedback.q[4]=-0.10;rig.tick();rig.feedback.q[4]=-0.115;rig.tick();
       check(rig.core.state()==ArmOutletCore::State::Holding,
             "Qualified and Walking do not inherit the Integration measured-path guard");
+      check(!rig.core.status(rig.feedback,rig.conditions,rig.now)["measured_collision_check_enabled"].asBool(),
+            "legacy scopes do not claim to run the Integration measured-path check");
     }
   }
+  {  // ---- planned-only Integration executes an admitted path without measured capsules
+    Rig rig(planned_only_model,ArmAdmissionMode::Integration);stationary(rig);
+    rig.feedback.native.stable_for_ns=0;
+    const auto policy=rig.core.status(rig.feedback,rig.conditions,rig.now);
+    check(!policy["measured_collision_check_enabled"].asBool()&&policy["collision_policy"]=="planned_only"&&
+          !policy["controller"]["measured_collision_check_enabled"].asBool()&&
+          policy["controller"]["collision_policy"]=="planned_only",
+          "disabled measured collision checking is visible before engagement");
+    check(rig.engage(),"planned-only Integration engages");
+    check(rig.move(rig.request("planned-only-execute",0.02,1.0))["accepted"].asBool(),
+          "a checked trajectory is admitted with measured capsule checking disabled");
+    rig.follow=false;
+    for(const double roll:{-0.10,-0.12,-0.10,-0.115}) {
+      rig.feedback.q[4]=roll;rig.tick();
+      check(rig.core.state()==ArmOutletCore::State::Moving&&rig.core.fault().empty()&&
+            rig.core.query("planned-only-execute")["status"]=="executing",
+            "measured envelope entry and deepening do not interrupt a planned-only trajectory");
+    }
+    rig.feedback.q[4]=0;rig.follow=true;rig.seconds(2.0);
+    check(rig.core.query("planned-only-execute")["status"]=="finished"&&rig.core.fault().empty(),
+          "the admitted trajectory finishes once measured joints reach its target");
+    auto blocked=rig.request("planned-only-blocked",0,1.0);
+    for(Json::ArrayIndex step=0;step<blocked["points"].size();++step)
+      blocked["points"][step][1]=rig.core.command()[4]-0.15*(step+1)/4;
+    const auto rejected=rig.move(blocked);
+    check(rejected["error"]=="path_through_body"&&rejected["blocking"]=="torso"&&
+          rig.core.state()==ArmOutletCore::State::Holding,
+          "planned-only never bypasses trajectory admission's body-clearance check");
+    const auto guarded=[&](const std::function<void(Rig&)> &change,const std::string &reason) {
+      Rig guarded_rig(planned_only_model,ArmAdmissionMode::Integration);stationary(guarded_rig);
+      check(guarded_rig.engage(),"planned-only engages before a real-time protection test");
+      guarded_rig.follow=false;guarded_rig.feedback.q[4]=-0.1;change(guarded_rig);guarded_rig.tick();
+      check(guarded_rig.core.state()==ArmOutletCore::State::Releasing&&guarded_rig.core.fault()==reason,
+            "disabled measured capsules retain the independent "+reason+" protection");
+    };
+    guarded([](Rig&r){r.conditions.takeover=true;},"manual_takeover");
+    guarded([](Rig&r){r.conditions.flags|=Paused;},"paused");
+    guarded([](Rig&r){r.feedback.native.valid=false;},"native_reference_invalid");
+    guarded([](Rig&r){r.feedback_alive=false;r.feedback.stamp_ns=r.now-101*kMs;},"joint_state_stale");
+    guarded([&](Rig&r){r.feedback.q[6]=planned_only_model.upper(6)+0.001;},"joint_limit");
+    guarded([&](Rig&r){r.feedback.dq[6]=planned_only_model.limits().max_joint_speed+0.001;},"joint_velocity_limit");
+    guarded([&](Rig&r){r.feedback.tau_est[8]=planned_only_model.control().torque_limit[8]+0.001;},"measured_torque_limit");
+    guarded([&](Rig&r){r.feedback.q[6]-=planned_only_model.control().tracking_error_rad+0.00001;},"stationary_tracking_error");
+    guarded([](Rig&r){r.feedback.leg_dq[0]=0.15001;},"body_leg_velocity");
+    guarded([](Rig&r){r.feedback.imu_rpy[0]=0.05001;},"body_attitude_changed");
+  }
   {  // ---- normal-gain Integration moves through more than one radian offline --
+    for(const Model *trajectory_model:{&monitored_model,&planned_only_model})
     for(const bool native_target_follows:{false,true}) {
+      const Model &model=*trajectory_model;
       Rig rig(model,ArmAdmissionMode::Integration);stationary(rig);
       rig.feedback.native.stable_for_ns=0;
       for(int i=0;i<kJoints;++i) {

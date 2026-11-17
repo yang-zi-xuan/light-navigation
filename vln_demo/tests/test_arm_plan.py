@@ -1,5 +1,6 @@
 """Straight-line hand moves: inverse kinematics, timing and refusals; pure numpy."""
 import math
+import copy
 import unittest
 from unittest.mock import patch
 
@@ -43,6 +44,9 @@ class ArmPlanTests(unittest.TestCase):
         cls.hanging = pose(cls.model, left_shoulder_pitch=.115, left_shoulder_roll=.084, left_elbow=1.353,
                            right_shoulder_pitch=.076, right_shoulder_roll=-.088, right_elbow=1.365)
         cls.dfq = ArmModel.load('inspire_dfq')
+        legacy = copy.deepcopy(cls.dfq.data)
+        legacy['end_effectors']['inspire_dfq'].pop('collision_capsules')
+        cls.legacy_dfq = ArmModel(legacy, 'inspire_dfq')
         cls.dfq_start = np.array([.012388, -.035987, -.088245, .258224, .195834, -.015436, 1.203312,
                                   -.044989, .002888, .100703, .231547, -.168954, .021991, 1.253119,
                                   .09404, .015783, -.119686])
@@ -282,8 +286,8 @@ class ArmPlanTests(unittest.TestCase):
             index, _ = check_path(self.model, mirrored_out, [across])
             self.assertEqual(index, 0)
 
-    def test_dfq_changes_ik_branch_when_both_cartesian_fast_paths_are_blocked(self):
-        model, start = self.dfq, self.dfq_start
+    def test_legacy_dfq_changes_ik_branch_when_both_cartesian_fast_paths_are_blocked(self):
+        model, start = self.legacy_dfq, self.dfq_start
         hand = model.tool_position(start, 'left')
         goal = hand + [0.1, 0.0, 0.2]
         for wanted in (goal, ready_point(model, start, 'left')):
@@ -308,7 +312,7 @@ class ArmPlanTests(unittest.TestCase):
         self.assertEqual(plan, plan_arm_move(model, start, 'left', [0.1, 0.0, 0.2], relative=True))
 
     def test_dfq_detour_reports_actual_curve_length_and_obeys_speed_between_waypoints(self):
-        model, start = self.dfq, self.dfq_start
+        model, start = self.legacy_dfq, self.dfq_start
         normal = plan_arm_move(model, start, 'left', [0.1, 0.0, 0.2], relative=True)
         slow = plan_arm_move(model, start, 'left', [0.1, 0.0, 0.2], relative=True, speed_m_s=0.03)
         self.assertEqual(normal['points'], slow['points'])
@@ -337,29 +341,49 @@ class ArmPlanTests(unittest.TestCase):
         # This palm point lies inside the lower-body volume expanded by the
         # unchanged DFQ radius, regardless of which IK wrist posture is chosen.
         with self.assertRaises(ArmPlanError) as raised:
-            plan_arm_move(self.dfq, self.dfq_start, 'left', [0.03, 0.23, -0.15])
+            plan_arm_move(self.legacy_dfq, self.dfq_start, 'left', [0.03, 0.23, -0.15])
         self.assertEqual(raised.exception.code, 'path_through_body')
         self.assertIn(raised.exception.facts['blocking'], {'lower_body', 'torso'})
         self.assertTrue(raised.exception.facts['endpoint_collision'])
 
     def test_dfq_detour_mirrors_and_keeps_a_small_outlet_point_budget(self):
-        left = plan_arm_move(self.dfq, self.dfq_start, 'left', [0.1, 0, 0.2], relative=True)
+        model = self.legacy_dfq
+        left = plan_arm_move(model, self.dfq_start, 'left', [0.1, 0, 0.2], relative=True)
         mirrored = self.dfq_start.copy()
         mirrored[:WAIST] *= [-1, -1, 1]
         mirrored[self.dfq.arm_slice('left')] = self.dfq_start[self.dfq.arm_slice('right')] * MIRROR
         mirrored[self.dfq.arm_slice('right')] = self.dfq_start[self.dfq.arm_slice('left')] * MIRROR
-        right = plan_arm_move(self.dfq, mirrored, 'right', [0.1, 0, 0.2], relative=True)
+        right = plan_arm_move(model, mirrored, 'right', [0.1, 0, 0.2], relative=True)
         self.assertTrue(right['detour'])
         self.assertEqual(len(left['points']), len(right['points']))
         for a, b in zip(left['points'], right['points']):
             np.testing.assert_allclose(np.array(a[:ARM]) * MIRROR, np.array(b[ARM:]), atol=0.002)
-        data = dict(self.dfq.data)
+        data = dict(model.data)
         data['limits'] = {**data['limits'], 'max_points': 3}
         small = ArmModel(data, 'inspire_dfq')
         plan = plan_arm_move(small, self.dfq_start, 'left', [0.1, 0, 0.2], relative=True)
         self.assertLessEqual(len(plan['points']), 3)
         self.assertEqual(check_path(small, self.dfq_start, full(plan)), (None, None))
         self.assertTrue(all(small.within_limits(q) for q in full(plan)))
+
+    def test_dfq_link_geometry_accepts_the_requested_direct_motion_and_checks_every_segment(self):
+        latest = np.array([.012146,-.036253,-.087215,.254749,.184030,-.015520,1.203851,
+                           -.044605,.000731,.102897,.232374,-.164723,.029170,1.252040,
+                           .076495,.015376,-.126889])
+        for start in (self.dfq_start, latest):
+            with self.subTest(start=start.tolist()):
+                plan = plan_arm_move(self.dfq, start, 'left', [.1, 0., .2], relative=True, speed_m_s=.02)
+                self.assertFalse(plan.get('detour', False))
+                np.testing.assert_allclose(self.dfq.tool_position(plan['q_end'], 'left'),
+                                           self.dfq.tool_position(start, 'left') + [.1, 0., .2],
+                                           atol=POSITION_TOLERANCE_M)
+                self.assertEqual(check_path(self.dfq, start, full(plan)), (None, None))
+                self.assertGreaterEqual(min(self.dfq.clearances(plan['q_end'], 'left').values()), 0.)
+                for point in full(plan):
+                    np.testing.assert_array_equal(point[:WAIST], start[:WAIST])
+                    np.testing.assert_array_equal(point[self.dfq.arm_slice('right')], start[self.dfq.arm_slice('right')])
+        into_chest = pose(self.dfq, left_shoulder_yaw=-1.3, left_elbow=-.6)
+        self.assertIsNotNone(check_path(self.dfq, np.zeros(JOINTS), [into_chest])[1])
 
     def test_joint_tree_routes_around_an_obstacle_and_shortcuts_keep_the_history(self):
         # A planar configuration obstacle isolates the tree algorithm from IK.

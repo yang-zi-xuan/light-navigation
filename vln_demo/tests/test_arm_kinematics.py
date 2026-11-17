@@ -133,8 +133,8 @@ class ArmKinematicsTests(unittest.TestCase):
         q = np.array([.012388,-.035987,-.088245,.258224,.195834,-.015436,1.203312,
                       -.044989,.002888,.100703,.231547,-.168954,.021991,1.253119,.09404,.015783,-.119686])
         left, right, combined = model.clearances(q, 'left'), model.clearances(q, 'right'), model.clearances(q)
-        self.assertLess(right['lower_body'], left['lower_body'])
-        self.assertAlmostEqual(combined['lower_body'], right['lower_body'])
+        self.assertNotAlmostEqual(right['lower_body'], left['lower_body'])
+        self.assertAlmostEqual(combined['lower_body'], min(left['lower_body'], right['lower_body']))
         for key in combined:
             self.assertAlmostEqual(combined[key], min(left[key], right[key]))
         with self.assertRaises(ValueError):
@@ -155,28 +155,86 @@ class ArmKinematicsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ArmModel(data)
 
-    def test_inspire_dfq_uses_its_own_unconfirmed_conservative_hand_envelope(self):
+    def test_integration_collision_policy_is_explicit_boolean_with_legacy_default(self):
+        self.assertFalse(self.model.integration_measured_collision_check)
+        data = copy.deepcopy(self.model.data)
+        data['control'].pop('integration_measured_collision_check')
+        self.assertTrue(ArmModel(data).integration_measured_collision_check)
+        for value in (None, 0, 1, 'false', [], {}):
+            data['control']['integration_measured_collision_check'] = value
+            with self.assertRaises(ValueError):
+                ArmModel(data)
+
+    def test_inspire_dfq_uses_wrist_local_link_envelopes_without_moving_the_tool(self):
         inspire = ArmModel.load('inspire_dfq')
         profile = inspire.data['end_effectors']['inspire_dfq']
         self.assertFalse(profile['confirmed_on_robot'])
         self.assertIn('inspire_hand_DFQ.urdf', profile['basis'])
         self.assertIn('157ff950351e5f535e03c5d85a16b7d594b3dbcc', profile['basis'])
         self.assertIn('不是实测抓取 TCP', profile['basis'])
-        # The complete continuous hand envelope is larger than either existing
-        # profile; selecting DFQ must not silently inherit a smaller capsule.
-        self.assertGreaterEqual(inspire.tip[0], .261488)
-        self.assertGreaterEqual(inspire.hand_radius, .138746)
+        self.assertEqual(len(inspire.hand_capsules), 13)
         q = pose(left_elbow=.8, right_elbow=.8)
         for side in SIDES:
             arm, original = inspire.arm(q, side), self.model.arm(q, side)
             np.testing.assert_allclose(arm['wrist'], original['wrist'])
-            capsule = inspire.capsules(q, side)[1]
-            self.assertAlmostEqual(np.linalg.norm(capsule[1] - capsule[0]), .27)
-            self.assertAlmostEqual(capsule[2], .15)
+            capsules = inspire.capsules(q, side)
+            self.assertEqual(len(capsules), 14)
+            for (a, b, radius), (local_a, local_b, local_radius) in zip(capsules[1:], inspire.hand_capsules):
+                np.testing.assert_allclose(a, arm['wrist'] + arm['rotation'] @ local_a)
+                np.testing.assert_allclose(b, arm['wrist'] + arm['rotation'] @ local_b)
+                self.assertEqual(radius, local_radius)
             self.assertAlmostEqual(np.linalg.norm(arm['tool'] - arm['wrist']),
                                    np.linalg.norm([.112275, 0, -.002017]))
         np.testing.assert_allclose(inspire.lower, self.model.lower)
         np.testing.assert_allclose(inspire.upper, self.model.upper)
+
+    def test_hand_capsule_schema_rejects_bad_data_and_old_profiles_still_work(self):
+        valid = {'a_m': [0., 0., 0.], 'b_m': [0.1, 0., 0.], 'radius_m': .02}
+        bad = [None, [], [valid] * 65, [{}], [{**valid, 'extra': 1}]]
+        bad += [[{**valid, 'radius_m': radius}] for radius in (0, -.1, True, '.1', float('nan'), float('inf'))]
+        bad += [[{**valid, key: values}] for key in ('a_m', 'b_m')
+                for values in ([0, 0], [0, 0, True], [0, 0, float('nan')], [0, 0, float('inf')])]
+        for capsules in bad:
+            data = copy.deepcopy(self.model.data)
+            data['end_effectors']['inspire_dfq']['collision_capsules'] = capsules
+            with self.assertRaises(ValueError):
+                ArmModel(data, 'inspire_dfq')
+        for name in ('rubber_hand', 'dex3'):
+            model = ArmModel.load(name)
+            self.assertEqual(len(model.capsules(np.zeros(JOINTS), 'left')), 2)
+
+    def test_dfq_capsules_cover_the_official_link_bounds_in_both_wrist_frames(self):
+        fixture = json.loads((FIXTURE.parent / 'inspire_dfq_collision_bounds.json').read_text(encoding='utf-8'))
+        self.assertEqual(len(fixture['bounds']), 26)
+        model = ArmModel.load('inspire_dfq')
+        q = pose(waist_yaw=.2, waist_roll=.1, waist_pitch=-.1,
+                 left_shoulder_pitch=.3, left_shoulder_roll=.2, left_elbow=.8, left_wrist_yaw=.4,
+                 right_shoulder_pitch=.5, right_shoulder_roll=-.3, right_elbow=.7, right_wrist_yaw=-.2)
+        for side in SIDES:
+            arm, capsules = model.arm(q, side), model.capsules(q, side)
+            for link in fixture['bounds']:
+                a, b, radius = capsules[link['capsule_index'] + 1]
+                for key in ('continuous_wrist_aabb_m', 'fine_sampled_wrist_aabb_m', 'fine_continuous_wrist_aabb_m'):
+                    box = link[key]
+                    for corner in range(8):
+                        local = np.array([box[(corner >> axis) & 1][axis] for axis in range(3)])
+                        world = arm['wrist'] + arm['rotation'] @ local
+                        self.assertLessEqual(point_segment(world, a, b), radius + 1e-10)
+
+    def test_dfq_link_geometry_removes_the_old_false_overlap_but_still_blocks_the_body(self):
+        model = ArmModel.load('inspire_dfq')
+        old = copy.deepcopy(model.data)
+        old['end_effectors']['inspire_dfq'].pop('collision_capsules')
+        old_model = ArmModel(old, 'inspire_dfq')
+        q = np.array([.012146,-.036253,-.087215,.254749,.184030,-.015520,1.203851,
+                      -.044605,.000731,.102897,.232374,-.164723,.029170,1.252040,
+                      .076495,.015376,-.126889])
+        self.assertLess(old_model.clearances(q, 'left')['lower_body'], -.03)
+        self.assertGreater(model.clearances(q, 'left')['lower_body'], 0)
+        chest = pose(left_shoulder_yaw=-1.3, left_elbow=-.6)
+        self.assertLess(model.clearances(chest, 'left')['torso'], 0)
+        together = pose(left_shoulder_yaw=-.8, right_shoulder_yaw=.8)
+        self.assertLess(model.clearances(together)[OTHER_ARM], 0)
 
     def test_geometry_helpers(self):
         a, b = np.array([0., 0., 0.]), np.array([1., 0., 0.])
@@ -229,7 +287,7 @@ class ArmKinematicsTests(unittest.TestCase):
     def test_shared_fixture_pins_this_implementation_and_the_outlets(self):
         fixture = json.loads(FIXTURE.read_text(encoding='utf-8'))
         self.assertGreaterEqual(len(fixture['cases']), 20)
-        models = {name: ArmModel.load(name) for name in ('rubber_hand', 'dex3')}
+        models = {name: ArmModel.load(name) for name in ('rubber_hand', 'dex3', 'inspire_dfq')}
         for case in fixture['cases']:
             model, q = models[case['end_effector']], np.array(case['q'])
             for side in SIDES:

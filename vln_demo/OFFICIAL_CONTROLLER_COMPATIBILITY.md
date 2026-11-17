@@ -24,7 +24,9 @@
 
 状态的 `source_reference_change_limits` 显示当前实际采用的阈值；发生参考变化回交时，`source_reference_change_detail` 保留首次触发的关节、字段、基线、当前值、差值和阈值。状态查询不覆盖这份故障记录。
 
-运动中的跟踪误差和逐关节力矩上限读取共享模型；`qualified` 继续使用原小幅资格阈值。实测关节姿态也持续做逐臂避碰检查，不能用计划轨迹的净空代替实际姿态的检查。力矩上限来自官方 URDF 的 `limit.effort`，不是通过实机测得的可用负载，也不保证任意姿态的控制效果。两种模式都不会因允许更大位移而提高增益或在线追随原参考修改前馈。
+运动中的跟踪误差和逐关节力矩上限读取共享模型；`qualified` 继续使用原小幅资格阈值。当前配置显式设定 `control.integration_measured_collision_check=false`：`integration` 在接纳轨迹时检查整条路径，执行期间不再计算反馈姿态的保守包络并据此中断。状态报告 `collision_policy=planned_only`、`measured_collision_check_enabled=false`。缺少此配置的旧模型仍保留反馈包络检查，设为 `true` 可恢复；配置必须是布尔值。关节、跟踪误差、速度、力矩、机身活动、失联和人工停止保护仍有效，但这不提供执行期间的几何碰撞检测。
+
+力矩上限来自官方 URDF 的 `limit.effort`，不是通过实机测得的可用负载，也不保证任意姿态的控制效果。两种模式都不会因允许更大位移而提高增益或在线追随原参考修改前馈。
 
 规划先尝试直线和肩前过渡点；受阻时再搜索同一目标的其他关节解和绕行姿态，只移动请求的那只手臂。路径中间点仍逐段检查机身及另一只手臂的碰撞，绕行不以缩小末端包络或穿过躯干为代价。目标本身被包络占用，或在有限搜索内找不到路径时，仍会拒绝，并说明原因。起点已有的模型重叠只允许向外退出；不会因更换中间点而重置这项约束。
 
@@ -53,6 +55,8 @@ bash lidar_navigation/scripts/fusion_control.sh arm-status
 
 新增 `inspire_dfq` 选项，原有 `rubber_hand`、`dex3` 及默认值不变。操作员选择官方出口时，可以按实际硬件使用 `--end-effector inspire_dfq`；它只选择末端几何，手指仍由[独立因时工具](INSPIRE_HAND.md)控制。
 
-DFQ 几何来自[宇树官方模型](https://github.com/unitreerobotics/unitree_ros/blob/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/g1_29dof_rev_1_0_with_inspire_hand_DFQ.urdf)和左右手碰撞网格，使用覆盖手指活动范围的保守包络。掌部虚拟点不是实测抓取 TCP；包络可能拒绝部分常见姿态的 Cartesian 路径。不能通过缩小包络或放宽碰撞保护来代替标定，原地小幅关节验收也不能替代 Cartesian 验收。
+DFQ 几何来自[宇树官方模型](https://github.com/unitreerobotics/unitree_ros/blob/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/g1_29dof_rev_1_0_with_inspire_hand_DFQ.urdf)和左右手全部 26 个碰撞网格。规划使用腕部坐标系中的 13 个手掌、指节局部胶囊，替换整只手统一半径 15 cm 的胶囊，减少空白区域造成的误判；仍覆盖官方关节限位、mimic 关系和连续采样补偿，保留原有 1 cm 净空余量。共享模型的 `collision_capsules` 同时供 Python 规划器和 C++ 轨迹准入使用，旧末端配置保留原胶囊。新旧几何互不保证包含关系，已有轨迹必须用当前几何重新规划、检查。
+
+掌部虚拟点和原有 TCP 定义不变，仍不是实测抓取 TCP。网格覆盖证明及跨语言回归不能替代实机标定，也不涵盖线缆或额外负载。
 
 固件的具体混合方式、负载、安装和接管参数均会影响实际行为。实机资格记录、包络计算和验收流水保存于忽略的 `.runtime/`；不把未通过的资格测试写成已支持。

@@ -104,10 +104,34 @@ class ArmModel:
                        for v in reference_limits.values())):
             raise ValueError('integration reference change limits must contain five finite positive numbers')
         self.integration_reference_limits = dict(reference_limits)
+        self.integration_measured_collision_check = data['control'].get('integration_measured_collision_check', True)
+        if not isinstance(self.integration_measured_collision_check, bool):
+            raise ValueError('integration measured collision check must be boolean')
         tool = data["end_effectors"][end_effector]
         self.tool = np.array(tool["tool"], dtype=float)
         self.tip = np.array(tool["tip"], dtype=float)
         self.hand_radius = float(tool["radius"])
+        self.hand_capsules = []
+        if 'collision_capsules' in tool:
+            capsules = tool['collision_capsules']
+            if not isinstance(capsules, list) or not 1 <= len(capsules) <= 64:
+                raise ValueError('hand collision capsules must contain 1 to 64 wrist-frame capsules')
+            for item in capsules:
+                if not isinstance(item, dict) or set(item) != {'a_m', 'b_m', 'radius_m'}:
+                    raise ValueError('hand collision capsule must contain a_m, b_m, radius_m')
+                endpoints = []
+                for key in ('a_m', 'b_m'):
+                    values = item[key]
+                    if (not isinstance(values, list) or len(values) != 3
+                            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                                   for v in values)):
+                        raise ValueError('hand collision capsule endpoint must contain three finite numbers')
+                    endpoints.append(np.array(values, dtype=float))
+                radius = item['radius_m']
+                if (isinstance(radius, bool) or not isinstance(radius, (int, float))
+                        or not math.isfinite(radius) or radius <= 0):
+                    raise ValueError('hand collision capsule radius must be finite and positive')
+                self.hand_capsules.append((*endpoints, float(radius)))
         self.forearm_radius = float(data["arm_capsules"]["forearm_radius"])
         self.forearm_start = float(data["arm_capsules"]["forearm_from_elbow_m"])
         self.margin = float(data["clearance_margin_m"])
@@ -184,13 +208,20 @@ class ArmModel:
 
     # ---- clearance from the body ---------------------------------------------
     def capsules(self, q, side):
-        """The forearm and the hand of one arm: (start, end, radius)."""
+        """The forearm and wrist-local hand link envelopes: (start, end, radius)."""
         arm = self.arm(q, side)
         along = arm["wrist"] - arm["elbow"]
         length = float(np.linalg.norm(along))
         # The elbow itself rides against the side of the body; the checked part starts past it.
         start = arm["elbow"] + along * (min(self.forearm_start, length) / length if length > 1e-9 else 0.0)
-        return [(start, arm["wrist"], self.forearm_radius), (arm["wrist"], arm["tip"], self.hand_radius)]
+        capsules = [(start, arm["wrist"], self.forearm_radius)]
+        if self.hand_capsules:
+            capsules.extend((arm['wrist'] + arm['rotation'] @ a,
+                             arm['wrist'] + arm['rotation'] @ b, radius)
+                            for a, b, radius in self.hand_capsules)
+        else:
+            capsules.append((arm["wrist"], arm["tip"], self.hand_radius))
+        return capsules
 
     def clearances(self, q, side=None):
         """Smallest gap in metres between both forearms and hands and each volume.
