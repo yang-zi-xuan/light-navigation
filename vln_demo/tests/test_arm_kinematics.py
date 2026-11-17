@@ -165,9 +165,12 @@ class ArmKinematicsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ArmModel(data)
 
-    def test_integration_leg_feedback_limits_are_required_and_positive(self):
+    def test_integration_body_feedback_limits_are_required_and_positive(self):
         fields = {'integration_body_leg_velocity_rad_s': .75,
-                  'integration_body_leg_displacement_rad': .40}
+                  'integration_body_leg_displacement_rad': .40,
+                  'integration_body_roll_pitch_absolute_rad': .60,
+                  'integration_body_roll_pitch_change_rad': .25,
+                  'integration_body_gyro_norm_rad_s': 1.05}
         for name, configured in fields.items():
             self.assertEqual(getattr(self.model, name), configured)
             old = copy.deepcopy(self.model.data)

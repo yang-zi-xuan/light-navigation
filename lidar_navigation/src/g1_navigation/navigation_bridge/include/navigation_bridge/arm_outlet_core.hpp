@@ -432,14 +432,24 @@ private:
   double bodyLegDisplacementLimit() const {
     return qualifiedAdmission()?0.08:model_.control().integration_body_leg_displacement_rad;
   }
+  double bodyRollPitchAbsoluteLimit() const {
+    return qualifiedAdmission()?0.3:model_.control().integration_body_roll_pitch_absolute_rad;
+  }
+  double bodyRollPitchChangeLimit() const {
+    return qualifiedAdmission()?0.05:model_.control().integration_body_roll_pitch_change_rad;
+  }
+  double bodyGyroNormLimit() const {
+    return qualifiedAdmission()?0.35:model_.control().integration_body_gyro_norm_rad_s;
+  }
   Json::Value protectionLimits() const {
     Json::Value out(Json::objectValue);
     out["scope"]="stationary_native_pd";
     out["admission_mode"]=qualifiedAdmission()?"qualified":"integration";
     out["body_leg_velocity_rad_s"]=bodyLegVelocityLimit();
     out["body_leg_displacement_rad"]=bodyLegDisplacementLimit();
-    out["body_roll_pitch_absolute_rad"]=0.3;out["body_roll_pitch_change_rad"]=0.05;
-    out["body_gyro_norm_rad_s"]=0.35;out["body_guard_duration_s"]=0.0;
+    out["body_roll_pitch_absolute_rad"]=bodyRollPitchAbsoluteLimit();
+    out["body_roll_pitch_change_rad"]=bodyRollPitchChangeLimit();
+    out["body_gyro_norm_rad_s"]=bodyGyroNormLimit();out["body_guard_duration_s"]=0.0;
     out["engage_joint_velocity_rad_s"]=0.15;
     out["active_joint_velocity_rad_s"]=qualifiedAdmission()?0.15:model_.limits().max_joint_speed;
     out["native_tracking_error_rad"]=nativeTrackingLimit();
@@ -506,6 +516,25 @@ private:
       detail["actual"]=f.leg_q[i];detail["anchor"]=native_leg_anchor_[i];detail["delta"]=delta;
       detail["limit"]=bodyLegDisplacementLimit();break;
     }
+    if(reason=="body_attitude_invalid")for(std::size_t i=0;i<2;++i) {
+      if(std::abs(f.imu_rpy[i])<=bodyRollPitchAbsoluteLimit())continue;
+      detail["field"]="imu_rpy";detail["axis_index"]=static_cast<int>(i);
+      detail["axis"]=i==0?"roll":"pitch";detail["actual"]=f.imu_rpy[i];
+      detail["absolute_actual"]=std::abs(f.imu_rpy[i]);detail["limit"]=bodyRollPitchAbsoluteLimit();break;
+    }
+    if(reason=="body_attitude_changed")for(std::size_t i=0;i<2;++i) {
+      constexpr double pi=3.14159265358979323846;
+      const double delta=std::abs(std::remainder(f.imu_rpy[i]-native_rpy_anchor_[i],2*pi));
+      if(delta<=bodyRollPitchChangeLimit())continue;
+      detail["field"]="imu_rpy_delta";detail["axis_index"]=static_cast<int>(i);
+      detail["axis"]=i==0?"roll":"pitch";detail["actual"]=f.imu_rpy[i];
+      detail["anchor"]=native_rpy_anchor_[i];detail["delta"]=delta;detail["limit"]=bodyRollPitchChangeLimit();break;
+    }
+    if(reason=="body_angular_velocity") {
+      const double norm=std::hypot(std::hypot(f.imu_gyro[0],f.imu_gyro[1]),f.imu_gyro[2]);
+      detail["field"]="imu_gyro_norm";detail["actual"]=snapshotArray(f.imu_gyro);
+      detail["norm"]=std::isfinite(norm)?Json::Value(norm):Json::Value();detail["limit"]=bodyGyroNormLimit();
+    }
     if(reason=="joint_velocity_limit"||reason=="joint_velocity_not_stationary") {
       const double limit=reason=="joint_velocity_not_stationary"?0.15:
         (qualifiedAdmission()?0.15:model_.limits().max_joint_speed);
@@ -566,10 +595,10 @@ private:
     }
     for(std::size_t i=0;i<f.imu_rpy.size();++i) {
       if(!std::isfinite(f.imu_rpy[i])||!std::isfinite(f.imu_gyro[i]))return "body_state_invalid";
-      if(i<2&&std::abs(f.imu_rpy[i])>0.3)return "body_attitude_invalid";
+      if(i<2&&std::abs(f.imu_rpy[i])>bodyRollPitchAbsoluteLimit())return "body_attitude_invalid";
       gyro_squared+=f.imu_gyro[i]*f.imu_gyro[i];
     }
-    if(!std::isfinite(gyro_squared)||gyro_squared>0.35*0.35)return "body_angular_velocity";
+    if(!std::isfinite(gyro_squared)||gyro_squared>bodyGyroNormLimit()*bodyGyroNormLimit())return "body_angular_velocity";
     if(!f.native.seen)return "native_reference_unavailable";
     if(!f.native.valid)return "native_reference_invalid";
     if(f.native.stamp_ns>now||now-f.native.stamp_ns>ns(kNativeFreshS))return "native_reference_stale";
@@ -632,7 +661,7 @@ private:
       if(std::abs(f.leg_q[i]-native_leg_anchor_[i])>bodyLegDisplacementLimit())return "body_leg_displacement";
     constexpr double pi=3.14159265358979323846;
     for(std::size_t i=0;i<2;++i)
-      if(std::abs(std::remainder(f.imu_rpy[i]-native_rpy_anchor_[i],2*pi))>0.05)return "body_attitude_changed";
+      if(std::abs(std::remainder(f.imu_rpy[i]-native_rpy_anchor_[i],2*pi))>bodyRollPitchChangeLimit())return "body_attitude_changed";
     return stationaryOutputProblem(f,q_cmd_);
   }
   // The official controller is the one driven and it is in a walking state.

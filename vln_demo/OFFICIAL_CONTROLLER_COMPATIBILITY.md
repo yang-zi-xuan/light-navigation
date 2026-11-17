@@ -26,6 +26,8 @@
 
 Integration 的腿部反馈门限由 `control.integration_body_leg_velocity_rad_s` 和 `control.integration_body_leg_displacement_rad` 配置，当前分别为 `0.75 rad/s` 和 `0.40 rad`，按操作员要求由 `0.15/0.08` 各扩大五倍。前者检查每个腿轴的反馈速度绝对值，后者检查相对最初接管快照的累计角差；不向腿部发送运动目标。配置必须显式提供这两项有限正数，缺失时报错，不回退旧阈值。Qualified 及其连续稳定窗口保持原值；机身姿态、IMU、上身、力矩、人工和失联检查仍独立生效。这是工程容忍配置，不是已验证的站姿稳定边界。
 
+Integration 的机身反馈门限也显式配置：`integration_body_roll_pitch_absolute_rad=0.60`（绝对 roll/pitch，原值的两倍）、`integration_body_roll_pitch_change_rad=0.25`（相对最初接管姿态的最短 roll/pitch 角差，原值的五倍）、`integration_body_gyro_norm_rad_s=1.05`（三轴 IMU 角速度欧氏模长，原值的三倍）。三项必须提供有限正数，不兼容缺失字段的旧配置；Qualified 及其连续稳定窗口仍用原值。这些是反馈接受门限，不下发新的机身姿态或速度目标，不代表已完成实机稳定性验证。
+
 运动中的跟踪误差和逐关节力矩上限读取共享模型；`qualified` 继续使用原小幅资格阈值。当前配置显式设定 `control.integration_measured_collision_check=false`：`integration` 在接纳轨迹时检查整条路径，执行期间不再计算反馈姿态的保守包络并据此中断。状态报告 `collision_policy=planned_only`、`measured_collision_check_enabled=false`。缺少此配置的旧模型仍保留反馈包络检查，设为 `true` 可恢复；配置必须是布尔值。关节、跟踪误差、速度、力矩、机身活动、失联和人工停止保护仍有效，但这不提供执行期间的几何碰撞检测。
 
 力矩上限来自官方 URDF 的 `limit.effort`，不是通过实机测得的可用负载，也不保证任意姿态的控制效果。两种模式都不会因允许更大位移而提高增益或在线追随原参考修改前馈。
@@ -40,7 +42,7 @@ Integration 的腿部反馈门限由 `control.integration_body_leg_velocity_rad_
 
 数值对应[共享模型配置](../lidar_navigation/src/g1_navigation/navigation_bridge/config/g1_arm_model.json)、[执行核心](../lidar_navigation/src/g1_navigation/navigation_bridge/include/navigation_bridge/arm_outlet_core.hpp)、[接管与恢复辅助逻辑](../lidar_navigation/src/g1_navigation/navigation_bridge/include/navigation_bridge/arm_sdk_startup.hpp)及[规划器](agent_harness/arm_plan.py)。实际运行实例采用什么配置，应读取该实例的 `protection_limits`，不能只根据当前源码推断。
 
-轨迹容纳预算为 128 点、180 秒，下列五项搜索预算为原值两倍。Integration 的腿部反馈速度与累计角位移门限分别为 `0.75 rad/s`、`0.40 rad`，其余起点匹配、到位、跟踪、上身速度、力矩、机身姿态、IMU、数据新鲜度和人工停止门限保持原值。部分既往尝试在目标轨迹尚未发送时已经进入故障或得到 `unknown` 响应；未知响应不能确定是哪一道保护触发，也不能把放宽接受门限作为兼容性或实机稳定性已经验证的证据。
+轨迹容纳预算为 128 点、180 秒，下列五项搜索预算为原值两倍。Integration 的腿部和机身反馈门限见下表；起点匹配、到位、跟踪、上身速度、力矩、数据新鲜度和人工停止门限保持原值。部分既往尝试在目标轨迹尚未发送时已经进入故障或得到 `unknown` 响应；未知响应不能确定是哪一道保护触发，也不能把放宽接受门限作为兼容性或实机稳定性已经验证的证据。
 
 ### 边界、有效性与机身状态
 
@@ -59,9 +61,9 @@ Integration 的腿部反馈门限由 `control.integration_body_leg_velocity_rad_
 | native 与反馈新鲜度 | 各不超过 `0.1 s`；两者本机接收时间差不超过 `0.005 s` | 两模式原地通路 | 工程值；5 ms 是本机接收时间配对检查，不是官方跨源时钟同步保证 |
 | 通用反馈与状态期限 | LowState 暂停推进门 `0.1 s`，原通用失联回交门 `1 s`，导航出口 IPC 状态期限 `2 s` | 两模式；原地 native 通路会先被上述 `0.1 s` 新鲜度门拦截 | 工程值；不能把原地失联容忍理解为可继续用旧反馈 1 秒 |
 | 腿部速度 | 12 个腿关节各自 `abs(dq)`：Integration `≤0.75 rad/s`，Qualified `≤0.15 rad/s` | 原地接管及运动中 | 工程反馈接受门；Integration 按操作员要求扩大五倍，不是腿电机速度指令或额定值 |
-| 机身角速度 | IMU 三轴角速度的模长不超过 `0.35 rad/s` | 两模式原地接管及运动中 | 工程机身稳定假设，不是逐轴分别允许 0.35 |
-| 绝对姿态 | roll、pitch 各自绝对值不超过 `0.3 rad` | 两模式原地接管及运动中 | 工程值；不限制绝对 yaw |
-| 相对姿态 | roll、pitch 相对接管快照的最短角差各不超过 `0.05 rad` | 两模式原地接管后 | 工程值；这是机身姿态变化门，与关节锚点或碰撞采样的 `0.05` 含义不同 |
+| 机身角速度 | IMU 三轴角速度模长：Integration `≤1.05 rad/s`，Qualified `≤0.35 rad/s` | 原地接管及运动中 | 工程反馈接受门；Integration 扩大三倍，仍为欧氏模长而非逐轴上限 |
+| 绝对姿态 | roll、pitch 各自绝对值：Integration `≤0.60 rad`，Qualified `≤0.30 rad` | 原地接管及运动中 | 工程反馈接受门；Integration 扩大两倍，不新增绝对 yaw 限制 |
+| 相对姿态 | roll、pitch 相对最初接管快照的最短角差：Integration `≤0.25 rad`，Qualified `≤0.05 rad` | 原地接管后 | 工程反馈接受门；Integration 扩大五倍，锚点不逐帧重置 |
 | 腿部位移 | 每个腿关节相对最初接管快照角差：Integration `≤0.40 rad`，Qualified `≤0.08 rad` | 原地接管后 | 工程反馈接受门；Integration 扩大五倍，仍按固定锚点累计，不能逐帧重置；不是腿的机械活动范围 |
 
 上述腿部速度、角速度、绝对姿态和相对机身变化门均逐拍检查，没有持续时间去抖；状态中的 `body_guard_duration_s=0` 表示这一点，不表示关闭保护。
@@ -118,7 +120,7 @@ Integration 的腿部反馈门限由 `control.integration_body_leg_velocity_rad_
 | `q`、`dq`、`tau_est`（各 17 轴）、`leg_q`、`leg_dq`（各 12 轴）、`imu_rpy`、`imu_gyro`（各 3 轴） | 当时原始观测；非有限数组值用 null 表示，不由角差伪造速度，也不证明独立传感器已验证实际运动 |
 | `anchor`、`q_cmd`、`leg_anchor`、`imu_rpy_anchor` | 接管及当前受检命令基准，用于区分跟踪误差、腿部位移和机身姿态变化；输出保护处的 `q_cmd` 可能是尚未发布的候选，不能直接当作已发送目标 |
 | `fsm_id`、`fsm_mode`、`protection_limits` | 当时观测到的官方状态与完整门限副本，避免用事后改过的配置解释旧故障 |
-| 可选 `trigger` | 腿速故障含 `field=leg_dq`、`motor_index`、`actual`、`absolute_actual`、`limit`；腿位移故障含 `field=leg_q_delta`、`motor_index`、`actual`、`anchor`、绝对 `delta`、`limit`；上身速度故障另含 `joint`、`joint_index`。其他原因仍由 reason、原始数组和门限分析，不能假定每种故障都有该字段 |
+| 可选 `trigger` | 腿速含 `field=leg_dq`、`motor_index`、实值及门限；腿位移含 `field=leg_q_delta`、`anchor` 和绝对 `delta`。绝对姿态含 `field=imu_rpy`、roll/pitch 轴和实值；相对姿态含 `field=imu_rpy_delta`、轴、锚点与最短角差；角速度含 `field=imu_gyro_norm`、三轴实值和整体 `norm`。这些故障均记录 `limit`；上身速度另含 `joint`、`joint_index`。其他原因仍由 reason、原始数组和门限分析，不能假定每种故障都有该字段 |
 
 快照通过状态接口读取，可由调用方保存；控制线程不额外同步输出整份快照，以免日志背压拖延回交。如果进程退出前没有收集快照，不能事后凭故障码重构原始值。`source_reference_change_detail` 继续单独说明源参考变化，含义不变。诊断不增加回交等待，也不改变上述保护值；`unknown`、DDS Write 成功、收到回执和真实运动到位仍须分别判断。
 

@@ -104,7 +104,9 @@ class ArmModel:
                        for v in reference_limits.values())):
             raise ValueError('integration reference change limits must contain five finite positive numbers')
         self.integration_reference_limits = dict(reference_limits)
-        for key in ('integration_body_leg_velocity_rad_s', 'integration_body_leg_displacement_rad'):
+        for key in ('integration_body_leg_velocity_rad_s', 'integration_body_leg_displacement_rad',
+                    'integration_body_roll_pitch_absolute_rad', 'integration_body_roll_pitch_change_rad',
+                    'integration_body_gyro_norm_rad_s'):
             if key not in data['control']:
                 raise ValueError('arm model requires ' + key)
             value = data['control'][key]

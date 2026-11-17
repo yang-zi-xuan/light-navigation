@@ -384,7 +384,7 @@ int main(int argc,char **argv) {
     guarded([&](Rig&r){r.feedback.q[6]-=model.control().tracking_error_rad+0.00001;},"stationary_tracking_error");
     guarded([&](Rig&r){r.feedback.leg_dq[0]=model.control().integration_body_leg_velocity_rad_s+0.00001;},"body_leg_velocity");
     guarded([&](Rig&r){r.feedback.leg_q[0]+=model.control().integration_body_leg_displacement_rad+0.00001;},"body_leg_displacement");
-    guarded([](Rig&r){r.feedback.imu_rpy[0]+=0.05001;},"body_attitude_changed");
+    guarded([&](Rig&r){r.feedback.imu_rpy[0]+=model.control().integration_body_roll_pitch_change_rad+0.00001;},"body_attitude_changed");
     guarded([&](Rig&r){r.feedback.tau_est[8]=model.control().torque_limit[8]+0.001;},"measured_torque_limit");
     guarded([](Rig&r){r.feedback.native.kp[3]=0;},"native_gains_invalid");
     const auto &reference_limits=model.control().integration_reference_limits;
@@ -399,7 +399,7 @@ int main(int argc,char **argv) {
     check(unsynchronized.core.engage(unsynchronized.feedback,unsynchronized.conditions,unsynchronized.now)["error"]==
           "native_reference_unsynchronized","Integration still rejects unsynchronized samples before engagement");
     Rig tilted(model,ArmAdmissionMode::Integration);stationary(tilted);tilted.feedback.native.stable_for_ns=0;
-    tilted.feedback.imu_rpy[0]=0.30001;
+    tilted.feedback.imu_rpy[0]=model.control().integration_body_roll_pitch_absolute_rad+0.00001;
     check(tilted.core.engage(tilted.feedback,tilted.conditions,tilted.now)["error"]=="body_attitude_invalid",
           "Integration still rejects an unsafe initial tilt");
     Rig torque(model,ArmAdmissionMode::Integration);stationary(torque);torque.feedback.native.stable_for_ns=0;
@@ -486,6 +486,81 @@ int main(int argc,char **argv) {
           qualified.core.status(qualified.feedback,qualified.conditions,qualified.now)["fault_detail"]["joint"]==model.jointName(3),
           "Qualified still guards all seventeen source joints with its original limits");
   }
+  {  // ---- Integration IMU limits remain distinct from Qualified and use radians
+    check(model.control().integration_body_roll_pitch_absolute_rad==0.60&&
+          model.control().integration_body_roll_pitch_change_rad==0.25&&
+          model.control().integration_body_gyro_norm_rad_s==1.05,
+          "the official model contains the three individually requested IMU limits");
+    for(const auto mode:{ArmAdmissionMode::Integration,ArmAdmissionMode::Qualified}) {
+      const bool qualified=mode==ArmAdmissionMode::Qualified;
+      const double absolute=qualified?0.3:model.control().integration_body_roll_pitch_absolute_rad;
+      const double change=qualified?0.05:model.control().integration_body_roll_pitch_change_rad;
+      const double gyro=qualified?0.35:model.control().integration_body_gyro_norm_rad_s;
+      for(int axis=0;axis<2;++axis)for(const double sign:{-1.0,1.0}) {
+        Rig tilted(model,mode);stationary(tilted);tilted.feedback.imu_rpy[axis]=sign*absolute;
+        check(tilted.core.engage(tilted.feedback,tilted.conditions,tilted.now)["accepted"].asBool(),
+              "either signed absolute roll/pitch boundary admits handover");
+        tilted.tick();check(tilted.core.state()==ArmOutletCore::State::Engaging,
+                           "unchanged absolute-boundary attitude stays within its frozen anchor");
+        tilted.feedback.imu_rpy[axis]=sign*(absolute+0.00001);tilted.tick();
+        const auto absolute_snapshot=tilted.core.faultSnapshot();
+        check(tilted.core.fault()=="body_attitude_invalid"&&
+              absolute_snapshot["trigger"]["axis_index"]==axis&&
+              absolute_snapshot["trigger"]["actual"].asDouble()==sign*(absolute+0.00001)&&
+              absolute_snapshot["trigger"]["limit"].asDouble()==absolute,
+              "absolute attitude overflow records its actual axis, signed value and mode limit");
+        Rig changed(model,mode);stationary(changed);check(changed.engage(),"relative-attitude session engages");
+        for(const double fraction:{0.4,0.8,1.0}) {
+          changed.feedback.imu_rpy[axis]=sign*change*fraction;changed.tick();
+          check(changed.core.state()==ArmOutletCore::State::Holding,
+                "attitude within the original anchor limit remains held");
+        }
+        changed.feedback.imu_rpy[axis]=sign*(change+0.00001);changed.tick();
+        const auto delta_snapshot=changed.core.faultSnapshot();
+        check(changed.core.fault()=="body_attitude_changed"&&
+              delta_snapshot["trigger"]["field"]=="imu_rpy_delta"&&
+              delta_snapshot["trigger"]["axis_index"]==axis&&
+              delta_snapshot["trigger"]["anchor"].asDouble()==0.0&&
+              delta_snapshot["trigger"]["delta"].asDouble()>change&&
+              delta_snapshot["trigger"]["limit"].asDouble()==change,
+              "cumulative attitude drift uses the initial anchor, not the preceding sample");
+      }
+      for(const double sign:{-1.0,1.0}) {
+        Rig spinning(model,mode);stationary(spinning);spinning.feedback.imu_gyro[2]=sign*gyro;
+        check(spinning.core.engage(spinning.feedback,spinning.conditions,spinning.now)["accepted"].asBool(),
+              "either signed angular-speed norm boundary admits handover");
+        spinning.tick();check(spinning.core.state()==ArmOutletCore::State::Engaging,"norm boundary stays valid");
+        spinning.feedback.imu_gyro[2]=sign*(gyro+0.00001);spinning.tick();
+        const auto snapshot=spinning.core.faultSnapshot();
+        check(spinning.core.fault()=="body_angular_velocity"&&snapshot["trigger"]["field"]=="imu_gyro_norm"&&
+              snapshot["trigger"]["norm"].asDouble()>gyro&&snapshot["trigger"]["limit"].asDouble()==gyro,
+              "angular-speed overflow records the Euclidean norm and effective limit");
+      }
+      Rig combined(model,mode);stationary(combined);check(combined.engage(),"combined gyro session engages");
+      combined.feedback.imu_gyro[0]=0.8*gyro;combined.feedback.imu_gyro[1]=0.8*gyro;combined.tick();
+      check(combined.core.fault()=="body_angular_velocity",
+            "combined angular velocity is rejected even when each component is under the norm limit");
+      for(const bool invalid_gyro:{false,true}) {
+        Rig invalid(model,mode);stationary(invalid);
+        if(invalid_gyro)invalid.feedback.imu_gyro[1]=std::numeric_limits<double>::infinity();
+        else invalid.feedback.imu_rpy[2]=std::nan("");
+        check(invalid.core.engage(invalid.feedback,invalid.conditions,invalid.now)["error"]=="body_state_invalid",
+              "non-finite IMU feedback is rejected independently of configured limits");
+      }
+      const auto limits=combined.core.status(combined.feedback,combined.conditions,combined.now)["protection_limits"];
+      check(limits["body_roll_pitch_absolute_rad"].asDouble()==absolute&&
+            limits["body_roll_pitch_change_rad"].asDouble()==change&&limits["body_gyro_norm_rad_s"].asDouble()==gyro,
+            "reported IMU thresholds match the current admission mode");
+    }
+    auto wrap_data=model_data;wrap_data["control"]["integration_body_roll_pitch_absolute_rad"]=7.0;
+    const Model wrap_model(wrap_data,"rubber_hand");Rig wrap(wrap_model,ArmAdmissionMode::Integration);stationary(wrap);
+    constexpr double pi=3.14159265358979323846;
+    wrap.feedback.imu_rpy[0]=pi-0.05;check(wrap.engage(),"synthetic wrapped-angle session engages");
+    wrap.feedback.imu_rpy[0]=-pi+0.05;wrap.tick();
+    check(wrap.core.state()==ArmOutletCore::State::Holding,"relative attitude uses the shortest angle across pi");
+    wrap.feedback.imu_rpy[0]=-pi+0.25;wrap.tick();
+    check(wrap.core.fault()=="body_attitude_changed","wrapped drift remains relative to the fixed engagement anchor");
+  }
   {  // ---- only Integration's two leg-feedback gates use their configured limits
     check(model.control().integration_body_leg_velocity_rad_s==0.75&&
           model.control().integration_body_leg_displacement_rad==0.40,
@@ -540,9 +615,9 @@ int main(int argc,char **argv) {
     check(independent.core.engage(independent.feedback,independent.conditions,independent.now)["error"]==
           "joint_velocity_not_stationary","the arm's original engagement stationarity limit is unchanged");
     independent.feedback.dq[3]=0;check(independent.engage(),"Integration can engage with a boundary leg speed");
-    independent.feedback.imu_rpy[0]=0.05001;independent.tick();
+    independent.feedback.imu_rpy[0]=model.control().integration_body_roll_pitch_change_rad+0.00001;independent.tick();
     check(independent.core.fault()=="body_attitude_changed",
-          "the independent IMU displacement guard remains unchanged at the enlarged leg-speed boundary");
+          "the independent IMU displacement guard still applies at the enlarged leg-speed boundary");
   }
   {  // ---- first native exit diagnostics do not depend on a later hold reason
     Rig rig(planned_only_model,ArmAdmissionMode::Integration);stationary(rig);
@@ -555,8 +630,10 @@ int main(int argc,char **argv) {
     check(limits["scope"]=="stationary_native_pd"&&
           limits["body_leg_velocity_rad_s"].asDouble()==leg_velocity&&
           limits["body_leg_displacement_rad"].asDouble()==leg_displacement&&
-          limits["body_roll_pitch_absolute_rad"]==0.3&&limits["body_roll_pitch_change_rad"]==0.05&&
-          limits["body_gyro_norm_rad_s"]==0.35&&limits["body_guard_duration_s"]==0.0,
+          limits["body_roll_pitch_absolute_rad"].asDouble()==model.control().integration_body_roll_pitch_absolute_rad&&
+          limits["body_roll_pitch_change_rad"].asDouble()==model.control().integration_body_roll_pitch_change_rad&&
+          limits["body_gyro_norm_rad_s"].asDouble()==model.control().integration_body_gyro_norm_rad_s&&
+          limits["body_guard_duration_s"]==0.0,
           "effective body limits expose their instantaneous engineering thresholds before engagement");
     check(limits["engage_joint_velocity_rad_s"]==0.15&&
           limits["active_joint_velocity_rad_s"].asDouble()==model.limits().max_joint_speed&&
@@ -740,7 +817,7 @@ int main(int argc,char **argv) {
     guarded([&](Rig&r){r.feedback.tau_est[8]=planned_only_model.control().torque_limit[8]+0.001;},"measured_torque_limit");
     guarded([&](Rig&r){r.feedback.q[6]-=planned_only_model.control().tracking_error_rad+0.00001;},"stationary_tracking_error");
     guarded([&](Rig&r){r.feedback.leg_dq[0]=planned_only_model.control().integration_body_leg_velocity_rad_s+0.00001;},"body_leg_velocity");
-    guarded([](Rig&r){r.feedback.imu_rpy[0]=0.05001;},"body_attitude_changed");
+    guarded([&](Rig&r){r.feedback.imu_rpy[0]=planned_only_model.control().integration_body_roll_pitch_change_rad+0.00001;},"body_attitude_changed");
   }
   {  // ---- normal-gain Integration moves through more than one radian offline --
     for(const Model *trajectory_model:{&monitored_model,&planned_only_model})

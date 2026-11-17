@@ -114,7 +114,11 @@
     "rate_hz": 50.0,
     "integration_body_leg_velocity_rad_s": 0.75,
     "integration_body_leg_displacement_rad": 0.40,
-    "integration_body_leg_limits_basis": "按操作员指定，将 Integration 接受的腿部速度反馈阈值从 0.15 放大五倍至 0.75 rad/s、腿关节相对接管角变化阈值从 0.08 放大五倍至 0.40 rad。它们不是给腿的运动指令、硬件额定值或已验证的站姿稳定边界。Qualified 和 25 秒稳定资格窗口保持原值；机身姿态、IMU、上身、力矩、数据有效性、人工及失联保护不变。配置必须显式提供这两项有限正数，缺失时报错，不回退旧阈值",
+    "integration_body_leg_limits_basis": "按操作员指定，将 Integration 接受的腿部速度反馈阈值从 0.15 放大五倍至 0.75 rad/s、腿关节相对接管角变化阈值从 0.08 放大五倍至 0.40 rad。它们不是给腿的运动指令、硬件额定值或已验证的站姿稳定边界。Qualified 和 25 秒稳定资格窗口保持原值；其他保护按各自配置独立生效。配置必须显式提供有限正数，缺失时报错，不回退旧阈值",
+    "integration_body_roll_pitch_absolute_rad": 0.60,
+    "integration_body_roll_pitch_change_rad": 0.25,
+    "integration_body_gyro_norm_rad_s": 1.05,
+    "integration_body_attitude_limits_basis": "按操作员指定，Integration 的绝对 roll/pitch 接受门限从 0.30 扩为 0.60 rad，相对最初接管锚点的最短 roll/pitch 角差从 0.05 扩为 0.25 rad，三轴 IMU 角速度欧氏模长从 0.35 扩为 1.05 rad/s。均为反馈门限，不改变机身控制目标或输出，也不是硬件额定值或已验证的稳定边界。Qualified 和其稳定资格窗口保持原值；上身、力矩、数据有效性、人工及失联保护不变。三项必须显式提供有限正数，缺失时报错",
     "integration_reference_change_limits": {
       "q_rad": 0.35,
       "dq_rad_s": 1.0,

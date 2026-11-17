@@ -53,7 +53,13 @@ int main(int argc,char **argv) {
   check(near(model.control().integration_body_leg_velocity_rad_s,.75)&&
         near(model.control().integration_body_leg_displacement_rad,.40),
         "Integration uses the configured fivefold leg feedback limits");
-  for(const char *field:{"integration_body_leg_velocity_rad_s","integration_body_leg_displacement_rad"}) {
+  check(near(model.control().integration_body_roll_pitch_absolute_rad,.60)&&
+        near(model.control().integration_body_roll_pitch_change_rad,.25)&&
+        near(model.control().integration_body_gyro_norm_rad_s,1.05),
+        "Integration uses the configured body feedback limits");
+  for(const char *field:{"integration_body_leg_velocity_rad_s","integration_body_leg_displacement_rad",
+                        "integration_body_roll_pitch_absolute_rad","integration_body_roll_pitch_change_rad",
+                        "integration_body_gyro_norm_rad_s"}) {
     auto missing_data=read(model_path);missing_data["control"].removeMember(field);
     bool missing_rejected=false;
     try {const Model invalid(missing_data,"rubber_hand");}catch(const std::runtime_error &){missing_rejected=true;}
