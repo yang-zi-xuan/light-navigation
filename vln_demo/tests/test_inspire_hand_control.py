@@ -221,6 +221,44 @@ class InspireHandControllerTests(unittest.TestCase):
                                  'a protective stop must not energize a measured-position hold')
                 self.hands['left'].data[field][0] = original
 
+    def test_undefined_status_is_preserved_but_blocks_move_and_stop_before_any_write(self):
+        controller = self.controller()
+        for side in ('left', 'right'):
+            for status in (4, 255):
+                with self.subTest(side=side, status=status):
+                    hand = self.hands[side]
+                    original = copy.deepcopy(hand.data)
+                    # One unsupported axis must be sufficient; other axes being
+                    # stopped cannot establish the state of this axis.
+                    statuses = [2] * 6
+                    statuses[3] = status
+                    hand.data['statuses'] = statuses
+                    before = hand.writes()
+                    state = controller.state(side=side)
+                    self.assertTrue(state['hands'][side]['available'], state)
+                    self.assertEqual(state['hands'][side]['statuses'], statuses,
+                                     'unknown status values must remain raw observations')
+                    moved = self.move(controller, request_id='undefined-move-' + side + str(status),
+                                      side=side)
+                    self.assertFalse(moved['ok'], moved)
+                    self.assertFalse(moved.get('dispatched'), moved)
+                    self.assertFalse(moved.get('reached', False), moved)
+                    self.assertEqual(hand.writes(), before,
+                                     'unsupported feedback must block force, speed and angle writes')
+                    stopped = controller.stop(request_id='undefined-stop-' + side + str(status),
+                                              reason='test', side=side)
+                    self.assertFalse(stopped['ok'], stopped)
+                    self.assertFalse(stopped.get('dispatched'), stopped)
+                    self.assertFalse(stopped['physical_hold_confirmed'], stopped)
+                    self.assertEqual(hand.writes(), before,
+                                     'unsupported feedback cannot justify energizing a hold')
+                    observed = controller.state(side=side)
+                    self.assertEqual(observed['hands'][side]['statuses'], statuses)
+                    self.assertEqual(hand.data['force_limits'], original['force_limits'])
+                    self.assertEqual(hand.data['speed_settings'], original['speed_settings'])
+                    self.assertEqual(hand.data['positions'], original['positions'])
+                    hand.data = original
+
     def test_ack_without_measured_motion_is_not_reached(self):
         self.hands['left'].follows = False
         controller = self.controller()

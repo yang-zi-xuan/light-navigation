@@ -51,6 +51,8 @@ cd /home/unitree/astra-navigation/vln_demo
 
 `stop` 先取消软件插值；若初次读取已发现故障、过温或保护态，就拒绝写入保持角度，返回 `physical_hold_confirmed=false`。`software_cancelled=true` 只表明软件插值已取消，不能证明实体手指已经停止。
 
+未定义的状态值（例如 `255 / 0xFF`）会保留在只读反馈中，`move` 和 `stop` 的硬件写入均被拒绝，错误为 `hand_status_unknown`。不能将它猜作正常、已停止或未使能；需要按实际型号和固件向厂家核对。因时官方上位机的“参数 → 内部参数”可查看固件号和设备 SN，见[官方上位机手册](https://www.inspire-robots.com/d/file/p/2026/09-22/dexterous%20hands.pdf)。
+
 关闭 MCP 连接、退出进程或收到终止信号时，控制器取消剩余软件插值，等待所有在途操作将回执入库后关闭串口，**不会追加保持、归零或卸力写入**。灵巧手可能仍执行最后接收的目标并保持受力；不能将进程退出等同于手指已停止或已卸力。
 
 ## 协议依据与验收边界

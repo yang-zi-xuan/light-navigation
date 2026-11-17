@@ -200,6 +200,8 @@ class InspireHandController:
     def _healthy(state):
         if any(state["errors"]):
             return "hand_fault"
+        if any(s not in (0, 1, 2, 3, 5, 6, 7) for s in state["statuses"]):
+            return "hand_status_unknown"
         if any(s in (5, 6, 7) for s in state["statuses"]):
             return "hand_protection_active"
         if max(state["temperatures_c"]) >= MAX_TEMPERATURE_C:
