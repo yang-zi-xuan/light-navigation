@@ -97,6 +97,7 @@ struct Control {
   Config torque_limit{};
   ReferenceChangeLimits integration_reference_limits;
   bool integration_measured_collision_check{true};
+  double integration_body_leg_velocity_rad_s{0},integration_body_leg_displacement_rad{0};
   int motor_mode{1};
   double engage_s{1},release_s{0.8},fast_release_s{0.2},rate_ramp_s{0.25},lowstate_hold_s{0.1},
          lowstate_release_s{1},status_stale_s{2},tracking_error_rad{0.3},tracking_error_s{0.5},
@@ -172,6 +173,11 @@ public:
     limits_.start_tolerance=positive(limits["start_tolerance_rad"]);limits_.max_check_step=positive(limits["max_check_step_rad"]);
     if(limits_.max_points<2)throw std::runtime_error("arm model max_points");
     const auto &control=data["control"];
+    if(!control.isMember("integration_body_leg_velocity_rad_s")||
+       !control.isMember("integration_body_leg_displacement_rad"))
+      throw std::runtime_error("arm model requires integration_body_leg_velocity_rad_s and integration_body_leg_displacement_rad");
+    control_.integration_body_leg_velocity_rad_s=positive(control["integration_body_leg_velocity_rad_s"]);
+    control_.integration_body_leg_displacement_rad=positive(control["integration_body_leg_displacement_rad"]);
     if(control.isMember("integration_measured_collision_check")) {
       if(!control["integration_measured_collision_check"].isBool())
         throw std::runtime_error("integration measured collision check must be boolean");

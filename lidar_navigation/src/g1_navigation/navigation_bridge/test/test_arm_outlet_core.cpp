@@ -382,8 +382,8 @@ int main(int argc,char **argv) {
     guarded([](Rig&r){r.conditions.flags|=ManualLatched;},"manual_takeover");
     guarded([](Rig&r){r.conditions.flags|=Paused;},"paused");
     guarded([&](Rig&r){r.feedback.q[6]-=model.control().tracking_error_rad+0.00001;},"stationary_tracking_error");
-    guarded([](Rig&r){r.feedback.leg_dq[0]=0.15001;},"body_leg_velocity");
-    guarded([](Rig&r){r.feedback.leg_q[0]+=0.08001;},"body_leg_displacement");
+    guarded([&](Rig&r){r.feedback.leg_dq[0]=model.control().integration_body_leg_velocity_rad_s+0.00001;},"body_leg_velocity");
+    guarded([&](Rig&r){r.feedback.leg_q[0]+=model.control().integration_body_leg_displacement_rad+0.00001;},"body_leg_displacement");
     guarded([](Rig&r){r.feedback.imu_rpy[0]+=0.05001;},"body_attitude_changed");
     guarded([&](Rig&r){r.feedback.tau_est[8]=model.control().torque_limit[8]+0.001;},"measured_torque_limit");
     guarded([](Rig&r){r.feedback.native.kp[3]=0;},"native_gains_invalid");
@@ -486,13 +486,75 @@ int main(int argc,char **argv) {
           qualified.core.status(qualified.feedback,qualified.conditions,qualified.now)["fault_detail"]["joint"]==model.jointName(3),
           "Qualified still guards all seventeen source joints with its original limits");
   }
+  {  // ---- only Integration's two leg-feedback gates use their configured limits
+    check(model.control().integration_body_leg_velocity_rad_s==0.75&&
+          model.control().integration_body_leg_displacement_rad==0.40,
+          "the official model scales exactly the two requested Integration leg gates by five");
+    for(const auto mode:{ArmAdmissionMode::Integration,ArmAdmissionMode::Qualified}) {
+      const bool qualified=mode==ArmAdmissionMode::Qualified;
+      const double velocity=qualified?0.15:model.control().integration_body_leg_velocity_rad_s;
+      const double displacement=qualified?0.08:model.control().integration_body_leg_displacement_rad;
+      for(const double sign:{-1.0,1.0}) {
+        Rig speed(model,mode);stationary(speed);speed.feedback.leg_dq[2]=sign*velocity;
+        check(speed.core.engage(speed.feedback,speed.conditions,speed.now)["accepted"].asBool(),
+              "either signed leg velocity exactly at its mode's limit may engage");
+        speed.tick();
+        check(speed.core.state()==ArmOutletCore::State::Engaging&&speed.core.fault().empty(),
+              "a boundary leg velocity does not interrupt weight blending");
+        const auto limits=speed.core.status(speed.feedback,speed.conditions,speed.now)["protection_limits"];
+        check(limits["body_leg_velocity_rad_s"].asDouble()==velocity&&
+              limits["body_leg_displacement_rad"].asDouble()==displacement,
+              "mode-specific leg limits are the same values used by live guards");
+        speed.feedback.leg_dq[2]=sign*(velocity+0.00001);speed.tick();
+        const auto speed_snapshot=speed.core.faultSnapshot();
+        check(speed.core.state()==ArmOutletCore::State::Releasing&&speed.core.fault()=="body_leg_velocity"&&
+              speed_snapshot["trigger"]["motor_index"]==2&&
+              speed_snapshot["trigger"]["actual"].asDouble()==sign*(velocity+0.00001)&&
+              speed_snapshot["trigger"]["limit"].asDouble()==velocity,
+              "either signed velocity just above the limit releases and records the same effective limit");
+        Rig position(model,mode);stationary(position);check(position.engage(),"leg-displacement session engages");
+        position.feedback.leg_q[4]=sign*displacement;position.tick();
+        check(position.core.state()==ArmOutletCore::State::Holding&&position.core.fault().empty(),
+              "either signed leg displacement exactly at its mode's limit is allowed");
+        position.feedback.leg_q[4]=sign*(displacement+0.00001);position.tick();
+        const auto position_snapshot=position.core.faultSnapshot();
+        check(position.core.state()==ArmOutletCore::State::Releasing&&
+              position.core.fault()=="body_leg_displacement"&&
+              position_snapshot["trigger"]["field"]=="leg_q_delta"&&
+              position_snapshot["trigger"]["motor_index"]==4&&position_snapshot["trigger"]["anchor"].asDouble()==0.0&&
+              position_snapshot["trigger"]["actual"].asDouble()==sign*(displacement+0.00001)&&
+              position_snapshot["trigger"]["delta"].asDouble()==displacement+0.00001&&
+              position_snapshot["trigger"]["limit"].asDouble()==displacement,
+              "either signed displacement just above the limit releases with raw value, anchor and delta");
+      }
+      for(const bool bad_speed:{false,true}) {
+        Rig invalid(model,mode);stationary(invalid);
+        if(bad_speed)invalid.feedback.leg_dq[0]=std::numeric_limits<double>::infinity();
+        else invalid.feedback.leg_q[0]=std::nan("");
+        check(invalid.core.engage(invalid.feedback,invalid.conditions,invalid.now)["error"]=="body_state_invalid",
+              "enlarged numeric leg limits never admit non-finite leg feedback");
+      }
+    }
+    Rig independent(model,ArmAdmissionMode::Integration);stationary(independent);
+    independent.feedback.leg_dq[0]=0.75;independent.feedback.dq[3]=0.15001;
+    check(independent.core.engage(independent.feedback,independent.conditions,independent.now)["error"]==
+          "joint_velocity_not_stationary","the arm's original engagement stationarity limit is unchanged");
+    independent.feedback.dq[3]=0;check(independent.engage(),"Integration can engage with a boundary leg speed");
+    independent.feedback.imu_rpy[0]=0.05001;independent.tick();
+    check(independent.core.fault()=="body_attitude_changed",
+          "the independent IMU displacement guard remains unchanged at the enlarged leg-speed boundary");
+  }
   {  // ---- first native exit diagnostics do not depend on a later hold reason
     Rig rig(planned_only_model,ArmAdmissionMode::Integration);stationary(rig);
     rig.feedback.native.stable_for_ns=0;
     const auto idle=rig.core.status(rig.feedback,rig.conditions,rig.now);
     const auto limits=idle["protection_limits"];
+    const double leg_velocity=model.control().integration_body_leg_velocity_rad_s;
+    const double leg_displacement=model.control().integration_body_leg_displacement_rad;
+    const double observed_leg_dq=-(leg_velocity+0.01);
     check(limits["scope"]=="stationary_native_pd"&&
-          limits["body_leg_velocity_rad_s"]==0.15&&limits["body_leg_displacement_rad"]==0.08&&
+          limits["body_leg_velocity_rad_s"].asDouble()==leg_velocity&&
+          limits["body_leg_displacement_rad"].asDouble()==leg_displacement&&
           limits["body_roll_pitch_absolute_rad"]==0.3&&limits["body_roll_pitch_change_rad"]==0.05&&
           limits["body_gyro_norm_rad_s"]==0.35&&limits["body_guard_duration_s"]==0.0,
           "effective body limits expose their instantaneous engineering thresholds before engagement");
@@ -504,7 +566,7 @@ int main(int argc,char **argv) {
           "native limits and the absence of an exit snapshot are observable without writing");
     check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"native engagement begins");
     rig.tick();const double weight=rig.last.weight;
-    rig.feedback.leg_dq[3]=0.15;rig.feedback.leg_dq[7]=-0.16;
+    rig.feedback.leg_dq[3]=leg_velocity;rig.feedback.leg_dq[7]=observed_leg_dq;
     const auto observed=rig.core.status(rig.feedback,rig.conditions,rig.now);
     check(observed["hold"]=="body_leg_velocity"&&!observed.isMember("fault_snapshot")&&
           rig.core.faultSnapshot().isNull(),"status detection never creates a fault snapshot");
@@ -518,9 +580,10 @@ int main(int argc,char **argv) {
           snapshot["leg_q"].size()==12&&snapshot["leg_dq"].size()==12&&
           snapshot["imu_rpy"].size()==3&&snapshot["imu_gyro"].size()==3&&snapshot["anchor"].size()==17,
           "the first snapshot retains every reported joint and body input");
-    check(snapshot["leg_dq"][7]==-0.16&&snapshot["trigger"]["field"]=="leg_dq"&&
-          snapshot["trigger"]["motor_index"]==7&&snapshot["trigger"]["actual"]==-0.16&&
-          snapshot["trigger"]["absolute_actual"]==0.16&&snapshot["trigger"]["limit"]==0.15&&
+    check(snapshot["leg_dq"][7].asDouble()==observed_leg_dq&&snapshot["trigger"]["field"]=="leg_dq"&&
+          snapshot["trigger"]["motor_index"]==7&&snapshot["trigger"]["actual"].asDouble()==observed_leg_dq&&
+          snapshot["trigger"]["absolute_actual"].asDouble()==std::abs(observed_leg_dq)&&
+          snapshot["trigger"]["limit"].asDouble()==leg_velocity&&
           snapshot["protection_limits"]==limits,
           "leg speed diagnosis identifies the triggering raw feedback index and effective limit");
     rig.feedback.leg_dq.fill(0);rig.feedback.dq[3]=model.limits().max_joint_speed+0.01;
@@ -676,7 +739,7 @@ int main(int argc,char **argv) {
     guarded([&](Rig&r){r.feedback.dq[6]=planned_only_model.limits().max_joint_speed+0.001;},"joint_velocity_limit");
     guarded([&](Rig&r){r.feedback.tau_est[8]=planned_only_model.control().torque_limit[8]+0.001;},"measured_torque_limit");
     guarded([&](Rig&r){r.feedback.q[6]-=planned_only_model.control().tracking_error_rad+0.00001;},"stationary_tracking_error");
-    guarded([](Rig&r){r.feedback.leg_dq[0]=0.15001;},"body_leg_velocity");
+    guarded([&](Rig&r){r.feedback.leg_dq[0]=planned_only_model.control().integration_body_leg_velocity_rad_s+0.00001;},"body_leg_velocity");
     guarded([](Rig&r){r.feedback.imu_rpy[0]=0.05001;},"body_attitude_changed");
   }
   {  // ---- normal-gain Integration moves through more than one radian offline --

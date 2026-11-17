@@ -426,11 +426,18 @@ private:
   double nativeTrackingLimit() const {
     return qualifiedAdmission()?kNativeTrackingLimit:model_.control().tracking_error_rad;
   }
+  double bodyLegVelocityLimit() const {
+    return qualifiedAdmission()?0.15:model_.control().integration_body_leg_velocity_rad_s;
+  }
+  double bodyLegDisplacementLimit() const {
+    return qualifiedAdmission()?0.08:model_.control().integration_body_leg_displacement_rad;
+  }
   Json::Value protectionLimits() const {
     Json::Value out(Json::objectValue);
     out["scope"]="stationary_native_pd";
     out["admission_mode"]=qualifiedAdmission()?"qualified":"integration";
-    out["body_leg_velocity_rad_s"]=0.15;out["body_leg_displacement_rad"]=0.08;
+    out["body_leg_velocity_rad_s"]=bodyLegVelocityLimit();
+    out["body_leg_displacement_rad"]=bodyLegDisplacementLimit();
     out["body_roll_pitch_absolute_rad"]=0.3;out["body_roll_pitch_change_rad"]=0.05;
     out["body_gyro_norm_rad_s"]=0.35;out["body_guard_duration_s"]=0.0;
     out["engage_joint_velocity_rad_s"]=0.15;
@@ -487,9 +494,17 @@ private:
     snapshot["protection_limits"]=protectionLimits();
     Json::Value detail(Json::objectValue);
     if(reason=="body_leg_velocity")for(std::size_t i=0;i<f.leg_dq.size();++i) {
-      if(std::abs(f.leg_dq[i])<=0.15)continue;
+      if(std::abs(f.leg_dq[i])<=bodyLegVelocityLimit())continue;
       detail["field"]="leg_dq";detail["motor_index"]=static_cast<int>(i);
-      detail["actual"]=f.leg_dq[i];detail["absolute_actual"]=std::abs(f.leg_dq[i]);detail["limit"]=0.15;break;
+      detail["actual"]=f.leg_dq[i];detail["absolute_actual"]=std::abs(f.leg_dq[i]);
+      detail["limit"]=bodyLegVelocityLimit();break;
+    }
+    if(reason=="body_leg_displacement")for(std::size_t i=0;i<f.leg_q.size();++i) {
+      const double delta=std::abs(f.leg_q[i]-native_leg_anchor_[i]);
+      if(delta<=bodyLegDisplacementLimit())continue;
+      detail["field"]="leg_q_delta";detail["motor_index"]=static_cast<int>(i);
+      detail["actual"]=f.leg_q[i];detail["anchor"]=native_leg_anchor_[i];detail["delta"]=delta;
+      detail["limit"]=bodyLegDisplacementLimit();break;
     }
     if(reason=="joint_velocity_limit"||reason=="joint_velocity_not_stationary") {
       const double limit=reason=="joint_velocity_not_stationary"?0.15:
@@ -547,7 +562,7 @@ private:
     double gyro_squared=0;
     for(std::size_t i=0;i<f.leg_q.size();++i) {
       if(!std::isfinite(f.leg_q[i])||!std::isfinite(f.leg_dq[i]))return "body_state_invalid";
-      if(std::abs(f.leg_dq[i])>0.15)return "body_leg_velocity";
+      if(std::abs(f.leg_dq[i])>bodyLegVelocityLimit())return "body_leg_velocity";
     }
     for(std::size_t i=0;i<f.imu_rpy.size();++i) {
       if(!std::isfinite(f.imu_rpy[i])||!std::isfinite(f.imu_gyro[i]))return "body_state_invalid";
@@ -614,7 +629,7 @@ private:
     // to its source reference still mean that stationary ownership has changed.
     if(!sourceReferenceChange(f).isNull())return "native_reference_changed";
     for(std::size_t i=0;i<f.leg_q.size();++i)
-      if(std::abs(f.leg_q[i]-native_leg_anchor_[i])>0.08)return "body_leg_displacement";
+      if(std::abs(f.leg_q[i]-native_leg_anchor_[i])>bodyLegDisplacementLimit())return "body_leg_displacement";
     constexpr double pi=3.14159265358979323846;
     for(std::size_t i=0;i<2;++i)
       if(std::abs(std::remainder(f.imu_rpy[i]-native_rpy_anchor_[i],2*pi))>0.05)return "body_attitude_changed";

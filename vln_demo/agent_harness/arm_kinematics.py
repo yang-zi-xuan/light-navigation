@@ -104,6 +104,14 @@ class ArmModel:
                        for v in reference_limits.values())):
             raise ValueError('integration reference change limits must contain five finite positive numbers')
         self.integration_reference_limits = dict(reference_limits)
+        for key in ('integration_body_leg_velocity_rad_s', 'integration_body_leg_displacement_rad'):
+            if key not in data['control']:
+                raise ValueError('arm model requires ' + key)
+            value = data['control'][key]
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value <= 0):
+                raise ValueError(key + ' must be a finite positive number')
+            setattr(self, key, float(value))
         self.integration_measured_collision_check = data['control'].get('integration_measured_collision_check', True)
         if not isinstance(self.integration_measured_collision_check, bool):
             raise ValueError('integration measured collision check must be boolean')

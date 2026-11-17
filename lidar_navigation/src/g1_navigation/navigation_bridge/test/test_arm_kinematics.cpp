@@ -50,6 +50,30 @@ int main(int argc,char **argv) {
   check(near(model.control().kp[0],60)&&near(model.control().kp[3],60)&&near(model.control().kp[8],40)&&
         near(model.control().kp[7],60)&&near(model.control().kd[16],1.5),"gains: wrist pitch and yaw are softer");
   const auto &reference_limits=model.control().integration_reference_limits;
+  check(near(model.control().integration_body_leg_velocity_rad_s,.75)&&
+        near(model.control().integration_body_leg_displacement_rad,.40),
+        "Integration uses the configured fivefold leg feedback limits");
+  for(const char *field:{"integration_body_leg_velocity_rad_s","integration_body_leg_displacement_rad"}) {
+    auto missing_data=read(model_path);missing_data["control"].removeMember(field);
+    bool missing_rejected=false;
+    try {const Model invalid(missing_data,"rubber_hand");}catch(const std::runtime_error &){missing_rejected=true;}
+    check(missing_rejected,"leg feedback limits must be explicitly configured");
+    for(int fault=0;fault<9;++fault) {
+      auto bad_data=read(model_path);auto &value=bad_data["control"][field];
+      if(fault==0)value=Json::nullValue;
+      if(fault==1)value=0;
+      if(fault==2)value=-.1;
+      if(fault==3)value=true;
+      if(fault==4)value="0.75";
+      if(fault==5)value=Json::arrayValue;
+      if(fault==6)value=Json::objectValue;
+      if(fault==7)value=std::numeric_limits<double>::infinity();
+      if(fault==8)value=std::numeric_limits<double>::quiet_NaN();
+      bool rejected=false;
+      try {const Model invalid(bad_data,"rubber_hand");}catch(const std::runtime_error &){rejected=true;}
+      check(rejected,"invalid configured leg feedback limits are refused");
+    }
+  }
   check(near(reference_limits.q_rad,.35)&&near(reference_limits.dq_rad_s,1)&&near(reference_limits.tau_nm,10)&&
         near(reference_limits.kp,20)&&near(reference_limits.kd,2),"Integration reads each configured reference-change limit");
   auto reference_old_data=read(model_path);reference_old_data["control"].removeMember("integration_reference_change_limits");

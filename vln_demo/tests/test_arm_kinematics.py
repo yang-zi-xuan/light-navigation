@@ -165,6 +165,21 @@ class ArmKinematicsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ArmModel(data)
 
+    def test_integration_leg_feedback_limits_are_required_and_positive(self):
+        fields = {'integration_body_leg_velocity_rad_s': .75,
+                  'integration_body_leg_displacement_rad': .40}
+        for name, configured in fields.items():
+            self.assertEqual(getattr(self.model, name), configured)
+            old = copy.deepcopy(self.model.data)
+            old['control'].pop(name)
+            with self.assertRaisesRegex(ValueError, 'requires ' + name):
+                ArmModel(old)
+            for value in (None, 0, -.1, True, '0.75', [], {}, float('nan'), float('inf')):
+                bad = copy.deepcopy(self.model.data)
+                bad['control'][name] = value
+                with self.assertRaises(ValueError):
+                    ArmModel(bad)
+
     def test_inspire_dfq_uses_wrist_local_link_envelopes_without_moving_the_tool(self):
         inspire = ArmModel.load('inspire_dfq')
         profile = inspire.data['end_effectors']['inspire_dfq']
