@@ -105,6 +105,7 @@ public:
         measured_clearance_[side].emplace(model_.clearances(feedback.q,side));
     }
     q_cmd_=feedback.q;weight_=0;state_=State::Engaging;fault_.clear();
+    source_reference_change_detail_=Json::Value();
     over_since_=clean_since_=-1;resets_=0;last_tick_=now;
     result["ok"]=true;result["accepted"]=true;
     return result;
@@ -251,7 +252,11 @@ public:
       else if(native_pd_) {
         std::string problem=stationaryProblem(feedback,conditions,now);
         if(problem.empty())problem=measured_collision;
-        if(!problem.empty()){finishActive("interrupted",problem,wall_ns);beginRelease(model_.control().fast_release_s,problem);}
+        if(!problem.empty()) {
+          if(problem=="native_reference_changed"&&source_reference_change_detail_.isNull())
+            source_reference_change_detail_=sourceReferenceChange(feedback);
+          finishActive("interrupted",problem,wall_ns);beginRelease(model_.control().fast_release_s,problem);
+        }
       } else if(conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly)) {
         finishActive("interrupted","controller_scope_changed",wall_ns);beginRelease(model_.control().fast_release_s,"controller_scope_changed");
       }
@@ -301,6 +306,16 @@ public:
     }
     out["hold"]=hold.empty()?"none":hold;
     if(!fault_.empty())out["fault"]=fault_;
+    const auto reference_limits=sourceReferenceChangeLimits();
+    Json::Value source_limits(Json::objectValue);
+    source_limits["q_rad"]=reference_limits.q_rad;source_limits["dq_rad_s"]=reference_limits.dq_rad_s;
+    source_limits["tau_nm"]=reference_limits.tau_nm;source_limits["kp"]=reference_limits.kp;
+    source_limits["kd"]=reference_limits.kd;
+    out["source_reference_change_limits"]=source_limits;
+    if(!source_reference_change_detail_.isNull()) {
+      out["source_reference_change_detail"]=source_reference_change_detail_;
+      if(fault_=="native_reference_changed")out["fault_detail"]=source_reference_change_detail_;
+    }
     Json::Value controller(Json::objectValue);
     controller["admission_mode"]=admission_mode_==ArmAdmissionMode::Integration?"integration":"qualified";
     controller["motion_range"]=qualifiedAdmission()&&
@@ -391,6 +406,37 @@ private:
   double nativeTrackingLimit() const {
     return qualifiedAdmission()?kNativeTrackingLimit:model_.control().tracking_error_rad;
   }
+  Control::ReferenceChangeLimits sourceReferenceChangeLimits() const {
+    if(!qualifiedAdmission())return model_.control().integration_reference_limits;
+    Control::ReferenceChangeLimits limits;
+    limits.q_rad=kNativeReferenceQDrift;limits.dq_rad_s=kNativeReferenceDqDrift;
+    limits.tau_nm=kNativeReferenceTauDrift;limits.kp=limits.kd=kNativeReferenceGainDrift;
+    return limits;
+  }
+  Json::Value sourceReferenceChange(const Feedback &f) const {
+    const auto limits=sourceReferenceChangeLimits();
+    struct Field {const char *name;const Config *current,*baseline;double limit;};
+    const std::array<Field,5> fields{{
+      {"q",&f.native.q,&native_reference_.q,limits.q_rad},
+      {"dq",&f.native.dq,&native_reference_.dq,limits.dq_rad_s},
+      {"tau",&f.native.tau,&native_reference_.tau,limits.tau_nm},
+      {"kp",&f.native.kp,&native_reference_.kp,limits.kp},
+      {"kd",&f.native.kd,&native_reference_.kd,limits.kd}}};
+    // These are source-reference tolerances relative to the frozen engagement
+    // snapshot. They never retune output gains/FF or authorize measured motion.
+    const int joints=qualifiedAdmission()?kJoints:kWaist;
+    for(int i=0;i<joints;++i)for(const auto &field:fields) {
+      const double baseline=(*field.baseline)[i],current=(*field.current)[i];
+      const double delta=std::abs(current-baseline);
+      if(delta<=field.limit)continue;
+      Json::Value detail(Json::objectValue);
+      detail["code"]="native_reference_changed";detail["joint"]=model_.jointName(i);
+      detail["field"]=field.name;detail["baseline"]=baseline;detail["current"]=current;
+      detail["delta"]=delta;detail["limit"]=field.limit;
+      return detail;
+    }
+    return Json::Value();
+  }
   std::string nativeReferenceProblem(const Feedback &f,std::int64_t now,const Config &anchor,
                                      Config &kp,Config &kd,Config &ff,bool active=false) const {
     // Qualification establishes that the native law matches the measured
@@ -468,15 +514,7 @@ private:
     if(!reference_problem.empty())return reference_problem;
     // Waist remains held and is absent from client arm trajectories. Changes
     // to its source reference still mean that stationary ownership has changed.
-    const int frozen_reference_joints=qualifiedAdmission()?kJoints:kWaist;
-    for(int i=0;i<frozen_reference_joints;++i) {
-      if(std::abs(f.native.q[i]-native_reference_.q[i])>kNativeReferenceQDrift||
-         std::abs(f.native.dq[i]-native_reference_.dq[i])>kNativeReferenceDqDrift||
-         std::abs(f.native.tau[i]-native_reference_.tau[i])>kNativeReferenceTauDrift||
-         std::abs(f.native.kp[i]-native_reference_.kp[i])>kNativeReferenceGainDrift||
-         std::abs(f.native.kd[i]-native_reference_.kd[i])>kNativeReferenceGainDrift)
-        return "native_reference_changed";
-    }
+    if(!sourceReferenceChange(f).isNull())return "native_reference_changed";
     for(std::size_t i=0;i<f.leg_q.size();++i)
       if(std::abs(f.leg_q[i]-native_leg_anchor_[i])>0.08)return "body_leg_displacement";
     constexpr double pi=3.14159265358979323846;
@@ -672,6 +710,7 @@ private:
   bool native_pd_{false};
   Config native_anchor_{},native_kp_{},native_kd_{},native_tau_{};
   NativeArmReference native_reference_;
+  Json::Value source_reference_change_detail_;
   std::array<std::optional<PathClearance>,2> measured_clearance_;
   Conditions native_conditions_;
   std::array<double,12> native_leg_anchor_{};

@@ -97,6 +97,13 @@ class ArmModel:
         if (self.torque_limits.shape != (JOINTS,) or not np.all(np.isfinite(self.torque_limits))
                 or np.any(self.torque_limits <= 0)):
             raise ValueError("arm model torque limits must be 17 finite positive numbers")
+        reference_defaults = {'q_rad': 0.01, 'dq_rad_s': 0.05, 'tau_nm': 0.1, 'kp': 1e-4, 'kd': 1e-4}
+        reference_limits = data['control'].get('integration_reference_change_limits', reference_defaults)
+        if (not isinstance(reference_limits, dict) or set(reference_limits) != set(reference_defaults)
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0
+                       for v in reference_limits.values())):
+            raise ValueError('integration reference change limits must contain five finite positive numbers')
+        self.integration_reference_limits = dict(reference_limits)
         tool = data["end_effectors"][end_effector]
         self.tool = np.array(tool["tool"], dtype=float)
         self.tip = np.array(tool["tip"], dtype=float)

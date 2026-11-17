@@ -381,11 +381,12 @@ int main(int argc,char **argv) {
     guarded([](Rig&r){r.feedback.imu_rpy[0]+=0.05001;},"body_attitude_changed");
     guarded([&](Rig&r){r.feedback.tau_est[8]=model.control().torque_limit[8]+0.001;},"measured_torque_limit");
     guarded([](Rig&r){r.feedback.native.kp[3]=0;},"native_gains_invalid");
-    guarded([](Rig&r){r.feedback.native.q[1]+=0.01001;},"native_reference_changed");
-    guarded([](Rig&r){r.feedback.native.dq[1]+=0.05001;},"native_reference_changed");
-    guarded([](Rig&r){r.feedback.native.tau[1]+=0.10001;},"native_reference_changed");
-    guarded([](Rig&r){r.feedback.native.kp[1]+=0.00010001;},"native_reference_changed");
-    guarded([](Rig&r){r.feedback.native.kd[1]+=0.00010001;},"native_reference_changed");
+    const auto &reference_limits=model.control().integration_reference_limits;
+    guarded([&](Rig&r){r.feedback.native.q[1]+=reference_limits.q_rad+0.00001;},"native_reference_changed");
+    guarded([&](Rig&r){r.feedback.native.dq[1]+=reference_limits.dq_rad_s+0.00001;},"native_reference_changed");
+    guarded([&](Rig&r){r.feedback.native.tau[1]+=reference_limits.tau_nm+0.00001;},"native_reference_changed");
+    guarded([&](Rig&r){r.feedback.native.kp[1]+=reference_limits.kp+0.00001;},"native_reference_changed");
+    guarded([&](Rig&r){r.feedback.native.kd[1]+=reference_limits.kd+0.00001;},"native_reference_changed");
     guarded([](Rig&r){r.conditions.fsm_id=803;},"stationary_mode_changed");
     Rig unsynchronized(model,ArmAdmissionMode::Integration);stationary(unsynchronized);
     unsynchronized.feedback.native.stable_for_ns=0;unsynchronized.feedback.native.stamp_ns-=5*kMs+1;
@@ -400,6 +401,84 @@ int main(int argc,char **argv) {
     torque.feedback.native.tau[8]=model.control().torque_limit[8]-0.05;torque.feedback.native.kd[8]=1;torque.feedback.dq[8]=-0.14;
     check(torque.core.engage(torque.feedback,torque.conditions,torque.now)["error"]=="native_total_torque_limit",
           "Integration preserves the full PD torque budget, beyond its feedforward-only budget");
+  }
+  {  // ---- only Integration source-reference drift uses the model's tolerances
+    const auto &limits=model.control().integration_reference_limits;
+    check(limits.q_rad==0.35&&limits.dq_rad_s==1.0&&limits.tau_nm==10.0&&limits.kp==20.0&&limits.kd==2.0,
+          "the production model explicitly configures all five enlarged reference tolerances");
+    struct Change {const char *field;Config NativeArmReference::*values;double limit;};
+    const std::array<Change,5> changes{{{"q",&NativeArmReference::q,limits.q_rad},
+      {"dq",&NativeArmReference::dq,limits.dq_rad_s},{"tau",&NativeArmReference::tau,limits.tau_nm},
+      {"kp",&NativeArmReference::kp,limits.kp},{"kd",&NativeArmReference::kd,limits.kd}}};
+    for(const auto &change:changes)for(const double direction:{-1.0,1.0}) {
+      Rig rig(model,ArmAdmissionMode::Integration);stationary(rig);
+      auto &reference=rig.feedback.native;
+      reference.q[0]=reference.dq[0]=reference.tau[0]=rig.feedback.tau_est[0]=0;
+      reference.kp[0]=direction>0?20.0:40.0;reference.kd[0]=direction>0?0.5:2.5;
+      reference.stable_for_ns=0;
+      const double baseline=(reference.*change.values)[0];
+      const auto before=rig.core.status(rig.feedback,rig.conditions,rig.now);
+      check(before["source_reference_change_limits"]["q_rad"]==limits.q_rad&&
+            before["source_reference_change_limits"]["dq_rad_s"]==limits.dq_rad_s&&
+            before["source_reference_change_limits"]["tau_nm"]==limits.tau_nm&&
+            before["source_reference_change_limits"]["kp"]==limits.kp&&
+            before["source_reference_change_limits"]["kd"]==limits.kd,
+            "effective Integration reference tolerances are observable before engaging");
+      check(rig.engage(),"Integration engages before a bounded "+std::string(change.field)+" reference change");
+      const auto kp=rig.last.kp,kd=rig.last.kd,tau=rig.last.tau;
+      (reference.*change.values)[0]=baseline+direction*change.limit;rig.tick();
+      check(rig.core.state()==ArmOutletCore::State::Holding&&rig.last.kp==kp&&rig.last.kd==kd&&rig.last.tau==tau,
+            "either signed reference change exactly at its limit is allowed without retuning the SDK law");
+      const double changed=baseline+direction*(change.limit+0.00001);
+      (reference.*change.values)[0]=changed;
+      const auto observed=rig.core.status(rig.feedback,rig.conditions,rig.now);
+      check(observed["hold"]=="native_reference_changed"&&!observed.isMember("fault")&&
+            !observed.isMember("source_reference_change_detail")&&!observed.isMember("fault_detail"),
+            "reading status detects but does not persist or execute a reference-change fault");
+      rig.tick();
+      const auto failed=rig.core.status(rig.feedback,rig.conditions,rig.now);
+      const auto detail=failed["source_reference_change_detail"];
+      check(rig.core.state()==ArmOutletCore::State::Releasing&&failed["fault"]=="native_reference_changed"&&
+            detail["code"]=="native_reference_changed"&&detail["joint"]==model.jointName(0)&&
+            detail["field"]==change.field&&detail["baseline"].asDouble()==baseline&&
+            detail["current"].asDouble()==changed&&std::abs(detail["delta"].asDouble()-change.limit-0.00001)<1e-12&&
+            detail["limit"].asDouble()==change.limit&&failed["fault_detail"]==detail,
+            "a reference change just beyond its limit reports the actual joint, field and values");
+      (reference.*change.values)[0]=baseline;
+      reference.tau[1]+=limits.tau_nm+0.1;
+      check(rig.core.status(rig.feedback,rig.conditions,rig.now)["source_reference_change_detail"]==detail,
+            "later source samples do not replace the first hand-back cause");
+      rig.core.faultRelease("publisher_write_failed",rig.wall);
+      const auto overwritten=rig.core.status(rig.feedback,rig.conditions,rig.now);
+      check(overwritten["fault"]=="publisher_write_failed"&&!overwritten.isMember("fault_detail")&&
+            overwritten["source_reference_change_detail"]==detail,
+            "a later fault cannot mislabel the original source-reference evidence as its own detail");
+      rig.seconds(1.0);stationary(rig);rig.feedback.native.stable_for_ns=0;
+      check(rig.engage()&&!rig.core.status(rig.feedback,rig.conditions,rig.now).isMember("source_reference_change_detail"),
+            "a newly accepted engagement clears the old session's reference-change detail");
+    }
+    for(const bool damping:{false,true}) {
+      Rig rig(model,ArmAdmissionMode::Integration);stationary(rig);
+      auto &reference=rig.feedback.native;
+      reference.q[0]=reference.dq[0]=reference.tau[0]=rig.feedback.tau_est[0]=0;
+      reference.kp[0]=50;reference.kd[0]=2.5;
+      check(rig.engage(),"a currently bounded source gain engages");
+      if(damping)reference.kd[0]+=1.0;else reference.kp[0]+=15.0;
+      rig.tick();
+      check(rig.core.state()==ArmOutletCore::State::Releasing&&rig.core.fault()=="native_gains_invalid"&&
+            !rig.core.status(rig.feedback,rig.conditions,rig.now).isMember("source_reference_change_detail"),
+            "enlarged drift tolerances never override the independent absolute source-gain bound");
+    }
+    Rig qualified(model);stationary(qualified);
+    const auto qualified_limits=qualified.core.status(qualified.feedback,qualified.conditions,qualified.now)["source_reference_change_limits"];
+    check(qualified_limits["q_rad"]==0.01&&qualified_limits["dq_rad_s"]==0.05&&
+          qualified_limits["tau_nm"]==0.1&&qualified_limits["kp"]==0.0001&&qualified_limits["kd"]==0.0001,
+          "Qualified always reports its original thresholds despite enlarged Integration configuration");
+    check(qualified.engage(),"Qualified engages with the same model");
+    qualified.feedback.native.q[3]+=0.01001;qualified.tick();
+    check(qualified.core.fault()=="native_reference_changed"&&
+          qualified.core.status(qualified.feedback,qualified.conditions,qualified.now)["fault_detail"]["joint"]==model.jointName(3),
+          "Qualified still guards all seventeen source joints with its original limits");
   }
   {  // ---- actual Integration paths are checked independently of planned paths
     for(const std::string phase:{"engaging","holding","moving","releasing"}) {

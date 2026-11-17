@@ -90,8 +90,12 @@ struct Volume {
 struct Capsule {Vec3 a,b;double radius{0};};
 struct ArmPoints {Vec3 shoulder,elbow,wrist,tool,tip;};
 struct Control {
+  struct ReferenceChangeLimits {
+    double q_rad{0.01},dq_rad_s{0.05},tau_nm{0.1},kp{1e-4},kd{1e-4};
+  };
   double rate_hz{50},kp[kJoints]{},kd[kJoints]{};
   Config torque_limit{};
+  ReferenceChangeLimits integration_reference_limits;
   int motor_mode{1};
   double engage_s{1},release_s{0.8},fast_release_s{0.2},rate_ramp_s{0.25},lowstate_hold_s{0.1},
          lowstate_release_s{1},status_stale_s{2},tracking_error_rad{0.3},tracking_error_s{0.5},
@@ -164,6 +168,14 @@ public:
     control_.status_stale_s=positive(control["status_stale_s"]);
     control_.tracking_error_rad=positive(control["tracking_error_rad"]);control_.tracking_error_s=positive(control["tracking_error_s"]);
     control_.arrival_error_rad=positive(control["arrival_error_rad"]);control_.arrival_wait_s=positive(control["arrival_wait_s"]);
+    if(control.isMember("integration_reference_change_limits")) {
+      const auto &change=control["integration_reference_change_limits"];
+      if(!change.isObject()||change.size()!=5)
+        throw std::runtime_error("integration reference change limits must contain exactly q_rad, dq_rad_s, tau_nm, kp, kd");
+      auto &values=control_.integration_reference_limits;
+      values.q_rad=positive(change["q_rad"]);values.dq_rad_s=positive(change["dq_rad_s"]);
+      values.tau_nm=positive(change["tau_nm"]);values.kp=positive(change["kp"]);values.kd=positive(change["kd"]);
+    }
     std::vector<std::string> wrists;
     for(const auto &item:control["wrist_joints"])wrists.push_back(item.asString());
     const auto &torques=control["torque_limit_nm"];

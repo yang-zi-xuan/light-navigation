@@ -140,6 +140,21 @@ class ArmKinematicsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             model.clearances(q, 'both')
 
+    def test_reference_change_limits_are_explicit_complete_and_finite(self):
+        expected = {'q_rad': .35, 'dq_rad_s': 1.0, 'tau_nm': 10.0, 'kp': 20.0, 'kd': 2.0}
+        self.assertEqual(self.model.integration_reference_limits, expected)
+        old = copy.deepcopy(self.model.data)
+        old['control'].pop('integration_reference_change_limits')
+        self.assertEqual(ArmModel(old).integration_reference_limits,
+                         {'q_rad': .01, 'dq_rad_s': .05, 'tau_nm': .1, 'kp': 1e-4, 'kd': 1e-4})
+        bad_limits = [None, {}, {**expected, 'extra': 1}]
+        bad_limits += [{**expected, 'q_rad': value} for value in (0, -.35, True, '0.35', float('nan'), float('inf'))]
+        for limits in bad_limits:
+            data = copy.deepcopy(self.model.data)
+            data['control']['integration_reference_change_limits'] = limits
+            with self.assertRaises(ValueError):
+                ArmModel(data)
+
     def test_inspire_dfq_uses_its_own_unconfirmed_conservative_hand_envelope(self):
         inspire = ArmModel.load('inspire_dfq')
         profile = inspire.data['end_effectors']['inspire_dfq']

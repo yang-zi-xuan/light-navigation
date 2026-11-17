@@ -47,6 +47,30 @@ int main(int argc,char **argv) {
         "joints follow the motor order");
   check(near(model.control().kp[0],60)&&near(model.control().kp[3],60)&&near(model.control().kp[8],40)&&
         near(model.control().kp[7],60)&&near(model.control().kd[16],1.5),"gains: wrist pitch and yaw are softer");
+  const auto &reference_limits=model.control().integration_reference_limits;
+  check(near(reference_limits.q_rad,.35)&&near(reference_limits.dq_rad_s,1)&&near(reference_limits.tau_nm,10)&&
+        near(reference_limits.kp,20)&&near(reference_limits.kd,2),"Integration reads each configured reference-change limit");
+  auto reference_old_data=read(model_path);reference_old_data["control"].removeMember("integration_reference_change_limits");
+  const Model reference_old_model(reference_old_data,"rubber_hand");
+  const auto &old_reference_limits=reference_old_model.control().integration_reference_limits;
+  check(near(old_reference_limits.q_rad,.01)&&near(old_reference_limits.dq_rad_s,.05)&&
+        near(old_reference_limits.tau_nm,.1)&&near(old_reference_limits.kp,1e-4)&&near(old_reference_limits.kd,1e-4),
+        "old model files retain all five original reference-change limits");
+  for(int fault=0;fault<9;++fault) {
+    auto bad_data=read(model_path);auto &bad=bad_data["control"]["integration_reference_change_limits"];
+    if(fault==0)bad=Json::nullValue;
+    if(fault==1)bad["q_rad"]=0;
+    if(fault==2)bad["q_rad"]=-.35;
+    if(fault==3)bad["q_rad"]=true;
+    if(fault==4)bad["q_rad"]="0.35";
+    if(fault==5)bad.removeMember("q_rad");
+    if(fault==6)bad["extra"]=1;
+    if(fault==7)bad["q_rad"]=std::numeric_limits<double>::infinity();
+    if(fault==8)bad["q_rad"]=std::numeric_limits<double>::quiet_NaN();
+    bool rejected=false;
+    try {const Model invalid(bad_data,"rubber_hand");}catch(const std::runtime_error &){rejected=true;}
+    check(rejected,"malformed reference-change limits are refused");
+  }
   check(near(model.control().torque_limit[0],88)&&near(model.control().torque_limit[1],35)&&
         near(model.control().torque_limit[3],25)&&near(model.control().torque_limit[7],25)&&
         near(model.control().torque_limit[8],5)&&near(model.control().torque_limit[16],5),
