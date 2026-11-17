@@ -112,6 +112,10 @@
   },
   "control": {
     "rate_hz": 50.0,
+    "runtime_threshold_protection_enabled": false,
+    "runtime_threshold_protection_basis": "按操作员要求暂时关闭运行中数值超限回交保护；0.5 秒连续超限计时和各保护判断代码保留，设为 true 后启用。关节轨迹准入、数据有效性、控制器状态、通信失联及人工停止仍按现有逻辑处理。",
+    "integration_joint_velocity_violation_s": 0.50,
+    "integration_joint_velocity_violation_basis": "Integration 接管后同一上身关节速度反馈需在连续有效样本中超过原有 0.5 rad/s 上限满 0.5 秒才触发速度回交。超过 0.1 秒的样本断档重计时，重复时间戳不计时；Qualified 及接管前速度检查仍即时，关节限位、力矩、跟踪误差、机身状态、人工输入、数据有效性和失联保护仍即时。该值为工程判断时间，不是硬件认证值，必须显式配置且不超过 0.5 秒",
     "integration_body_leg_velocity_rad_s": 0.75,
     "integration_body_leg_displacement_rad": 0.40,
     "integration_body_leg_limits_basis": "按操作员指定，将 Integration 接受的腿部速度反馈阈值从 0.15 放大五倍至 0.75 rad/s、腿关节相对接管角变化阈值从 0.08 放大五倍至 0.40 rad。它们不是给腿的运动指令、硬件额定值或已验证的站姿稳定边界。Qualified 和 25 秒稳定资格窗口保持原值；其他保护按各自配置独立生效。配置必须显式提供有限正数，缺失时报错，不回退旧阈值",

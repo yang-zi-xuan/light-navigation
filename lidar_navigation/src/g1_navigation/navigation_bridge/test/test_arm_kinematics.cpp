@@ -44,6 +44,17 @@ int main(int argc,char **argv) {
   }
 
   const Model &model=models.at("rubber_hand");
+  check(!model.control().runtime_threshold_protection_enabled,
+        "runtime threshold stops are disabled by the active arm model");
+  auto threshold_old_data=read(model_path);threshold_old_data["control"].removeMember("runtime_threshold_protection_enabled");
+  check(Model(threshold_old_data,"rubber_hand").control().runtime_threshold_protection_enabled,
+        "older arm models keep runtime threshold protection enabled");
+  for(const auto &bad:std::vector<Json::Value>{Json::nullValue,0,1,"false"}) {
+    auto bad_data=read(model_path);bad_data["control"]["runtime_threshold_protection_enabled"]=bad;
+    bool rejected=false;
+    try {const Model invalid(bad_data,"rubber_hand");}catch(const std::runtime_error &){rejected=true;}
+    check(rejected,"non-boolean runtime threshold protection setting is refused");
+  }
   check(model.firstMotor()==12&&model.weightMotor()==29,"motor indices of the arm interface");
   check(model.jointName(0)=="waist_yaw"&&model.jointName(3)=="left_shoulder_pitch"&&model.jointName(16)=="right_wrist_yaw",
         "joints follow the motor order");
@@ -59,7 +70,7 @@ int main(int argc,char **argv) {
         "Integration uses the configured body feedback limits");
   for(const char *field:{"integration_body_leg_velocity_rad_s","integration_body_leg_displacement_rad",
                         "integration_body_roll_pitch_absolute_rad","integration_body_roll_pitch_change_rad",
-                        "integration_body_gyro_norm_rad_s"}) {
+                        "integration_body_gyro_norm_rad_s","integration_joint_velocity_violation_s"}) {
     auto missing_data=read(model_path);missing_data["control"].removeMember(field);
     bool missing_rejected=false;
     try {const Model invalid(missing_data,"rubber_hand");}catch(const std::runtime_error &){missing_rejected=true;}
@@ -80,6 +91,13 @@ int main(int argc,char **argv) {
       check(rejected,"invalid configured leg feedback limits are refused");
     }
   }
+  check(near(model.control().integration_joint_velocity_violation_s,.50),
+        "Integration velocity violation duration is explicitly configured");
+  auto long_velocity_data=read(model_path);
+  long_velocity_data["control"]["integration_joint_velocity_violation_s"]=.50001;
+  bool long_velocity_rejected=false;
+  try {const Model invalid(long_velocity_data,"rubber_hand");}catch(const std::runtime_error &){long_velocity_rejected=true;}
+  check(long_velocity_rejected,"velocity confirmation beyond 0.5 seconds is refused");
   check(near(reference_limits.q_rad,.35)&&near(reference_limits.dq_rad_s,1)&&near(reference_limits.tau_nm,10)&&
         near(reference_limits.kp,20)&&near(reference_limits.kd,2),"Integration reads each configured reference-change limit");
   auto reference_old_data=read(model_path);reference_old_data["control"].removeMember("integration_reference_change_limits");

@@ -106,7 +106,7 @@ class ArmModel:
         self.integration_reference_limits = dict(reference_limits)
         for key in ('integration_body_leg_velocity_rad_s', 'integration_body_leg_displacement_rad',
                     'integration_body_roll_pitch_absolute_rad', 'integration_body_roll_pitch_change_rad',
-                    'integration_body_gyro_norm_rad_s'):
+                    'integration_body_gyro_norm_rad_s', 'integration_joint_velocity_violation_s'):
             if key not in data['control']:
                 raise ValueError('arm model requires ' + key)
             value = data['control'][key]
@@ -114,6 +114,8 @@ class ArmModel:
                     or not math.isfinite(value) or value <= 0):
                 raise ValueError(key + ' must be a finite positive number')
             setattr(self, key, float(value))
+        if self.integration_joint_velocity_violation_s > .5:
+            raise ValueError('integration joint velocity violation duration must not exceed 0.5 s')
         self.integration_measured_collision_check = data['control'].get('integration_measured_collision_check', True)
         if not isinstance(self.integration_measured_collision_check, bool):
             raise ValueError('integration measured collision check must be boolean')

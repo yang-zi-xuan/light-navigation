@@ -97,9 +97,11 @@ struct Control {
   Config torque_limit{};
   ReferenceChangeLimits integration_reference_limits;
   bool integration_measured_collision_check{true};
+  bool runtime_threshold_protection_enabled{true};
   double integration_body_leg_velocity_rad_s{0},integration_body_leg_displacement_rad{0};
   double integration_body_roll_pitch_absolute_rad{0},integration_body_roll_pitch_change_rad{0},
          integration_body_gyro_norm_rad_s{0};
+  double integration_joint_velocity_violation_s{0};
   int motor_mode{1};
   double engage_s{1},release_s{0.8},fast_release_s{0.2},rate_ramp_s{0.25},lowstate_hold_s{0.1},
          lowstate_release_s{1},status_stale_s{2},tracking_error_rad{0.3},tracking_error_s{0.5},
@@ -184,10 +186,18 @@ public:
     control_.integration_body_roll_pitch_absolute_rad=required_control("integration_body_roll_pitch_absolute_rad");
     control_.integration_body_roll_pitch_change_rad=required_control("integration_body_roll_pitch_change_rad");
     control_.integration_body_gyro_norm_rad_s=required_control("integration_body_gyro_norm_rad_s");
+    control_.integration_joint_velocity_violation_s=required_control("integration_joint_velocity_violation_s");
+    if(control_.integration_joint_velocity_violation_s>0.5)
+      throw std::runtime_error("integration joint velocity violation duration must not exceed 0.5 s");
     if(control.isMember("integration_measured_collision_check")) {
       if(!control["integration_measured_collision_check"].isBool())
         throw std::runtime_error("integration measured collision check must be boolean");
       control_.integration_measured_collision_check=control["integration_measured_collision_check"].asBool();
+    }
+    if(control.isMember("runtime_threshold_protection_enabled")) {
+      if(!control["runtime_threshold_protection_enabled"].isBool())
+        throw std::runtime_error("runtime threshold protection must be boolean");
+      control_.runtime_threshold_protection_enabled=control["runtime_threshold_protection_enabled"].asBool();
     }
     control_.rate_hz=positive(control["rate_hz"]);control_.motor_mode=control["motor_mode"].asInt();
     control_.engage_s=positive(control["engage_s"]);control_.release_s=positive(control["release_s"]);

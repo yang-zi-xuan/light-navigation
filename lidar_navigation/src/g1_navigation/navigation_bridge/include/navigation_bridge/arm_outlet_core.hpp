@@ -107,6 +107,7 @@ public:
     q_cmd_=feedback.q;weight_=0;state_=State::Engaging;fault_.clear();
     source_reference_change_detail_=Json::Value();
     fault_snapshot_=Json::Value();
+    resetJointVelocityEvidence();
     over_since_=clean_since_=-1;resets_=0;last_tick_=now;
     result["ok"]=true;result["accepted"]=true;
     return result;
@@ -231,6 +232,7 @@ public:
     last_tick_=now;
     Output out;
     if(state_==State::Released)return out;
+    updateJointVelocityEvidence(feedback,now);
     const bool releasing_at_start=state_==State::Releasing;
     // Preserve the measured path's escape history across the whole Integration
     // session, independently of planned command clearances and tracking error.
@@ -256,6 +258,11 @@ public:
       else if(native_pd_) {
         std::string problem=stationaryProblem(feedback,conditions,now);
         if(problem.empty())problem=measured_collision;
+        if(!model_.control().runtime_threshold_protection_enabled) {
+          resetThresholdStopEvidence(0);problem.clear();
+        } else if(isThresholdStop(problem)) {
+          if(!thresholdStopConfirmed(problem,feedback,now,0))problem.clear();
+        } else resetThresholdStopEvidence(0);
         if(!problem.empty()) {
           captureNativeFault(problem,feedback,conditions,now);
           if(problem=="native_reference_changed"&&source_reference_change_detail_.isNull())
@@ -269,7 +276,7 @@ public:
         finishActive("interrupted","joint_state_lost",wall_ns);beginRelease(model_.control().release_s,"joint_state_lost");
       }
     }
-    if(releasing_at_start&&!measured_collision.empty()) {
+    if(releasing_at_start&&model_.control().runtime_threshold_protection_enabled&&!measured_collision.empty()) {
       captureNativeFault(measured_collision,feedback,conditions,now);
       faultRelease(measured_collision,wall_ns);
     }
@@ -280,7 +287,14 @@ public:
       const Config before=q_cmd_;
       advance(feedback,conditions,now,wall_ns,dt);
       if(native_pd_) {
-        const std::string problem=stationaryOutputProblem(feedback,q_cmd_);
+        std::string problem=stationaryOutputProblem(feedback,q_cmd_);
+        const bool threshold=isThresholdStop(problem);
+        if(!model_.control().runtime_threshold_protection_enabled) {
+          resetThresholdStopEvidence(1);
+          // Thresholds may no longer interrupt a trajectory during this run.
+          problem.clear();
+        } else if(threshold&&!thresholdStopConfirmed(problem,feedback,now,1))problem.clear();
+        else if(!threshold)resetThresholdStopEvidence(1);
         if(!problem.empty()) {
           captureNativeFault(problem,feedback,conditions,now);
           q_cmd_=before;finishActive("interrupted",problem,wall_ns);
@@ -401,6 +415,40 @@ public:
 private:
   struct Record {std::string owner,signature;Json::Value result;bool tombstone{false};};
   static std::int64_t ns(double seconds){return static_cast<std::int64_t>(seconds*1e9);}
+  static constexpr double kThresholdStopDurationS=0.5;
+  static bool isThresholdStop(const std::string &reason) {
+    static const std::array<const char *,18> reasons{{
+      "body_leg_velocity","body_leg_displacement","body_attitude_invalid","body_attitude_changed",
+      "body_angular_velocity","joint_limit","joint_velocity_limit","joint_velocity_not_stationary",
+      "measured_torque_limit","native_feedforward_limit","native_total_torque_limit",
+      "native_torque_mismatch","native_reference_changed","stationary_tracking_error",
+      "stationary_anchor_limit","tracking_error","path_through_body","measured_path_through_body"
+    }};
+    for(const auto *candidate:reasons)if(reason==candidate)return true;
+    if(reason.rfind("measured_path_through_body",0)==0)return true;
+    return false;
+  }
+  bool thresholdStopConfirmed(const std::string &reason,const Feedback &feedback,std::int64_t now,int scope) {
+    if(!feedback.seen||feedback.stamp_ns<=0||feedback.stamp_ns>now||
+       now-feedback.stamp_ns>ns(kNativeFreshS)) {
+      resetThresholdStopEvidence(scope);return false;
+    }
+    if(reason!=threshold_stop_reason_[scope]) {
+      threshold_stop_reason_[scope]=reason;
+      threshold_stop_first_ns_[scope]=threshold_stop_last_ns_[scope]=feedback.stamp_ns;
+      return false;
+    }
+    if(feedback.stamp_ns<=threshold_stop_last_ns_[scope])return false;
+    if(feedback.stamp_ns-threshold_stop_last_ns_[scope]>ns(kNativeFreshS)) {
+      threshold_stop_first_ns_[scope]=feedback.stamp_ns;
+      threshold_stop_last_ns_[scope]=feedback.stamp_ns;return false;
+    }
+    threshold_stop_last_ns_[scope]=feedback.stamp_ns;
+    return threshold_stop_last_ns_[scope]-threshold_stop_first_ns_[scope]>=ns(kThresholdStopDurationS);
+  }
+  void resetThresholdStopEvidence(int scope) {
+    threshold_stop_reason_[scope].clear();threshold_stop_first_ns_[scope]=threshold_stop_last_ns_[scope]=0;
+  }
   static double round6(double value){return std::round(value*1e6)/1e6;}
   static Json::Value array(const Config &q) {
     Json::Value out(Json::arrayValue);for(const double value:q)out.append(round6(value));return out;
@@ -441,17 +489,52 @@ private:
   double bodyGyroNormLimit() const {
     return qualifiedAdmission()?0.35:model_.control().integration_body_gyro_norm_rad_s;
   }
+  double jointVelocityViolationDuration() const {
+    return kThresholdStopDurationS;
+  }
+  void resetJointVelocityEvidence() {
+    joint_velocity_observation_ns_=0;
+    joint_velocity_first_ns_.fill(0);joint_velocity_last_ns_.fill(0);
+    joint_velocity_first_q_.fill(0);joint_velocity_last_q_.fill(0);
+  }
+  void updateJointVelocityEvidence(const Feedback &f,std::int64_t now) {
+    if(!native_pd_||qualifiedAdmission()||state_==State::Releasing)return;
+    if(!f.seen||f.stamp_ns<=0||f.stamp_ns>now||now-f.stamp_ns>ns(kNativeFreshS)) {
+      resetJointVelocityEvidence();return;
+    }
+    if(f.stamp_ns<=joint_velocity_observation_ns_)return;
+    if(joint_velocity_observation_ns_&&f.stamp_ns-joint_velocity_observation_ns_>ns(kNativeFreshS))
+      resetJointVelocityEvidence();
+    joint_velocity_observation_ns_=f.stamp_ns;
+    for(int i=0;i<kJoints;++i) {
+      if(!std::isfinite(f.dq[i])||std::abs(f.dq[i])<=model_.limits().max_joint_speed) {
+        joint_velocity_first_ns_[i]=joint_velocity_last_ns_[i]=0;
+        continue;
+      }
+      if(!joint_velocity_first_ns_[i]) {
+        joint_velocity_first_ns_[i]=f.stamp_ns;joint_velocity_first_q_[i]=f.q[i];
+      }
+      joint_velocity_last_ns_[i]=f.stamp_ns;joint_velocity_last_q_[i]=f.q[i];
+    }
+  }
+  bool jointVelocityViolationConfirmed(int joint) const {
+    return joint_velocity_first_ns_[joint]>0&&joint_velocity_last_ns_[joint]>=joint_velocity_first_ns_[joint]&&
+      joint_velocity_last_ns_[joint]-joint_velocity_first_ns_[joint]>=ns(jointVelocityViolationDuration());
+  }
   Json::Value protectionLimits() const {
     Json::Value out(Json::objectValue);
     out["scope"]="stationary_native_pd";
+    out["runtime_threshold_protection_enabled"]=model_.control().runtime_threshold_protection_enabled;
     out["admission_mode"]=qualifiedAdmission()?"qualified":"integration";
     out["body_leg_velocity_rad_s"]=bodyLegVelocityLimit();
     out["body_leg_displacement_rad"]=bodyLegDisplacementLimit();
     out["body_roll_pitch_absolute_rad"]=bodyRollPitchAbsoluteLimit();
     out["body_roll_pitch_change_rad"]=bodyRollPitchChangeLimit();
-    out["body_gyro_norm_rad_s"]=bodyGyroNormLimit();out["body_guard_duration_s"]=0.0;
+    out["body_gyro_norm_rad_s"]=bodyGyroNormLimit();out["body_guard_duration_s"]=kThresholdStopDurationS;
+    out["threshold_stop_duration_s"]=kThresholdStopDurationS;
     out["engage_joint_velocity_rad_s"]=0.15;
     out["active_joint_velocity_rad_s"]=qualifiedAdmission()?0.15:model_.limits().max_joint_speed;
+    out["active_joint_velocity_violation_s"]=jointVelocityViolationDuration();
     out["native_tracking_error_rad"]=nativeTrackingLimit();
     out["native_feedback_fresh_s"]=kNativeFreshS;out["native_pair_skew_s"]=0.005;
     out["native_torque_mismatch_nm"]=0.5;out["qualified_stable_s"]=kNativeStableS;
@@ -540,9 +623,22 @@ private:
         (qualifiedAdmission()?0.15:model_.limits().max_joint_speed);
       for(int i=0;i<kJoints;++i) {
         if(std::abs(f.dq[i])<=limit)continue;
+        if(!qualifiedAdmission()&&reason=="joint_velocity_limit"&&!jointVelocityViolationConfirmed(i))continue;
         detail["field"]="dq";detail["joint"]=model_.jointName(i);
         detail["joint_index"]=i;detail["motor_index"]=model_.firstMotor()+i;
-        detail["actual"]=f.dq[i];detail["absolute_actual"]=std::abs(f.dq[i]);detail["limit"]=limit;break;
+        detail["actual"]=f.dq[i];detail["absolute_actual"]=std::abs(f.dq[i]);detail["limit"]=limit;
+        const bool timed=!qualifiedAdmission()&&reason=="joint_velocity_limit";
+        const auto first=timed?joint_velocity_first_ns_[i]:f.stamp_ns;
+        const auto last=timed?joint_velocity_last_ns_[i]:f.stamp_ns;
+        detail["first_source_stamp_ns"]=Json::Int64(first);detail["last_source_stamp_ns"]=Json::Int64(last);
+        detail["duration_s"]=(last-first)*1e-9;
+        detail["required_duration_s"]=timed?jointVelocityViolationDuration():0.0;
+        if(timed) {
+          detail["first_q"]=joint_velocity_first_q_[i];detail["last_q"]=joint_velocity_last_q_[i];
+          if(last>first)detail["window_q_velocity_rad_s"]=
+            (joint_velocity_last_q_[i]-joint_velocity_first_q_[i])/((last-first)*1e-9);
+        }
+        break;
       }
     }
     if(!detail.empty())snapshot["trigger"]=detail;
@@ -612,7 +708,8 @@ private:
       if(!std::isfinite(f.dq[i])||!std::isfinite(f.tau_est[i])||!std::isfinite(reference.dq[i])||
          !std::isfinite(reference.tau[i]))return "native_reference_invalid";
       const double speed_limit=active&&!qualifiedAdmission()?model_.limits().max_joint_speed:0.15;
-      if(std::abs(f.dq[i])>speed_limit)return active?"joint_velocity_limit":"joint_velocity_not_stationary";
+      if(std::abs(f.dq[i])>speed_limit)
+        return active?"joint_velocity_limit":"joint_velocity_not_stationary";
       const double kd_limit=i<kWaist?3.0:model_.control().kd[i];
       if(!std::isfinite(reference.kp[i])||reference.kp[i]<=0||reference.kp[i]>model_.control().kp[i]||
          !std::isfinite(reference.kd[i])||reference.kd[i]<=0||reference.kd[i]>kd_limit)
@@ -776,7 +873,8 @@ private:
       // The command is at the last waypoint. The move is finished when the arm is.
       if(settle_since_<0)settle_since_=now;
       const double arrival_tolerance=native_pd_?std::min(0.01,model_.control().arrival_error_rad):model_.control().arrival_error_rad;
-      if(feedbackFresh(feedback,now)&&trackingError(feedback)<=arrival_tolerance) {
+      if(!model_.control().runtime_threshold_protection_enabled||
+         (feedbackFresh(feedback,now)&&trackingError(feedback)<=arrival_tolerance)) {
         finishActive("finished","arrived",wall_ns);state_=State::Holding;clearTrajectory();
         if(fault_=="tracking_error")fault_.clear();
       } else if(now-settle_since_>ns(model_.control().arrival_wait_s)) {
@@ -790,7 +888,7 @@ private:
   }
 
   void watchTracking(const Feedback &feedback,std::int64_t now,std::int64_t wall_ns) {
-    if(weight_<1.0||!feedbackFresh(feedback,now))return;
+    if(!model_.control().runtime_threshold_protection_enabled||weight_<1.0||!feedbackFresh(feedback,now))return;
     const double error=trackingError(feedback);
     if(!active_.empty()) {
       auto &result=records_.at(active_).result;
@@ -804,7 +902,7 @@ private:
     }
     clean_since_=-1;
     if(over_since_<0){over_since_=now;return;}
-    if(now-over_since_<=ns(model_.control().tracking_error_s))return;
+    if(now-over_since_<ns(kThresholdStopDurationS))return;
     // Something keeps the arm from its command: stop pushing and hold where it is.
     finishActive("interrupted","tracking_error",wall_ns);
     for(int i=kWaist;i<kJoints;++i)q_cmd_[i]=feedback.q[i];
@@ -854,6 +952,11 @@ private:
   NativeArmReference native_reference_;
   Json::Value source_reference_change_detail_;
   Json::Value fault_snapshot_;
+  std::int64_t joint_velocity_observation_ns_{0};
+  std::array<std::int64_t,kJoints> joint_velocity_first_ns_{},joint_velocity_last_ns_{};
+  Config joint_velocity_first_q_{},joint_velocity_last_q_{};
+  std::array<std::string,2> threshold_stop_reason_{};
+  std::array<std::int64_t,2> threshold_stop_first_ns_{},threshold_stop_last_ns_{};
   std::array<std::optional<PathClearance>,2> measured_clearance_;
   Conditions native_conditions_;
   std::array<double,12> native_leg_anchor_{};

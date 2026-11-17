@@ -170,7 +170,8 @@ class ArmKinematicsTests(unittest.TestCase):
                   'integration_body_leg_displacement_rad': .40,
                   'integration_body_roll_pitch_absolute_rad': .60,
                   'integration_body_roll_pitch_change_rad': .25,
-                  'integration_body_gyro_norm_rad_s': 1.05}
+                  'integration_body_gyro_norm_rad_s': 1.05,
+                  'integration_joint_velocity_violation_s': .50}
         for name, configured in fields.items():
             self.assertEqual(getattr(self.model, name), configured)
             old = copy.deepcopy(self.model.data)
@@ -182,6 +183,10 @@ class ArmKinematicsTests(unittest.TestCase):
                 bad['control'][name] = value
                 with self.assertRaises(ValueError):
                     ArmModel(bad)
+        bad = copy.deepcopy(self.model.data)
+        bad['control']['integration_joint_velocity_violation_s'] = .50001
+        with self.assertRaises(ValueError):
+            ArmModel(bad)
 
     def test_inspire_dfq_uses_wrist_local_link_envelopes_without_moving_the_tool(self):
         inspire = ArmModel.load('inspire_dfq')
