@@ -35,6 +35,11 @@ constexpr double kNativeAnchorLimit=0.05;
 constexpr double kNativeTrackingLimit=0.05;
 constexpr double kRegularStatusFreshS=0.25;
 constexpr double kHandbackTimeoutS=2.0;
+constexpr double kCorrectionDeadlineS=2.0;
+constexpr double kWaistPositionToleranceM=0.010;
+constexpr double kWaistOrientationToleranceRad=0.0523598776;
+constexpr double kFinalPositionToleranceM=0.020;
+constexpr double kFinalOrientationToleranceRad=0.104719755;
 enum class ArmAdmissionMode {Qualified,Integration};
 enum class ArmControllerPolicy {Legacy,RegularReserved};
 
@@ -50,6 +55,8 @@ struct Feedback {
   Config q{},dq{};
   NativeArmReference native;
   Config tau_est{};
+  bool gravity_required{false},gravity_valid{false};
+  Config gravity_tau{};
   bool body_seen{false};
   std::array<double,12> leg_q{},leg_dq{};
   std::array<double,3> imu_rpy{},imu_gyro{};
@@ -66,6 +73,15 @@ struct Conditions {
 struct Output {
   bool publish{false};double weight{0};Config q{};
   bool native_pd{false};Config kp{},kd{},tau{};
+};
+
+struct CorrectionJob {
+  std::string id,owner,side;
+  std::uint64_t revision;
+  Config q;
+  std::array<double,3> target;
+  std::optional<std::array<double,3>> orientation;
+  double speed;
 };
 
 inline std::string compactJson(const Json::Value &value) {
@@ -100,6 +116,8 @@ public:
     else if(!sane(feedback.q))error="joint_state_invalid";
     Config candidate_kp{},candidate_kd{},candidate_tau{};
     const bool stationary=conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly);
+    if(error.empty()&&!stationary&&feedback.gravity_required&&!gravityFresh(feedback,now))
+      error="gravity_feedback_invalid";
     if(error.empty()&&state_==State::Released&&stationary)
       error=nativeReferenceProblem(feedback,now,feedback.q,candidate_kp,candidate_kd,candidate_tau);
     if(!error.empty()){result["ok"]=false;result["accepted"]=false;result["error"]=error;return result;}
@@ -121,6 +139,8 @@ public:
     source_reference_change_detail_=Json::Value();
     fault_snapshot_=Json::Value();
     resetJointVelocityEvidence();
+    resetThresholdStopEvidence(0);
+    resetThresholdStopEvidence(1);
     over_since_=clean_since_=-1;resets_=0;last_tick_=now;
     result["ok"]=true;result["accepted"]=true;
     return result;
@@ -130,9 +150,11 @@ public:
   Json::Value release(const std::string &owner,const std::string &reason,bool force,std::int64_t wall_ns) {
     Json::Value result(Json::objectValue);
     if(state_==State::Released||state_==State::Releasing){result["ok"]=true;result["accepted"]=true;return result;}
-    if(state_==State::Moving&&!active_.empty()&&records_.at(active_).owner!=owner&&!force) {
+    const std::string active_owner=!active_.empty()?records_.at(active_).owner:
+      pose_?pose_->owner:"";
+    if(state_==State::Moving&&!active_owner.empty()&&active_owner!=owner&&!force) {
       result["ok"]=false;result["accepted"]=false;result["error"]="arm_move_active";
-      result["active_owner"]=records_.at(active_).owner;return result;
+      result["active_owner"]=active_owner;return result;
     }
     finishActive("cancelled",reason.empty()?"released":reason,wall_ns);
     beginRelease(model_.control().release_s,"");
@@ -140,12 +162,13 @@ public:
     return result;
   }
 
-  // request: owner, id, start[14], points[n][14], dt[n].
+  // request: owner, id, start[14], points[n][14], dt[n], and optional pelvis target.
   Json::Value move(const Json::Value &request,const Feedback &feedback,const Conditions &conditions,
                    std::int64_t now,std::int64_t wall_ns) {
     const std::string id=request["id"].asString(),owner=request["owner"].asString();
     if(id.empty()||owner.empty())return rejection(id,owner,"invalid_request_identity");
-    const std::string signature=compactJson(request["points"])+compactJson(request["dt"]);
+    const std::string signature=compactJson(request["points"])+compactJson(request["dt"])+
+      compactJson(request["pelvis_target"]);
     auto found=records_.find(id);
     if(found!=records_.end()) {
       if(found->second.tombstone)return found->second.result;
@@ -155,6 +178,7 @@ public:
     Record record;record.owner=owner;record.signature=signature;record.result=base(id,owner);
     record.result["reason"]=request["reason"].asString();
     std::vector<Config> points;std::vector<double> times;
+    std::optional<PelvisTarget> pose;
     Json::Value detail(Json::objectValue);
     std::string error;
     if(state_==State::Released||state_==State::Releasing)error="arm_not_engaged";
@@ -165,7 +189,8 @@ public:
     else if(!feedbackFresh(feedback,now))error="joint_state_unavailable";
     else if(native_pd_&&!(error=stationaryProblem(feedback,conditions,now)).empty()) {}
     else if(!native_pd_&&conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly))error="controller_scope_changed";
-    else error=admit(request,points,times,detail);
+    else if(!(error=parsePelvisTarget(request["pelvis_target"],id,owner,pose)).empty()) {}
+    else error=admit(request,points,times,detail,pose?&*pose:nullptr);
     if(!error.empty()) {
       record.result["ok"]=false;record.result["accepted"]=false;record.result["status"]="rejected";
       record.result["error"]=error;
@@ -180,6 +205,18 @@ public:
     store(id,std::move(record));
     points_=std::move(points);times_=std::move(times);
     tau_=0;rate_=0;stopping_=false;settle_since_=-1;active_=id;state_=State::Moving;
+    clearPose();
+    pose_=std::move(pose);
+    if(pose_) {
+      pose_move_deadline_=now+ns(model_.limits().max_duration_s+model_.control().arrival_wait_s);
+      auto observed=*pose_;
+      std::copy_n(feedback.q.begin(),kWaist,observed.waist.begin());
+      std::vector<Config> observed_points;
+      std::vector<double> observed_times;
+      if(waistDrift(*pose_,feedback,q_cmd_)||waistDrift(*pose_,feedback,points_.back())||
+         (observed.waist!=pose_->waist&&!admit(request,observed_points,observed_times,detail,&observed).empty()))
+        requestCorrection(feedback,now);
+    }
     return records_.at(id).result;
   }
 
@@ -200,6 +237,10 @@ public:
       finishActive("cancelled",reason.empty()?"cancelled":reason,wall_ns);
       stopping_=true;result["cancelled"]=true;
     }
+    if(pose_&&pose_->owner==owner&&(id.empty()||id==pose_->id)) {
+      if(state_==State::Moving)stopping_=true;
+      clearPose();
+    }
     return result;
   }
 
@@ -212,6 +253,59 @@ public:
     Json::Value result=found->second.result;result["found"]=true;
     if(id==active_)result["remaining_s"]=std::max(0.0,times_.back()-tau_);
     return result;
+  }
+
+  std::optional<CorrectionJob> takeCorrectionJob() {
+    auto job=std::move(correction_job_);
+    correction_job_.reset();
+    return job;
+  }
+
+  bool submitCorrection(const CorrectionJob &job,const Json::Value &plan,const Feedback &feedback,
+                        const Conditions &conditions,std::int64_t now,std::int64_t wall_ns) {
+    if(!pose_||!correction_deadline_||job.revision!=correction_revision_||
+       job.id!=pose_->id||job.owner!=pose_->owner||stopping_||
+       (state_!=State::Moving&&state_!=State::Holding))return false;
+    if(now>=correction_deadline_||!feedbackFresh(feedback,now)||!sane(feedback.q)||
+       !controllerArmReady(conditions,now)||!blocked(conditions,now).empty())return false;
+    PelvisTarget replacement=*pose_;
+    if(!plan.isObject()||!readTriple(plan["waist_reference"],replacement.waist)) {
+      correctionFailed("waist_correction_no_path",wall_ns);
+      return false;
+    }
+    for(int i=0;i<kWaist;++i) {
+      if(std::abs(replacement.waist[i]-job.q[i])>1e-6) {
+        correctionFailed("waist_correction_invalid",wall_ns);
+        return false;
+      }
+    }
+    std::vector<Config> points;
+    std::vector<double> times;
+    Json::Value detail(Json::objectValue);
+    const auto error=admit(plan,points,times,detail,&replacement);
+    if(!error.empty()) {
+      correctionFailed("waist_correction_"+error,wall_ns);
+      return false;
+    }
+    auto observed=replacement;
+    std::copy_n(feedback.q.begin(),kWaist,observed.waist.begin());
+    if(waistDrift(replacement,feedback,q_cmd_)||waistDrift(replacement,feedback,points.back())||
+       (observed.waist!=replacement.waist&&!admit(plan,points,times,detail,&observed).empty())) {
+      requestCorrection(feedback,now);
+      return false;
+    }
+    pose_=std::move(replacement);
+    correction_deadline_=0;
+    correction_job_.reset();
+    points_=std::move(points);
+    times_=std::move(times);
+    tau_=0;
+    rate_=0;
+    settle_since_=-1;
+    state_=State::Moving;
+    ++correction_count_;
+    if(!active_.empty())records_.at(active_).result["waist_corrections"]=correction_count_;
+    return true;
   }
 
   // Process exit: hand the arms back within the configured ramp.
@@ -303,6 +397,20 @@ public:
       else if(!feedback.seen||now-feedback.stamp_ns>ns(model_.control().lowstate_release_s)) {
         finishActive("interrupted","joint_state_lost",wall_ns);beginRelease(model_.control().release_s,"joint_state_lost");
       }
+      else if(feedback.gravity_required&&!gravityFresh(feedback,now)) {
+        finishActive("interrupted","gravity_feedback_invalid",wall_ns);
+        beginRelease(model_.control().fast_release_s,"gravity_feedback_invalid");
+      }
+      else if(feedback.gravity_required&&model_.control().runtime_threshold_protection_enabled) {
+        const auto limit=model_.control().torque_limit;
+        int axis=kWaist;
+        for(;axis<kJoints;++axis)if(std::abs(feedback.tau_est[axis])>limit[axis])break;
+        if(axis==kJoints)resetThresholdStopEvidence(0);
+        else if(thresholdStopConfirmed("measured_torque_limit",feedback,now,0)) {
+          finishActive("interrupted","measured_torque_limit",wall_ns);
+          beginRelease(model_.control().fast_release_s,"measured_torque_limit");
+        }
+      }
     }
     if(releasing_at_start&&model_.control().runtime_threshold_protection_enabled&&!measured_collision.empty()) {
       captureNativeFault(measured_collision,feedback,conditions,now);
@@ -312,10 +420,21 @@ public:
       const auto reason=statusFresh(conditions,now)?blocked(conditions,now):"controller_status_lost";
       if(!reason.empty())faultRelease(reason,wall_ns);
     }
+    if(pose_&&!stopping_&&(state_==State::Moving||state_==State::Holding)) {
+      if(feedbackFresh(feedback,now)&&!sane(feedback.q))
+        correctionFailed("joint_state_invalid",wall_ns);
+      else if((correction_deadline_&&now>=correction_deadline_)||
+         (!active_.empty()&&now>=pose_move_deadline_))
+        correctionFailed("waist_correction_timeout",wall_ns);
+      else if(!correction_deadline_&&feedbackFresh(feedback,now)&&sane(feedback.q)&&
+              (waistDrift(*pose_,feedback,q_cmd_)||
+               (state_==State::Moving&&waistDrift(*pose_,feedback,points_.back()))))
+        requestCorrection(feedback,now);
+    }
     if(state_==State::Engaging) {
       weight_=std::min(1.0,weight_+dt/model_.control().engage_s);
       if(weight_>=1.0)state_=State::Holding;
-    } else if(state_==State::Moving) {
+    } else if(state_==State::Moving&&!correction_deadline_) {
       const Config before=q_cmd_;
       advance(feedback,conditions,now,wall_ns,dt);
       if(native_pd_) {
@@ -353,7 +472,9 @@ public:
       out.kp[i]=native_pd_?native_kp_[i]:model_.control().kp[i];
       out.kd[i]=native_pd_?native_kd_[i]:model_.control().kd[i];
     }
-    out.tau=native_pd_?native_tau_:Config{};
+    if(native_pd_)out.tau=native_tau_;
+    else if(feedback.gravity_required&&weight_>0)applyGravityCommand(feedback,now,out);
+    last_feedforward_=out.tau;
     return out;
   }
 
@@ -419,7 +540,22 @@ public:
       out["torque_limits_nm"]=array(torque_limits);
     }
     out["joint_state_age_s"]=feedback.seen?round6((now-feedback.stamp_ns)*1e-9):-1.0;
+    out["pelvis_target_supported"]=true;
     if(feedback.seen)out["q"]=array(feedback.q);
+    out["gravity_required"]=feedback.gravity_required;
+    out["gravity_valid"]=gravityFresh(feedback,now);
+    out["tau_ff"]=array(state_==State::Released?Config{}:last_feedforward_);
+    if(feedbackFresh(feedback,now)&&finite(feedback.tau_est))out["tau_est"]=array(feedback.tau_est);
+    if(pose_) {
+      auto &target=out["pelvis_target"];
+      target["side"]=pose_->side==0?"left":"right";
+      target["xyz"]=triple(pose_->xyz);
+      if(pose_->rpy)target["rpy"]=triple(*pose_->rpy);
+      target["speed_m_s"]=pose_->speed;
+      out["waist_reference_rad"]=triple(pose_->waist);
+      out["waist_correction_pending"]=correction_deadline_!=0;
+      out["waist_corrections"]=correction_count_;
+    }
     if(state_!=State::Released) {
       out["q_cmd"]=array(q_cmd_);
       if(feedback.seen)out["tracking_error_rad"]=round6(trackingError(feedback));
@@ -428,7 +564,7 @@ public:
     const std::string id=!active_.empty()?active_:last_;
     if(!id.empty()) {
       Json::Value report(Json::objectValue);const auto &result=records_.at(id).result;
-      for(const char *key:{"id","owner","status","reason","duration_s","points","max_tracking_error_rad",
+      for(const char *key:{"id","owner","status","reason","duration_s","points","max_tracking_error_rad","waist_corrections",
                            "started_wall_ns","ended_wall_ns"})
         if(result.isMember(key))report[key]=result[key];
       report["active"]=!active_.empty();
@@ -460,6 +596,13 @@ public:
 
 private:
   struct Record {std::string owner,signature;Json::Value result;bool tombstone{false};};
+  struct PelvisTarget {
+    std::string id,owner;
+    int side{0};
+    std::array<double,3> xyz{},waist{};
+    std::optional<std::array<double,3>> rpy;
+    double speed{0.15};
+  };
   static std::int64_t ns(double seconds){return static_cast<std::int64_t>(seconds*1e9);}
   static constexpr double kThresholdStopDurationS=0.5;
   static bool isThresholdStop(const std::string &reason) {
@@ -504,7 +647,34 @@ private:
     return true;
   }
   bool feedbackFresh(const Feedback &feedback,std::int64_t now) const {
-    return feedback.seen&&now-feedback.stamp_ns<=ns(model_.control().lowstate_hold_s);
+    return feedback.seen&&feedback.stamp_ns<=now&&now-feedback.stamp_ns<=ns(model_.control().lowstate_hold_s);
+  }
+  static bool finite(const Config &values) {
+    return std::all_of(values.begin(),values.end(),[](double value){return std::isfinite(value);});
+  }
+  bool gravityFresh(const Feedback &feedback,std::int64_t now) const {
+    return feedback.gravity_required&&feedback.gravity_valid&&feedbackFresh(feedback,now)&&
+      sane(feedback.q)&&finite(feedback.dq)&&finite(feedback.gravity_tau)&&finite(feedback.tau_est);
+  }
+  void applyGravityCommand(const Feedback &feedback,std::int64_t now,Output &out) const {
+    const bool valid=gravityFresh(feedback,now);
+    for(int i=kWaist;i<kJoints;++i) {
+      const double limit=model_.control().torque_limit[i];
+      double pd=out.kp[i]*(out.q[i]-feedback.q[i])-out.kd[i]*feedback.dq[i];
+      if(!std::isfinite(pd)) {
+        out.kp[i]=out.kd[i]=0;
+        continue;
+      }
+      if(std::abs(pd)>limit) {
+        const double scale=limit/std::abs(pd);
+        out.kp[i]*=scale;
+        out.kd[i]*=scale;
+        pd*=scale;
+      }
+      const double low=std::max(-limit,std::min(0.0,-limit-pd));
+      const double high=std::min(limit,std::max(0.0,limit-pd));
+      if(valid)out.tau[i]=std::clamp(feedback.gravity_tau[i],low,high);
+    }
   }
   bool statusFresh(const Conditions &c,std::int64_t now) const {
     const double max_age=regularOnly()?std::min(kRegularStatusFreshS,model_.control().status_stale_s):model_.control().status_stale_s;
@@ -844,10 +1014,97 @@ private:
     return worst;
   }
 
+  static bool readTriple(const Json::Value &raw,std::array<double,3> &value) {
+    if(!raw.isArray()||raw.size()!=3)return false;
+    for(Json::ArrayIndex i=0;i<3;++i) {
+      if(!raw[i].isNumeric()||!std::isfinite(raw[i].asDouble()))return false;
+      value[i]=raw[i].asDouble();
+    }
+    return true;
+  }
+
+  static Json::Value triple(const std::array<double,3> &value) {
+    Json::Value result(Json::arrayValue);
+    for(double v:value)result.append(v);
+    return result;
+  }
+
+  std::string parsePelvisTarget(const Json::Value &raw,const std::string &id,const std::string &owner,
+                                std::optional<PelvisTarget> &target) const {
+    if(raw.isNull())return "";
+    if(!raw.isObject()||!raw["side"].isString()||!raw["speed_m_s"].isNumeric())
+      return "invalid_pelvis_target";
+    PelvisTarget out;
+    out.id=id;out.owner=owner;
+    const std::string side=raw["side"].asString();
+    if(side!="left"&&side!="right")return "invalid_pelvis_target";
+    out.side=side=="left"?0:1;
+    out.speed=raw["speed_m_s"].asDouble();
+    if(!(out.speed>0&&out.speed<=0.3)||!readTriple(raw["xyz"],out.xyz)||
+       !readTriple(raw["waist_reference"],out.waist))return "invalid_pelvis_target";
+    for(int i=0;i<kWaist;++i)
+      if(out.waist[i]<model_.lower(i)||out.waist[i]>model_.upper(i))return "invalid_pelvis_target";
+    if(!raw["rpy"].isNull()) {
+      std::array<double,3> orientation{};
+      if(!readTriple(raw["rpy"],orientation))return "invalid_pelvis_target";
+      out.rpy=orientation;
+    }
+    target=out;
+    return "";
+  }
+
+  static double orientationError(const Mat3 &a,const Mat3 &b) {
+    double trace=0;
+    for(int row=0;row<3;++row)
+      for(int column=0;column<3;++column)trace+=a.m[row][column]*b.m[row][column];
+    return std::acos(std::clamp((trace-1.0)/2.0,-1.0,1.0));
+  }
+
+  bool poseWithin(const PelvisTarget &target,const Config &q,double position,double angle) const {
+    const auto arm=model_.arm(q,target.side);
+    const Vec3 xyz{target.xyz[0],target.xyz[1],target.xyz[2]};
+    if(!((arm.tool-xyz).norm()<=position))return false;
+    if(!target.rpy)return true;
+    const auto &rpy=*target.rpy;
+    const auto desired=axisRotation({0,0,1},rpy[2])*axisRotation({0,1,0},rpy[1])*axisRotation({1,0,0},rpy[0]);
+    return orientationError(arm.wrist_rotation,desired)<=angle;
+  }
+
+  bool waistDrift(const PelvisTarget &target,const Feedback &feedback,Config planned) const {
+    std::copy(target.waist.begin(),target.waist.end(),planned.begin());
+    const auto reference=model_.arm(planned,target.side);
+    std::copy_n(feedback.q.begin(),kWaist,planned.begin());
+    const auto actual=model_.arm(planned,target.side);
+    return (reference.tool-actual.tool).norm()>kWaistPositionToleranceM||
+      (target.rpy&&orientationError(reference.wrist_rotation,actual.wrist_rotation)>kWaistOrientationToleranceRad);
+  }
+
+  void requestCorrection(const Feedback &feedback,std::int64_t now) {
+    if(!correction_deadline_)correction_deadline_=now+ns(kCorrectionDeadlineS);
+    rate_=0;
+    Config start=q_cmd_;
+    std::copy_n(feedback.q.begin(),kWaist,start.begin());
+    correction_job_=CorrectionJob{pose_->id,pose_->owner,pose_->side==0?"left":"right",
+                                  ++correction_revision_,start,pose_->xyz,pose_->rpy,pose_->speed};
+  }
+
+  void clearPose() {
+    pose_.reset();
+    correction_job_.reset();
+    correction_deadline_=0;
+    pose_move_deadline_=0;
+    correction_count_=0;
+  }
+
+  void correctionFailed(const std::string &error,std::int64_t wall_ns) {
+    finishActive("interrupted",error,wall_ns);
+    beginRelease(model_.control().fast_release_s,error);
+  }
+
   // Checks every trajectory must pass; fills the waypoints (the first is the
   // commanded pose) and their cumulative times.
   std::string admit(const Json::Value &request,std::vector<Config> &points,std::vector<double> &times,
-                    Json::Value &detail) const {
+                    Json::Value &detail,const PelvisTarget *target=nullptr) const {
     const auto &limits=model_.limits();
     const Json::Value &raw=request["points"],&dt=request["dt"],&start=request["start"];
     if(!raw.isArray()||raw.empty()||static_cast<int>(raw.size())>limits.max_points||
@@ -856,15 +1113,23 @@ private:
     for(int i=0;i<2*kArm;++i)if(std::abs(start[i].asDouble()-q_cmd_[kWaist+i])>limits.start_tolerance) {
       detail["joint"]=model_.jointName(kWaist+i);return "start_mismatch";
     }
-    points.assign(1,q_cmd_);times.assign(1,0.0);
+    Config start_config=q_cmd_;
+    if(target) {
+      for(int i=0;i<kWaist;++i)
+        if(target->waist[i]<model_.lower(i)||target->waist[i]>model_.upper(i))return "joint_limit";
+      std::copy(target->waist.begin(),target->waist.end(),start_config.begin());
+    }
+    points.assign(1,start_config);times.assign(1,0.0);
     for(Json::ArrayIndex index=0;index<raw.size();++index) {
       if(!vector14(raw[index])||!dt[index].isNumeric()||!std::isfinite(dt[index].asDouble()))return "invalid_arm_trajectory";
       const double seconds=dt[index].asDouble();
       if(seconds<limits.min_segment_s-1e-9)return "invalid_arm_trajectory";
-      Config q=q_cmd_;
+      Config q=start_config;
       for(int i=0;i<2*kArm;++i)q[kWaist+i]=raw[index][i].asDouble();
       detail["waypoint"]=static_cast<Json::UInt>(index);
       for(int i=kWaist;i<kJoints;++i) {
+        if(target&&(i-kWaist)/kArm!=target->side&&std::abs(q[i]-start_config[i])>2e-6)
+          return "inactive_arm_changed";
         if(native_pd_&&qualifiedAdmission()&&std::abs(q[i]-native_anchor_[i])>kNativeAnchorLimit+1e-9) {
           detail["joint"]=model_.jointName(i);return "stationary_anchor_limit";
         }
@@ -874,6 +1139,8 @@ private:
       points.push_back(q);times.push_back(times.back()+seconds);
     }
     if(times.back()>limits.max_duration_s)return "arm_move_too_long";
+    if(target&&!poseWithin(*target,points.back(),kWaistPositionToleranceM,kWaistOrientationToleranceRad))
+      return "pose_target_mismatch";
     // Clearance from the body along the whole path, sampled joint-linear like the planner.
     PathClearance clearance(model_.clearances(points.front()));
     for(std::size_t index=1;index<points.size();++index) {
@@ -910,6 +1177,7 @@ private:
       const double envelope=std::max(kMinRate,std::sqrt(2*std::max(0.0,total-tau_)/ramp));
       rate_=std::min(std::min(1.0,rate_+dt/ramp),envelope);
     }
+    if(stopping_&&rate_<=0.0){state_=State::Holding;clearTrajectory();return;}
     tau_=std::min(total,tau_+dt*rate_);
     std::size_t segment=1;
     while(segment+1<times_.size()&&tau_>=times_[segment])++segment;
@@ -918,29 +1186,31 @@ private:
     // Last line of defence: no joint steps faster than the speed limit, whatever the clock did.
     const double step=model_.limits().max_joint_speed*std::max(dt,1e-4)*1.01+1e-9;
     bool arrived=tau_>=total;
-    for(int i=0;i<kJoints;++i) {
+    for(int i=kWaist;i<kJoints;++i) {
       const double wanted=points_[segment-1][i]+(points_[segment][i]-points_[segment-1][i])*fraction;
       q_cmd_[i]=std::min(std::max(wanted,q_cmd_[i]-step),q_cmd_[i]+step);
       if(std::abs(q_cmd_[i]-points_.back()[i])>1e-9)arrived=false;
     }
-    if(stopping_&&rate_<=0.0){state_=State::Holding;clearTrajectory();}
-    else if(!stopping_&&arrived) {
+    if(!stopping_&&arrived) {
       // The command is at the last waypoint. The move is finished when the arm is.
       if(settle_since_<0)settle_since_=now;
       const double arrival_tolerance=native_pd_?std::min(0.01,model_.control().arrival_error_rad):model_.control().arrival_error_rad;
-      if(!model_.control().runtime_threshold_protection_enabled||
-         (feedbackFresh(feedback,now)&&trackingError(feedback)<=arrival_tolerance)) {
+      const bool pose_reached=!pose_||(feedbackFresh(feedback,now)&&sane(feedback.q)&&
+        poseWithin(*pose_,feedback.q,kFinalPositionToleranceM,kFinalOrientationToleranceRad));
+      if(pose_reached&&(!model_.control().runtime_threshold_protection_enabled||
+         (feedbackFresh(feedback,now)&&trackingError(feedback)<=arrival_tolerance))) {
         // A query for this move can arrive after another move has changed the arm.
-        auto &result=records_.at(active_).result;
-        result["final_q"]=feedbackFresh(feedback,now)&&sane(feedback.q)
-            ?array(feedback.q):Json::Value(Json::nullValue);
+        if(!active_.empty())records_.at(active_).result["final_q"]=
+          feedbackFresh(feedback,now)&&sane(feedback.q)?array(feedback.q):Json::Value(Json::nullValue);
         finishActive("finished","arrived",wall_ns);state_=State::Holding;clearTrajectory();
         if(fault_=="tracking_error")fault_.clear();
       } else if(now-settle_since_>ns(model_.control().arrival_wait_s)) {
         // It never got there: stop commanding the target and hold where the arm is.
-        finishActive("interrupted","tracking_error",wall_ns);
+        const std::string reason=pose_reached||trackingError(feedback)>arrival_tolerance?
+          "tracking_error":"pose_tolerance_exceeded";
+        finishActive("interrupted",reason,wall_ns);
         for(int i=kWaist;i<kJoints;++i)q_cmd_[i]=feedback.q[i];
-        state_=State::Holding;clearTrajectory();over_since_=-1;fault_="tracking_error";
+        state_=State::Holding;clearTrajectory();clearPose();over_since_=-1;fault_=reason;
         if(++resets_>=kTrackingResetLimit)beginRelease(model_.control().release_s,"arm_not_following");
       }
     }
@@ -966,6 +1236,7 @@ private:
     finishActive("interrupted","tracking_error",wall_ns);
     for(int i=kWaist;i<kJoints;++i)q_cmd_[i]=feedback.q[i];
     state_=State::Holding;clearTrajectory();over_since_=-1;
+    clearPose();
     fault_="tracking_error";
     if(++resets_>=kTrackingResetLimit)beginRelease(model_.control().release_s,"arm_not_following");
   }
@@ -976,6 +1247,7 @@ private:
       std::max(kReleaseTailTicks,static_cast<int>(std::ceil(0.22*model_.control().rate_hz))+1):kReleaseTailTicks;
     handback_zero_ns_=0;
     clearTrajectory();
+    clearPose();
     if(!fault.empty())fault_=fault;
   }
   void clearTrajectory(){points_.clear();times_.clear();tau_=0;rate_=0;stopping_=false;settle_since_=-1;active_.clear();}
@@ -1031,6 +1303,13 @@ private:
   int tail_ticks_{0},resets_{0};
   bool stopping_{false};
   Config q_cmd_{};
+  Config last_feedforward_{};
+  std::optional<PelvisTarget> pose_;
+  std::optional<CorrectionJob> correction_job_;
+  std::uint64_t correction_revision_{0};
+  std::int64_t correction_deadline_{0};
+  std::int64_t pose_move_deadline_{0};
+  int correction_count_{0};
   std::int64_t last_tick_{0},over_since_{-1},clean_since_{-1},settle_since_{-1};
   std::vector<Config> points_;std::vector<double> times_;
   std::map<std::string,Record> records_;std::deque<std::string> order_;

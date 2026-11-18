@@ -206,7 +206,8 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         self.assertEqual(claimed, ['/tmp/g1_navigation_bridge.sock'])
         self.assertNotIn('respawn', commands[0])
 
-        commands, claimed = self.started(G1_CONTROLLER='official', G1_END_EFFECTOR='dex3')
+        commands, claimed = self.started(G1_CONTROLLER='official', G1_END_EFFECTOR='dex3',
+                                         G1_WORKSPACE_ROOT='/absent-ik-test-workspace')
         self.assertEqual([Path(item['cmd'][0]).name for item in commands],
                          ['navigation_bridge_sdk_node', 'g1_arm_sdk_node'])
         self.assertEqual(claimed, ['/tmp/g1_navigation_bridge.sock', '/tmp/g1_arm_outlet.sock'])
@@ -217,7 +218,26 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         self.assertTrue(arm['cmd'][arm['cmd'].index('--model') + 1].endswith('config/g1_arm_model.json'))
         self.assertTrue(Path(arm['cmd'][arm['cmd'].index('--model') + 1]).is_file())
 
-        # The operator can start the official controller without any arm outlet.
+    def test_official_launch_shares_the_ik_socket_and_installs_dfq_gravity_model_path(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as folder:
+            base = Path(folder) / '.runtime/unitree-arm-ik'
+            python = base / 'env/bin/python'
+            python.parent.mkdir(parents=True)
+            python.touch()
+            commands, claimed = self.started(G1_CONTROLLER='official', G1_END_EFFECTOR='inspire_dfq',
+                                             G1_WORKSPACE_ROOT=folder, G1_ARM_IK_SOCKET='/tmp/test-g1-ik.sock')
+            worker = next(command for command in commands if command['cmd'][0] == str(python))
+            arm = next(command for command in commands if command['cmd'][0].endswith('/g1_arm_sdk_node'))
+            self.assertEqual(worker['cmd'], [str(python), '-m', 'agent_harness.official_arm_ik_worker',
+                                             '--socket', '/tmp/test-g1-ik.sock'])
+            self.assertTrue(worker['respawn'])
+            self.assertEqual(arm['cmd'][arm['cmd'].index('--ik-socket') + 1], '/tmp/test-g1-ik.sock')
+            self.assertEqual(arm['cmd'][arm['cmd'].index('--gravity-urdf') + 1],
+                             str(base / 'models' / self.bridge.DFQ_URDF))
+
+    def test_operator_can_start_official_navigation_without_arm_control(self):
+
         commands, claimed = self.started(G1_CONTROLLER='official', G1_ARM_OUTLET='false')
         self.assertEqual([Path(item['cmd'][0]).name for item in commands], ['navigation_bridge_sdk_node'])
 

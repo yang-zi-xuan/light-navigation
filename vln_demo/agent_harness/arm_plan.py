@@ -9,8 +9,10 @@ collision-free path exists.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import math
 from numbers import Real
+import time
 
 import numpy as np
 
@@ -23,17 +25,9 @@ MAX_SPEED_M_S = 0.3
 JOINT_SPEED_SHARE = 0.8
 POSITION_TOLERANCE_M = 0.002
 ORIENTATION_TOLERANCE_RAD = 0.01
-# Scale angular rows to a hand-length moment arm for the mixed-unit least squares solve.
-_ANGULAR_WEIGHT_M = 0.15
 _ORIENTATION_SAMPLE_RAD = 0.10
 MIN_MOVE_M = 0.005
 MAX_TARGET_M = 2.0
-_MAX_STEP_RAD = 0.15
-_ITERATIONS = 40
-_DAMPING = 0.02
-_POSTURE_GAIN = 0.03
-# Cost of moving each arm joint: the three wrist joints move only when the line needs them.
-_JOINT_COST = np.array([1.0, 1.0, 1.0, 1.0, 6.0, 6.0, 6.0])
 # Relaxed posture of the left arm (the right mirrors it): elbow bent, a little away from the body.
 _REST_LEFT = np.array([0.2, 0.3, 0.0, 0.6, 0.0, 0.0, 0.0])
 _MIRROR = np.array([1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
@@ -52,6 +46,7 @@ _TREE_STEP_RAD = 0.4
 _OUTPUT_STEP_RAD = 0.15
 _PRIMES = (2, 3, 5, 7, 11, 13, 17)
 _GAUSS_X, _GAUSS_W = np.polynomial.legendre.leggauss(5)
+planning_deadline = ContextVar("arm_planning_deadline", default=math.inf)
 
 
 class ArmPlanError(ValueError):
@@ -81,51 +76,26 @@ def rest_posture(side):
     return _REST_LEFT if side == "left" else _REST_LEFT * _MIRROR
 
 
-def solve_position(model, q, side, target, target_rotation=None):
-    """Solve for the tool point and optional tool-to-body rotation of one arm.
+def _check_deadline():
+    if time.monotonic() >= planning_deadline.get():
+        raise ArmPlanError("arm_planning_timeout")
 
-    A position-only request favors a quiet wrist. A pose request uses all seven
-    joints with a body-frame angular error and the corresponding spatial Jacobian.
-    """
-    q = np.array(q, dtype=float)
-    index = model.arm_slice(side)
-    lower, upper = model.arm_limits(side)
-    rest = rest_posture(side)
-    pose = target_rotation is not None
-    inverse_cost = np.ones(ARM) if pose else 1.0 / _JOINT_COST
-    damping = 0.008 if pose else _DAMPING
-    regularization = damping ** 2 * np.eye(6 if pose else 3)
-    locked = np.zeros(ARM, dtype=bool)
-    for _ in range(_ITERATIONS):
-        arm = model.arm(q, side)
-        error = target - arm["tool"]
-        angular = rotation_vector(target_rotation @ arm["rotation"].T) if pose else None
-        if (float(np.linalg.norm(error)) <= POSITION_TOLERANCE_M / 2
-                and (not pose or np.linalg.norm(angular) <= ORIENTATION_TOLERANCE_RAD / 2)):
-            return q, True
-        if pose:
-            jacobian = model.arm_pose_jacobian(arm)
-            jacobian[3:] *= _ANGULAR_WEIGHT_M
-            error = np.concatenate((error, angular * _ANGULAR_WEIGHT_M))
-        else:
-            jacobian = model.arm_jacobian(arm)
-        jacobian[:, locked] = 0.0
-        weighted = jacobian * inverse_cost
-        inverse = np.linalg.inv(weighted @ jacobian.T + regularization)
-        pseudo = weighted.T @ inverse
-        step = pseudo @ error
-        step += (np.eye(ARM) - pseudo @ jacobian) @ (_POSTURE_GAIN * (rest - q[index]))
-        step[locked] = 0.0
-        largest = float(np.max(np.abs(step)))
-        if largest > _MAX_STEP_RAD:
-            step *= _MAX_STEP_RAD / largest
-        moved = q[index] + step
-        locked |= (moved < lower) | (moved > upper)
-        q[index] = np.clip(moved, lower, upper)
-    arm = model.arm(q, side)
-    return q, bool(np.linalg.norm(target - arm["tool"]) <= POSITION_TOLERANCE_M and
-                   (not pose or np.linalg.norm(rotation_vector(target_rotation @ arm["rotation"].T))
-                    <= ORIENTATION_TOLERANCE_RAD))
+
+def solve_position(model, q, side, target, target_rotation=None):
+    """Resolve an IK waypoint with Unitree's solver and check the returned pose."""
+    from .official_arm_ik_worker import solve_official
+
+    _check_deadline()
+    solved = solve_official(model, q, side, target, target_rotation)
+    _check_deadline()
+    if not model.within_limits(solved):
+        return solved, False
+    arm = model.arm(solved, side)
+    reached = np.linalg.norm(target - arm["tool"]) <= POSITION_TOLERANCE_M
+    if target_rotation is not None:
+        reached = reached and np.linalg.norm(
+            rotation_vector(target_rotation @ arm["rotation"].T)) <= ORIENTATION_TOLERANCE_RAD
+    return solved, bool(reached)
 
 
 def interpolate(a, b, max_step_rad):
@@ -213,6 +183,7 @@ class _SearchChecks:
         self.anchor, self.radius = anchor, radius
 
     def edge(self, start, end, clearance):
+        _check_deadline()
         if not self.model.within_limits(end):
             return None
         if self.anchor is not None and not _keeps_position(self.model, self.side, start, end, self.anchor, self.radius):
@@ -458,7 +429,8 @@ def _line(model, q_from, side, start_tool, goal, speed, clearance, budget, goal_
     return points, durations
 
 
-def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None, orientation_rpy_rad=None):
+def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None, orientation_rpy_rad=None,
+                  correction=False):
     """Joint path that takes one hand's tool point and optional orientation to a goal.
 
     ``q_command`` is the 17-joint configuration the outlet is commanding now;
@@ -500,7 +472,8 @@ def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None
     if float(np.linalg.norm(goal)) > MAX_TARGET_M:
         raise ArmPlanError("invalid_arm_target", "target is more than %.0f m from the body" % MAX_TARGET_M)
     distance = float(np.linalg.norm(goal - start_tool))
-    if distance < MIN_MOVE_M and angle < ORIENTATION_TOLERANCE_RAD:
+    minimum_move = POSITION_TOLERANCE_M if correction else MIN_MOVE_M
+    if distance < minimum_move and angle < ORIENTATION_TOLERANCE_RAD:
         raise ArmPlanError("empty_arm_move", "the commanded hand is already at the requested target",
                            target=_round(goal), hand=_round(start_tool))
     limits = model.data["limits"]
@@ -603,6 +576,7 @@ def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None
         raise ArmPlanError("path_through_body", "the selected arm cannot leave its initial overlap along this path",
                            target=_round(goal), blocking="body", nearest_reachable=_round(start_tool))
     durations, path_m = _time_path(model, q_start, points, side, speed)
+    _check_deadline()
     duration = float(sum(durations))
     if duration > float(limits["max_duration_s"]):
         raise ArmPlanError("arm_move_too_long", "the move would take %.0f s" % duration)
@@ -616,8 +590,8 @@ def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None
             "q_end": [float(value) for value in points[-1]], "warnings": warnings}
     if via is not None:
         plan["via"] = _round(via)
+    plan["target_xyz_m"] = goal.tolist()
     if goal_rotation is not None:
-        plan["target_xyz_m"] = goal.tolist()
         plan["start_rpy_rad"] = matrix_rpy(start_rotation).tolist()
         plan["target_rpy_rad"] = matrix_rpy(goal_rotation).tolist()
     return plan

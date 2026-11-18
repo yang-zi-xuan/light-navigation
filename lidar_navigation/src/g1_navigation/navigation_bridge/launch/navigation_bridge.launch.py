@@ -116,6 +116,8 @@ def sdk_command(executable, values, fusion, controller):
 
 END_EFFECTORS = ("rubber_hand", "dex3", "inspire_dfq")
 ARM_SOCKET = "/tmp/g1_arm_outlet.sock"
+ARM_IK_SOCKET = "/tmp/g1_arm_ik.sock"
+DFQ_URDF = "g1_29dof_rev_1_0_with_inspire_hand_DFQ.urdf"
 
 
 def arm_command(executable, model, values, end_effector):
@@ -153,12 +155,28 @@ def _start_processes(context):
         get_package_prefix("navigation_bridge"), "lib", "navigation_bridge", "navigation_bridge_sdk_node")
     command = sdk_command(sdk_executable, values, fusion, controller)
     arm = []
+    ik = []
     if controller == "official" and (os.environ.get("G1_ARM_OUTLET", "") or "true").lower() != "false":
         share = get_package_share_directory("navigation_bridge")
+        end_effector = os.environ.get("G1_END_EFFECTOR", "") or "rubber_hand"
         arm = [arm_command(
             os.path.join(get_package_prefix("navigation_bridge"), "lib", "navigation_bridge", "g1_arm_sdk_node"),
             os.path.join(share, "config", "g1_arm_model.json"), values,
-            os.environ.get("G1_END_EFFECTOR", "") or "rubber_hand")]
+            end_effector)]
+        prefix = Path(get_package_prefix("navigation_bridge"))
+        workspace = Path(os.environ.get("G1_WORKSPACE_ROOT") or prefix.parent.parent.parent)
+        ik_root = workspace / ".runtime" / "unitree-arm-ik"
+        ik_socket = os.environ.get("G1_ARM_IK_SOCKET") or ARM_IK_SOCKET
+        arm[0] += ["--ik-socket", ik_socket]
+        if end_effector == "inspire_dfq":
+            arm[0] += ["--gravity-urdf", str(ik_root / "models" / DFQ_URDF)]
+        ik_python = ik_root / "env" / "bin" / "python"
+        if ik_python.is_file():
+            ik.append(ExecuteProcess(
+                cmd=[str(ik_python), "-m", "agent_harness.official_arm_ik_worker", "--socket", ik_socket],
+                additional_env={"PYTHONPATH": str(workspace / "vln_demo"), "OPENBLAS_NUM_THREADS": "1",
+                                "OMP_NUM_THREADS": "1"},
+                output="screen", respawn=True, respawn_delay=1.0))
     lease = _claim_bridge_socket(ipc["socket_path"])
     arm_lease = _claim_bridge_socket(ARM_SOCKET) if arm else None
     sdk = ExecuteProcess(cmd=command, output="screen")
@@ -181,7 +199,7 @@ def _start_processes(context):
         RegisterEventHandler(OnShutdown(on_shutdown=release_leases)),
         sdk,
         ros,
-    ] + arm_processes + [
+    ] + ik + arm_processes + [
         RegisterEventHandler(OnProcessExit(target_action=sdk, on_exit=_sdk_exited)),
     ]
 

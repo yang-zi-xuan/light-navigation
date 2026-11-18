@@ -104,9 +104,136 @@ void stationary(Rig &rig) {
 }
 }
 
+void testPelvisAndGravity(const Model &model) {
+  {  // Waist corrections keep the original receipt and hold the current arm command until accepted.
+    Rig rig(model);
+    check(rig.engage(),"engaged for a six-dimensional move");
+    auto move=rig.request("pelvis",0.0,1.0,1);
+    move["points"][0][3]=0.45;
+    Config desired=rig.core.command();
+    desired[6]=0.45;
+    const auto hand=model.arm(desired,0);
+    Json::Value target(Json::objectValue);
+    target["side"]="left";target["speed_m_s"]=0.15;
+    target["xyz"].append(hand.tool.x);target["xyz"].append(hand.tool.y);target["xyz"].append(hand.tool.z);
+    target["rpy"].append(0.000065018);target["rpy"].append(0.450054948);target["rpy"].append(-0.000163309);
+    for(int i=0;i<3;++i)target["waist_reference"].append(0.0);
+    move["pelvis_target"]=target;
+    rig.feedback.q[0]=0.08;  // Starts diverging between planning and outlet admission.
+    check(rig.move(move)["accepted"].asBool(),"accept pelvis request pending first waist correction");
+    auto job=rig.core.takeCorrectionJob();
+    check(job&&job->id=="pelvis"&&job->owner=="alice"&&job->revision>0&&job->q[0]==0.08,
+          "initial correction starts from current waist feedback");
+    rig.tick(3);
+    check(rig.last.q[6]==0.3&&rig.core.query("pelvis")["status"]=="executing",
+          "no stale waist path command can run before the replacement");
+    auto corrected=move;
+    corrected["waist_reference"].append(0.08);
+    corrected["waist_reference"].append(0.0);
+    corrected["waist_reference"].append(0.0);
+    const std::array<double,7> solved{-0.05903113,-0.01518702,-0.04284879,0.51249946,
+                                      0.02269665,-0.00555384,-0.01218579};
+    for(int i=0;i<7;++i)corrected["points"][0][i]=solved[i];
+    check(rig.core.submitCorrection(*job,corrected,rig.feedback,rig.conditions,rig.now,rig.wall),
+          "accept fresh correction with the original goal");
+    rig.seconds(1.5);
+    const auto finished=rig.core.query("pelvis");
+    check(finished["status"]=="finished"&&finished["waist_corrections"]==1&&
+          finished["final_q"][0].asDouble()==0.08&&rig.last.q[0]==0.0,
+          "arrive from measured pose while keeping the original waist motor command");
+    rig.feedback.q[0]=0;  // Absolute pelvis target remains held after the move returns.
+    rig.tick();
+    auto held=rig.core.takeCorrectionJob();
+    check(held&&held->id=="pelvis"&&held->revision>job->revision&&held->q[0]==0,
+          "held target follows later waist drift");
+    check(!rig.core.submitCorrection(*job,corrected,rig.feedback,rig.conditions,rig.now,rig.wall),
+          "an old job result cannot resume a new held correction");
+    auto nominal=move;
+    nominal["start"].clear();
+    for(int i=kWaist;i<kJoints;++i)nominal["start"].append(held->q[i]);
+    nominal["waist_reference"]=target["waist_reference"];
+    check(rig.core.submitCorrection(*held,nominal,rig.feedback,rig.conditions,rig.now,rig.wall),
+          "accept held correction after the first receipt has closed");
+    rig.seconds(1.5);
+    check(rig.core.state()==ArmOutletCore::State::Holding&&rig.core.query("pelvis")==finished,
+          "held correction leaves terminal receipt immutable");
+    rig.feedback.q[0]=0.08;
+    rig.tick();
+    auto overdue=rig.core.takeCorrectionJob();
+    check(overdue.has_value(),"timer starts for a new held correction");
+    rig.seconds(2.1);
+    check(rig.core.status(rig.feedback,rig.conditions,rig.now)["fault"]=="waist_correction_timeout"&&
+          rig.core.query("pelvis")==finished,
+          "correction outage hands back without changing the old arrival");
+
+    Rig cancelled(model);
+    check(cancelled.engage(),"engaged for cancellation");
+    cancelled.feedback.q[0]=0.08;
+    check(cancelled.move(move)["accepted"].asBool(),"pending correction can be cancelled");
+    auto pending=cancelled.core.takeCorrectionJob();
+    check(pending.has_value(),"queued job before cancellation");
+    check(cancelled.core.cancel("alice","pelvis","test",cancelled.wall)["cancelled"].asBool(),
+          "cancel closes the original request while its correction is still pending");
+    check(!cancelled.core.submitCorrection(*pending,corrected,cancelled.feedback,cancelled.conditions,
+                                           cancelled.now,cancelled.wall),
+          "completed worker reply cannot restart a cancelled trajectory");
+    cancelled.tick();
+    check(cancelled.core.state()==ArmOutletCore::State::Holding&&cancelled.last.q[6]==0.3,
+          "cancelled stale path does not send a waypoint");
+  }
+  {  // Required gravity support blends through the existing regular mode command.
+    Rig rig(model);
+    rig.feedback.gravity_required=true;
+    check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["error"]=="gravity_feedback_invalid",
+          "refuse regular takeover without an active gravity model");
+    rig.feedback.gravity_valid=true;
+    rig.feedback.gravity_tau[0]=2.0;  // Not an arm joint.
+    rig.feedback.gravity_tau[3]=3.0;
+    check(rig.engage()&&rig.last.tau[0]==0.0&&rig.last.tau[3]==3.0,
+          "regular torque includes arm gravity only");
+    rig.follow=false;
+    rig.feedback.q[3]-=(model.control().torque_limit[3]-1.0)/model.control().kp[3];
+    rig.tick();
+    check(std::abs(rig.last.tau[3]-1.0)<1e-8,"feedforward respects remaining PD torque headroom");
+    rig.feedback.q[3]-=0.10;
+    rig.tick();
+    const double torque=rig.last.kp[3]*(rig.last.q[3]-rig.feedback.q[3])+rig.last.tau[3];
+    check(std::abs(torque-model.control().torque_limit[3])<1e-8&&
+          rig.last.kp[3]<model.control().kp[3]&&rig.last.kd[3]<model.control().kd[3],
+          "output limits total torque when the nominal PD term alone exceeds its rating");
+    rig.feedback.gravity_valid=false;
+    rig.tick();
+    check(rig.core.status(rig.feedback,rig.conditions,rig.now)["fault"]=="gravity_feedback_invalid"&&
+          rig.core.state()==ArmOutletCore::State::Releasing&&rig.last.tau[3]==0.0,
+          "invalid dynamics interrupts and releases without publishing invalid torque");
+  }
+  {  // An isolated estimated torque spike is tolerated, a sustained overload hands back.
+    Rig rig(model);
+    rig.feedback.gravity_required=rig.feedback.gravity_valid=true;
+    check(rig.engage(),"engaged for measured torque watchdog");
+    rig.feedback.tau_est[3]=model.control().torque_limit[3]+1.0;
+    rig.seconds(0.2);
+    check(rig.core.state()==ArmOutletCore::State::Holding,"measured torque spike does not release");
+    rig.feedback.tau_est[3]=0;
+    rig.tick();
+    rig.feedback.tau_est[3]=-model.control().torque_limit[3]-1.0;
+    rig.seconds(0.48);
+    check(rig.core.state()==ArmOutletCore::State::Holding,"measured torque timer restarts after recovery");
+    rig.seconds(0.08);
+    check(rig.core.state()==ArmOutletCore::State::Releasing&&rig.core.fault()=="measured_torque_limit",
+          "sustained measured overtorque triggers handback");
+  }
+}
+
 int main(int argc,char **argv) {
-  if(argc!=2){std::cerr<<"usage: test_arm_outlet_core MODEL.json\n";return 2;}
+  const bool pelvis_only=argc==3&&std::string(argv[2])=="--pelvis-and-gravity-only";
+  if(argc!=2&&!pelvis_only){std::cerr<<"usage: test_arm_outlet_core MODEL.json [--pelvis-and-gravity-only]\n";return 2;}
   const Model model=Model::load(argv[1],"rubber_hand");
+  testPelvisAndGravity(model);
+  if(pelvis_only) {
+    std::cout<<"pelvis and gravity checks="<<checks<<"\n";
+    return 0;
+  }
   std::ifstream model_stream(argv[1]);Json::Value model_data;Json::CharReaderBuilder builder;std::string errors;
   if(!Json::parseFromStream(builder,model_stream,&model_data,&errors))throw std::runtime_error(errors);
   model_data["control"]["integration_measured_collision_check"]=true;

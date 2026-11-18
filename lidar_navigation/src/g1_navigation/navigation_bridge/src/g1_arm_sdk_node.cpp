@@ -3,9 +3,12 @@
 // arms back. Pure Unitree SDK2, no ROS. All decisions are in arm_outlet_core.hpp.
 #include "navigation_bridge/arm_service.hpp"
 #include "navigation_bridge/arm_sdk_startup.hpp"
+#include "navigation_bridge/arm_gravity.hpp"
 #include "navigation_bridge/manual_gate.hpp"
+#include "navigation_bridge/official_arm_ik_client.hpp"
 #include "navigation_bridge/unitree_crc.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -16,6 +19,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <sys/file.h>
@@ -50,6 +54,7 @@ struct Options
 {
   std::string socket_path{"/tmp/g1_arm_outlet.sock"}, status_socket{"/tmp/g1_navigation_bridge.sock"};
   std::string model_path, end_effector{"rubber_hand"}, network_interface{"eth0"};
+  std::string gravity_urdf, ik_socket{"/tmp/g1_arm_ik.sock"};
   std::string topic{"rt/arm_sdk"}, state_topic{"rt/lowstate"}, remote_topic{"rt/wirelesscontroller"};
   std::string marker_path;
   int domain_id{0};
@@ -67,6 +72,8 @@ Options parseOptions(int argc, char **argv)
     if (key == "--socket") out.socket_path = value;
     else if (key == "--status-socket") out.status_socket = value;
     else if (key == "--model") out.model_path = value;
+    else if (key == "--gravity-urdf") out.gravity_urdf = value;
+    else if (key == "--ik-socket") out.ik_socket = value;
     else if (key == "--end-effector") out.end_effector = value;
     else if (key == "--interface") out.network_interface = value;
     else if (key == "--topic") out.topic = value;
@@ -176,9 +183,9 @@ LowCmd_ armCommand(const Model &model, const Output &output, std::uint8_t mode_p
     auto &motor = command.motor_cmd()[model.firstMotor() + i];
     motor.mode() = static_cast<std::uint8_t>(model.control().motor_mode);
     motor.q() = static_cast<float>(output.q[i]);motor.dq() = 0.0F;
-    motor.tau() = output.native_pd ? static_cast<float>(output.tau[i]) : 0.0F;
-    motor.kp() = static_cast<float>(output.native_pd ? output.kp[i] : model.control().kp[i]);
-    motor.kd() = static_cast<float>(output.native_pd ? output.kd[i] : model.control().kd[i]);
+    motor.tau() = static_cast<float>(output.tau[i]);
+    motor.kp() = static_cast<float>(output.kp[i]);
+    motor.kd() = static_cast<float>(output.kd[i]);
   }
   command.motor_cmd()[model.weightMotor()].q() = static_cast<float>(output.weight);
   command.crc() = unitreeCrc32(command);
@@ -222,6 +229,17 @@ int main(int argc, char **argv)
   try {
     const auto options = parseOptions(argc, argv);
     const Model model = Model::load(options.model_path, options.end_effector);
+    const bool needs_gravity = options.end_effector == "inspire_dfq" &&
+                               !options.probe_only && !options.release_and_exit;
+    std::optional<ArmGravity> gravity;
+    if (needs_gravity) {
+      try {
+        if (options.gravity_urdf.empty()) throw std::invalid_argument("--gravity-urdf is missing");
+        gravity.emplace(ArmGravity::load(options.gravity_urdf, model));
+      } catch (const std::exception &error) {
+        std::fprintf(stderr, "g1_arm_sdk: DFQ gravity unavailable: %s\n", error.what());
+      }
+    }
     ArmLease lease;
     // --release-and-exit is an operator action that works without the service socket.
     std::unique_ptr<UnixDatagramReceiver> receiver;
@@ -234,6 +252,8 @@ int main(int argc, char **argv)
     ArmOutletCore core(model, options.admission_mode, ArmControllerPolicy::RegularReserved);
     std::mutex mutex;
     Feedback feedback;
+    feedback.gravity_required = needs_gravity;
+    std::array<double,4> pelvis_attitude{};
     Conditions conditions;
     std::uint8_t mode_pr = 0, mode_machine = 0;
     ArmProbeLowState probe_lowstate;
@@ -273,6 +293,8 @@ int main(int argc, char **argv)
         feedback.imu_rpy[i] = message.imu_state().rpy()[i];
         feedback.imu_gyro[i] = message.imu_state().gyroscope()[i];
       }
+      const auto &quat = message.imu_state().quaternion();
+      std::copy(quat.begin(), quat.end(), pelvis_attitude.begin());
       feedback.seen = true; feedback.stamp_ns = now;
       mode_pr = message.mode_pr(); mode_machine = message.mode_machine();
       gate.remote(remote, RemoteSource::LowState, now);
@@ -453,6 +475,7 @@ int main(int argc, char **argv)
       ChannelFactory::Instance()->Release();
       return handback.done() ? 0 : 1;
     }
+    OfficialArmIkClient corrections(options.ik_socket, options.end_effector);
     std::string reported;
     auto next = std::chrono::steady_clock::now();
     bool stopping = false;
@@ -476,7 +499,20 @@ int main(int argc, char **argv)
         if (exiting && !stopping) {
           stopping = true; core.shutdown(wallNs());
         }
+        if (needs_gravity) {
+          const bool fresh = feedback.seen && now >= feedback.stamp_ns &&
+            (now - feedback.stamp_ns) * 1e-9 <= model.control().lowstate_hold_s;
+          bool finite_feedback = true;
+          for (int i = kWaist; i < kJoints; ++i)
+            finite_feedback = finite_feedback && std::isfinite(feedback.dq[i]) && std::isfinite(feedback.tau_est[i]);
+          feedback.gravity_valid = gravity && fresh && finite_feedback &&
+            gravity->compute(feedback.q, pelvis_attitude, feedback.gravity_tau);
+          if (!feedback.gravity_valid) feedback.gravity_tau = Config{};
+        }
+        if (auto done = corrections.takeResult())
+          core.submitCorrection(done->job, done->plan, feedback, conditions, now, wallNs());
         output = core.tick(feedback, conditions, now, wallNs());
+        if (auto job = core.takeCorrectionJob()) corrections.submit(std::move(*job));
         if (core.handbackUnconfirmed())
           throw std::runtime_error("arm handback publication unconfirmed; operator handback required; marker retained");
         marker.set(core.holdsArms());

@@ -146,13 +146,19 @@ class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(finished()['arrived'], 'stale feedback on an older outlet')
         live['joint_state_age_s'] = 0
         self.assertFalse(finished()['arrived'], 'live q can change while an older outlet retains the same id')
-        target['xyz_m'][0] += 0.0101
+        target['xyz_m'][0] += 0.0199
+        self.assertTrue(finished(final_q=q.tolist())['arrived'])
+        target['xyz_m'][0] += 0.0002
         self.assertEqual(finished(final_q=q.tolist())['reason'], 'pose_tolerance_exceeded')
         target['xyz_m'] = hand['tool'].tolist()
-        target['rpy_rad'][2] += np.deg2rad(3.01)
+        target['rpy_rad'][2] += np.deg2rad(5.99)
+        self.assertTrue(finished(final_q=q.tolist())['arrived'])
+        target['rpy_rad'][2] += np.deg2rad(0.02)
         missed = finished(final_q=q.tolist())
         self.assertEqual((missed['status'], missed['ok'], missed['arrived']), ('not_reached', False, False))
-        self.assertAlmostEqual(missed['orientation_error_deg'], 3.01, places=3)
+        self.assertAlmostEqual(missed['orientation_error_deg'], 6.01, places=3)
+        target['rpy_rad'] = None
+        self.assertTrue(finished(final_q=q.tolist())['arrived'])
 
 
 @unittest.skipUnless(simulator_binary(), 'needs g1_arm_outlet_sim built with navigation_bridge')
@@ -310,12 +316,13 @@ class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok['arrived'], ok)
 
     async def test_a_blocked_straight_line_reports_its_detour(self):
-        from agent_harness.arm_plan import plan_arm_move
+        from agent_harness.official_arm_ik import request_plan
         # Lower the hand beside the hip, then ask for a point high in front of the chest:
         # the straight line from there would drag the forearm across the chest.
         await self.runtime.call('robot_arm_move', move('down', x=0.05, y=0.2, z=-0.12))
         target = [0.35, 0.05, 0.40]
-        expected = plan_arm_move(self.model, self.sim.state()['q_cmd'], 'left', target)
+        raw = self.sim.state()
+        expected = request_plan(self.model.end_effector, raw['q'][:3] + raw['q_cmd'][3:], 'left', target)
         self.assertIn('via', expected, 'this target no longer needs a detour; pick another for the test')
         receipt, _ = await self.runtime.call('robot_arm_move', move('up', x=target[0], y=target[1], z=target[2]))
         self.assertTrue(receipt['arrived'], receipt)
@@ -360,15 +367,15 @@ class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_stop_remains_responsive_during_path_search_and_fences_its_result(self):
         import threading
         from unittest.mock import patch
-        from agent_harness.arm_plan import plan_arm_move
+        from agent_harness.official_arm_ik import request_plan
         searching, finish = threading.Event(), threading.Event()
         def delayed_plan(*args, **kwargs):
             searching.set()
             if not finish.wait(3):
                 raise AssertionError('test did not release path search')
-            return plan_arm_move(*args, **kwargs)
+            return request_plan(*args, **kwargs)
         arguments = move('searching', x=0, y=0.02, z=0, relative=True)
-        with patch('agent_harness.arm_plan.plan_arm_move', side_effect=delayed_plan):
+        with patch('agent_harness.official_arm_ik.request_plan', side_effect=delayed_plan):
             task = asyncio.create_task(self.runtime.call('robot_arm_move', arguments))
             try:
                 deadline = time.monotonic() + 3
@@ -694,6 +701,8 @@ class ArmCommandLineTests(unittest.TestCase):
         robot.backend = ArmBackend(sim.client)
         with tempfile.TemporaryDirectory() as directory:
             env = {**robot.env(), 'LONGAN_CONTROLLER': 'official'}
+            if 'G1_ARM_IK_SOCKET' in os.environ:
+                env['G1_ARM_IK_SOCKET'] = os.environ['G1_ARM_IK_SOCKET']
 
             def cli(tool, arguments, **changes):
                 completed = subprocess.run(

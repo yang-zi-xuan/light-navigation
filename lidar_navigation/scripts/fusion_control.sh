@@ -221,6 +221,7 @@ PY
     # Both process trees read the selection from the environment; the tool layer
     # reads the file. An automatic relaunch inherits the same selection.
     export G1_CONTROLLER="$controller" G1_END_EFFECTOR="$end_effector"
+    export G1_WORKSPACE_ROOT="$(dirname -- "$ROOT")"
     /usr/bin/python3 "$ROOT/scripts/controller_selection.py" write --root "$ROOT" \
       --controller "$controller" --end-effector "$end_effector" --actuate "$actuate"
     # The actuator bridge is a companion tree of the same owner: it starts first

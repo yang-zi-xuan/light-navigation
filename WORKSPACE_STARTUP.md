@@ -129,6 +129,7 @@ G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh 
 
 ```bash
 cd /home/unitree/astra-navigation/lidar_navigation
+bash ../vln_demo/scripts/bootstrap_official_arm_ik.sh
 bash scripts/build_g1_workspace.sh \
   -DUNITREE_SDK2_ROOT=/home/unitree/astra-navigation/.runtime/third_party/unitree_sdk2 \
   --packages-select navigation_bridge mpc_tracking

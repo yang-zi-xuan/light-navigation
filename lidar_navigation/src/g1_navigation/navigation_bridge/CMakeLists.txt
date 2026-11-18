@@ -19,6 +19,13 @@ find_package(Threads REQUIRED)
 find_package(jsoncpp CONFIG REQUIRED)
 
 option(BUILD_UNITREE_SDK_BRIDGE "Build the actuator-facing SDK bridge executable" ON)
+if(BUILD_UNITREE_SDK_BRIDGE OR BUILD_TESTING)
+  find_package(urdfdom REQUIRED)
+  add_library(g1_arm_gravity STATIC src/arm_gravity.cpp)
+  target_compile_features(g1_arm_gravity PUBLIC cxx_std_17)
+  target_include_directories(g1_arm_gravity PUBLIC include PRIVATE ${urdfdom_INCLUDE_DIRS})
+  target_link_libraries(g1_arm_gravity PUBLIC jsoncpp_lib PRIVATE ${urdfdom_LIBRARIES})
+endif()
 if(BUILD_UNITREE_SDK_BRIDGE)
 set(UNITREE_SDK2_ROOT "" CACHE PATH "Unitree SDK2 root on the target G1")
 find_path(UNITREE_INCLUDE_DIR
@@ -77,7 +84,7 @@ target_include_directories(g1_arm_sdk_node PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${UNITREE_INCLUDE_DIR} ${DDS_INCLUDE_DIR} ${DDSCXX_INCLUDE_DIR})
 target_link_libraries(g1_arm_sdk_node
-  ${UNITREE_SDK2_LIBRARY} ${DDSCXX_LIBRARY} ${DDS_LIBRARY} jsoncpp_lib Threads::Threads)
+  ${UNITREE_SDK2_LIBRARY} ${DDSCXX_LIBRARY} ${DDS_LIBRARY} jsoncpp_lib Threads::Threads g1_arm_gravity)
 install(TARGETS g1_arm_sdk_node DESTINATION lib/${PROJECT_NAME})
 endif()
 
@@ -116,6 +123,16 @@ if(BUILD_TESTING)
   add_test(NAME test_arm_kinematics COMMAND test_arm_kinematics
     ${CMAKE_CURRENT_SOURCE_DIR}/config/g1_arm_model.json
     ${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/arm_kinematics_cases.json)
+  add_executable(test_arm_gravity test/test_arm_gravity.cpp)
+  target_compile_options(test_arm_gravity PRIVATE -UNDEBUG)
+  target_link_libraries(test_arm_gravity g1_arm_gravity)
+  add_test(NAME test_arm_gravity COMMAND test_arm_gravity
+    ${CMAKE_CURRENT_SOURCE_DIR}/config/g1_arm_model.json)
+  set(dfq_reference_urdf "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.runtime/unitree-arm-ik/models/g1_29dof_rev_1_0_with_inspire_hand_DFQ.urdf")
+  if(EXISTS "${dfq_reference_urdf}")
+    add_test(NAME test_arm_gravity_dfq_reference COMMAND test_arm_gravity
+      ${CMAKE_CURRENT_SOURCE_DIR}/config/g1_arm_model.json "${dfq_reference_urdf}")
+  endif()
   add_executable(test_arm_outlet_core test/test_arm_outlet_core.cpp)
   target_compile_features(test_arm_outlet_core PRIVATE cxx_std_17)
   target_compile_options(test_arm_outlet_core PRIVATE -UNDEBUG)
@@ -123,6 +140,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_arm_outlet_core jsoncpp_lib)
   add_test(NAME test_arm_outlet_core COMMAND test_arm_outlet_core
     ${CMAKE_CURRENT_SOURCE_DIR}/config/g1_arm_model.json)
+  add_test(NAME test_arm_pelvis_and_gravity_control COMMAND test_arm_outlet_core
+    ${CMAKE_CURRENT_SOURCE_DIR}/config/g1_arm_model.json --pelvis-and-gravity-only)
   add_executable(test_arm_sdk_startup test/test_arm_sdk_startup.cpp)
   target_compile_features(test_arm_sdk_startup PRIVATE cxx_std_17)
   target_compile_options(test_arm_sdk_startup PRIVATE -UNDEBUG)

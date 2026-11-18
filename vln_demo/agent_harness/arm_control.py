@@ -26,7 +26,7 @@ ARM_WRITES = frozenset({"arm_engage", "arm_move", "arm_cancel", "arm_release"}) 
 ARM_OPS = frozenset({"arm_state", "arm_query"}) | ARM_WRITES
 _OUTLET_OPS = {"arm_state": "status", "arm_engage": "engage", "arm_move": "move",
                "arm_query": "query", "arm_cancel": "cancel", "arm_release": "release"}
-_FORWARDED = ("owner", "id", "reason", "start", "points", "dt", "force")
+_FORWARDED = ("owner", "id", "reason", "start", "points", "dt", "force", "pelvis_target")
 _MAX_DATAGRAM = 60000
 
 
