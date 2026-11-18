@@ -266,10 +266,17 @@ public:
     if(!pose_||!correction_deadline_||job.revision!=correction_revision_||
        job.id!=pose_->id||job.owner!=pose_->owner||stopping_||
        (state_!=State::Moving&&state_!=State::Holding))return false;
-    if(now>=correction_deadline_||!feedbackFresh(feedback,now)||!sane(feedback.q)||
-       !controllerArmReady(conditions,now)||!blocked(conditions,now).empty())return false;
+    if(now>=correction_deadline_)return false;
+    if(!feedbackFresh(feedback,now)||!sane(feedback.q)||
+       !controllerArmReady(conditions,now)||!blocked(conditions,now).empty()) {
+      correction_result_=std::make_pair(job,plan);
+      correction_status_="waiting_for_fresh_feedback";
+      return false;
+    }
     PelvisTarget replacement=*pose_;
     if(!plan.isObject()||!readTriple(plan["waist_reference"],replacement.waist)) {
+      correction_status_=plan.isObject()&&plan["error"].isString()?
+        plan["error"].asString():"invalid_ik_result";
       correctionFailed("waist_correction_no_path",wall_ns);
       return false;
     }
@@ -289,14 +296,18 @@ public:
     }
     auto observed=replacement;
     std::copy_n(feedback.q.begin(),kWaist,observed.waist.begin());
-    if(waistDrift(replacement,feedback,q_cmd_)||waistDrift(replacement,feedback,points.back())||
-       (observed.waist!=replacement.waist&&!admit(plan,points,times,detail,&observed).empty())) {
+    const auto recheck=observed.waist==replacement.waist?std::string{}:
+      admit(plan,points,times,detail,&observed);
+    if(!recheck.empty()) {
       requestCorrection(feedback,now);
+      correction_status_=recheck=="pose_target_mismatch"?"waist_changed_during_solve":recheck;
       return false;
     }
-    pose_=std::move(replacement);
+    pose_=std::move(observed);
     correction_deadline_=0;
     correction_job_.reset();
+    correction_result_.reset();
+    correction_status_="accepted";
     points_=std::move(points);
     times_=std::move(times);
     tau_=0;
@@ -421,12 +432,27 @@ public:
       if(!reason.empty())faultRelease(reason,wall_ns);
     }
     if(pose_&&!stopping_&&(state_==State::Moving||state_==State::Holding)) {
-      if(feedbackFresh(feedback,now)&&!sane(feedback.q))
+      const bool fresh=feedbackFresh(feedback,now);
+      const bool valid=sane(feedback.q);
+      if(correction_deadline_&&state_==State::Holding&&fresh&&valid) {
+        Config commanded=q_cmd_;
+        std::copy_n(feedback.q.begin(),kWaist,commanded.begin());
+        if(!waistDrift(*pose_,feedback,q_cmd_)&&
+           poseWithin(*pose_,commanded,kWaistPositionToleranceM,kWaistOrientationToleranceRad)) {
+          invalidateCorrection();
+          correction_status_="waist_returned_within_tolerance";
+        }
+      }
+      if(fresh&&!valid)
         correctionFailed("joint_state_invalid",wall_ns);
       else if((correction_deadline_&&now>=correction_deadline_)||
          (!active_.empty()&&now>=pose_move_deadline_))
         correctionFailed("waist_correction_timeout",wall_ns);
-      else if(!correction_deadline_&&feedbackFresh(feedback,now)&&sane(feedback.q)&&
+      else if(correction_result_&&fresh) {
+        auto result=std::move(*correction_result_);
+        correction_result_.reset();
+        submitCorrection(result.first,result.second,feedback,conditions,now,wall_ns);
+      } else if(!correction_deadline_&&fresh&&valid&&
               (waistDrift(*pose_,feedback,q_cmd_)||
                (state_==State::Moving&&waistDrift(*pose_,feedback,points_.back()))))
         requestCorrection(feedback,now);
@@ -545,6 +571,7 @@ public:
     out["gravity_required"]=feedback.gravity_required;
     out["gravity_valid"]=gravityFresh(feedback,now);
     out["tau_ff"]=array(state_==State::Released?Config{}:last_feedforward_);
+    if(!correction_status_.empty())out["waist_correction_status"]=correction_status_;
     if(feedbackFresh(feedback,now)&&finite(feedback.tau_est))out["tau_est"]=array(feedback.tau_est);
     if(pose_) {
       auto &target=out["pelvis_target"];
@@ -1086,12 +1113,18 @@ private:
     std::copy_n(feedback.q.begin(),kWaist,start.begin());
     correction_job_=CorrectionJob{pose_->id,pose_->owner,pose_->side==0?"left":"right",
                                   ++correction_revision_,start,pose_->xyz,pose_->rpy,pose_->speed};
+    correction_status_="solving";
+  }
+
+  void invalidateCorrection() {
+    correction_job_.reset();
+    correction_result_.reset();
+    correction_deadline_=0;
   }
 
   void clearPose() {
     pose_.reset();
-    correction_job_.reset();
-    correction_deadline_=0;
+    invalidateCorrection();
     pose_move_deadline_=0;
     correction_count_=0;
   }
@@ -1306,6 +1339,8 @@ private:
   Config last_feedforward_{};
   std::optional<PelvisTarget> pose_;
   std::optional<CorrectionJob> correction_job_;
+  std::optional<std::pair<CorrectionJob,Json::Value>> correction_result_;
+  std::string correction_status_;
   std::uint64_t correction_revision_{0};
   std::int64_t correction_deadline_{0};
   std::int64_t pose_move_deadline_{0};

@@ -134,8 +134,15 @@ void testPelvisAndGravity(const Model &model) {
     const std::array<double,7> solved{-0.05903113,-0.01518702,-0.04284879,0.51249946,
                                       0.02269665,-0.00555384,-0.01218579};
     for(int i=0;i<7;++i)corrected["points"][0][i]=solved[i];
-    check(rig.core.submitCorrection(*job,corrected,rig.feedback,rig.conditions,rig.now,rig.wall),
-          "accept fresh correction with the original goal");
+    auto stale=rig.feedback;
+    stale.stamp_ns=rig.now-kS;
+    check(!rig.core.submitCorrection(*job,corrected,stale,rig.conditions,rig.now,rig.wall)&&
+          rig.core.status(rig.feedback,rig.conditions,rig.now)["waist_correction_status"]==
+            "waiting_for_fresh_feedback",
+          "hold the result without applying it against stale feedback");
+    rig.tick();
+    check(rig.core.status(rig.feedback,rig.conditions,rig.now)["waist_correction_status"]=="accepted",
+          "recheck the same correction against fresh feedback");
     rig.seconds(1.5);
     const auto finished=rig.core.query("pelvis");
     check(finished["status"]=="finished"&&finished["waist_corrections"]==1&&
@@ -157,6 +164,18 @@ void testPelvisAndGravity(const Model &model) {
     rig.seconds(1.5);
     check(rig.core.state()==ArmOutletCore::State::Holding&&rig.core.query("pelvis")==finished,
           "held correction leaves terminal receipt immutable");
+    rig.feedback.q[0]=0.08;
+    rig.tick();
+    auto transient=rig.core.takeCorrectionJob();
+    check(transient.has_value(),"temporary waist drift starts a correction");
+    rig.feedback.q[0]=0;
+    rig.seconds(2.2);
+    check(rig.core.state()==ArmOutletCore::State::Holding&&
+          rig.core.status(rig.feedback,rig.conditions,rig.now)["waist_correction_status"]==
+            "waist_returned_within_tolerance",
+          "transient drift returning within tolerance retains the held pose");
+    check(!rig.core.submitCorrection(*transient,nominal,rig.feedback,rig.conditions,rig.now,rig.wall),
+          "a discarded transient correction cannot restart motion");
     rig.feedback.q[0]=0.08;
     rig.tick();
     auto overdue=rig.core.takeCorrectionJob();
