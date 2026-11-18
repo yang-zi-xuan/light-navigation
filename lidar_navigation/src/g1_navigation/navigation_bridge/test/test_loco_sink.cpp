@@ -36,10 +36,10 @@ OutletAxes axes(float lx, float ly, float rx)
   OutletAxes value; value.lx = lx; value.ly = ly; value.rx = rx; return value;
 }
 
-LocoObservation observed(int fsm_id, bool fresh = true)
+LocoObservation observed(int fsm_id, bool fresh = true, int fsm_mode = 0)
 {
   const bool walking = fsm_id == 501;
-  return {walking, fsm_id, 0, walking ? ControllerState::Walking : ControllerState::ArmsOnly, "ai", fresh};
+  return {walking, fsm_id, fsm_mode, walking ? ControllerState::Walking : ControllerState::ArmsOnly, "ai", fresh};
 }
 
 void testArmMode()
@@ -50,6 +50,9 @@ void testArmMode()
   disabled.observe(observed(802), now);
   check(!disabled.command(IpcKind::ArmReserve, owner, now, true, true) &&
         disabled.state() == 2U << 8U, "unvalidated automatic changes stay disabled");
+  disabled.observe(observed(501, true, 1), now);
+  check(!disabled.command(IpcKind::ArmReserve, owner, now, true, true),
+        "501/1 cannot start a new arm reservation");
   disabled.observe(observed(501), now);
   check(disabled.command(IpcKind::ArmReserve, owner, now, true, true),
         "automatic switching need not be enabled for manually selected regular mode");
@@ -62,10 +65,10 @@ void testArmMode()
   mode.observe(observed(802), now);
   check(mode.command(IpcKind::ArmReserve, owner, now, true, true), "reserve in exact ai/802/0");
   check(mode.command(IpcKind::ArmEnter, owner, now, true, true), "enter after queue acknowledgement");
-  auto step = [&](int fsm, bool body_still = true) {
+  auto step = [&](int fsm, int submode = 0) {
     now += 50 * kMs;
-    mode.bodySample(body_still, now);
-    mode.observe(observed(fsm), now);
+    mode.bodySample(true, now);
+    mode.observe(observed(fsm, true, submode), now);
     return mode.advance(now, true, true);
   };
   for (int i = 0; i < 33; ++i)
@@ -75,11 +78,14 @@ void testArmMode()
   for (int i = 0; i < 19; ++i)
     check(!step(501) && !mode.ready(), "successful RPC alone grants no arm permission");
   check(!step(501) && mode.ready() && mode.inhibited(), "fresh stable regular mode grants arm permission only");
+  check(!step(501, 1) && mode.ready() && mode.inhibited(),
+        "501/1 keeps an existing arm lease and keeps walking inhibited");
   check(!mode.command(IpcKind::ArmFinish, owner, now, true, false),
         "the native arm marker blocks mode restoration");
   check(mode.command(IpcKind::ArmFinish, owner, now, true, true), "confirmed arm handback requests restoration");
-  for (int i = 0; i < 19; ++i)
-    check(!step(501) && mode.inhibited() && !mode.ready(), "restoring revokes arm permission and keeps velocity blocked");
+  for (int i = 0; i < 22; ++i)
+    check(!step(501, 1) && mode.inhibited() && !mode.ready() &&
+          !mode.permitWrite(now, true, true), "restoration waits for 501/0 before writing 802");
   check(step(501) == 802, "request the original mode once");
   mode.complete(0, now);
   for (int i = 0; i < 19; ++i)
@@ -101,7 +107,8 @@ void testArmMode()
         mode.command(IpcKind::ArmEnter, owner, now, true, true), "a fresh manual 501 can reserve");
   for (int i = 0; i < 34; ++i) check(!step(501), "a stationary regular source never writes a mode");
   check(mode.ready(), "verified regular mode arms without an FSM RPC");
-  mode.observe(observed(501, false), now);
+  check(!step(501, 1) && mode.ready(), "the existing regular-mode lease tolerates submode one");
+  mode.observe(observed(501, false, 1), now);
   check(mode.inhibited() && !mode.ready(), "a failed official readback revokes the arm grant and keeps velocity inhibited");
 
   check(mode.resume(now + 1, true, true) == false, "recovery cannot use a failed readback");
@@ -114,6 +121,33 @@ void testArmMode()
   for (int i = 0; i < 100; ++i) step(501);
   check(!mode.ready() && mode.inhibited(), "an unused reservation expires without reopening velocity");
   check(mode.resume(now, true, true), "the operator can recover an expired reservation");
+
+  auto engage_regular = [&] {
+    check(mode.command(IpcKind::ArmReserve, owner, now, true, true) &&
+          mode.command(IpcKind::ArmEnter, owner, now, true, true), "reserve regular mode");
+    for (int i = 0; i < 34; ++i) check(!step(501), "501/0 entry needs no mode write");
+    check(mode.ready(), "regular arm lease established");
+  };
+  engage_regular();
+  check(!step(501, 2) && !mode.ready() && mode.state() == ((8U << 8U) | 5U),
+        "an unknown regular submode immediately revokes the lease");
+  mode.observe(observed(501, true, 1), now);
+  check(!mode.resume(now, true, true), "501/1 cannot recover a fault or reopen walking");
+  mode.observe(observed(501), now);
+  check(mode.resume(now, true, true), "501/0 allows operator recovery after handback");
+
+  engage_regular();
+  check(mode.command(IpcKind::ArmFinish, owner, now, true, true), "start handback to the same regular mode");
+  for (int i = 0; i < 22; ++i)
+    check(!step(501, 1) && mode.inhibited() && !mode.ready(), "501/1 never confirms restoration");
+  check(!step(501) && mode.inhibited(), "one submode-zero readback cannot reopen walking");
+  check(!step(501) && !mode.inhibited(), "two fresh 501/0 readbacks finish regular handback");
+
+  engage_regular();
+  check(mode.command(IpcKind::ArmFinish, owner, now, true, true), "start another regular handback");
+  for (int i = 0; i < 120; ++i)
+    check(!step(501, 1) && mode.inhibited(), "persistent submode one keeps walking inhibited");
+  check(mode.state() == ((4U << 8U) | 5U), "unconfirmed same-mode handback reaches its timeout");
 }
 }
 

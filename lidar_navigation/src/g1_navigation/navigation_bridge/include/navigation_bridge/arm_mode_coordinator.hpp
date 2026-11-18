@@ -22,11 +22,13 @@ public:
   void observe(const LocoObservation &observation, std::int64_t now)
   {
     mode_sample_ns_ = observation.fresh ? now : 0;
-    const bool supported = (observation.fsm_id == kRegular && observation.walking) ||
-      (observation.fsm_id == kWalkRun && !observation.walking);
-    observed_id_ = observation.fresh && observation.mode_name == "ai" &&
-      observation.fsm_mode == 0 && supported ? observation.fsm_id : 0;
-    if (phase_ == ArmModePhase::Ready && (!observation.fresh || observed_id_ != kRegular))
+    const bool official = observation.fresh && observation.mode_name == "ai";
+    regular_arm_mode_ = official && observation.walking &&
+      isRegularArmOperatingMode(observation.fsm_id, observation.fsm_mode);
+    const bool walk_run = official && observation.fsm_id == kWalkRun && !observation.walking;
+    // Reservations, mode writes and restoration confirmations require submode zero.
+    observed_id_ = observation.fsm_mode == 0 && (regular_arm_mode_ || walk_run) ? observation.fsm_id : 0;
+    if (ready() && !regular_arm_mode_)
       fail(observation.fresh ? ArmModeFailure::UnexpectedMode : ArmModeFailure::ReadbackTimeout);
     if (!target_ || observed_id_ != target_) {
       target_samples_ = 0;
@@ -136,6 +138,8 @@ public:
     if (phase_ != ArmModePhase::Entering && phase_ != ArmModePhase::Restoring) return 0;
     if (!arm_idle) {fail(ArmModeFailure::Unsafe); return 0;}
     if (!modeFresh(now) || mode_sample_ns_ <= confirm_after_ns_) return 0;
+    // The handback can precede the official controller's return from 501/1 to 501/0.
+    if (phase_ == ArmModePhase::Restoring && regular_arm_mode_ && !observed_id_) return 0;
     const int from = phase_ == ArmModePhase::Entering ? source_ : kRegular;
     if (observed_id_ != from && observed_id_ != target_) {
       fail(ArmModeFailure::UnexpectedMode);
@@ -184,7 +188,7 @@ public:
       fail(ArmModeFailure::Unsafe);
       return false;
     }
-    return requested_;
+    return requested_ && observed_id_ == (phase_ == ArmModePhase::Entering ? source_ : kRegular);
   }
 
 private:
@@ -235,6 +239,6 @@ private:
   std::int64_t mode_sample_ns_{0}, body_sample_ns_{0}, still_since_ns_{0}, reserved_ns_{0};
   std::int64_t deadline_ns_{0}, confirm_after_ns_{0};
   std::int64_t arm_activity_ns_{0};
-  bool requested_{false}, handoff_started_{false};
+  bool requested_{false}, handoff_started_{false}, regular_arm_mode_{false};
 };
 }  // namespace navigation_bridge

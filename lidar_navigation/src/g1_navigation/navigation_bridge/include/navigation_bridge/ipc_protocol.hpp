@@ -87,6 +87,12 @@ inline bool isArmModeCommand(IpcKind kind)
   return kind >= IpcKind::ArmReserve && kind <= IpcKind::ArmAbort;
 }
 
+// After admission at 501/0, this controller also reports 501/1 while driving the arms.
+constexpr bool isRegularArmOperatingMode(int fsm_id, int fsm_mode)
+{
+  return fsm_id == 501 && (fsm_mode == 0 || fsm_mode == 1);
+}
+
 inline std::uint64_t armModeOwner(const IpcCommand &command)
 {
   return (static_cast<std::uint64_t>(command.reserved) << 32U) | command.reserved3;

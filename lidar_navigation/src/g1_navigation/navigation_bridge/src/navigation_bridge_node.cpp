@@ -366,6 +366,13 @@ private:
     std_msgs::msg::String output;
     const bool seen = status_received_ns_ != 0;
     const double age = seen ? std::max(0.0, (steadyNs() - status_received_ns_) * 1e-9) : -1.0;
+    constexpr auto arm_permission = ArmRegularReserved | ArmVelocityInhibited;
+    const bool arm_available = seen && age <= 1.0 &&
+      status_.sink == static_cast<std::uint8_t>(SinkKind::Loco) &&
+      status_.controller_state == static_cast<std::uint8_t>(ControllerState::Walking) &&
+      isRegularArmOperatingMode(status_.fsm_id, status_.fsm_mode) &&
+      (status_.flags & arm_permission) == arm_permission &&
+      !(status_.flags & (Ready | Paused | ManualLatched | RemoteActive));
     std::ostringstream json;
     json << "{\"boot_id\":\"" << status_.boot_id << "\",\"control_epoch\":" << status_.control_epoch
          << ",\"manual_latched\":" << ((status_.flags & ManualLatched) ? "true" : "false")
@@ -386,11 +393,7 @@ private:
          << ",\"arm_mode_error\":" << (status_.reserved2 >> 8)
          << ",\"sink\":\"" << sinkName(seen ? status_.sink : 0) << "\""
          << ",\"controller_state\":\"" << controllerStateName(seen ? status_.controller_state : 0) << "\""
-         << ",\"outlet_arm_sdk_available\":" << (seen && age <= 1.0 &&
-              status_.sink == static_cast<std::uint8_t>(SinkKind::Loco) &&
-              status_.controller_state == static_cast<std::uint8_t>(ControllerState::Walking) &&
-              status_.fsm_id == 501 && status_.fsm_mode == 0 &&
-              (status_.flags & ArmRegularReserved) ? "true" : "false")
+         << ",\"outlet_arm_sdk_available\":" << (arm_available ? "true" : "false")
          << ",\"fsm_id\":" << status_.fsm_id << ",\"fsm_mode\":" << status_.fsm_mode
          << ",\"control_enabled\":" << (control_enabled_ ? "true" : "false")
          << ",\"fusion_mode\":" << (fusion_mode_ ? "true" : "false")

@@ -4,7 +4,7 @@
 
 ## 状态与配置
 
-`navigation_bridge_official.yaml` 的 `loco.walking_fsm_ids` 决定速度出口。配置项 `arm_only_fsm_ids: [802]` 和 `arm_only_fsm_modes: [0]` 将走跑运控识别为 `controller_state=arms_only`，该状态的速度出口关闭。手臂出口要求常规运控 `ai/501/0`、新鲜控制器状态以及有效的手臂接入许可。
+`navigation_bridge_official.yaml` 的 `loco.walking_fsm_ids` 决定速度出口。配置项 `arm_only_fsm_ids: [802]` 和 `arm_only_fsm_modes: [0]` 将走跑运控识别为 `controller_state=arms_only`，该状态的速度出口关闭。首次接入要求 `ai/501/0`、新鲜控制器状态和有效许可。机器人已在常规运控时，接入和正常交还都无需写入 FSM。接入期间本机曾持续回读 `ai/501/1` 并完成手臂动作，已有许可可在该子状态下继续使用。交还后须确认恢复到接入前的 `501/0` 或 `802/0` 才能解除速度抑制。
 
 接入时先阻断融合速度，清空导航队列并等到跟踪器确认相同队列代次下已无目标和路径。官方模式和机身静止反馈通过检查后才授权接入。正常交还确认后，服务会回到此次接入前的模式，旧路线已清空。
 

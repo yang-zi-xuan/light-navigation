@@ -315,6 +315,25 @@ class BridgeSimulation(unittest.TestCase):
         self.assertFalse(accepted)
         self.assertEqual(body['error'], 'controller_not_ready')
 
+    def test_reserved_regular_arm_capability_follows_operating_submode(self):
+        holding, reserved, inhibited = 128, 256, 512
+        permission = 1 | holding | reserved | inhibited
+        for fsm, mode, flags, available in (
+                (501, 0, permission, True), (501, 1, permission, True),
+                (501, 1, permission & ~reserved, False), (501, 1, permission & ~inhibited, False),
+                (501, 1, permission | 16, False), (501, 1, permission | 64, False),
+                (501, 2, permission, False), (802, 1, permission, False)):
+            with self.subTest(fsm=fsm, mode=mode, flags=flags):
+                self.status_output = (2, 1, fsm, mode)
+                self.status_flags = flags
+                self.until(lambda: self.states and self.states[-1].get('fsm_id') == fsm and
+                           self.states[-1].get('fsm_mode') == mode and
+                           self.states[-1]['arm_regular_reserved'] is bool(flags & reserved) and
+                           self.states[-1]['arm_velocity_inhibited'] is bool(flags & inhibited) and
+                           self.states[-1]['ready'] is bool(flags & 16) and
+                           self.states[-1]['sdk_explicitly_paused'] is bool(flags & 64))
+                self.assertIs(self.states[-1]['outlet_arm_sdk_available'], available)
+
     def test_manual_step_preempts_tracker_output_then_releases_and_reports(self):
         self.sdk_ready()
         self.send_command()

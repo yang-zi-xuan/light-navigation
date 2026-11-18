@@ -125,7 +125,7 @@ int main(int argc,char **argv) {
     check(!rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"FSM 802 is rejected even with reservation flags");
     rig.conditions.controller_state=static_cast<std::uint8_t>(ControllerState::Walking);
     rig.conditions.fsm_id=501;rig.conditions.fsm_mode=1;
-    check(!rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"FSM 501 needs mode zero");
+    check(!rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"initial engagement requires 501/0");
     rig.conditions.fsm_mode=0;
     rig.conditions.flags=Fusion|Holding|ArmRegularReserved;
     check(!rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"the arm reservation alone is insufficient");
@@ -141,9 +141,15 @@ int main(int argc,char **argv) {
     rig.conditions.flags|=Paused;
     check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["error"]=="paused","operator pause outranks the arm reservation");
     rig.conditions.flags&=~Paused;
-    check(rig.engage()&&!rig.core.nativePdActive(),"regular reservation allows the arm SDK during velocity Holding");
+    check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"a 501/0 reservation admits engagement");
+    rig.tick();
+    rig.conditions.fsm_mode=1;
+    rig.seconds(model.control().engage_s+0.1);
+    check(rig.core.state()==ArmOutletCore::State::Holding&&!rig.core.nativePdActive(),
+          "changing to 501/1 during weight ramp retains arm control");
     const auto status=rig.core.status(rig.feedback,rig.conditions,rig.now);
-    check(status["controller"]["arm_regular_reserved"].asBool()&&!status["handback_confirmed"].asBool(),
+    check(status["controller"]["arm_regular_reserved"].asBool()&&status["controller"]["arm_sdk_available"].asBool()&&
+          !status["handback_confirmed"].asBool(),
           "status reports the verified reservation and that handback is pending");
     check(rig.move(rig.request("regular_success",0.02,1.0))["accepted"].asBool(),"the reserved arm move is accepted");
     rig.seconds(2.0);
@@ -154,11 +160,15 @@ int main(int argc,char **argv) {
     rig.seconds(0.3);
     check(rig.core.handbackConfirmed()&&!rig.last.publish&&rig.core.fault().empty(),
           "successful zero-weight publication precedes released state");
+    check(!rig.core.status(rig.feedback,rig.conditions,rig.now)["controller"]["arm_sdk_available"].asBool()&&
+          !rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),
+          "handed-back arms cannot reengage on the previous 501/1 readback");
   }
   {  // A direct caller cannot bypass an expired reservation by reusing engagement.
     Rig rig(model,ArmAdmissionMode::Qualified,ArmControllerPolicy::RegularReserved);
     rig.conditions.fsm_id=501;rig.conditions.flags=Fusion|Holding|ArmRegularReserved|ArmVelocityInhibited;
     check(rig.engage(),"take the arms under reservation");
+    rig.conditions.fsm_mode=1;
     rig.conditions.flags&=~ArmRegularReserved;
     check(!rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),
           "existing engagement cannot bypass reservation admission");
@@ -175,6 +185,17 @@ int main(int argc,char **argv) {
     rig.conditions.flags|=ArmRegularReserved;
     check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["error"]=="arm_handback_unconfirmed",
           "a new session cannot hide the previous failed handback");
+  }
+  {  // A new, unqualified submode still interrupts a trajectory under reservation.
+    Rig rig(model,ArmAdmissionMode::Qualified,ArmControllerPolicy::RegularReserved);
+    rig.conditions.fsm_id=501;rig.conditions.flags=Fusion|Holding|ArmRegularReserved|ArmVelocityInhibited;
+    check(rig.engage(),"take the arms before changing submode");
+    rig.conditions.fsm_mode=1;
+    check(rig.move(rig.request("submode_lost",0.02,1.0))["accepted"].asBool(),"start a reserved move in 501/1");
+    rig.conditions.fsm_mode=2;
+    rig.tick();
+    check(rig.core.state()==ArmOutletCore::State::Releasing&&rig.core.fault()=="regular_mode_not_reserved"&&
+          rig.core.query("submode_lost")["status"]=="interrupted","an unsupported submode interrupts the move");
   }
   {  // Loss of IPC and local shutdown keep their fault through a confirmed release.
     Rig rig(model,ArmAdmissionMode::Qualified,ArmControllerPolicy::RegularReserved);

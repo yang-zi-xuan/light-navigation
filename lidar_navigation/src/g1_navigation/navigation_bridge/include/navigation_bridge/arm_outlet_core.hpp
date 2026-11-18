@@ -816,7 +816,8 @@ private:
   bool regularOnly() const {return controller_policy_==ArmControllerPolicy::RegularReserved;}
   bool regularModeReserved(const Conditions &c,std::int64_t now) const {
     constexpr auto required=ArmRegularReserved|ArmVelocityInhibited;
-    return controllerWalking(c,now)&&c.fsm_id==501&&c.fsm_mode==0&&(c.flags&required)==required&&!(c.flags&Ready);
+    return controllerWalking(c,now)&&isRegularArmOperatingMode(c.fsm_id,c.fsm_mode)&&
+           (c.fsm_mode==0||holdsArms())&&(c.flags&required)==required&&!(c.flags&Ready);
   }
   bool controllerArmReady(const Conditions &c,std::int64_t now) const {
     if(regularOnly())return regularModeReserved(c,now);
