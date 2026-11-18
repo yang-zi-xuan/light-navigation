@@ -116,11 +116,6 @@ class InspireDFQController(InspireHandController):
             if list(state["angle_targets"]) != expected_register:
                 return "hand_target_readback_mismatch", state
             positions = state["positions"]
-            if start is not None and any(
-                    actual < min(initial, goal) - POSITION_TOLERANCE
-                    or actual > max(initial, goal) + POSITION_TOLERANCE
-                    for actual, initial, goal in zip(positions, start, target)):
-                return "hand_position_outside_move", state
             close = all(
                 abs(actual - goal) <= (
                     max(tolerance, ARRIVAL_TOLERANCE)
@@ -207,12 +202,6 @@ class InspireDFQController(InspireHandController):
             protected = tuple(i for i, code in enumerate(state["statuses"])
                               if axis is not None and i != axis and code == 5)
             problem = self._healthy(state, protected)
-            if problem is None:
-                first = state["positions"]
-                state = self._read(side)
-                problem = self._healthy(state, protected)
-                if problem is None and _distance(first, state["positions"]) > STATIONARY_TOLERANCE:
-                    problem = "hand_not_stationary"
             if problem:
                 return self._save(request_id, failure(problem, side=side, state=state, status="rejected"))
             start = list(state["positions"])
@@ -249,7 +238,7 @@ class InspireDFQController(InspireHandController):
                 expected_register=expected_register, existing_current_protection=protected,
                 settled_axis=axis if axis == FINGER_ORDER.index("thumb_rotation") else None)
             held = False
-            if (problem in ("target_not_reached", "hand_position_outside_move")
+            if (problem == "target_not_reached"
                     and self._healthy(state, protected) is None and not hand.cancel.is_set() and not self._closed):
                 hold_target = list(state["positions"])
                 if axis is None:
