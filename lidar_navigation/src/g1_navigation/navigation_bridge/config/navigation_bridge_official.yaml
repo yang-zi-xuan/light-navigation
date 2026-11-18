@@ -44,8 +44,8 @@
       # 识别走跑运控 ai/802/0，速度 RPC 仍关闭。手臂统一在 ai/501/0 接入。
       arm_only_fsm_ids: [802]
       arm_only_fsm_modes: [0]
-      # 两个切换方向都须在本机受控验收后才能启用。
-      auto_arm_mode: false
+      # 允许手臂任务在走跑与常规运控间切换，实际切换仍由站稳和回交检查授权。
+      auto_arm_mode: true
       # 进一步限定这些状态下允许的 fsm_mode 时，加一行 walking_fsm_modes: [0, 3]；不写表示不限定。
     arm_sdk:
       # integration 使用模型关节范围及运动中检查，保留机身、限位和回交保护。
