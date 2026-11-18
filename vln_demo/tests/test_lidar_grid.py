@@ -38,6 +38,7 @@ def cloud_message(points=(), stamp=None, frame_id="map"):
 def bridge_fixture():
     bridge = object.__new__(LidarRosBridge)
     bridge.lock = threading.Lock()
+    bridge.service_call_lock = threading.Lock()
     bridge.state_cache = {"map_session_id": "map-one", "observation_stamp_ns": time.time_ns(),
                           "pose": {"x": 10.05, "y": -3.85, "yaw": 0.0}, "control_epoch": 7}
     bridge.snapshot_cache = None

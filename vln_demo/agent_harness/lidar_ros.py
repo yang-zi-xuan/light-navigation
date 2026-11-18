@@ -27,6 +27,7 @@ def outlet_controller(value):
 
 class LidarRosBridge:
     def __init__(self, node):
+        from .ros_service_group import ServiceClientGroup
         from std_msgs.msg import String
         from std_srvs.srv import Trigger
         from nav_msgs.msg import OccupancyGrid
@@ -87,22 +88,24 @@ class LidarRosBridge:
             node.create_subscription(String, "/g1/controller/status", self.update_tracker, 10)]
         self.control_cache = None
         self.tracker_cache = None
-        self.clear_for_arm_client = node.create_client(Trigger, "/g1/navigation/clear_for_arm")
+        services = ServiceClientGroup(node)
+        self.service_call_lock = services.registration_lock
+        self.clear_for_arm_client = services.create_client(Trigger, "/g1/navigation/clear_for_arm")
         self.clear_for_arm_request = Trigger.Request
         self.clients = {
-            "set_lidar_goal": (node.create_client(SubmitNavigationGoal, "/g1/navigation/submit"), SubmitNavigationGoal),
-            "query_lidar_goal": (node.create_client(QueryNavigationGoal, "/g1/navigation/query"), QueryNavigationGoal),
-            "manage_lidar_queue": (node.create_client(ManageFusionWaypointQueue, "/g1/navigation/manage_queue"), ManageFusionWaypointQueue),
-            "manage_lidar_queue_v2": (node.create_client(ManageFusionWaypointQueue, "/g1/navigation/manage_queue_v2"), ManageFusionWaypointQueue),
-            "cancel_lidar_goal": (node.create_client(CancelNavigationGoal, "/g1/navigation/cancel"), CancelNavigationGoal)}
+            "set_lidar_goal": (services.create_client(SubmitNavigationGoal, "/g1/navigation/submit"), SubmitNavigationGoal),
+            "query_lidar_goal": (services.create_client(QueryNavigationGoal, "/g1/navigation/query"), QueryNavigationGoal),
+            "manage_lidar_queue": (services.create_client(ManageFusionWaypointQueue, "/g1/navigation/manage_queue"), ManageFusionWaypointQueue),
+            "manage_lidar_queue_v2": (services.create_client(ManageFusionWaypointQueue, "/g1/navigation/manage_queue_v2"), ManageFusionWaypointQueue),
+            "cancel_lidar_goal": (services.create_client(CancelNavigationGoal, "/g1/navigation/cancel"), CancelNavigationGoal)}
         if ManualStep is not None:
             # Direct moves are served by the actuator bridge, which runs outside
             # the lidar group and keeps working while it restarts.
-            self.clients["manual_step"] = (node.create_client(ManualStep, "/g1/control/manual_step"), ManualStep)
+            self.clients["manual_step"] = (services.create_client(ManualStep, "/g1/control/manual_step"), ManualStep)
         self.clients["query_manual_step"] = (
-            node.create_client(QueryNavigationGoal, "/g1/control/query"), QueryNavigationGoal)
+            services.create_client(QueryNavigationGoal, "/g1/control/query"), QueryNavigationGoal)
         self.clients["cancel_manual_step"] = (
-            node.create_client(CancelNavigationGoal, "/g1/control/cancel"), CancelNavigationGoal)
+            services.create_client(CancelNavigationGoal, "/g1/control/cancel"), CancelNavigationGoal)
 
     def update_control(self, msg):
         try:
@@ -141,7 +144,12 @@ class LidarRosBridge:
         else:
             return {"error": "arm_navigation_barrier_unavailable"}
         try:
-            future = client.call_async(self.clear_for_arm_request())
+            with self.service_call_lock:
+                if cancelled.is_set():
+                    return {"error": "arm_mode_aborted"}
+                if time.monotonic() >= deadline:
+                    return {"error": "arm_navigation_barrier_unavailable"}
+                future = client.call_async(self.clear_for_arm_request())
             while not future.done() and time.monotonic() < deadline and not cancelled.wait(0.02):
                 pass
             if not future.done():
@@ -812,7 +820,8 @@ class LidarRosBridge:
                 request.map_session_id = map_session_id
             event = threading.Event()
             submitted_ns = time.time_ns()
-            future = client.call_async(request)
+            with self.service_call_lock:
+                future = client.call_async(request)
             future.add_done_callback(lambda _: event.set())
             if not event.wait(3.0):
                 result = {"ok": False, "error": "navigation_service_timeout"}

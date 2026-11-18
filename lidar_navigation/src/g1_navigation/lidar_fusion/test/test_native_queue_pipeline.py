@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 ENABLED = os.getenv('RUN_ROS_NATIVE_QUEUE_TESTS') == '1'
 if ENABLED:
@@ -262,8 +263,26 @@ class NativeQueuePipeline(unittest.TestCase):
         held_generation = self.goals[-1].generation
         self.assertGreater(held_generation, goal.generation)
 
-        future = self.pool.submit(self.bridge.clear_for_arm, threading.Event())
-        self.until(future.done)
+        # Model preemption after Foxy sends the request, before it registers the future.
+        # An unguarded response lookup loses the reply. A serialized lookup runs after
+        # registration when the bounded wait expires.
+        response_lookup = threading.Event()
+
+        class DelayedRegistration(dict):
+            def __setitem__(self, sequence, value):
+                response_lookup.wait(.75)
+                super().__setitem__(sequence, value)
+
+            def __getitem__(self, sequence):
+                try:
+                    return super().__getitem__(sequence)
+                finally:
+                    response_lookup.set()
+
+        with patch.object(self.bridge.clear_for_arm_client, '_pending_requests', DelayedRegistration()):
+            future = self.pool.submit(self.bridge.clear_for_arm, threading.Event())
+            self.until(future.done)
+        self.assertTrue(response_lookup.is_set())
         result = future.result()
         self.assertTrue(result.get('ok'), result)
         self.assertEqual(result['session_id'], goal.session_id)

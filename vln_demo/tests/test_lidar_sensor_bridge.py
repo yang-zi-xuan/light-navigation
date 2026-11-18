@@ -42,6 +42,7 @@ class LidarSensorBridgeTests(unittest.TestCase):
             with self.subTest(report=report):
                 bridge = object.__new__(LidarRosBridge)
                 bridge.lock = threading.Lock()
+                bridge.service_call_lock = threading.Lock()
                 bridge.received = {"control": time.monotonic()}
                 bridge.control_cache = {"sdk_status_fresh": True, "sdk_paused": True,
                                         "arm_velocity_inhibited": True, **report}
@@ -329,6 +330,7 @@ class LidarSensorBridgeTests(unittest.TestCase):
         client.call_async.return_value = Future()
         bridge = object.__new__(LidarRosBridge)
         bridge.lock = threading.Lock()
+        bridge.service_call_lock = threading.Lock()
         bridge.node = SimpleNamespace(decision_journal=None)
         bridge.archive = bridge.motion_archive = bridge.deferred = None
         bridge.layers, bridge.layer_errors, bridge.snapshot_cache = {}, {}, None
@@ -401,6 +403,7 @@ class LidarSensorBridgeTests(unittest.TestCase):
         client.wait_for_service.return_value = True
         client.call_async.side_effect = lambda request: (sent.append(request), Future())[1]
         bridge = object.__new__(LidarRosBridge)
+        bridge.service_call_lock = threading.Lock()
         bridge.clients = {"manual_step": (client, SimpleNamespace(Request=StrictRequest))}
         result = bridge.request({"op": "manual_step", "owner_id": "o", "lx": 0, "duration_s": 2})
         self.assertTrue(result["accepted"])
