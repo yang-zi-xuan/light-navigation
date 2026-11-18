@@ -53,6 +53,18 @@ class DFQControllerTests(unittest.TestCase):
             self.assertFalse(result["dispatched"])
             self.assertEqual([], hand.writes())
 
+    def test_single_axis_delta_limit_is_800(self):
+        hand = DFQHand()
+        hand.data.update(force_limits=[100] * 6, speed_settings=[100] * 6)
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            rejected = controller.move_axis("over", "test", "right", "thumb_rotation", 901)
+            self.assertEqual("move_delta_exceeded", rejected["error"])
+            self.assertEqual(800, rejected["max_delta"])
+            self.assertFalse(rejected["dispatched"])
+            accepted = controller.move_axis("boundary", "test", "right", "thumb_rotation", 900)
+            self.assertTrue(accepted["reached"], accepted)
+            self.assertEqual([("axis_angle", 5, 900)], [e for e in hand.events if e[0] == "axis_angle"])
+
     def test_ack_without_measured_motion_attempts_position_hold(self):
         hand = DFQHand(follows=False)
         with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:

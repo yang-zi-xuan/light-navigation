@@ -13,7 +13,6 @@ import time
 
 from .inspire_dfq_protocol import DFQModbusTransport, InspireDFQProtocol
 from .inspire_hand_control import (
-    MAX_MOVE_DELTA,
     MAX_TEMPERATURE_C,
     InspireHandController,
     _operation,
@@ -22,6 +21,7 @@ from .inspire_hand_control import (
 from .inspire_hand_protocol import FINGER_ORDER, InspireHandError
 
 
+MAX_MOVE_DELTA = 800
 MAX_CURRENT_MA = 500
 POSITION_TOLERANCE = 10
 STATIONARY_TOLERANCE = 5
