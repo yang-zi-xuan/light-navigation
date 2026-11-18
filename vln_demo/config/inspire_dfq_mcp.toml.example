@@ -27,9 +27,9 @@ tool_timeout_sec = 60
 # Raw state 255 is unavailable, not evidence of motion, stopping or fault-free
 # completion. Position confirmation, errors, protection states and temperature
 # checks determine the result; an ACK alone is never an arrival confirmation.
-# Raw --force-limit and --speed-limit default to 100, not physical units.
-# This robot uses --left-pinky-force 500. When configured, a left pinky
-# or whole left hand move applies this setting if needed and verifies it.
+# The default force and speed caps are both 100 in protocol units.
+# This robot uses --finger-force 500 for all six axes of both hands.
+# Each move applies the configured threshold to the axes it moves and verifies it.
 # Stop other HAND processes using the same ports before using this server.
 # Do not start, stop or replace robot locomotion/arm services for this interface.
 # Exit drains in-flight receipts and closes serial without an additional target.

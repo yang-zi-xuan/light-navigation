@@ -16,7 +16,7 @@ args = [
     "-m", "agent_harness.inspire_dfq_mcp",
     "--left-port", "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBJJUCX-if02-port0",
     "--right-port", "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBJJUCX-if01-port0",
-    "--left-pinky-force", "500",
+    "--finger-force", "500",
     "--actuate",
 ]
 cwd = "/home/unitree/astra-navigation/vln_demo"
