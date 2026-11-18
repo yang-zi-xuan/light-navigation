@@ -188,6 +188,9 @@ def parser():
     result.add_argument("--actuate", action="store_true", help="Explicitly allow finger writes; startup sends no motion.")
     result.add_argument("--state-dir", help="DFQ-only persistent receipt directory; separate from the old hand interface.")
     result.add_argument("--force-limit", type=int, default=100, help="Raw protocol cap, not newtons (default 100).")
+    result.add_argument("--left-pinky-force", type=int, metavar="RAW",
+                        help="Set the left pinky's raw force before a left pinky or whole-hand move. "
+                             "If omitted, the normal force cap applies.")
     result.add_argument("--speed-limit", type=int, default=100, help="Raw protocol cap, not radians/second (default 100).")
     action = result.add_mutually_exclusive_group()
     action.add_argument("--status", action="store_true", help="Print read-only JSON state and exit.")
@@ -245,7 +248,8 @@ def main(argv=None):
     elif args.query is not None:
         operation, request = "query", {"request_id": args.query}
     options = {name: getattr(args, name) for name in (
-        "left_port", "right_port", "left_id", "right_id", "actuate", "state_dir", "force_limit", "speed_limit")}
+        "left_port", "right_port", "left_id", "right_id", "actuate", "state_dir",
+        "force_limit", "left_pinky_force", "speed_limit")}
     from .inspire_dfq_control import InspireDFQController
     try:
         controller = InspireDFQController(**options)

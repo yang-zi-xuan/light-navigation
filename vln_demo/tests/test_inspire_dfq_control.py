@@ -18,10 +18,15 @@ class DFQHand(FakeHand):
         self.angle_callback = lambda hand: hand.data.update(statuses=[255, 2, 255, 255, 255, 255])
 
     def read_force_limits(self):
+        self.events.append(("read_forces",))
         return self.data["force_limits"]
 
     def read_speed_settings(self):
         return self.data["speed_settings"]
+
+    def write_axis_force(self, axis, value):
+        self.events.append(("axis_force", axis, value))
+        self.data["force_limits"][axis] = value
 
     def write_axis_angle(self, axis, angle):
         self.events.append(("axis_angle", axis, angle))
@@ -46,6 +51,97 @@ class DFQControllerTests(unittest.TestCase):
         hand.data.update(positions=list(positions), angle_targets=list(positions),
                          force_limits=[100] * 6, speed_settings=[100] * 6, statuses=[2] * 6)
         return hand
+
+    def pinky_force_controller(self, directory, left, right=None):
+        hands = {"left": left, "right": right}
+        return InspireDFQController(
+            left_port=str(Path(directory) / "fake-left"),
+            right_port=str(Path(directory) / "fake-right") if right is not None else None,
+            actuate=True, state_dir=directory, left_pinky_force=500,
+            protocol_factory=lambda side, port, hand_id: hands[side])
+
+    def test_left_pinky_force_applies_only_on_its_own_move_and_is_verified_before_motion(self):
+        left = self.index_hand([1000] * 6)
+        right = self.index_hand([1000] * 6)
+        with tempfile.TemporaryDirectory() as directory, self.pinky_force_controller(directory, left, right) as controller:
+            self.assertEqual([], left.events + right.events)
+            state = controller.state("both")
+            self.assertTrue(state["ok"], state)
+            for hand in (left, right):
+                self.assertTrue(all(event[0] in ("read", "read_forces") for event in hand.events))
+            ring = controller.move_axis("ring", "test", "left", "ring", 900, .5)
+            other = controller.move_axis("right-pinky", "test", "right", "pinky", 900, .5)
+            self.assertTrue(ring["reached"], ring)
+            self.assertTrue(other["reached"], other)
+            whole_right = controller.move("right-hand", "test", "right", [850] * 6, .5)
+            self.assertTrue(whole_right["reached"], whole_right)
+            for hand in (left, right):
+                self.assertEqual([100] * 6, hand.data["force_limits"])
+                self.assertFalse(any(event[0] in ("axis_force", "forces") for event in hand.events))
+
+            result = controller.move_axis("left-pinky", "test", "left", "pinky", 900, .5)
+            self.assertTrue(result["reached"], result)
+            self.assertEqual([500, 100, 100, 100, 100, 100], left.data["force_limits"])
+            self.assertEqual([("axis_force", 0, 500)],
+                             [event for event in left.events if event[0] in ("axis_force", "forces")])
+            force_write = left.events.index(("axis_force", 0, 500))
+            angle_write = left.events.index(("axis_angle", 0, 900))
+            between = left.events[force_write + 1:angle_write]
+            self.assertTrue(any(event[0] in ("read", "read_forces") for event in between), left.events)
+
+    def test_whole_left_hand_applies_then_preserves_the_configured_pinky_force(self):
+        hand = self.index_hand([1000] * 6)
+        hand.data["force_limits"] = [100, 80, 150, 70, 90, 100]
+        with tempfile.TemporaryDirectory() as directory, self.pinky_force_controller(directory, hand) as controller:
+            for angle in (900, 800):
+                moved = controller.move(str(angle), "test", "left", [angle] * 6, .5)
+                self.assertTrue(moved["reached"], moved)
+                self.assertEqual([500, 80, 100, 70, 90, 100], hand.data["force_limits"])
+
+    def test_wrong_pinky_force_readback_prevents_angle_writes(self):
+        class HandIgnoringForceWrite(DFQHand):
+            def write_axis_force(self, axis, value):
+                self.events.append(("axis_force", axis, value))
+
+        hand = HandIgnoringForceWrite()
+        hand.data.update(force_limits=[100] * 6, speed_settings=[100] * 6)
+        with tempfile.TemporaryDirectory() as directory, self.pinky_force_controller(directory, hand) as controller:
+            result = controller.move_axis("bad-force", "test", "left", "pinky", 50, .5)
+            self.assertFalse(result["ok"], result)
+            self.assertIn(("axis_force", 0, 500), hand.events)
+            self.assertFalse(any(event[0] in ("axis_angle", "angles") for event in hand.events))
+
+    def test_pinky_force_increase_waits_until_an_old_different_target_is_neutralized(self):
+        hand = self.index_hand([1000] * 6)
+        hand.data["angle_targets"][0] = 650
+        with tempfile.TemporaryDirectory() as directory, self.pinky_force_controller(directory, hand) as controller:
+            blocked = controller.move_axis("curl", "test", "left", "pinky", 900, .5)
+            self.assertFalse(blocked["ok"], blocked)
+            self.assertEqual("stop_pinky_before_force_increase", blocked["error"])
+            writes = {"forces", "axis_force", "angles", "axis_angle"}
+            self.assertFalse(any(event[0] in writes for event in hand.events))
+            stopped = controller.stop_axis("cancel-old", "test", "left", "pinky")
+            self.assertTrue(stopped["physical_hold_confirmed"], stopped)
+            self.assertEqual(1000, hand.data["angle_targets"][0])
+            self.assertEqual([100] * 6, hand.data["force_limits"])
+            moved = controller.move_axis("new-curl", "test", "left", "pinky", 900, .5)
+            self.assertTrue(moved["reached"], moved)
+            self.assertEqual(500, hand.data["force_limits"][0])
+
+    def test_stops_preserve_the_current_left_pinky_force(self):
+        for force in (100, 500):
+            for whole_hand in (False, True):
+                with self.subTest(force=force, whole_hand=whole_hand), tempfile.TemporaryDirectory() as directory:
+                    hand = self.index_hand([1000] * 6)
+                    hand.data["force_limits"][0] = force
+                    with self.pinky_force_controller(directory, hand) as controller:
+                        if whole_hand:
+                            stopped = controller.stop("hold-hand", "test", "left")
+                        else:
+                            stopped = controller.stop_axis("hold-pinky", "test", "left", "pinky")
+                        self.assertTrue(stopped["physical_hold_confirmed"], stopped)
+                        self.assertEqual([force, 100, 100, 100, 100, 100], hand.data["force_limits"])
+                        self.assertFalse(any(event[0] in ("forces", "axis_force") for event in hand.events))
 
     def test_index_opens_after_confirming_thumb_clearance(self):
         hand = self.index_hand([5, 0, 0, 225, 339, 222])

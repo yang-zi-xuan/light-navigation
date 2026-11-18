@@ -108,7 +108,9 @@ class DFQProtocolTests(unittest.TestCase):
         for operation, address, count, data in (
                 (0x10, 1009, 6, struct.pack('>6H', *([0]*6))),
                 (0x10, 1495, 1, b'\x00\x00'),
-                (0x10, 1498, 1, b'\x00\x00'),
+                (0x10, 1499, 1, b'\x00\x00'),
+                (0x10, 1510, 1, b'\x00\x00'),
+                (0x10, 1522, 1, b'\x00\x00'),
                 (0x03, 1612, 3, b''),
                 (0x03, 999, 6, b''),
                 (0x06, 1486, 6, b'')):
@@ -186,6 +188,28 @@ class DFQProtocolTests(unittest.TestCase):
         hand = device.run(respond)
         hand.write_axis_angle(4, 439)
         self.assertEqual(1, len(device.requests))
+
+    def test_single_axis_force_writes_only_requested_register(self):
+        device = VirtualDFQ()
+        self.addCleanup(device.close)
+        hand = device.run(lambda request: device.answer(frame(request[:6])), count=6)
+        values = [180, 0, 1000, 1, 999, 100]
+        for axis, value in enumerate(values):
+            hand.write_axis_force(axis, value)
+        expected = [frame(struct.pack('>BBHHBH', 1, 0x10, address, 1, 2, value))
+                    for address, value in zip((1498, 1500, 1502, 1504, 1506, 1508), values)]
+        self.assertEqual(expected, device.requests)
+
+    def test_invalid_single_axis_force_rejected_before_exchange(self):
+        transport = mock.Mock()
+        hand = InspireDFQProtocol(transport)
+        for axis, value, code in ((-1, 100, 'hand_axis_invalid'), (6, 100, 'hand_axis_invalid'),
+                                  (True, 100, 'hand_axis_invalid'), (0, 1001, 'hand_values_invalid'),
+                                  (0, -1, 'hand_values_invalid'), (0, True, 'hand_values_invalid')):
+            with self.subTest(axis=axis, value=value), self.assertRaises(InspireHandError) as caught:
+                hand.write_axis_force(axis, value)
+            self.assertEqual(code, caught.exception.code)
+        transport.exchange.assert_not_called()
 
     def test_bad_responses_taint_and_never_retry_a_write(self):
         good = frame(bytes.fromhex('01 10 05 ce 00 06'))

@@ -32,7 +32,8 @@ _READ_REGISTERS = frozenset((REG_ANGLE_SET, REG_FORCE_SET, REG_SPEED_SET,
 _WRITE_NAMES = {REG_ANGLE_SET: "angle_set", REG_FORCE_SET: "force_set",
                 REG_SPEED_SET: "speed_set"}
 _CHANNELS = 6
-_SINGLE_ANGLE_REGISTERS = frozenset(REG_ANGLE_SET + 2 * axis for axis in range(_CHANNELS))
+_SINGLE_WRITE_REGISTERS = frozenset(base + 2 * axis for base in (REG_ANGLE_SET, REG_FORCE_SET)
+                                    for axis in range(_CHANNELS))
 
 
 def crc16_modbus(data):
@@ -72,7 +73,7 @@ def _check_request(request, expected_op, expected_address, expected_count):
         if address not in _READ_REGISTERS or count != _CHANNELS or len(request) != 8:
             raise InspireHandError("hand_request_invalid")
     elif expected_op == 0x10:
-        allowed = _SINGLE_ANGLE_REGISTERS if count == 1 else _WRITE_NAMES
+        allowed = _SINGLE_WRITE_REGISTERS if count == 1 else _WRITE_NAMES
         if address not in allowed:
             raise InspireHandError("hand_write_forbidden")
         if len(request) != 9 + 2 * count or request[6] != 2 * count:
@@ -255,17 +256,24 @@ class InspireDFQProtocol:
     def write_angles(self, values):
         return self._write(REG_ANGLE_SET, values)
 
-    def write_axis_angle(self, axis, value):
-        """Set one axis without changing or reissuing other angle targets."""
+    def _write_axis(self, base, axis, value):
         if type(axis) is not int or not 0 <= axis < _CHANNELS:
             raise InspireHandError("hand_axis_invalid")
         if type(value) is not int or not 0 <= value <= 1000:
             raise InspireHandError("hand_values_invalid")
         # Single-word addressing follows the byte offsets in the RH56 table.
-        address = REG_ANGLE_SET + 2 * axis
+        address = base + 2 * axis
         request = _frame(struct.pack(">BBHHBH", self.hand_id, 0x10, address, 1, 2, value))
         with self._mutex:
             self.transport.exchange(request, expected_op=0x10, expected_address=address, expected_count=1)
+
+    def write_axis_angle(self, axis, value):
+        """Set one axis without changing or reissuing other angle targets."""
+        self._write_axis(REG_ANGLE_SET, axis, value)
+
+    def write_axis_force(self, axis, value):
+        """Set the gripping force threshold of one axis."""
+        self._write_axis(REG_FORCE_SET, axis, value)
 
     def write_forces(self, values):
         return self._write(REG_FORCE_SET, values)
