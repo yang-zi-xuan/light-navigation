@@ -23,7 +23,6 @@ from .inspire_hand_protocol import FINGER_ORDER, InspireHandError
 
 
 MAX_MOVE_DELTA = 800
-MAX_CURRENT_MA = 500
 POSITION_TOLERANCE = 10
 STATIONARY_TOLERANCE = 5
 STATIONARY_SAMPLES = 3
@@ -85,8 +84,6 @@ class InspireDFQController(InspireHandController):
             return "hand_protection_active"
         if max(state["temperatures_c"]) >= MAX_TEMPERATURE_C:
             return "hand_over_temperature"
-        if max(state["current_ma"]) >= MAX_CURRENT_MA:
-            return "hand_over_current"
         if any(value not in (0, 1, 2, 3, 5, 255) for value in state["statuses"]):
             return "hand_status_unknown"
         return None

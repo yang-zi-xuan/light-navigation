@@ -43,8 +43,8 @@ _NAMES = {"inspire_dfq_" + operation: "inspire_hand_" + operation
           for operation in ("state", "move", "stop", "query")}
 _DESCRIPTIONS = {
     "state": "只读检查 RH56DFQ 实测角度、错误、温度及原始电流/力反馈。状态255按不可用显示，不猜运动状态或固件版本。side默认both；无端口时只列设备，串口编号不能证明左右。",
-    "move": "给单只 RH56DFQ 发送一次六轴目标，再等实测位置确认。angles为0–1000整数，小指/无名指/中指/食指/拇指弯曲/拇指旋转；每轴相对实测最多变化800。duration_s默认2秒，是确认等待期限。需显式--actuate；检查reached，确认要求回读目标并连续三次读到稳定位置。固件保护、电流、错误和温度检查仍启用。状态255不可用。未知结果查询原request_id。",
-    "stop": "取消 RH56DFQ 当前等待，再尝试保持实测位置。side默认both；可在side为left/right时指定finger，只保持该指，其余角度目标不变。省略finger保留整手停止。需显式--actuate；固件保护、电流、错误和温度检查仍启用。检查physical_hold_confirmed 确认保持结果。",
+    "move": "给单只 RH56DFQ 发送一次六轴目标，再等实测位置确认。angles为0–1000整数，小指/无名指/中指/食指/拇指弯曲/拇指旋转；每轴相对实测最多变化800。duration_s默认2秒，是确认等待期限。需显式--actuate；检查reached，确认要求回读目标并连续三次读到稳定位置。固件保护、错误和温度检查仍启用。状态255不可用。未知结果查询原request_id。",
+    "stop": "取消 RH56DFQ 当前等待，再尝试保持实测位置。side默认both；可在side为left/right时指定finger，只保持该指，其余角度目标不变。省略finger保留整手停止。需显式--actuate；固件保护、错误和温度检查仍启用。检查physical_hold_confirmed 确认保持结果。",
     "query": "只读查询本独立 DFQ 接口的持久request_id回执。超时或结果未知时先查原ID；查询不会重发目标或自行恢复运动。",
 }
 TOOLS = {}

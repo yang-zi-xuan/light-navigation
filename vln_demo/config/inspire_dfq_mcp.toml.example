@@ -25,7 +25,7 @@ tool_timeout_sec = 30
 # --move left --finger index --angle RAW --request-id UNIQUE --reason TEXT
 # Use either --finger/--angle or --angles (six values), never both.
 # Raw state 255 is unavailable, not evidence of motion, stopping or fault-free
-# completion. Position confirmation, errors, protection states, temperature and current
+# completion. Position confirmation, errors, protection states and temperature
 # checks determine the result; an ACK alone is never an arrival confirmation.
 # Raw --force-limit and --speed-limit default to 100, not physical units.
 # Stop other HAND processes using the same ports before using this server.
