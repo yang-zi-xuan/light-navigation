@@ -44,8 +44,8 @@ int main(int argc,char **argv) {
   }
 
   const Model &model=models.at("rubber_hand");
-  check(!model.control().runtime_threshold_protection_enabled,
-        "runtime threshold stops are disabled by the active arm model");
+  check(model.control().runtime_threshold_protection_enabled,
+        "runtime threshold stops are enabled by the active arm model");
   auto threshold_old_data=read(model_path);threshold_old_data["control"].removeMember("runtime_threshold_protection_enabled");
   check(Model(threshold_old_data,"rubber_hand").control().runtime_threshold_protection_enabled,
         "older arm models keep runtime threshold protection enabled");

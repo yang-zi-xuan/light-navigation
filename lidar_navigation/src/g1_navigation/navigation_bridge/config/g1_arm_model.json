@@ -112,8 +112,8 @@
   },
   "control": {
     "rate_hz": 50.0,
-    "runtime_threshold_protection_enabled": false,
-    "runtime_threshold_protection_basis": "按操作员要求暂时关闭运行中数值超限回交保护；0.5 秒连续超限计时和各保护判断代码保留，设为 true 后启用。关节轨迹准入、数据有效性、控制器状态、通信失联及人工停止仍按现有逻辑处理。",
+    "runtime_threshold_protection_enabled": true,
+    "runtime_threshold_protection_basis": "启用运行中超限保护和基于关节反馈的到位确认。",
     "integration_joint_velocity_violation_s": 0.50,
     "integration_joint_velocity_violation_basis": "Integration 接管后同一上身关节速度反馈需在连续有效样本中超过原有 0.5 rad/s 上限满 0.5 秒才触发速度回交。超过 0.1 秒的样本断档重计时，重复时间戳不计时；Qualified 及接管前速度检查仍即时，关节限位、力矩、跟踪误差、机身状态、人工输入、数据有效性和失联保护仍即时。该值为工程判断时间，不是硬件认证值，必须显式配置且不超过 0.5 秒",
     "integration_body_leg_velocity_rad_s": 0.75,
