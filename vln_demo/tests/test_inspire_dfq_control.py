@@ -25,6 +25,7 @@ class DFQHand(FakeHand):
         self.data["angle_targets"][axis] = angle
         if self.follows:
             self.data["positions"][axis] = angle
+            self.data["statuses"][axis] = 2
 
 
 class DFQControllerTests(unittest.TestCase):
@@ -110,3 +111,14 @@ class DFQControllerTests(unittest.TestCase):
             blocked = controller.stop_axis("index_hold", "test", "right", "index")
             self.assertEqual("hand_protection_active", blocked["error"])
             self.assertFalse(blocked["dispatched"])
+
+    def test_axis_hold_recognizes_existing_settled_target_without_a_write(self):
+        hand = DFQHand()
+        hand.data.update(force_limits=[100] * 6, speed_settings=[100] * 6)
+        hand.data["statuses"][5] = 2
+        hand.data["angle_targets"][5] = 116
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            result = controller.stop_axis("hold", "test", "right", "thumb_rotation")
+            self.assertTrue(result["physical_hold_confirmed"], result)
+            self.assertFalse(result["dispatched"])
+            self.assertFalse(any(e[0] == "axis_angle" for e in hand.events))

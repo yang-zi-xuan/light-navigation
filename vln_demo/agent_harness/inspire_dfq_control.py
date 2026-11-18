@@ -13,6 +13,7 @@ import time
 
 from .inspire_dfq_protocol import DFQModbusTransport, InspireDFQProtocol
 from .inspire_hand_control import (
+    ARRIVAL_TOLERANCE,
     MAX_TEMPERATURE_C,
     InspireHandController,
     _operation,
@@ -98,7 +99,7 @@ class InspireDFQController(InspireHandController):
                 raise InspireHandError("hand_limit_readback_mismatch")
 
     def _wait_for_position(self, side, target, wait_s, *, start=None, tolerances=None,
-                           expected_register=None, existing_current_protection=()):
+                           expected_register=None, existing_current_protection=(), settled_axis=None):
         """Require matching target and three consecutive stable measurements."""
         deadline = time.monotonic() + wait_s
         hand = self.hands[side]
@@ -120,8 +121,15 @@ class InspireDFQController(InspireHandController):
                     or actual > max(initial, goal) + POSITION_TOLERANCE
                     for actual, initial, goal in zip(positions, start, target)):
                 return "hand_position_outside_move", state
-            close = all(abs(actual - goal) <= tolerance
-                        for actual, goal, tolerance in zip(positions, target, tolerances))
+            close = all(
+                abs(actual - goal) <= (
+                    max(tolerance, ARRIVAL_TOLERANCE)
+                    if i == settled_axis and state["statuses"][i] == 2 and state["current_ma"][i] == 0
+                    else tolerance)
+                for i, (actual, goal, tolerance) in enumerate(zip(positions, target, tolerances))
+            )
+            if settled_axis is not None:
+                close = close and state["statuses"][settled_axis] == 2 and state["current_ma"][settled_axis] == 0
             if close:
                 if stable_from is None or _distance(positions, stable_from) > STATIONARY_TOLERANCE:
                     stable_from, stable_count = list(positions), 1
@@ -238,7 +246,8 @@ class InspireDFQController(InspireHandController):
                           for initial, goal in zip(start, target)]
             problem, state = self._wait_for_position(
                 side, target, duration_s, start=start, tolerances=tolerances,
-                expected_register=expected_register, existing_current_protection=protected)
+                expected_register=expected_register, existing_current_protection=protected,
+                settled_axis=axis if axis == FINGER_ORDER.index("thumb_rotation") else None)
             held = False
             if (problem in ("target_not_reached", "hand_position_outside_move")
                     and self._healthy(state, protected) is None and not hand.cancel.is_set() and not self._closed):
@@ -323,16 +332,22 @@ class InspireDFQController(InspireHandController):
                     problem, side=side, finger=finger, state=state, physical_hold_confirmed=False))
             target = list(state["positions"])
             expected_register = list(state["angle_targets"])
-            expected_register[axis] = target[axis]
-            wrote = True
-            self._protocol(side).write_axis_angle(axis, target[axis])
+            reuse_target = (state["statuses"][axis] == 2 and state["current_ma"][axis] == 0
+                            and abs(target[axis] - expected_register[axis]) <= ARRIVAL_TOLERANCE
+                            and expected_register[axis] >= 0)
+            if reuse_target:
+                target[axis] = expected_register[axis]
+            else:
+                expected_register[axis] = target[axis]
+                wrote = True
+                self._protocol(side).write_axis_angle(axis, target[axis])
             problem, state = self._wait_for_position(
                 side, target, 2.0, expected_register=expected_register,
-                existing_current_protection=protected)
+                existing_current_protection=protected, settled_axis=axis if reuse_target else None)
             held = problem is None
             result = {"ok": held, "accepted": True, "side": side, "finger": finger,
-                      "status": "holding" if held else "outcome_unknown",
-                      "dispatched": True, "outcome_unknown": not held,
+                      "status": "holding" if held else "outcome_unknown" if wrote else "failed",
+                      "dispatched": wrote, "outcome_unknown": not held and wrote,
                       "physical_hold_confirmed": held, "hold_target": target[axis],
                       "positions": state["positions"]}
             if problem is not None:
