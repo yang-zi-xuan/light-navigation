@@ -5,7 +5,7 @@ command = "/home/unitree/astra-navigation/vln_demo/.venv-codex/bin/python"
 args = ["-m", "agent_harness.inspire_dfq_mcp"]
 cwd = "/home/unitree/astra-navigation/vln_demo"
 startup_timeout_sec = 20
-tool_timeout_sec = 30
+tool_timeout_sec = 60
 
 # Confirm physical left/right wiring, then add --left-port/--right-port with
 # distinct real /dev/serial/by-id/... or /dev/serial/by-path/... devices.

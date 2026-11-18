@@ -12,6 +12,7 @@ from pathlib import Path
 import time
 
 from .inspire_dfq_protocol import DFQModbusTransport, InspireDFQProtocol
+from .inspire_dfq_index_plan import INDEX, THUMB_ROTATION, finger_step_clear, plan_index_move
 from .inspire_hand_control import (
     ARRIVAL_TOLERANCE,
     MAX_TEMPERATURE_C,
@@ -96,7 +97,8 @@ class InspireDFQController(InspireHandController):
                 raise InspireHandError("hand_limit_readback_mismatch")
 
     def _wait_for_position(self, side, target, wait_s, *, start=None, tolerances=None,
-                           expected_register=None, existing_current_protection=(), settled_axis=None):
+                           expected_register=None, existing_current_protection=(), settled_axis=None,
+                           planned_axis=None):
         """Require matching target and three consecutive stable measurements."""
         deadline = time.monotonic() + wait_s
         hand = self.hands[side]
@@ -113,6 +115,10 @@ class InspireDFQController(InspireHandController):
             if list(state["angle_targets"]) != expected_register:
                 return "hand_target_readback_mismatch", state
             positions = state["positions"]
+            if planned_axis is not None and any(
+                    abs(actual - initial) > POSITION_TOLERANCE
+                    for i, (actual, initial) in enumerate(zip(positions, start)) if i != planned_axis):
+                return "hand_pose_changed", state
             close = all(
                 abs(actual - goal) <= (
                     max(tolerance, ARRIVAL_TOLERANCE)
@@ -159,6 +165,40 @@ class InspireDFQController(InspireHandController):
             return failure("invalid_axis_target")
         return self._move(request_id, reason, side, angle, duration_s, FINGER_ORDER.index(finger))
 
+    def _run_index_detour(self, side, state, plan, wait_s, protected, mark_write, completed):
+        """The caller owns the hand and the request journal for the whole plan."""
+        hand = self.hands[side]
+        for axis, goal in plan:
+            if hand.stopping or hand.cancel.is_set() or self._closed:
+                return "hand_stopping", state, None
+            state = self._read(side)
+            if problem := self._healthy(state, tuple(i for i in protected if i != axis)):
+                return problem, state, None
+            start = list(state["positions"])
+            if not finger_step_clear(side, start, axis, goal):
+                return "index_path_changed", state, None
+            if state["force_limits"][axis] > self.force_limit or state["speed_settings"][axis] > self.speed_limit:
+                return "hand_axis_limits_not_set", state, None
+            if hand.stopping or hand.cancel.is_set() or self._closed:
+                return "hand_stopping", state, None
+            target = start.copy()
+            target[axis] = goal
+            register = list(state["angle_targets"])
+            register[axis] = goal
+            mark_write(axis)
+            self._protocol(side).write_axis_angle(axis, goal)
+            tolerance = [POSITION_TOLERANCE] * 6
+            tolerance[axis] = max(1, min(POSITION_TOLERANCE, abs(goal - start[axis]) // 2))
+            problem, state = self._wait_for_position(
+                side, target, wait_s, start=start, tolerances=tolerance,
+                expected_register=register, existing_current_protection=protected,
+                settled_axis=axis if axis == THUMB_ROTATION else None, planned_axis=axis)
+            if problem:
+                return problem, state, axis
+            completed.append({"finger": FINGER_ORDER[axis], "target": goal,
+                              "position": state["positions"][axis]})
+        return None, state, None
+
     def _move(self, request_id, reason, side, goal, duration_s, axis=None):
         if not self._valid_request(request_id, reason):
             return failure("invalid_request")
@@ -179,10 +219,13 @@ class InspireDFQController(InspireHandController):
         if not hand.lock.acquire(blocking=False):
             return failure("hand_busy", side=side)
         wrote = False
+        last_axis = axis
+        plan_detail = {}
 
-        def mark_write():
-            nonlocal wrote
+        def mark_write(moved_axis=axis):
+            nonlocal wrote, last_axis
             wrote = True
+            last_axis = moved_axis
 
         try:
             with self._mutex:
@@ -214,6 +257,51 @@ class InspireDFQController(InspireHandController):
             if _distance(start, target) > MAX_MOVE_DELTA:
                 return self._save(request_id, failure("move_delta_exceeded", side=side,
                                                       max_delta=MAX_MOVE_DELTA, status="rejected"))
+            if axis == INDEX:
+                state = self._read(side)
+                problem = self._healthy(state, protected)
+                if problem or _distance(start, state["positions"]) > STATIONARY_TOLERANCE:
+                    return self._save(request_id, failure(
+                        problem or "hand_not_stationary", side=side, state=state, status="rejected"))
+                start = list(state["positions"])
+                target = start.copy()
+                target[axis] = goal
+                expected_register = list(state["angle_targets"])
+                expected_register[axis] = goal
+                plan = plan_index_move(side, start, goal)
+                if plan is None:
+                    return self._save(request_id, failure(
+                        "index_path_blocked", side=side, state=state, status="rejected"))
+                plan_detail = {"planned_steps": [
+                    {"finger": FINGER_ORDER[i], "target": value} for i, value in plan]}
+                if len(plan) > 1:
+                    if any(state["statuses"][i] == 5 for i, _ in plan):
+                        return self._save(request_id, failure(
+                            "hand_protection_active", side=side, state=state, status="rejected",
+                            **plan_detail))
+                    if any(state["force_limits"][i] > self.force_limit or
+                           state["speed_settings"][i] > self.speed_limit for i, _ in plan):
+                        return self._save(request_id, failure(
+                            "hand_axis_limits_not_set", side=side, state=state, status="rejected",
+                            **plan_detail))
+                    completed = plan_detail["completed_steps"] = []
+                    problem, state, pending_axis = self._run_index_detour(
+                        side, state, plan, duration_s, protected, mark_write, completed)
+                    reached = problem is None
+                    for moved, value in plan:
+                        target[moved] = value
+                    result = {"ok": reached, "accepted": True, "side": side,
+                              "finger": FINGER_ORDER[INDEX if pending_axis is None else pending_axis],
+                              "requested_finger": FINGER_ORDER[INDEX],
+                              "status": "reached" if reached else "outcome_unknown"
+                              if pending_axis is not None else "interrupted" if wrote else "rejected",
+                              "reached": reached, "target": target, "positions": state["positions"],
+                              "dispatched": wrote, "outcome_unknown": pending_axis is not None,
+                              "current_ma": state["current_ma"], "statuses": state["statuses"],
+                              **plan_detail}
+                    if problem:
+                        result["error"] = problem
+                    return self._save(request_id, result)
             # An axis that already reached its existing target need not track
             # closer merely because other axes are being moved.
             measured_targets = target.copy()
@@ -241,7 +329,8 @@ class InspireDFQController(InspireHandController):
             problem, state = self._wait_for_position(
                 side, measured_targets, duration_s, start=start, tolerances=tolerances,
                 expected_register=expected_register, existing_current_protection=protected,
-                settled_axis=axis if axis == FINGER_ORDER.index("thumb_rotation") else None)
+                settled_axis=axis if axis == THUMB_ROTATION else None,
+                planned_axis=axis if axis == INDEX else None)
             held = False
             if (problem == "target_not_reached"
                     and self._healthy(state, protected) is None and not hand.cancel.is_set() and not self._closed):
@@ -264,7 +353,7 @@ class InspireDFQController(InspireHandController):
                       "start_positions": start, "target": target, "positions": state["positions"],
                       "current_ma": state["current_ma"], "statuses": state["statuses"],
                       "status_codes_available": state["status_codes_available"],
-                      "hold_confirmed": held}
+                      "hold_confirmed": held, **plan_detail}
             if axis is not None:
                 result["finger"] = FINGER_ORDER[axis]
             if not reached:
@@ -273,8 +362,8 @@ class InspireDFQController(InspireHandController):
         except (InspireHandError, OSError, ValueError) as exc:
             self._discard(side)
             error = self._exception(exc, wrote)
-            context = {"finger": FINGER_ORDER[axis]} if axis is not None else {}
-            return self._save(request_id, {**error, **context, "side": side, "reached": False,
+            context = {"finger": FINGER_ORDER[last_axis]} if last_axis is not None else {}
+            return self._save(request_id, {**error, **context, **plan_detail, "side": side, "reached": False,
                 "status": "outcome_unknown" if error["outcome_unknown"] else "failed"})
         finally:
             hand.lock.release()

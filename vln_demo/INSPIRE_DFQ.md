@@ -6,7 +6,7 @@
 |---|---|
 | `inspire_dfq_state` | `side` 可为 `left`、`right`、`both`，默认双手。读取实测位置、目标、状态、故障、电流和温度。 |
 | `inspire_dfq_move` | `side` 为左或右，另填 `angles`、唯一 `request_id` 和 `reason`。可用 `duration_s` 调整反馈确认等待时间，默认 2 秒。 |
-| `inspire_dfq_move_axis` | 用 `finger` 和 `angle` 指定一个轴及其目标，其他参数同上。只写该轴的角度。 |
+| `inspire_dfq_move_axis` | 用 `finger` 和 `angle` 指定一个轴及其目标。打开食指时，规划可先让开拇指，再移动食指。 |
 | `inspire_dfq_stop` | 指定 `side`、唯一 `request_id` 和 `reason`，尝试保持当前实测位置。对于一只手，可再指定 `finger` 保持该轴并处理该轴的未确认回执。回执的 `physical_hold_confirmed` 表示保持已确认。 |
 | `inspire_dfq_query` | 按 `request_id` 查看回执，包括设备是否收到和反馈是否到位。 |
 
@@ -15,6 +15,12 @@
 单轴名称依次为 `pinky`、`ring`、`middle`、`index`、`thumb_bend`、`thumb_rotation`。已有其他轴的电流保护时，可以请求移动一个健康轴。目标轴须已设置允许的速度和力限，且自身未处于保护状态。
 
 例如，读取一只手的实测位置后，将其中无名指的值加 50 并限制在 1000 内，再提交完整的六轴目标。用 `reached` 判断是否到位。若响应超时，先查询同一个 `request_id`。
+
+## 食指路径规划
+
+`move_axis` 的 `finger=index` 以六轴实测位置为起点。食指路径有间隙时直接移动。张开受阻时，搜索拇指屈伸和侧摆目标，每次只发一个轴，随后以实测位置重新检查下一段。拇指路径检查包含已观测到的过冲余量。找不到路径会返回 `index_path_blocked`。`planned_steps` 是计划，`completed_steps` 记录绕行中已确认的动作。`duration_s` 适用于每一段。发生超时、姿态变化或设备保护时停在该段。拇指让开后保持在让开姿态。
+
+碰撞几何采用宇树 [G1 DFQ URDF 和 STL](https://github.com/unitreerobotics/unitree_ros/tree/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description) 的连杆和关节。大部分连杆使用包围 STL 三角形分组的有向盒子，拇指近节与手掌凹槽之间使用每 40 个原始单位测算的网格距离，检查时取邻近样点的最小值。角度来自宇树 [仿真换算](https://github.com/unitreerobotics/unitree_sim_isaaclab/blob/main/dds/inspire_dds.py#L116)，实机尚未标定。此检查覆盖手内几何，外物、线缆和运动中的结构形变需要现场验证。
 
 ## 反馈与保护
 

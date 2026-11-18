@@ -37,6 +37,52 @@ class DFQControllerTests(unittest.TestCase):
     def move(self, controller):
         return controller.move("attempt", "test", "right", [100, 150, 100, 100, 100, 100], .5)
 
+    def index_hand(self, positions, follows=True):
+        hand = DFQHand(follows=follows)
+        hand.data.update(positions=list(positions), angle_targets=list(positions),
+                         force_limits=[100] * 6, speed_settings=[100] * 6, statuses=[2] * 6)
+        return hand
+
+    def test_index_opens_after_confirming_thumb_clearance(self):
+        hand = self.index_hand([5, 0, 0, 225, 339, 222])
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            request = ("open", "test", "right", "index", 260, .5)
+            result = controller.move_axis(*request)
+            self.assertTrue(result["reached"], result)
+            self.assertIn(result["completed_steps"][0]["finger"], ("thumb_bend", "thumb_rotation"))
+            self.assertEqual("index", result["completed_steps"][-1]["finger"])
+            self.assertEqual(260, hand.data["positions"][3])
+            self.assertEqual(result, controller.move_axis(*request))
+            writes = [event for event in hand.events if event[0] == "axis_angle"]
+            self.assertEqual(len(result["planned_steps"]), len(writes))
+            self.assertEqual(("axis_angle", 3, 260), writes[-1])
+            self.assertFalse(hand.writes())
+
+    def test_index_waits_when_thumb_motion_cannot_be_confirmed(self):
+        hand = self.index_hand([5, 0, 0, 225, 339, 222], follows=False)
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            result = controller.move_axis("open", "test", "right", "index", 260, .5)
+            self.assertEqual("target_not_reached", result["error"])
+            self.assertTrue(result["outcome_unknown"])
+            self.assertIn(result["finger"], ("thumb_bend", "thumb_rotation"))
+            self.assertEqual([], result["completed_steps"])
+            self.assertEqual(225, hand.data["angle_targets"][3])
+
+    def test_index_writes_only_its_own_target_on_clear_path(self):
+        hand = self.index_hand([152, 0, 0, 220, 988, 325])
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            result = controller.move_axis("open", "test", "right", "index", 1000, .5)
+            self.assertTrue(result["reached"], result)
+            self.assertEqual([("axis_angle", 3, 1000)], [e for e in hand.events if e[0] == "axis_angle"])
+
+    def test_index_rejects_blocked_path_without_writes(self):
+        hand = self.index_hand([5, 0, 0, 225, 339, 222])
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            result = controller.move_axis("close", "test", "right", "index", 220, .5)
+            self.assertEqual("index_path_blocked", result["error"])
+            self.assertFalse(result["dispatched"])
+            self.assertFalse(any(e[0] == "axis_angle" for e in hand.events))
+
     def test_motion_with_partial_status_reports_is_verified_from_positions(self):
         hand = DFQHand()
         with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:

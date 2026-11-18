@@ -24,7 +24,9 @@ INSTRUCTIONS = """因时 RH56DFQ 独立手指接口，不导入机器人运行�
 串口编号不证明左右，需核实实际接线；左右必须是不同真实串口，ID 也需明确。
 angles 顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转，数值是 0–1000
 原始协议整数而非弧度；一次每轴相对实测最多变化 1000。
-move_axis 只更新指定手指的角度目标，其余角度目标不变；检查该指状态、错误及温度，
+move_axis 检查指定手指的状态、错误及温度。单轴食指请求会检查整段自身碰撞路径。
+食指张开受阻时，可先让开拇指并确认实测姿态，再执行食指动作。回执给出 planned_steps，
+找不到路径时返回 index_path_blocked。其余单轴动作只更新指定的角度目标；
 其余轴已有电流保护仍保留。指定手指状态5仍拒绝动作，不绕过设备保护。
 move 只给设备发送一次目标，由设备运动；duration_s 是发送后的确认等待期限，
 默认 2 秒，不表示软件插值轨迹时长或保证匀速。原始状态 255 表示状态信息不可用，
@@ -61,7 +63,7 @@ _stop_schema["allOf"] = [{"if": {"required": ["finger"]}, "then": {
 _STOP_VALIDATOR = Draft202012Validator(_stop_schema)
 _move_properties = TOOLS["inspire_dfq_move"]["inputSchema"]["properties"]
 TOOLS["inspire_dfq_move_axis"] = {
-    "description": "只更新单只 RH56DFQ 的指定手指角度目标，其余角度目标不变。finger为pinky/ring/middle/index/thumb_bend/thumb_rotation；angle为0–1000整数，相对该指实测最多变化1000。指定手指状态5仍拒绝动作，其余轴已有电流保护保留。需显式--actuate；duration_s默认2秒，为单次目标写入后的实测位置确认等待期限。ACK不等于到位，未知结果查询原request_id。",
+    "description": "控制单只 RH56DFQ 的一个轴。finger=index 时检查食指自身碰撞路径，张开受阻时可能先移动拇指，再移动食指。plan 的各段依次确认，以回执 planned_steps、completed_steps 和 reached 为准。其他 finger 只更新所选轴。finger为pinky/ring/middle/index/thumb_bend/thumb_rotation；angle为0–1000整数。被移动轴处于保护时拒绝动作。需显式--actuate；duration_s默认2秒，是每段写入后的反馈确认等待时间。未知结果查询原request_id。",
     "read_only": False,
     "inputSchema": {
         "type": "object",
