@@ -37,27 +37,51 @@ public:
     }
   }
 
-  void bodySample(bool stationary, std::int64_t now)
+  void bodySample(std::optional<bool> stationary, std::int64_t now)
   {
-    if (!stationary) {
+    if (!stationary.value_or(false)) {
       still_since_ns_ = 0;
     } else if (!still_since_ns_ || !bodyFresh(now)) {
       still_since_ns_ = now;
     }
-    body_sample_ns_ = now;
+    body_sample_ns_ = stationary.has_value() ? now : 0;
   }
 
   bool ready() const {return phase_ == ArmModePhase::Ready;}
+  bool owns(std::uint64_t owner) const {return owner && owner == owner_;}
+
+  void armActivity(const IpcCommand &packet, std::int64_t now)
+  {
+    if (packet.kind != IpcKind::Status || !packet.reserved2 ||
+        packet.sequence <= arm_report_ns_ || packet.sequence > static_cast<std::uint64_t>(now)) return;
+    arm_report_ns_ = packet.sequence;
+    arm_controlling_ = packet.reserved2 == static_cast<std::uint16_t>(ArmActivity::Controlling);
+  }
+
+  bool permitsStep(std::uint64_t owner, std::int64_t now, bool safe) const
+  {
+    return safe && owns(owner) && ready() && regular_arm_mode_ && modeFresh(now) && bodyFresh(now) &&
+      arm_controlling_ && arm_report_ns_ > static_cast<std::uint64_t>(reserved_ns_) &&
+      static_cast<std::uint64_t>(now) - arm_report_ns_ <= kBodyFreshNs;
+  }
 
   void requireRecovery() {fail(ArmModeFailure::Unsafe);}
 
+  // Handback and operator recovery must observe a standing dwell after the
+  // last possible velocity, including a timed-out SetVelocity or stop RPC.
+  void stepRpcComplete(std::int64_t now, bool stop, bool confirmed)
+  {
+    step_expiry_ns_ = stop && confirmed ? now : now + velocity_duration_ns_;
+    if (stop && !confirmed && phase_ != ArmModePhase::Failed) requireRecovery();
+  }
+
   // An operator may resume the observed mode once the arm is back and the
   // robot is still. Recovery never writes the motion mode.
-  bool resume(std::int64_t now, bool remote_neutral, bool arm_idle)
+  bool resume(std::int64_t now, bool remote_neutral, bool arm_idle, bool step_active = false)
   {
-    if (phase_ != ArmModePhase::Failed || !remote_neutral || !arm_idle ||
+    if (phase_ != ArmModePhase::Failed || !remote_neutral || !arm_idle || step_active ||
         !modeFresh(now) || !observed_id_ || !bodyFresh(now) ||
-        !still_since_ns_ || now - still_since_ns_ < kStillDwellNs) return false;
+        !still_since_ns_ || now - std::max(step_expiry_ns_, still_since_ns_) < kStillDwellNs) return false;
     finish(false);
     failure_ = ArmModeFailure::None;
     return true;
@@ -127,7 +151,7 @@ public:
   // A callback supplies advancing, CRC-checked body samples. A full dwell
   // after the last possible non-neutral velocity expires is required before
   // writing the FSM. Both readbacks must follow the command/SDK response.
-  int advance(std::int64_t now, bool safe, bool arm_idle)
+  int advance(std::int64_t now, bool safe, bool arm_idle, bool step_active = false)
   {
     watch(now, safe);
     if (ready()) {
@@ -136,6 +160,7 @@ public:
       return 0;
     }
     if (phase_ != ArmModePhase::Entering && phase_ != ArmModePhase::Restoring) return 0;
+    if (step_active) return 0;
     if (!arm_idle) {fail(ArmModeFailure::Unsafe); return 0;}
     if (!modeFresh(now) || mode_sample_ns_ <= confirm_after_ns_) return 0;
     // The handback can precede the official controller's return from 501/1 to 501/0.
@@ -149,7 +174,7 @@ public:
       fail(ArmModeFailure::UnexpectedMode);
       return 0;
     }
-    const auto still_after_ns = std::max(confirm_after_ns_, reserved_ns_ + velocity_duration_ns_);
+    const auto still_after_ns = std::max({confirm_after_ns_, step_expiry_ns_, reserved_ns_ + velocity_duration_ns_});
     if (!bodyFresh(now) || !still_since_ns_ ||
         now - std::max(still_since_ns_, still_after_ns) < kStillDwellNs) return 0;
     if (observed_id_ == target_) {
@@ -238,7 +263,9 @@ private:
   int source_{0}, target_{0}, observed_id_{0}, target_samples_{0};
   std::int64_t mode_sample_ns_{0}, body_sample_ns_{0}, still_since_ns_{0}, reserved_ns_{0};
   std::int64_t deadline_ns_{0}, confirm_after_ns_{0};
-  std::int64_t arm_activity_ns_{0};
+  std::int64_t arm_activity_ns_{0}, step_expiry_ns_{0};
+  std::uint64_t arm_report_ns_{0};
+  bool arm_controlling_{false};
   bool requested_{false}, handoff_started_{false}, regular_arm_mode_{false};
 };
 }  // namespace navigation_bridge

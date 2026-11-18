@@ -34,9 +34,10 @@ public:
   ~OutletStatusClient(){close();}
   OutletStatusClient(const OutletStatusClient &)=delete;
   OutletStatusClient &operator=(const OutletStatusClient &)=delete;
-  void query(std::int64_t now) {
+  void query(std::int64_t now, ArmActivity activity = ArmActivity::Unreported) {
     if(!open())return;
     IpcCommand packet;packet.kind=IpcKind::Status;
+    packet.reserved2=static_cast<std::uint16_t>(activity);
     packet.sequence=sequence_=std::max(sequence_+1,static_cast<std::uint64_t>(now));
     if(::send(fd_,&packet,sizeof(packet),MSG_DONTWAIT)!=static_cast<ssize_t>(sizeof(packet))&&
        errno!=EAGAIN&&errno!=EWOULDBLOCK)close();

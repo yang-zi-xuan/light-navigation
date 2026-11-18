@@ -6,7 +6,7 @@ import threading
 import time
 import uuid
 import zmq
-from .arm_control import ARM_OPS, ARM_WRITES, ArmOutletClient
+from .arm_control import ARM_OPS, ARM_STEP_OPS, ARM_WRITES, ArmOutletClient
 from .arm_mode import ArmModeBridge
 from .config import Settings
 from .decision_journal import safe_emit
@@ -236,7 +236,10 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                   "cancel_manual_step"}:
             return lidar.request(payload) if lidar else {"ok": False, "error": "lidar_backend_disabled"}
         if op in ARM_OPS:
-            arm = getattr(node, "arm_mode", None) or getattr(node, "arm", None)
+            arm = getattr(node, "arm_mode", None)
+            if arm is None and op in ARM_STEP_OPS:
+                return {"ok": False, "accepted": False, "error": "arm_step_unavailable", "dispatched": False}
+            arm = arm or getattr(node, "arm", None)
             if arm is None:
                 return {"ok": False, "accepted": False, "error": "arm_outlet_unavailable", "dispatched": False}
             return arm.request(payload)
@@ -311,7 +314,7 @@ def is_arm_cancel(request):
         payload = json.loads(request)
     except (TypeError, ValueError):
         return False
-    return isinstance(payload, dict) and payload.get("op") == "arm_cancel"
+    return isinstance(payload, dict) and payload.get("op") in ("arm_cancel", "arm_step_cancel")
 
 
 def serve_requests(socket, executor_thread, node, lidar, pocket3, cfg, ros_ok):

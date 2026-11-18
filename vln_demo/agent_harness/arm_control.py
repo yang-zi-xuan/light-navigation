@@ -10,6 +10,7 @@ another request.
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 import threading
@@ -17,12 +18,24 @@ import time
 
 SOCKET_PATH = os.getenv("G1_ARM_OUTLET_SOCKET", "/tmp/g1_arm_outlet.sock")
 # Operations that change what the arms do; the bridge treats them as motion writes.
-ARM_WRITES = frozenset({"arm_engage", "arm_move", "arm_cancel", "arm_release"})
+ARM_STEP_OPS = frozenset({"arm_step", "arm_step_query", "arm_step_cancel"})
+ARM_STEP_MAX_TRANSLATION_M = 0.10
+ARM_STEP_MAX_TURN_DEG = 10.0
+# A step query renews the finite SDK command's client heartbeat.
+ARM_WRITES = frozenset({"arm_engage", "arm_move", "arm_cancel", "arm_release"}) | ARM_STEP_OPS
 ARM_OPS = frozenset({"arm_state", "arm_query"}) | ARM_WRITES
 _OUTLET_OPS = {"arm_state": "status", "arm_engage": "engage", "arm_move": "move",
                "arm_query": "query", "arm_cancel": "cancel", "arm_release": "release"}
 _FORWARDED = ("owner", "id", "reason", "start", "points", "dt", "force")
 _MAX_DATAGRAM = 60000
+
+
+def valid_arm_step(forward_m, left_m, turn_deg):
+    axes = (forward_m, left_m, turn_deg)
+    return (all(type(value) in (int, float) for value in axes) and any(axes)
+            and abs(forward_m) <= ARM_STEP_MAX_TRANSLATION_M and abs(left_m) <= ARM_STEP_MAX_TRANSLATION_M
+            and abs(turn_deg) <= ARM_STEP_MAX_TURN_DEG
+            and math.hypot(forward_m, left_m) <= ARM_STEP_MAX_TRANSLATION_M + 1e-9)
 
 
 class ArmOutletClient:

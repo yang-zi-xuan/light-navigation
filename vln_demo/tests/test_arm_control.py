@@ -135,8 +135,10 @@ class ArmOutletClientWithoutOutletTests(unittest.TestCase):
         self.assertFalse(reply['dispatched'])
 
     def test_bridge_routes_arm_operations_off_the_serial_ros_lane(self):
-        self.assertEqual(ARM_OPS, {'arm_state', 'arm_query', 'arm_engage', 'arm_move', 'arm_cancel', 'arm_release'})
-        self.assertEqual(ARM_WRITES, {'arm_engage', 'arm_move', 'arm_cancel', 'arm_release'})
+        # A live step query renews the motion heartbeat and must obey the write gate.
+        self.assertEqual(ARM_WRITES, {'arm_engage', 'arm_move', 'arm_cancel', 'arm_release',
+                                     'arm_step', 'arm_step_query', 'arm_step_cancel'})
+        self.assertEqual(ARM_OPS, ARM_WRITES | {'arm_state', 'arm_query'})
         for op in ARM_OPS:
             # Not queued behind lidar or camera service calls: a stop is never late.
             self.assertTrue(bridge.is_cache_read(json.dumps({'op': op})), op)

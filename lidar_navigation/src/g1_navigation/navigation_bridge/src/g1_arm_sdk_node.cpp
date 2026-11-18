@@ -458,7 +458,10 @@ int main(int argc, char **argv)
     bool stopping = false;
     while (true) {
       auto now = steadyNs();
-      status_client.query(now);
+      const auto arm_state = core.state(); // state mutations are serialized on this service loop
+      const bool controlling = arm_state == ArmOutletCore::State::Holding || arm_state == ArmOutletCore::State::Moving;
+      status_client.query(now, controlling && running.load(std::memory_order_acquire) ?
+                          ArmActivity::Controlling : ArmActivity::Inactive);
       IpcStatus outlet_status;
       const bool have_status = status_client.receive(outlet_status);
       Output output;

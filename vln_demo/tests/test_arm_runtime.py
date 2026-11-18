@@ -70,9 +70,9 @@ class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
 
     def test_arm_tools_exist_only_under_the_official_controller(self):
         custom, official = catalogue('pocket4', 'custom')[1], catalogue('pocket4', 'official')[1]
-        self.assertFalse({'robot_arm_move', 'robot_arm_release'} & set(custom))
-        self.assertTrue({'robot_arm_move', 'robot_arm_release'} <= set(official))
-        self.assertEqual(len(official), len(custom) + 2)
+        arm_tools = {'robot_arm_move', 'robot_arm_step', 'robot_arm_release'}
+        self.assertEqual(set(official) - set(custom), arm_tools)
+        self.assertFalse(arm_tools & set(custom))
         schema = official['robot_arm_move']['inputSchema']
         self.assertEqual(schema['required'], ['request_id', 'reason', 'side', 'x', 'y', 'z'])
         self.assertEqual(schema['properties']['side']['enum'], ['left', 'right'])
@@ -82,7 +82,7 @@ class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
                          (arm_plan.DEFAULT_SPEED_M_S, arm_plan.MAX_SPEED_M_S))
         self.assertIn('省略时 0.15', schema['properties']['speed_m_s']['description'])
         # Claude Code drops a tool whose schema has a top-level anyOf / oneOf.
-        for name in ('robot_arm_move', 'robot_arm_release'):
+        for name in arm_tools:
             self.assertFalse({'anyOf', 'oneOf', 'allOf'} & set(official[name]['inputSchema']), name)
             self.assertFalse(official[name]['read_only'])
 
@@ -433,6 +433,28 @@ class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((done['status'], done['arrived'], done['ok']), ('arrived', True, True))
         np.testing.assert_allclose(done['reached'], [0.2, 0.3, 0.35], atol=3e-3)
 
+    async def test_accepted_arm_trajectory_allows_immediate_step_from_the_next_tool_call(self):
+        original = self.backend.request
+        step_states = []
+
+        def with_step_outlet(payload, timeout_ms=0):
+            if isinstance(payload, dict) and payload.get('op') == 'arm_state' and payload.get('owner'):
+                return {**original(payload, timeout_ms), 'arm_reservation_id': 'regular',
+                        'arm_step_sequence': time.monotonic_ns()}
+            if isinstance(payload, dict) and payload.get('op') == 'arm_step':
+                step_states.append(self.sim.state()['state'])
+                return {'ok': True, 'accepted': True, 'status': 'finished'}
+            return original(payload, timeout_ms)
+
+        self.runtime.request = with_step_outlet
+        moving, _ = await self.runtime.call('robot_arm_move', move(
+            'reach', x=.2, y=.3, z=.35, speed_m_s=.02, wait_for_arrival=False))
+        self.assertEqual((moving['status'], moving['arrived']), ('executing', False))
+        self.assertNotIn('arm_query', self.backend.arm_ops())
+        step, _ = await self.runtime.call('robot_arm_step', {
+            'request_id': 'adjust', 'reason': 'apply body adjustment during reach', 'left_m': .05})
+        self.assertEqual((step['status'], step_states), ('finished', ['moving']))
+
     async def test_robot_stop_fences_an_arm_move_whose_reply_was_lost(self):
         await self.runtime.call('robot_arm_move', move('m1'))
         original = self.backend.request
@@ -705,10 +727,10 @@ class ArmCommandLineTests(unittest.TestCase):
             # The same commands under the custom controller: the tool does not exist.
             listed = subprocess.run([sys.executable, '-m', 'agent_harness.codex_cli', '--list-tools'],
                                     env=robot.env(), cwd=str(ROOT), capture_output=True, text=True, timeout=30)
-            self.assertNotIn('robot_arm_move', json.loads(listed.stdout))
+            self.assertFalse({'robot_arm_move', 'robot_arm_step'} & set(json.loads(listed.stdout)))
             listed = subprocess.run([sys.executable, '-m', 'agent_harness.codex_cli', '--list-tools'],
                                     env=env, cwd=str(ROOT), capture_output=True, text=True, timeout=30)
-            self.assertIn('robot_arm_move', json.loads(listed.stdout))
+            self.assertTrue({'robot_arm_move', 'robot_arm_step'} <= set(json.loads(listed.stdout)))
 
 
 if __name__ == '__main__':

@@ -17,6 +17,7 @@ import time
 import uuid
 from types import SimpleNamespace
 
+from .arm_control import valid_arm_step
 from .codex_tools import ACTIVE_CONTROLLER, ACTIVE_POCKET_CAMERA, catalogue, validate
 from .motion_plan import MovePlanError, plan_move
 from .robot_controller import CONTROLLERS, active_end_effector, arm_enabled
@@ -133,6 +134,7 @@ class RobotRuntime:
         # walking command is never held up behind a moving arm.
         self.arm_lock = asyncio.Lock()
         self.arm_stop_generation = 0
+        self.arm_step_generation = 0
         self.arm_preparing = False
         self.arm_model = None
         self.arm_end_effector = None
@@ -554,6 +556,8 @@ class RobotRuntime:
             return dict(record["receipt"])
         if record["backend"] == "arm":
             return await self.arm_query(request_id, record)
+        if record["backend"] == "arm_step":
+            return await self.arm_step_update(record, "arm_step_query")
         if record.get("channel") == "control":
             payload = {"op": "query_manual_step", "goal_id": record["wire_id"]}
         elif record["backend"] == "lidar":
@@ -630,7 +634,7 @@ class RobotRuntime:
             if reply.get("ok"):
                 # Owner labels identify this cancellation scope, not permission.
                 for record in self.records.values():
-                    if record["owner"] == self.owner and record["backend"] not in ("camera", "arm"):
+                    if record["owner"] == self.owner and record["backend"] not in ("camera", "arm", "arm_step"):
                         record["closed"] = True
                         record["receipt"].update(ok=True, status="cancelled", command_outcome_unknown=False, reason=reason)
                 self.owner = "codex_" + uuid.uuid4().hex
@@ -730,6 +734,109 @@ class RobotRuntime:
         # Stable for the life of the session: robot_stop rotates `owner` to delimit
         # walking commands, but the arms stay taken across it.
         return "arm_" + self.task_id
+
+    async def arm_step(self, args):
+        """Issue one body-frame adjustment under the current hand reservation."""
+        rid = args["request_id"]
+        axes = {key: args.get(key, 0) for key in ("forward_m", "left_m", "turn_deg")}
+        if not valid_arm_step(**axes):
+            return failure("invalid_arm_step", dispatched=False)
+        signature = json.dumps(["robot_arm_step", args], sort_keys=True, allow_nan=False)
+        existing = self.records.get(rid)
+        if existing:
+            if existing["signature"] != signature:
+                return failure("request_id_conflict")
+            return {**existing["receipt"], "replayed": True}
+        if not self.arm_engaged:
+            return failure("arm_step_requires_engaged_arm", dispatched=False)
+        generation = self.arm_step_generation
+        owner = self.arm_owner()
+        state = await self.rpc({"op": "arm_state", "owner": owner}, 1000)
+        reservation = state.get("arm_reservation_id")
+        sequence = state.get("arm_step_sequence")
+        arm = state.get("arm") or {}
+        if (not reservation or type(sequence) is not int or not 0 < sequence < (1 << 64) or
+                not arm.get("engaged") or arm.get("state") not in ("holding", "moving")):
+            return failure(state.get("error") or "arm_step_requires_engaged_arm", dispatched=False)
+        if generation != self.arm_step_generation:
+            return failure("arm_step_cancelled_before_dispatch", dispatched=False)
+        self.close_released_steps(current_reservation=reservation)
+        # Check again after the RPC. A second tool call can run while planning or walking.
+        if rid in self.records:
+            existing = self.records[rid]
+            if existing["signature"] == signature:
+                return {**existing["receipt"], "replayed": True}
+            return failure("request_id_conflict")
+        if any(r["backend"] == "arm_step" and r["reservation_id"] == reservation and not r.get("closed")
+               for r in self.records.values()):
+            return failure("arm_step_pending", dispatched=False)
+        if len(self.records) >= 4096:
+            return failure("session_receipt_limit: stop and start a new session")
+        record = {"signature": signature, "owner": owner, "wire_id": sequence,
+                  "backend": "arm_step", "reservation_id": reservation,
+                  "receipt": {**failure("receipt_pending"), "request_id": rid,
+                              "command_outcome_unknown": True, "requested": axes,
+                              "displacement_verified": False}}
+        self.records[rid] = record
+        self.save()
+        receipt = await self.arm_step_update(record, "arm_step", **axes)
+        deadline = self.clock() + 7.0  # Includes the outlet's six-second watchdog.
+        while receipt.get("status") == "executing" and self.clock() < deadline:
+            await asyncio.sleep(0.08)
+            receipt = await self.arm_step_update(record, "arm_step_query")
+        return receipt
+
+    async def arm_step_update(self, record, operation, **axes):
+        if record.get("closed"):
+            return dict(record["receipt"])
+        payload = {"op": operation, "owner": record["owner"], "id": record["wire_id"],
+                   "reservation_id": record["reservation_id"], **axes}
+        reply = await self.rpc(payload, 1000)
+        if record.get("closed"):  # A concurrent poll/stop already received the final answer.
+            return dict(record["receipt"])
+        prior = record["receipt"]
+        status = reply.get("status")
+        if reply.get("stop_unconfirmed"):
+            result = {"ok": False, "accepted": True, "status": "interrupted", "stop_unconfirmed": True,
+                      "error": "arm_step_stop_unconfirmed", "command_outcome_unknown": True}
+        elif reply.get("accepted") and status in ("finished", "interrupted", "executing"):
+            result = {"ok": status != "interrupted", "accepted": True, "status": status,
+                      "command_outcome_unknown": False}
+            record["closed"] = status != "executing"
+        elif (operation == "arm_step" and reply.get("accepted") is False and
+              reply.get("dispatched") is False and not reply.get("transport_unknown")):
+            result = {**failure(reply.get("error") or "arm_step_refused"), "status": "rejected",
+                      "dispatched": False, "command_outcome_unknown": False}
+            record["closed"] = True
+        else:
+            result = {"ok": False, "error": reply.get("error") or "arm_step_unconfirmed",
+                      "status": "outcome_unknown", "command_outcome_unknown": True}
+        record["receipt"] = {**result, "request_id": prior["request_id"], "requested": prior["requested"],
+                             "displacement_verified": False}
+        self.save()
+        return dict(record["receipt"])
+
+    async def cancel_arm_steps(self):
+        self.arm_step_generation += 1
+        records = [r for r in self.records.values() if r["backend"] == "arm_step" and not r.get("closed")]
+        replies = []
+        for record in records:
+            result = await self.arm_step_update(record, "arm_step_cancel")
+            deadline = self.clock() + 1.0
+            while result.get("status") == "executing" and self.clock() < deadline:
+                await asyncio.sleep(0.05)
+                result = await self.arm_step_update(record, "arm_step_query")
+            replies.append(result)
+        return replies
+
+    def close_released_steps(self, current_reservation=None):
+        # A confirmed handback or a new reservation fences commands from the old lease.
+        for record in self.records.values():
+            if (record["backend"] == "arm_step" and not record.get("closed") and
+                    record["reservation_id"] != current_reservation):
+                record["closed"] = True
+                record["receipt"].update(lease_ended=True, ok=False, status="outcome_unknown",
+                                         command_outcome_unknown=True)
 
     def load_arm_model(self, end_effector):
         from .arm_kinematics import ArmModel
@@ -848,6 +955,8 @@ class RobotRuntime:
             if len(self.records) >= 4096:
                 return failure("session_receipt_limit: stop and start a new session")
             def cancelled_before_dispatch():
+                if rid in self.records:
+                    return failure("request_id_conflict", dispatched=False)
                 receipt = {**failure("arm_move_cancelled_before_dispatch", dispatched=False),
                            "request_id": rid, "status": "cancelled", "arrived": False}
                 self.records[rid] = {"signature": signature, "owner": self.owner, "backend": "arm",
@@ -930,6 +1039,8 @@ class RobotRuntime:
                                **facts, **transition)
             if stop_generation != self.arm_stop_generation:
                 return cancelled_before_dispatch()
+            if rid in self.records:  # An independent body step may have claimed it during IK.
+                return failure("request_id_conflict", dispatched=False)
             wire_id = hashlib.sha256((self.arm_owner() + ":" + rid).encode()).hexdigest()[:32]
             summary = {key: plan[key] for key in ("side", "target", "start", "distance_m", "duration_s", "warnings")}
             summary.update(transition)
@@ -964,7 +1075,7 @@ class RobotRuntime:
             # Wait for the arm; the outlet finishes or stops the move on its own whatever happens here.
             deadline = self.clock() + min(plan["duration_s"] * 1.5 + 3.0, ARM_WAIT_CAP_S)
             final = reply
-            while final.get("status") == "executing" and self.clock() < deadline:
+            while args.get("wait_for_arrival", True) and final.get("status") == "executing" and self.clock() < deadline:
                 await asyncio.sleep(0.1)
                 polled = await self.rpc({"op": "arm_query", "id": wire_id}, 1000)
                 if polled.get("found"):
@@ -1080,9 +1191,14 @@ class RobotRuntime:
     async def arm_stop(self, reason):
         """Stop a moving arm of this session; the arms stay held. None when the arms were never used."""
         self.arm_stop_generation += 1
+        steps = asyncio.create_task(self.cancel_arm_steps())
         records = [record for record in self.records.values() if record["backend"] == "arm" and record.get("wire_id")]
         if not self.arm_engaged and not self.arm_preparing and not records:
-            return None
+            stopped_steps = await steps
+            if not stopped_steps:
+                return None
+            return {"ok": all(not r.get("command_outcome_unknown") and r.get("status") != "executing"
+                              for r in stopped_steps), "arm_steps": stopped_steps}
         fenced, stopped = True, False
         for record in records:
             if record["receipt"].get("arm_outcome_unknown"):
@@ -1096,6 +1212,18 @@ class RobotRuntime:
         if self.arm_outlet_absent(reply):
             reply = {**reply, "ok": True, "cancelled": False}
         result = {"ok": bool(reply.get("ok")) and fenced, "cancelled": stopped or bool(reply.get("cancelled"))}
+        stopped_steps = await steps
+        if not stopped_steps and reply.get("arm_step_stop"):
+            stop_reply = reply["arm_step_stop"]
+            result["arm_step_stop"] = stop_reply
+            if stop_reply.get("outcome_unknown") or stop_reply.get("status") not in ("finished", "interrupted"):
+                result["ok"] = False
+        if stopped_steps:
+            result["arm_steps"] = stopped_steps
+            result["ok"] &= all(not r.get("command_outcome_unknown") and r.get("status") != "executing"
+                                for r in stopped_steps)
+            result["cancelled"] |= any(r.get("status") == "interrupted" and not r.get("stop_unconfirmed")
+                                       for r in stopped_steps)
         if reply.get("error"):
             result["error"] = reply["error"]
         if result["ok"]:
@@ -1122,6 +1250,8 @@ class RobotRuntime:
         safe_emit(self.journal, "runtime.shutdown_arm_release", task_id=self.task_id, result=result)
         if reply.get("released", reply.get("accepted")) or self.arm_outlet_absent(reply):
             self.arm_engaged = False
+            if reply.get("mode_restore_confirmed"):
+                self.close_released_steps()
             self.save()
         return result
 
@@ -1140,6 +1270,7 @@ class RobotRuntime:
                       "receipt": failure("receipt_pending", arm_outcome_unknown=True, request_id=rid)}
             self.records[rid] = record
             self.save()
+            await self.cancel_arm_steps()
             reply = await self.rpc({"op": "arm_release", "owner": self.arm_owner(), "reason": args["reason"],
                                     "force": False}, ARM_MODE_RPC_MS)
             if self.arm_outlet_absent(reply):
@@ -1171,6 +1302,8 @@ class RobotRuntime:
                     record["receipt"]["error"] = "arm_release_not_confirmed"
             if record["receipt"].get("released"):
                 self.arm_engaged = False
+                if reply.get("mode_restore_confirmed"):
+                    self.close_released_steps()
             self.save()
             return record["receipt"]
 
@@ -1256,6 +1389,8 @@ class RobotRuntime:
                 data, images = await self.pocket4_view(args)
             elif name == "robot_arm_move":
                 data, images = await self.arm_move(args), []
+            elif name == "robot_arm_step":
+                data, images = await self.arm_step(args), []
             elif name == "robot_arm_release":
                 data, images = await self.arm_release(args), []
             elif name in ("robot_move", "robot_goal", "robot_set_final", "robot_append_final",

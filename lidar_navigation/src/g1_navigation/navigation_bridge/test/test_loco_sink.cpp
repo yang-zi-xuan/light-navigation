@@ -1,4 +1,5 @@
 #include "navigation_bridge/arm_mode_coordinator.hpp"
+#include "navigation_bridge/arm_step.hpp"
 #include "navigation_bridge/loco_sink.hpp"
 #include <cstdlib>
 #include <iostream>
@@ -42,6 +43,89 @@ LocoObservation observed(int fsm_id, bool fresh = true, int fsm_mode = 0)
   return {walking, fsm_id, fsm_mode, walking ? ControllerState::Walking : ControllerState::ArmsOnly, "ai", fresh};
 }
 
+void testArmStep()
+{
+  std::int64_t now = 2000 * kMs;
+  IpcCommand p;
+  p.kind = IpcKind::ArmStep; p.sequence = now; p.reserved3 = 17;
+  p.lx = 0.06F; p.ly = -0.08F; p.rx = 10;
+  check(validIpcCommand(p), "combined bounded translation and turn are valid");
+  p.lx = 0.08F;
+  check(!validIpcCommand(p), "combined translation length is bounded");
+  p.lx = 0; p.ly = 0; p.rx = 11;
+  check(!validIpcCommand(p), "rotation is bounded");
+  p.rx = 0;
+  check(!validIpcCommand(p), "empty adjustment is refused");
+  p.lx = 0.06F; p.ly = -0.08F; p.rx = 10;
+  IpcCommand query = p;
+  query.kind = IpcKind::ArmStepStatus; query.lx = query.ly = query.rx = 0;
+  IpcCommand cancel = query; cancel.kind = IpcKind::ArmStepCancel;
+  check(validIpcCommand(query) && validIpcCommand(cancel), "query and cancel use an owner and operation id");
+  ArmStep step;
+  check(!step.request(p, now, false) && !step.next(now), "an unqualified reservation cannot step");
+  check(step.request(p, now, true) == ArmStepActive, "accepted");
+  const auto original_start = p;
+  p.ly = 0;
+  check(!step.request(p, now, true), "same id with a different plan is refused");
+  p = original_start;
+  double forward=0, left=0, turn=0;
+  int zeros=0, pulses=0;
+  for (int i=0; i<40 && step.active(); ++i) {
+    step.watch(now, true);
+    check(step.request(query, now, true) == ArmStepActive, "queries heartbeat the owner's step");
+    const auto pulse = step.next(now);
+    if (pulse) {
+      if (pulse->stop) ++zeros;
+      else {
+        ++pulses;
+        check(pulse->duration_s <= 0.12F &&
+              std::hypot(pulse->velocity.vx,pulse->velocity.vy) <= 0.060001, "short bounded hardware watchdog");
+        forward+=pulse->velocity.vx*pulse->duration_s; left+=pulse->velocity.vy*pulse->duration_s;
+        turn+=pulse->velocity.omega*pulse->duration_s;
+      }
+      step.complete(*pulse, 0, now);
+    }
+    now += 130*kMs;
+  }
+  check(!step.active() && near(forward,0.06) && near(left,-0.08) && near(turn,10*0.01745329252) &&
+        pulses>1 && zeros==1, "SDK pulses total the requested open-loop adjustment and terminate at zero");
+  check(step.request(query, now, false) == ArmStepFinished && step.request(p, now, true) == ArmStepFinished &&
+        !step.next(now), "terminal receipts do not replay");
+  cancel.sequence = now; p.sequence = now; query.sequence = now;
+  check(step.request(cancel,now,true)==ArmStepInterrupted && step.request(p,now,true)==ArmStepInterrupted &&
+        !step.next(now), "early cancellation fences delayed dispatch");
+  now += kMs; p.sequence = now; query.sequence = now;
+  check(step.request(p,now,true)==ArmStepActive, "next adjustment is accepted");
+  auto first = step.next(now);
+  check(first && !first->stop,"first pulse");
+  IpcCommand foreign = query; foreign.reserved3 += 1;
+  check(!step.request(foreign,now+499*kMs,false), "foreign session cannot renew the heartbeat");
+  step.watch(now+500*kMs, true); // loss during an in-flight SDK call
+  step.complete(*first,0,now+510*kMs);
+  const auto zero = step.next(now+510*kMs);
+  check(zero && zero->stop,"expired heartbeat schedules only a zero");
+  step.complete(*zero,0,now+520*kMs);
+  check(step.request(query,now+520*kMs,true)==ArmStepInterrupted, "watchdog interrupts permanently");
+  now+=1000*kMs; p.sequence=now; query.sequence=now;
+  check(step.request(p,now,true)==ArmStepActive, "new id after interruption");
+  first=step.next(now); step.complete(*first,1,now);
+  const auto refused_zero=step.next(now);
+  check(refused_zero && refused_zero->stop,"SDK refusal leads to zero");
+  step.complete(*refused_zero,1,now);
+  check(step.request(query,now,true)==(ArmStepInterrupted | ArmStepStopUnconfirmed),
+        "failed final zero preserves an unconfirmed stop on historical queries");
+  cancel.sequence=now;
+  check(step.request(cancel,now,false)==(ArmStepInterrupted | ArmStepStopUnconfirmed),
+        "repeat cancel cannot confirm a previously refused zero");
+  check(!step.request(original_start,now,true) && !step.next(now), "older ids cannot be replayed");
+  now+=kMs; p.sequence=now;
+  check(!step.request(p,now+2000*kMs,true), "a delayed new start cannot initiate motion");
+  check(step.request(p,now,true)==ArmStepActive, "fresh request may begin");
+  step.watch(now,false);
+  check(!step.next(now) && step.request(p,now,false)==ArmStepInterrupted,
+        "loss of control before the first pulse sends no motion");
+}
+
 void testArmMode()
 {
   constexpr std::uint64_t owner = 7;
@@ -78,8 +162,24 @@ void testArmMode()
   for (int i = 0; i < 19; ++i)
     check(!step(501) && !mode.ready(), "successful RPC alone grants no arm permission");
   check(!step(501) && mode.ready() && mode.inhibited(), "fresh stable regular mode grants arm permission only");
+  check(!mode.permitsStep(owner,now,true), "reservation alone is insufficient to move the base");
+  IpcCommand report; report.kind=IpcKind::Status; report.sequence=now;
+  report.reserved2=static_cast<std::uint16_t>(ArmActivity::Controlling);
+  mode.armActivity(report,now);
+  check(mode.permitsStep(owner,now,true) && !mode.permitsStep(owner+1,now,true) &&
+        !mode.permitsStep(owner,now,false), "only the arm owner with healthy priority can step");
   check(!step(501, 1) && mode.ready() && mode.inhibited(),
         "501/1 keeps an existing arm lease and keeps walking inhibited");
+  check(mode.permitsStep(owner,now,true), "an existing arm task may adjust the base in 501/1");
+  mode.bodySample(false,now);
+  check(mode.permitsStep(owner,now,true), "valid moving body feedback permits an ongoing adjustment");
+  mode.bodySample(std::nullopt,now);
+  check(!mode.permitsStep(owner,now,true), "non-finite body feedback cannot refresh the step permit");
+  mode.bodySample(true,now);
+  check(!mode.permitsStep(owner,now+101*kMs,true), "expired outlet heartbeats cannot authorize movement");
+  report.sequence=now; report.reserved2=static_cast<std::uint16_t>(ArmActivity::Inactive);
+  mode.armActivity(report,now);
+  check(!mode.permitsStep(owner,now,true), "arm release stops a step");
   check(!mode.command(IpcKind::ArmFinish, owner, now, true, false),
         "the native arm marker blocks mode restoration");
   check(mode.command(IpcKind::ArmFinish, owner, now, true, true), "confirmed arm handback requests restoration");
@@ -148,6 +248,32 @@ void testArmMode()
   for (int i = 0; i < 120; ++i)
     check(!step(501, 1) && mode.inhibited(), "persistent submode one keeps walking inhibited");
   check(mode.state() == ((4U << 8U) | 5U), "unconfirmed same-mode handback reaches its timeout");
+
+  mode.observe(observed(501),++now); mode.bodySample(true,now);
+  check(mode.resume(now,true,true),"operator recovery before testing a new adjustment");
+  engage_regular();
+  check(mode.command(IpcKind::ArmFinish,owner,now,true,true),"handback may start while a step is interrupted");
+  auto restore = [&](bool step_active) {
+    now += 100*kMs;
+    mode.observe(observed(501),now); mode.bodySample(true,now);
+    return mode.advance(now,true,true,step_active);
+  };
+  for (int i=0;i<15;++i)
+    check(!restore(true) && mode.inhibited(),"in-flight SDK step blocks restoration even if body seems still");
+  mode.stepRpcComplete(now,true,true);
+  for (int i=0;i<9;++i)
+    check(!restore(false) && mode.inhibited(),"standing dwell follows confirmed final zero");
+  check(!restore(false) && !mode.inhibited(),"handback completes after zero and fresh standing dwell");
+  engage_regular();
+  mode.stepRpcComplete(now,true,false);
+  check(!mode.ready() && mode.inhibited(),"failed zero revokes arm grant and locks ordinary walking");
+  for (int i=0;i<16;++i) {
+    restore(false);
+    check(!mode.resume(now,true,true),"operator recovery waits out possible RPC effects and a standing dwell");
+  }
+  restore(false);
+  check(!mode.resume(now,true,true,true),"resume never races an in-flight pulse");
+  check(mode.resume(now,true,true),"fresh stable body and completed step allow operator recovery");
 }
 }
 
@@ -406,5 +532,6 @@ int main()
           "ordinary resume cannot reopen velocity during an arm reservation");
   }
   testArmMode();
+  testArmStep();
   std::cout << "loco_sink checks=" << checks << "\n";
 }

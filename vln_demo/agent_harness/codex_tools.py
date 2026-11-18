@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 from jsonschema import Draft202012Validator
 
+from .arm_control import ARM_STEP_MAX_TRANSLATION_M, ARM_STEP_MAX_TURN_DEG
 from .model_projection import default_status_sections, status_sections
 from .motion_plan import calibration
 from .navigation_manual import tool_description
@@ -193,6 +194,8 @@ def catalogue(camera=None, controller=None):
              "yaw_deg": described(NUMBER, "绕机身 +Z 轴的偏航角，单位为度。按固定轴 X、Y、Z 的顺序组合。"),
              "relative": {"type": "boolean", "default": False,
                           "description": "false 指定机身系绝对目标。true 在当前指令位姿上增加机身系位移，并绕机身固定轴旋转。"},
+             "wait_for_arrival": {"type": "boolean", "default": True,
+                                  "description": "设为 false 时轨迹受理后立即返回，可接着调用 robot_arm_step 调整站位。"},
              "speed_m_s": {"type": "number", "exclusiveMinimum": 0, "maximum": ARM_MAX_SPEED_M_S,
                            "description": "可选，手的移动速度上限 m/s，省略时 %s；关节转速另有上限，"
                                           "实际常比它慢，回执的 duration_s 是实际用时。" % _speed(ARM_DEFAULT_SPEED_M_S)}},
@@ -200,6 +203,19 @@ def catalogue(camera=None, controller=None):
         angles = ("roll_deg", "pitch_deg", "yaw_deg")
         tools["robot_arm_move"]["inputSchema"]["dependentRequired"] = {
             angle: [other for other in angles if other != angle] for angle in angles}
+        tools["robot_arm_step"] = spec(
+            describe("robot_arm_step"),
+            {"request_id": REQUEST_ID, "reason": REASON,
+             "forward_m": {"type": "number", "minimum": -ARM_STEP_MAX_TRANSLATION_M,
+                           "maximum": ARM_STEP_MAX_TRANSLATION_M, "default": 0,
+                           "description": "机身前向位移，单位米，负值后退。"},
+             "left_m": {"type": "number", "minimum": -ARM_STEP_MAX_TRANSLATION_M,
+                        "maximum": ARM_STEP_MAX_TRANSLATION_M, "default": 0,
+                        "description": "机身左向位移，单位米，负值向右。"},
+             "turn_deg": {"type": "number", "minimum": -ARM_STEP_MAX_TURN_DEG,
+                          "maximum": ARM_STEP_MAX_TURN_DEG, "default": 0,
+                          "description": "相对机身的转角，单位度，正值左转，负值右转。"}},
+            ["request_id", "reason"])
         tools["robot_arm_release"] = spec(
             describe("robot_arm_release"),
             {"request_id": REQUEST_ID, "reason": REASON}, ["request_id", "reason"])

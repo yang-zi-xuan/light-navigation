@@ -163,8 +163,13 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIn('楼梯和坡道没有验证过', initialized.instructions)
                             self.assertNotIn('<!--', initialized.instructions)
                             listed = {tool.name: tool for tool in (await client.list_tools()).tools}
-                            self.assertEqual(len(listed), 15)
-                            self.assertTrue({'robot_arm_move', 'robot_arm_release'} <= set(listed))
+                            self.assertEqual(len(listed), 16)
+                            self.assertTrue({'robot_arm_move', 'robot_arm_step', 'robot_arm_release'} <= set(listed))
+                            step = listed['robot_arm_step'].input_schema
+                            self.assertEqual(step['required'], ['request_id', 'reason'])
+                            for axis, limit in (('forward_m', .10), ('left_m', .10), ('turn_deg', 10)):
+                                self.assertEqual(step['properties'][axis]['minimum'], -limit)
+                                self.assertEqual(step['properties'][axis]['maximum'], limit)
                             schema = listed['robot_arm_move'].input_schema
                             self.assertEqual(schema['required'], ['request_id', 'reason', 'side', 'x', 'y', 'z'])
                             self.assertFalse({'anyOf', 'oneOf'} & set(schema))
@@ -206,8 +211,9 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     initialized = await client.initialize()
                     self.assertNotIn('## 手臂', initialized.instructions)
                     self.assertNotIn('robot_arm_move', initialized.instructions)
+                    self.assertNotIn('robot_arm_step', initialized.instructions)
                     names = {tool.name for tool in (await client.list_tools()).tools}
-                    self.assertFalse({'robot_arm_move', 'robot_arm_release'} & names)
+                    self.assertFalse({'robot_arm_move', 'robot_arm_step', 'robot_arm_release'} & names)
                     reply = await client.call_tool('robot_arm_move', {
                         'request_id': 'a1', 'reason': 'test', 'side': 'left', 'x': 0.3, 'y': 0.2, 'z': 0.2})
                     self.assertTrue(reply.is_error)

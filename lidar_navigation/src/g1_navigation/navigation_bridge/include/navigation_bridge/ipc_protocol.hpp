@@ -10,13 +10,18 @@ constexpr std::uint32_t kIpcMagic = 0x47314E42U;
 constexpr std::uint16_t kIpcVersion = 4U;
 enum class IpcKind : std::uint16_t {
   Command = 1, Status = 2, Resume = 3, Pause = 4, Enable = 5, Clear = 6,
-  ArmReserve = 7, ArmEnter = 8, ArmFinish = 9, ArmAbort = 10
+  ArmReserve = 7, ArmEnter = 8, ArmFinish = 9, ArmAbort = 10,
+  ArmStep = 11, ArmStepStatus = 12, ArmStepCancel = 13
 };
 enum StatusFlag : std::uint32_t {
   Fusion = 1U, ManualLatched = 2U, RemoteActive = 4U, RemoteFresh = 8U,
   Ready = 16U, OperationAccepted = 32U, Paused = 64U, Holding = 128U,
-  ArmRegularReserved = 256U, ArmVelocityInhibited = 512U
+  ArmRegularReserved = 256U, ArmVelocityInhibited = 512U,
+  ArmStepActive = 1024U, ArmStepFinished = 2048U, ArmStepInterrupted = 4096U,
+  ArmStepStopUnconfirmed = 8192U
 };
+// Only arm-outlet Status datagrams carry this field. Older status clients send zero.
+enum class ArmActivity : std::uint16_t {Unreported, Controlling, Inactive};
 enum class ArmModePhase : std::uint8_t {Idle, Reserved, Entering, Ready, Restoring, Failed};
 enum class ArmModeFailure : std::uint8_t {
   None, UnsupportedMode, Disabled, Unsafe, TelemetryTimeout, Refused, ReadbackTimeout,
@@ -87,6 +92,20 @@ inline bool isArmModeCommand(IpcKind kind)
   return kind >= IpcKind::ArmReserve && kind <= IpcKind::ArmAbort;
 }
 
+inline bool isArmStepCommand(IpcKind kind)
+{
+  return kind >= IpcKind::ArmStep && kind <= IpcKind::ArmStepCancel;
+}
+
+inline bool validArmStepTarget(const IpcCommand &p)
+{
+  // Body-relative metres forward / left, and degrees counter-clockwise.
+  // Permit the representational error incurred by packing valid doubles as floats.
+  const double length = std::hypot(static_cast<double>(p.lx), static_cast<double>(p.ly));
+  return std::isfinite(length) && length <= 0.10000001 && std::isfinite(p.rx) &&
+    std::abs(p.rx) <= 10 && (length > 0 || p.rx != 0);
+}
+
 // After admission at 501/0, this controller also reports 501/1 while driving the arms.
 constexpr bool isRegularArmOperatingMode(int fsm_id, int fsm_mode)
 {
@@ -100,9 +119,13 @@ inline std::uint64_t armModeOwner(const IpcCommand &command)
 
 inline bool validIpcCommand(const IpcCommand &command)
 {
-  return command.magic == kIpcMagic && command.version == kIpcVersion &&
-         command.size == sizeof(IpcCommand) &&
-         (command.kind == IpcKind::Command || command.kind == IpcKind::Status || command.kind == IpcKind::Resume ||
+  if (command.magic != kIpcMagic || command.version != kIpcVersion ||
+      command.size != sizeof(IpcCommand)) return false;
+  if (isArmStepCommand(command.kind))
+    return armModeOwner(command) && command.sequence && !command.keys && !command.reserved2 &&
+      command.ry == 0 && (command.kind == IpcKind::ArmStep ? validArmStepTarget(command) :
+        command.lx == 0 && command.ly == 0 && command.rx == 0);
+  return (command.kind == IpcKind::Command || command.kind == IpcKind::Status || command.kind == IpcKind::Resume ||
           command.kind == IpcKind::Pause || command.kind == IpcKind::Enable || command.kind == IpcKind::Clear ||
           (isArmModeCommand(command.kind) && armModeOwner(command))) &&
          std::isfinite(command.lx) && std::isfinite(command.ly) && std::isfinite(command.rx) && std::isfinite(command.ry) &&

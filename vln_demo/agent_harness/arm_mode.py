@@ -8,10 +8,13 @@ import struct
 import threading
 import time
 
+from .arm_control import ARM_STEP_OPS, valid_arm_step
+
 _MAGIC, _VERSION = 0x47314E42, 4
 _COMMAND = struct.Struct("<IHHIIQffffHHI")
 _STATUS = struct.Struct("<IHHQQQIIqqBBHhh")
 _STATUS_REQUEST, _RESERVE, _ENTER, _FINISH, _ABORT = 2, 7, 8, 9, 10
+_STEP_START, _STEP_QUERY, _STEP_CANCEL = 11, 12, 13
 _ACCEPTED, _REGULAR_RESERVED, _VELOCITY_INHIBITED = 32, 256, 512
 _IDLE, _READY, _FAILED = 0, 3, 5
 _REGULAR, _WALK_RUN = (501, 0), (802, 0)
@@ -24,10 +27,11 @@ class ModeOutletClient:
     def __init__(self, path=None):
         self.path = path or os.getenv("G1_NAVIGATION_BRIDGE_SOCKET", "/tmp/g1_navigation_bridge.sock")
 
-    def request(self, kind, owner=0):
-        sequence = time.monotonic_ns()
+    def request(self, kind, owner=0, *, sequence=None, axes=(0, 0, 0, 0)):
+        if sequence is None:
+            sequence = time.monotonic_ns()
         packet = _COMMAND.pack(_MAGIC, _VERSION, kind, _COMMAND.size, owner >> 32, sequence,
-                               0, 0, 0, 0, 0, 0, owner & 0xffffffff)
+                               *axes, 0, 0, owner & 0xffffffff)
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
                 client.settimeout(0.7)
@@ -41,7 +45,9 @@ class ModeOutletClient:
         if (magic, version, size, reply) != (_MAGIC, _VERSION, _STATUS.size, sequence) or not boot or sink != 2:
             return None
         code = transition >> 8
+        step_status = {1024: "executing", 2048: "finished", 4096: "interrupted"}.get(flags & 7168)
         return {"boot": boot, "accepted": bool(flags & _ACCEPTED), "phase": transition & 0xff,
+                "step_status": step_status, "stop_unconfirmed": bool(flags & 8192),
                 "error": _ERRORS[code] if code < len(_ERRORS) else "arm_mode_unknown_error",
                 "mode": (fsm, mode), "controller_state": state,
                 "reserved": bool(flags & _REGULAR_RESERVED), "inhibited": bool(flags & _VELOCITY_INHIBITED)}
@@ -59,6 +65,26 @@ class ArmModeBridge:
 
     def request(self, payload):
         op = payload["op"]
+        if op in ARM_STEP_OPS:
+            return self.step(payload)
+        if op == "arm_state" and payload.get("owner"):
+            with self.lock:
+                lease = self.lease
+            reply = self.arm.request(payload)
+            arm = reply.get("arm") or {}
+            controller = arm.get("controller") or {}
+            trajectory = arm.get("trajectory") or {}
+            controlling = (arm.get("engaged") and arm.get("state") in ("holding", "moving") and
+                           controller.get("arm_regular_reserved") and controller.get("arm_sdk_available") and
+                           controller.get("fsm_id") == 501 and controller.get("fsm_mode") in (0, 1) and
+                           (not trajectory.get("active") or trajectory.get("owner") == payload["owner"]))
+            with self.lock:
+                if (controlling and lease and self.lease is lease and
+                        lease["owner"] == payload["owner"] and not self.restoring):
+                    # The SDK checks the start packet's age against this host's monotonic clock.
+                    return {**reply, "arm_reservation_id": lease["id"],
+                            "arm_step_sequence": time.monotonic_ns()}
+            return reply
         if op == "arm_engage":
             return self.engage(payload)
         if op == "arm_release":
@@ -72,14 +98,67 @@ class ArmModeBridge:
                             "dispatched": False}
         return self.arm.request(payload)
 
+    def step(self, payload):
+        kind = {"arm_step": _STEP_START, "arm_step_query": _STEP_QUERY,
+                "arm_step_cancel": _STEP_CANCEL}[payload["op"]]
+        sequence = payload.get("id")
+        if type(sequence) is not int or not 0 < sequence < (1 << 64):
+            return {"ok": False, "accepted": False, "error": "invalid_arm_step_id", "dispatched": False}
+        axes = tuple(payload.get(key, 0) for key in ("forward_m", "left_m", "turn_deg")) + (0,)
+        if kind == _STEP_START and not valid_arm_step(*axes[:3]):
+            return {"ok": False, "accepted": False, "error": "invalid_arm_step", "dispatched": False}
+        with self.lock:
+            lease = self.lease
+            if (not lease or lease["owner"] != payload.get("owner") or
+                    lease["id"] != payload.get("reservation_id") or (self.restoring and kind == _STEP_START)):
+                return {"ok": False, "accepted": False, "error": "arm_reservation_owner_mismatch",
+                        "dispatched": False}
+            if kind == _STEP_START:
+                if lease.get("step_id") not in (None, sequence):
+                    return {"ok": False, "accepted": False, "error": "arm_step_busy", "dispatched": False}
+                if lease.get("step_id") == sequence and lease["step_axes"] != axes:
+                    return {"ok": False, "accepted": False, "error": "arm_step_id_conflict", "dispatched": False}
+                lease["step_id"] = sequence
+                lease["step_axes"] = axes
+        return self.step_command(lease, kind, sequence, axes if kind == _STEP_START else (0, 0, 0, 0))
+
+    def step_command(self, lease, kind, sequence, axes=(0, 0, 0, 0)):
+        reply = self.mode.request(kind, lease["token"], sequence=sequence, axes=axes)
+        if not reply or reply["boot"] != lease["boot"]:
+            return {"ok": False, "error": "arm_step_feedback_lost", "outcome_unknown": True}
+        status = reply.get("step_status")
+        if reply.get("stop_unconfirmed"):
+            return {"ok": False, "accepted": True, "status": "interrupted", "error": "arm_step_stop_unconfirmed",
+                    "stop_unconfirmed": True, "outcome_unknown": True, "displacement_verified": False}
+        if (kind == _STEP_START and not reply["accepted"]) or status in ("finished", "interrupted"):
+            with self.lock:
+                if lease.get("step_id") == sequence:
+                    lease.pop("step_id", None)
+        if not reply["accepted"]:
+            return {"ok": False, "accepted": False, "error": reply.get("error") or "arm_step_refused",
+                    "dispatched": False}
+        if status not in ("executing", "finished", "interrupted"):
+            return {"ok": False, "error": "arm_step_status_unconfirmed", "outcome_unknown": True}
+        return {"ok": status != "interrupted", "accepted": True, "status": status,
+                "displacement_verified": False}
+
+    def stop_current_step(self, lease):
+        with self.lock:
+            sequence = lease.get("step_id") if lease else None
+        if sequence is None:
+            return None
+        return self.step_command(lease, _STEP_CANCEL, sequence)
+
     def abort(self, lease):
         self.mode.request(_ABORT, lease["token"])
 
     def cancel_transitions(self):
         with self.lock:
+            lease = self.lease
             for operation in (self.pending, self.restoring):
                 if operation:
                     operation[1].set()
+        self.stop_current_step(lease)
 
     def wait_mode(self, lease, predicate, cancelled, timeout=7.0):
         deadline = time.monotonic() + timeout
@@ -113,7 +192,8 @@ class ArmModeBridge:
             if self.pending or self.lease or self.restoring:
                 return {"ok": False, "accepted": False, "error": "arm_mode_busy"}
             self.pending = owner, cancelled
-        lease = {"owner": owner, "token": secrets.randbits(64) or 1, "navigation_cleared": False}
+        lease = {"owner": owner, "token": secrets.randbits(64) or 1, "id": secrets.token_hex(16),
+                 "navigation_cleared": False}
         reserved = engaged = False
 
         def failed(error, **facts):
@@ -177,6 +257,7 @@ class ArmModeBridge:
     def cancel(self, payload):
         owner = payload.get("owner")
         with self.lock:
+            lease = self.lease if self.lease and self.lease["owner"] == owner else None
             pending = self.pending
             if pending and pending[0] == owner:
                 pending[1].set()
@@ -187,7 +268,10 @@ class ArmModeBridge:
                 restoring[1].set()
             else:
                 restoring = None
+        step = self.stop_current_step(lease) if not payload.get("id") else None
         reply = self.arm.request(payload)
+        if step is not None:
+            reply = {**reply, "arm_step_stop": step}
         if pending or restoring:
             return {**reply, "ok": True, "cancelled": True}
         return reply
@@ -205,6 +289,7 @@ class ArmModeBridge:
             self.restoring = owner, cancelled
         release_accepted = False
         try:
+            self.stop_current_step(lease)
             reply = self.arm.request(payload)
             if lease is None or not reply.get("accepted"):
                 return reply

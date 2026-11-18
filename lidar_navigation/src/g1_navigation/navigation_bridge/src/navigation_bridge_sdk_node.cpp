@@ -1,4 +1,5 @@
 #include "navigation_bridge/arm_mode_coordinator.hpp"
+#include "navigation_bridge/arm_step.hpp"
 #include "navigation_bridge/arm_sdk_startup.hpp"
 #include "navigation_bridge/loco_sink.hpp"
 #include "navigation_bridge/outlet_core.hpp"
@@ -247,20 +248,21 @@ private:
   UnixDatagramReceiver socket_;
 };
 
-bool bodyStationary(const LowState_ &message)
+std::optional<bool> bodyStationary(const LowState_ &message)
 {
   const auto &rpy = message.imu_state().rpy();
   const auto &gyro = message.imu_state().gyroscope();
   if (!std::isfinite(rpy[0]) || !std::isfinite(rpy[1]) ||
-      std::abs(rpy[0]) > 0.3 || std::abs(rpy[1]) > 0.3 ||
-      !std::isfinite(gyro[0]) || !std::isfinite(gyro[1]) || !std::isfinite(gyro[2]) ||
-      std::hypot(gyro[0], gyro[1], gyro[2]) > 0.35) return false;
+      !std::isfinite(gyro[0]) || !std::isfinite(gyro[1]) || !std::isfinite(gyro[2]))
+    return std::nullopt;
+  bool still = std::abs(rpy[0]) <= 0.3 && std::abs(rpy[1]) <= 0.3 &&
+    std::hypot(gyro[0], gyro[1], gyro[2]) <= 0.35;
   for (std::size_t i = 0; i < 12; ++i) {
     const auto &motor = message.motor_state()[i];
-    if (!std::isfinite(motor.q()) || !std::isfinite(motor.dq()) || std::abs(motor.dq()) > 0.15)
-      return false;
+    if (!std::isfinite(motor.q()) || !std::isfinite(motor.dq())) return std::nullopt;
+    if (std::abs(motor.dq()) > 0.15) still = false;
   }
-  return true;
+  return still;
 }
 
 bool armMarkerAbsent(const std::string &arm_marker)
@@ -308,14 +310,23 @@ int main(int argc, char **argv)
       loco ? SinkKind::Loco : SinkKind::Stick, loco);
     const auto arm_marker = "/tmp/g1_arm_outlet_" + std::to_string(::getuid()) + ".engaged";
     const auto command_expiry = static_cast<std::int64_t>(
-      (options.loco.command_duration_s + options.rpc_timeout_s) * 1e9);
+      (std::max(options.loco.command_duration_s, ArmStep::kMaxPulseSeconds) + options.rpc_timeout_s) * 1e9);
     ArmModeCoordinator arm_mode(options.auto_arm_mode, command_expiry);
+    ArmStep arm_step;
     arm::NativeBodyClock body_clock;
     if (loco && !armMarkerAbsent(arm_marker)) {
       arm_mode.requireRecovery();
       core.inhibitArmVelocity(true);
     }
     std::mutex output_mutex;
+    // All callers hold output_mutex. The native arm outlet's fresh heartbeat
+    // distinguishes active control from takeover, release or a leftover marker.
+    auto permits_step = [&](std::uint64_t owner, std::int64_t now) {
+      return loco && arm_mode.permitsStep(owner, now, safeForArmMode(core.status(now)));
+    };
+    auto watch_step = [&](std::int64_t now) {
+      if (arm_step.active()) arm_step.watch(now, permits_step(arm_step.owner(), now));
+    };
     std::unique_ptr<ChannelSubscriber<WirelessController_>> remote;
     std::unique_ptr<ChannelSubscriber<LowState_>> low_remote;
     if (options.fusion) {
@@ -327,6 +338,7 @@ int main(int argc, char **argv)
         core.remote({message.lx(), message.ly(), message.rx(), message.ry(), message.keys()},
           RemoteSource::WirelessController, now);
         if (arm_mode.inhibited()) arm_mode.watch(now, safeForArmMode(core.status(now)));
+        watch_step(now);
         if (core.neutralFailed()) running.store(false);
       }, 1);
       low_remote = std::make_unique<ChannelSubscriber<LowState_>>("rt/lowstate");
@@ -342,6 +354,7 @@ int main(int argc, char **argv)
         }
         core.remote(input, RemoteSource::LowState, now);
         if (arm_mode.inhibited()) arm_mode.watch(now, safeForArmMode(core.status(now)));
+        watch_step(now);
         if (core.neutralFailed()) running.store(false);
       }, 1);
     }
@@ -355,6 +368,7 @@ int main(int argc, char **argv)
         while (running.load(std::memory_order_acquire)) {
           const auto seen = driver.step(steadyNs(), api, *loco_sink);
           int requested = 0;
+          std::optional<ArmStep::Pulse> pulse;
           {
             std::lock_guard<std::mutex> guard(output_mutex);
             const auto now = steadyNs();
@@ -363,14 +377,33 @@ int main(int argc, char **argv)
               arm_mode.observe(*seen, now);
             }
             if (arm_mode.inhibited()) {
-              requested = arm_mode.advance(now, safeForArmMode(core.status(now)), armMarkerAbsent(arm_marker));
+              requested = arm_mode.advance(now, safeForArmMode(core.status(now)),
+                                           armMarkerAbsent(arm_marker), arm_step.active());
               core.inhibitArmVelocity(arm_mode.inhibited());
             }
+            watch_step(now);
+            if (!running.load(std::memory_order_acquire)) arm_step.interrupt();
+            pulse = arm_step.next(now);
+          }
+          if (pulse) {
+            const auto &v = pulse->velocity;
+            int code = -1;
+            try {
+              code = api.setVelocity(v.vx, v.vy, v.omega, pulse->duration_s);
+            } catch (const std::exception &error) {
+              std::fprintf(stderr, "navigation_bridge_sdk: arm step RPC failed: %s\n", error.what());
+            }
+            std::lock_guard<std::mutex> guard(output_mutex);
+            const auto now = steadyNs();
+            watch_step(now);
+            arm_step.complete(*pulse, code, now);
+            arm_mode.stepRpcComplete(now, pulse->stop, code == 0);
           }
           if (requested) {
             std::lock_guard<std::mutex> guard(output_mutex);
             const auto now = steadyNs();
-            if (!arm_mode.permitWrite(now, safeForArmMode(core.status(now)), armMarkerAbsent(arm_marker)))
+            if (arm_step.active() ||
+                !arm_mode.permitWrite(now, safeForArmMode(core.status(now)), armMarkerAbsent(arm_marker)))
               requested = 0;
           }
           if (requested && running.load(std::memory_order_acquire)) {
@@ -397,6 +430,12 @@ int main(int argc, char **argv)
           }
           std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
+        bool stop_step = false;
+        {
+          std::lock_guard<std::mutex> guard(output_mutex);
+          stop_step = arm_step.active();
+        }
+        if (stop_step) api.setVelocity(0, 0, 0, static_cast<float>(options.loco.neutral_duration_s));
         driver.finish(api, *loco_sink);
       });
     }
@@ -422,11 +461,20 @@ int main(int argc, char **argv)
           if (bytes != static_cast<ssize_t>(sizeof(packet)) || !validIpcCommand(packet)) continue;
           std::lock_guard<std::mutex> guard(output_mutex);
           const auto now = steadyNs();
+          arm_mode.armActivity(packet, now);
           const auto priority = core.status(now);
           arm_mode.watch(now, safeForArmMode(priority));
+          watch_step(now);
           IpcStatus status;
           bool reply = true;
-          if (isArmModeCommand(packet.kind)) {
+          if (isArmStepCommand(packet.kind)) {
+            const auto owner = armModeOwner(packet);
+            const bool permitted = packet.kind == IpcKind::ArmStepCancel ?
+              arm_mode.owns(owner) : permits_step(owner, now);
+            const auto outcome = arm_step.request(packet, now, permitted);
+            status = core.status(now, packet.sequence, outcome != 0);
+            status.flags |= outcome;
+          } else if (isArmModeCommand(packet.kind)) {
             const bool accepted = loco && arm_mode.command(packet.kind, armModeOwner(packet), now,
               safeForArmMode(priority), armMarkerAbsent(arm_marker));
             if (accepted && packet.kind == IpcKind::ArmAbort && !arm_mode.inhibited()) core.holdForResume();
@@ -434,13 +482,14 @@ int main(int argc, char **argv)
             status = core.status(now, packet.sequence, accepted);
           } else {
             if (packet.kind == IpcKind::Resume && loco && arm_mode.inhibited() &&
-                arm_mode.resume(now, remoteNeutral(priority), armMarkerAbsent(arm_marker))) {
+                arm_mode.resume(now, remoteNeutral(priority), armMarkerAbsent(arm_marker), arm_step.active())) {
               core.inhibitArmVelocity(false);
             }
             reply = core.packet(packet, now, status);
           }
           if (reply) {
             arm_mode.watch(now, safeForArmMode(status));
+            watch_step(now);
             status.reserved2 = arm_mode.state();
             if (arm_mode.ready()) status.flags |= ArmRegularReserved;
             ::sendto(receiver.fd(), &status, sizeof(status), MSG_DONTWAIT,
@@ -452,7 +501,9 @@ int main(int argc, char **argv)
       }
       {
         std::lock_guard<std::mutex> guard(output_mutex);
-        core.tick(steadyNs());
+        const auto now = steadyNs();
+        core.tick(now);
+        watch_step(now);
         if (core.neutralFailed()) running.store(false);
       }
     }
