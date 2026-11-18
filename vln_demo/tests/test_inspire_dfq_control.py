@@ -1,9 +1,12 @@
 """DFQ feedback tests for mixed statuses and acknowledgment without movement."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 from agent_harness.inspire_dfq_control import InspireDFQController
+from agent_harness.inspire_hand_protocol import InspireHandError
 from test_inspire_hand_control import FakeHand
 
 
@@ -26,6 +29,7 @@ class DFQHand(FakeHand):
         if self.follows:
             self.data["positions"][axis] = angle
             self.data["statuses"][axis] = 2
+        self.angle_written.set()
 
 
 class DFQControllerTests(unittest.TestCase):
@@ -58,15 +62,47 @@ class DFQControllerTests(unittest.TestCase):
             self.assertEqual(("axis_angle", 3, 260), writes[-1])
             self.assertFalse(hand.writes())
 
-    def test_index_waits_when_thumb_motion_cannot_be_confirmed(self):
+    def test_thumb_timeout_expires_the_index_plan_before_the_index_step(self):
         hand = self.index_hand([5, 0, 0, 225, 339, 222], follows=False)
         with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
-            result = controller.move_axis("open", "test", "right", "index", 260, .5)
+            request = ("open", "test", "right", "index", 260, .5)
+            result = controller.move_axis(*request)
             self.assertEqual("target_not_reached", result["error"])
-            self.assertTrue(result["outcome_unknown"])
+            self.assertEqual("expired", result["status"])
+            self.assertFalse(result["outcome_unknown"])
+            self.assertFalse(result["reached"])
             self.assertIn(result["finger"], ("thumb_bend", "thumb_rotation"))
             self.assertEqual([], result["completed_steps"])
             self.assertEqual(225, hand.data["angle_targets"][3])
+            self.assertEqual(result, controller.move_axis(*request))
+            writes = [event for event in hand.events if event[0] == "axis_angle"]
+            self.assertEqual(1, len(writes))
+            hand.follows = True
+            result = controller.move_axis("curl", "test", "right", "pinky", 100, .5)
+            self.assertTrue(result["reached"], result)
+
+    def test_pinky_command_supersedes_an_index_plan_during_thumb_clearance(self):
+        hand = self.index_hand([5, 0, 0, 225, 339, 222], follows=False)
+        request = ("open", "test", "right", "index", 260, 3.0)
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(controller.move_axis, *request)
+                self.assertTrue(hand.angle_written.wait(2))
+                hand.follows = True
+                replacement = controller.move_axis("curl", "test", "right", "pinky", 100, .5)
+                self.assertTrue(replacement["reached"], replacement)
+                original = pending.result(timeout=2)
+            self.assertEqual("superseded", original["status"])
+            self.assertFalse(original["reached"])
+            self.assertFalse(original["outcome_unknown"])
+            self.assertEqual([], original["completed_steps"])
+            self.assertEqual(original, controller.move_axis(*request))
+            first, second = [event for event in hand.events if event[0] == "axis_angle"]
+            self.assertIn(first[1], (4, 5))
+            self.assertEqual(original["planned_steps"][0]["target"], first[2])
+            self.assertEqual(("axis_angle", 0, 100), second)
+            self.assertEqual(225, hand.data["angle_targets"][3])
+            self.assertFalse(hand.writes())
 
     def test_index_writes_only_its_own_target_on_clear_path(self):
         hand = self.index_hand([152, 0, 0, 220, 988, 325])
@@ -128,13 +164,136 @@ class DFQControllerTests(unittest.TestCase):
             self.assertTrue(result["reached"], result)
             self.assertEqual([("angles", targets)], hand.writes("angles"))
 
-    def test_ack_without_measured_motion_attempts_position_hold(self):
-        hand = DFQHand(follows=False)
+    def test_whole_hand_timeout_writes_no_hold_and_accepts_a_new_axis_command(self):
+        class HandWithSettlingThumb(DFQHand):
+            def write_axis_angle(self, axis, angle):
+                super().write_axis_angle(axis, angle)
+                self.data["positions"][5] = 701
+
+        hand = HandWithSettlingThumb(follows=False)
+        hand.data["positions"][5] = hand.data["angle_targets"][5] = 686
+        target = [100, 150, 100, 100, 100, 701]
+        request = ("attempt", "test", "right", target, .5)
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            result = controller.move(*request)
+            self.assertFalse(result["reached"])
+            self.assertTrue(result["dispatched"])
+            self.assertEqual("expired", result["status"])
+            self.assertEqual("target_not_reached", result["error"])
+            self.assertFalse(result["outcome_unknown"])
+            self.assertEqual(result, controller.move(*request))
+            self.assertEqual(result, controller.query("attempt"))
+            self.assertEqual([("angles", target)], hand.writes("angles"))
+            hand.follows = True
+            result = controller.move_axis("curl", "test", "right", "pinky", 60, .5)
+            self.assertTrue(result["reached"], result)
+            self.assertEqual(701, result["positions"][5])
+            self.assertEqual([60, 150, 100, 100, 100, 701], hand.data["angle_targets"])
+            stopped = controller.stop("stop", "test", "right")
+            self.assertTrue(stopped["physical_hold_confirmed"], stopped)
+            self.assertEqual([60, 100, 100, 100, 100, 701], hand.data["angle_targets"])
+
+    def test_single_axis_timeout_leaves_the_target_until_a_replacement(self):
+        hand = self.index_hand([100] * 6, follows=False)
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            result = controller.move_axis("first", "test", "right", "pinky", 50, .5)
+            self.assertEqual("expired", result["status"])
+            self.assertFalse(result["reached"])
+            self.assertFalse(result["outcome_unknown"])
+            hand.follows = True
+            result = controller.move_axis("next", "test", "right", "pinky", 80, .5)
+            self.assertTrue(result["reached"], result)
+            self.assertEqual([("axis_angle", 0, 50), ("axis_angle", 0, 80)],
+                             [event for event in hand.events if event[0] == "axis_angle"])
+
+    def test_new_axis_command_supersedes_an_inflight_move_but_replaying_its_id_does_not(self):
+        hand = self.index_hand([100] * 6, follows=False)
+        sent = threading.Event()
+        hand.angle_callback = lambda _: sent.set()
+        target = [90] * 6
+        request = ("first", "test", "right", target, 3.0)
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(controller.move, *request)
+                self.assertTrue(sent.wait(2))
+                self.assertEqual("executing", controller.move(*request)["status"])
+                conflict = controller.move("first", "test", "right", [89] * 6, 3.0)
+                self.assertEqual("request_id_conflict", conflict["error"])
+                self.assertFalse(pending.done())
+                hand.follows = True
+                new = controller.move_axis("next", "test", "right", "pinky", 60, .5)
+                self.assertTrue(new.get("reached"), new)
+                first = pending.result(timeout=2)
+            self.assertEqual("superseded", first["status"])
+            self.assertFalse(first["reached"])
+            self.assertEqual(first, controller.move(*request))
+            self.assertEqual([("angles", target)], hand.writes("angles"))
+            self.assertEqual([("axis_angle", 0, 60)],
+                             [event for event in hand.events if event[0] == "axis_angle"])
+
+    def test_explicit_stop_keeps_priority_over_a_new_motion(self):
+        hand = self.index_hand([100] * 6, follows=False)
+        sent, hold_sent, finish_stop = threading.Event(), threading.Event(), threading.Event()
+
+        def after_angles_write(fake):
+            if fake.data["angle_targets"] == [100] * 6:
+                hold_sent.set()
+                finish_stop.wait(2)
+            else:
+                sent.set()
+
+        hand.angle_callback = after_angles_write
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pending = pool.submit(controller.move, "first", "test", "right", [85] * 6, 3.0)
+                self.assertTrue(sent.wait(2))
+                stop = pool.submit(controller.stop, "stop", "test", "right")
+                try:
+                    self.assertTrue(hold_sent.wait(2))
+                    blocked = controller.move_axis("next", "test", "right", "pinky", 60, .5)
+                    self.assertFalse(blocked["dispatched"], blocked)
+                finally:
+                    finish_stop.set()
+                self.assertTrue(stop.result(timeout=2)["physical_hold_confirmed"])
+                self.assertFalse(pending.result(timeout=2)["reached"])
+            self.assertEqual([("angles", [85] * 6), ("angles", [100] * 6)], hand.writes("angles"))
+            self.assertFalse(any(event[0] == "axis_angle" for event in hand.events))
+
+    def test_legacy_whole_hand_timeout_allows_a_new_command_after_restart(self):
+        hand = self.index_hand([1000, 298, 297, 1000, 994, 686])
+        hand.data["angle_targets"][5] = 701
+        with tempfile.TemporaryDirectory() as directory:
+            args = dict(request_id="legacy", reason="test", side="right",
+                        angles=[300, 300, 300, 1000, 1000, 745], duration_s=4.0)
+            with self.controller(hand, directory) as controller:
+                controller._begin("legacy", controller._signature("dfq_move", args), "right")
+                controller._save("legacy", {
+                    "ok": False, "accepted": True, "side": "right", "dispatched": True,
+                    "status": "outcome_unknown", "outcome_unknown": True, "reached": False,
+                    "error": "target_not_reached", "start_positions": [1000] * 6, "target": args["angles"],
+                    "positions": list(hand.data["positions"]), "hold_confirmed": False})
+            with self.controller(hand, directory) as restarted:
+                result = restarted.move_axis("curl", "test", "right", "pinky", 300, .5)
+                self.assertTrue(result.get("reached"), result)
+                self.assertEqual(701, hand.data["angle_targets"][5])
+                self.assertFalse(restarted.move(**args)["reached"])
+                self.assertEqual([], hand.writes("angles"))
+                self.assertEqual([("axis_angle", 0, 300)],
+                                 [event for event in hand.events if event[0] == "axis_angle"])
+
+    def test_lost_write_ack_is_still_unknown_and_prevents_an_automatic_retry(self):
+        hand = DFQHand()
+        hand.angle_error = InspireHandError("serial_timeout", dispatched=True, outcome_unknown=True)
         with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
             result = self.move(controller)
-            self.assertFalse(result["reached"])
-            self.assertTrue(result["hold_confirmed"], result)
-            self.assertEqual([100] * 6, hand.writes("angles")[-1][1])
+            self.assertTrue(result["outcome_unknown"])
+            hand.angle_error = None
+            self.assertEqual(result, self.move(controller))
+            blocked = controller.move_axis("curl", "test", "right", "pinky", 60, .5)
+            self.assertEqual("unresolved_hand_motion", blocked["error"])
+            self.assertFalse(blocked["dispatched"])
+            self.assertEqual(1, len(hand.writes("angles")))
+            self.assertFalse(any(event[0] == "axis_angle" for event in hand.events))
 
     def test_single_axis_move_preserves_unrelated_protected_axis_target(self):
         hand = DFQHand()
