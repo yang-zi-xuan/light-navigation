@@ -22,7 +22,7 @@ from .inspire_hand_control import (
 from .inspire_hand_protocol import FINGER_ORDER, InspireHandError
 
 
-MAX_MOVE_DELTA = 800
+MAX_MOVE_DELTA = 1000
 POSITION_TOLERANCE = 10
 STATIONARY_TOLERANCE = 5
 STATIONARY_SAMPLES = 3
@@ -214,6 +214,14 @@ class InspireDFQController(InspireHandController):
             if _distance(start, target) > MAX_MOVE_DELTA:
                 return self._save(request_id, failure("move_delta_exceeded", side=side,
                                                       max_delta=MAX_MOVE_DELTA, status="rejected"))
+            # An axis that already reached its existing target need not track
+            # closer merely because other axes are being moved.
+            measured_targets = target.copy()
+            if axis is None:
+                for i, goal in enumerate(target):
+                    if (goal == state["angle_targets"][i] and state["statuses"][i] == 2
+                            and state["current_ma"][i] == 0 and abs(start[i] - goal) <= ARRIVAL_TOLERANCE):
+                        measured_targets[i] = start[i]
             if hand.cancel.is_set() or self._closed:
                 return self._save(request_id, failure("hand_stopping", side=side, status="rejected"))
             protocol = self._protocol(side)
@@ -229,9 +237,9 @@ class InspireDFQController(InspireHandController):
                 protocol.write_axis_angle(axis, goal)
             tolerances = [max(1, min(POSITION_TOLERANCE, abs(initial - goal) // 2))
                           if initial != goal else POSITION_TOLERANCE
-                          for initial, goal in zip(start, target)]
+                          for initial, goal in zip(start, measured_targets)]
             problem, state = self._wait_for_position(
-                side, target, duration_s, start=start, tolerances=tolerances,
+                side, measured_targets, duration_s, start=start, tolerances=tolerances,
                 expected_register=expected_register, existing_current_protection=protected,
                 settled_axis=axis if axis == FINGER_ORDER.index("thumb_rotation") else None)
             held = False

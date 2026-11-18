@@ -54,17 +54,33 @@ class DFQControllerTests(unittest.TestCase):
             self.assertFalse(result["dispatched"])
             self.assertEqual([], hand.writes())
 
-    def test_single_axis_delta_limit_is_800(self):
+    def test_single_axis_can_move_over_the_full_protocol_range(self):
         hand = DFQHand()
         hand.data.update(force_limits=[100] * 6, speed_settings=[100] * 6)
+        hand.data["positions"][5] = hand.data["angle_targets"][5] = 0
         with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
-            rejected = controller.move_axis("over", "test", "right", "thumb_rotation", 901)
-            self.assertEqual("move_delta_exceeded", rejected["error"])
-            self.assertEqual(800, rejected["max_delta"])
+            rejected = controller.move_axis("over", "test", "right", "thumb_rotation", 1001)
+            self.assertEqual("invalid_axis_target", rejected["error"])
             self.assertFalse(rejected["dispatched"])
-            accepted = controller.move_axis("boundary", "test", "right", "thumb_rotation", 900)
+            accepted = controller.move_axis("boundary", "test", "right", "thumb_rotation", 1000)
             self.assertTrue(accepted["reached"], accepted)
-            self.assertEqual([("axis_angle", 5, 900)], [e for e in hand.events if e[0] == "axis_angle"])
+            self.assertEqual([("axis_angle", 5, 1000)], [e for e in hand.events if e[0] == "axis_angle"])
+
+    def test_whole_hand_move_accepts_retained_settled_thumb_rotation(self):
+        hand = DFQHand()
+        hand.data["statuses"][5] = 2
+        hand.data["angle_targets"][5] = 116
+
+        def retain_settled_rotation(fake):
+            fake.data["positions"][5] = 100
+            fake.data["statuses"][5] = 2
+
+        hand.angle_callback = retain_settled_rotation
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            targets = [1000, 1000, 1000, 1000, 1000, 116]
+            result = controller.move("open", "test", "right", targets, .5)
+            self.assertTrue(result["reached"], result)
+            self.assertEqual([("angles", targets)], hand.writes("angles"))
 
     def test_ack_without_measured_motion_attempts_position_hold(self):
         hand = DFQHand(follows=False)

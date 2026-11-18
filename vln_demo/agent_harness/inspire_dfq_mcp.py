@@ -23,7 +23,7 @@ INSTRUCTIONS = """因时 RH56DFQ 独立手指接口，不导入机器人运行�
 默认只读；动作必须由启动参数显式启用 --actuate。未配置端口时 state 只列设备。
 串口编号不证明左右，需核实实际接线；左右必须是不同真实串口，ID 也需明确。
 angles 顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转，数值是 0–1000
-原始协议整数而非弧度；一次每轴相对实测最多变化 800。
+原始协议整数而非弧度；一次每轴相对实测最多变化 1000。
 move_axis 只更新指定手指的角度目标，其余角度目标不变；检查该指状态、错误及温度，
 其余轴已有电流保护仍保留。指定手指状态5仍拒绝动作，不绕过设备保护。
 move 只给设备发送一次目标，由设备运动；duration_s 是发送后的确认等待期限，
@@ -43,7 +43,7 @@ _NAMES = {"inspire_dfq_" + operation: "inspire_hand_" + operation
           for operation in ("state", "move", "stop", "query")}
 _DESCRIPTIONS = {
     "state": "只读检查 RH56DFQ 实测角度、错误、温度及原始电流/力反馈。状态255按不可用显示，不猜运动状态或固件版本。side默认both；无端口时只列设备，串口编号不能证明左右。",
-    "move": "给单只 RH56DFQ 发送一次六轴目标，再等实测位置确认。angles为0–1000整数，小指/无名指/中指/食指/拇指弯曲/拇指旋转；每轴相对实测最多变化800。duration_s默认2秒，是确认等待期限。需显式--actuate；检查reached，确认要求回读目标并连续三次读到稳定位置。固件保护、错误和温度检查仍启用。状态255不可用。未知结果查询原request_id。",
+    "move": "给单只 RH56DFQ 发送一次六轴目标，再等实测位置确认。angles为0–1000整数，小指/无名指/中指/食指/拇指弯曲/拇指旋转；每轴相对实测最多变化1000。duration_s默认2秒，是确认等待期限。需显式--actuate；检查reached，确认要求回读目标并连续三次读到稳定位置。固件保护、错误和温度检查仍启用。状态255不可用。未知结果查询原request_id。",
     "stop": "取消 RH56DFQ 当前等待，再尝试保持实测位置。side默认both；可在side为left/right时指定finger，只保持该指，其余角度目标不变。省略finger保留整手停止。需显式--actuate；固件保护、错误和温度检查仍启用。检查physical_hold_confirmed 确认保持结果。",
     "query": "只读查询本独立 DFQ 接口的持久request_id回执。超时或结果未知时先查原ID；查询不会重发目标或自行恢复运动。",
 }
@@ -61,7 +61,7 @@ _stop_schema["allOf"] = [{"if": {"required": ["finger"]}, "then": {
 _STOP_VALIDATOR = Draft202012Validator(_stop_schema)
 _move_properties = TOOLS["inspire_dfq_move"]["inputSchema"]["properties"]
 TOOLS["inspire_dfq_move_axis"] = {
-    "description": "只更新单只 RH56DFQ 的指定手指角度目标，其余角度目标不变。finger为pinky/ring/middle/index/thumb_bend/thumb_rotation；angle为0–1000整数，相对该指实测最多变化800。指定手指状态5仍拒绝动作，其余轴已有电流保护保留。需显式--actuate；duration_s默认2秒，为单次目标写入后的实测位置确认等待期限。ACK不等于到位，未知结果查询原request_id。",
+    "description": "只更新单只 RH56DFQ 的指定手指角度目标，其余角度目标不变。finger为pinky/ring/middle/index/thumb_bend/thumb_rotation；angle为0–1000整数，相对该指实测最多变化1000。指定手指状态5仍拒绝动作，其余轴已有电流保护保留。需显式--actuate；duration_s默认2秒，为单次目标写入后的实测位置确认等待期限。ACK不等于到位，未知结果查询原request_id。",
     "read_only": False,
     "inputSchema": {
         "type": "object",

@@ -18,7 +18,7 @@ tool_timeout_sec = 30
 # after timeouts; query the same request_id instead of retrying a new request.
 # Existing write history binds this directory to the configured ports and IDs.
 # Each move sends one target; duration_s is its confirmation timeout (default 2s),
-# not a software interpolation duration. Every axis is limited to a 800 raw change.
+# not a software interpolation duration. Every axis is limited to a 1000 raw change.
 # inspire_dfq_move_axis sets one finger's target and leaves other angle targets
 # unchanged. The active finger's status5 still rejects movement; current
 # protection on the other axes remains enabled. CLI equivalent:
