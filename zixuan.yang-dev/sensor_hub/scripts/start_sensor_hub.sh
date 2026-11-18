@@ -45,12 +45,12 @@ for argument in "$@"; do
     esac
 done
 
+CONFIG_PATH="$ROOT_DIR/sensor_hub/config/sensors.yaml"
+for argument in "$@"; do
+    [[ "$argument" != config:=* ]] || CONFIG_PATH="${argument#config:=}"
+done
 if [[ "${SENSOR_HUB_REPLACE_EXISTING:-0}" == 1 ]]; then
     # Validate the selected YAML before touching a healthy collection instance.
-    CONFIG_PATH="$ROOT_DIR/sensor_hub/config/sensors.yaml"
-    for argument in "$@"; do
-        [[ "$argument" != config:=* ]] || CONFIG_PATH="${argument#config:=}"
-    done
     PYTHONPATH="$ROOT_DIR/sensor_hub${PYTHONPATH:+:$PYTHONPATH}" python3 - "$CONFIG_PATH" <<'PY'
 import sys
 from sensor_hub.config import load_yaml
@@ -72,9 +72,11 @@ if ! flock -w 30 8; then
     echo "同一 ROS domain 的采集正在切换，本次未启动。" >&2
     exit 73
 fi
-if [[ "${SENSOR_HUB_REPLACE_EXISTING:-0}" == 1 ]]; then
-    python3 "$ROOT_DIR/sensor_hub/scripts/collection_process_guard.py" --domain "$ROS_DOMAIN_ID"
+GUARD_FLAGS=(--domain "$ROS_DOMAIN_ID" --config "$CONFIG_PATH")
+if [[ "${SENSOR_HUB_REPLACE_EXISTING:-0}" == 0 ]]; then
+    GUARD_FLAGS+=(--check-only)
 fi
+python3 "$ROOT_DIR/sensor_hub/scripts/collection_process_guard.py" "${GUARD_FLAGS[@]}"
 exec 9>"$LOCK_DIR/collection-${ROS_DOMAIN_ID:-0}.lock"
 if ! flock -n -E 73 9; then
     echo "该 ROS domain 已有 sensor_hub 采集在运行，请先使用原窗口或停止旧采集。" >&2

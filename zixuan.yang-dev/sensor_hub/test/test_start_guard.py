@@ -16,6 +16,7 @@ def test_repeated_start_is_rejected_and_lock_is_released_after_exit(tmp_path):
     source = Path(__file__).resolve().parents[1] / "scripts/start_sensor_hub.sh"
     entry = scripts / source.name
     shutil.copyfile(source, entry)
+    shutil.copyfile(source.with_name('collection_process_guard.py'), scripts / 'collection_process_guard.py')
     (root / "install").mkdir()
     (root / "install/setup.bash").write_text(":\n")
     (root / "install/local_setup.bash").write_text(":\n")
@@ -155,7 +156,7 @@ def test_replacement_stops_other_checkout_before_new_launch(replacement_stack):
     assert second.poll() is None
     lines = events.read_text().splitlines()
     assert lines.index('exit %d' % first.pid) < lines.index('start %d' % second.pid)
-    assert lines.count('guard --domain 211') == 2
+    assert sum(line.startswith('guard --domain 211 --config ') for line in lines) == 2
 
 
 def test_invalid_configuration_leaves_existing_collection_running(replacement_stack):

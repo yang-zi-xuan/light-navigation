@@ -114,7 +114,8 @@ public:
     changed("ready"); // Latched inactive command also cancels an earlier session on startup.
     if(declare_parameter("codex_adapter",false)) {
       codex_adapter_=std::make_unique<wp::CodexQueueAdapter>(*this,queue_,frame_,session_,
-        [this](const std::string &reason){changed(reason);},[this]{return state();},[this]{clearQueue();});
+        [this](const std::string &reason){changed(reason);},[this]{return state();},[this]{clearQueue();},
+        [this]{return last_persist_ok_;});
       // A finished manual step leaves the robot off its trajectory: same route, new
       // execution identity, so planner and tracker start again from the present pose.
       codex_adapter_->setReplan([this]{if(queue_.replan())changed("manual_step_replan");});
@@ -254,7 +255,8 @@ private:
     if(queue_.hasFinal())
       s.final=wp::StoredItem{queue_.finalGoal(),pose_.valid?wp::relative(pose_,queue_.finalGoal()):wp::Relative{}};
     if(codex_adapter_)s.records=codex_adapter_->exportRecords();
-    if(!wp::writeSnapshot(store_path_,s))
+    last_persist_ok_=wp::writeSnapshot(store_path_,s);
+    if(!last_persist_ok_)
       RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),5000,"Persisting the queue to %s failed",store_path_.c_str());
   }
   void onOdom(const nav_msgs::msg::Odometry &m) {
@@ -320,6 +322,7 @@ private:
   std::uint64_t restore_count_{},implausible_poses_{};std::int64_t control_barrier_wall_ns_{};
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr control_;
   std::chrono::steady_clock::time_point last_persist_;
+  bool last_persist_ok_{true};
   rclcpp::Publisher<Goal>::SharedPtr goal_pub_;rclcpp::Publisher<State>::SharedPtr state_pub_;
   rclcpp::Service<Manage>::SharedPtr service_;rclcpp::Client<Preview>::SharedPtr preview_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr direct_;

@@ -41,6 +41,16 @@ class FusionStartupTests(unittest.TestCase):
         (scripts/'run_jiarun_console.sh').write_text(
             '#!/usr/bin/env bash\n[[ $# == 1 && ( "$1" == --check-only || "$1" == --check-config ) ]]\nexit "${TEST_CONSOLE_RESULT:-0}"\n')
         (self.root/'dds.bash').write_text('true\n')
+        sensor_root = self.root.parent/'zixuan.yang-dev'
+        (sensor_root/'install').mkdir(parents=True)
+        (sensor_root/'install/local_setup.bash').write_text('true\n')
+        sensor_scripts = sensor_root/'sensor_hub/scripts'
+        sensor_scripts.mkdir(parents=True)
+        (sensor_scripts/'collection_process_guard.py').write_text(
+            'import os, sys\n'
+            'with open(os.environ["TEST_EVENTS"], "a") as stream:\n'
+            '    stream.write("pocket-check " + " ".join(sys.argv[1:]) + "\\n")\n'
+            'sys.exit(int(os.environ.get("TEST_POCKET_GUARD_RESULT", "0")))\n')
         (self.root/'install/setup.bash').write_text('export PATH="$TEST_BIN:$PATH"\n')
         (scripts/'build_g1_workspace.sh').write_text('echo build >> "$TEST_EVENTS"\n')
         (binaries/'python3').write_text('''#!/usr/bin/env bash
@@ -63,7 +73,10 @@ if sys.argv[1] == 'launch':
   try: os.fstat(9)
   except OSError: pass
   else: raise RuntimeError('launch inherited startup lock')
-  Path(os.environ['TEST_LAUNCHED']).write_text(str(os.getpid()))
+  launched = Path(os.environ['TEST_LAUNCHED'])
+  marker = launched.with_suffix('.new')
+  marker.write_text(str(os.getpid()))
+  marker.replace(launched)
   if os.environ.get('TEST_EXIT_CODE'): sys.exit(int(os.environ['TEST_EXIT_CODE']))
   if os.environ.get('TEST_IGNORE_SIGNALS'):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -83,7 +96,8 @@ if sys.argv[1] == 'launch':
         self.bridge = self.root/'bridge'
         self.env = dict(os.environ, HOME=str(self.root), TEST_ROOT=str(self.root), TEST_BIN=str(binaries), TEST_EVENTS=str(self.events),
                         TEST_LAUNCHED=str(self.launched), TEST_RELEASE=str(self.release), TEST_BRIDGE=str(self.bridge),
-                        G1_DDS_SETUP=str(self.root/'dds.bash'), G1_ROS_DOMAIN_ID='185')
+                        G1_DDS_SETUP=str(self.root/'dds.bash'), G1_ROS_DOMAIN_ID='185',
+                        XDG_RUNTIME_DIR=str(self.root))
         self.child = None
 
     def tearDown(self):
@@ -123,8 +137,39 @@ if sys.argv[1] == 'launch':
         self.assertIsNone(self.child.poll())
         self.assertEqual(self.events.read_text().splitlines().count('guard'), 2)
         self.assertIn('actuate:=true', self.events.read_text())
+        self.assertNotIn('pocket3_config:=', self.events.read_text())
+        self.assertNotIn('pocket4_config:=', self.events.read_text())
         self.assertEqual(self.run_entry('shutdown').returncode, 0)
         self.assertEqual(self.child.wait(timeout=5), 0)
+
+    def test_explicit_pocket_flags_start_only_selected_cameras(self):
+        first = self.launch('--no-actuate', '--pocket3')
+        self.assertIn('pocket3_config:=', self.events.read_text())
+        self.assertNotIn('pocket4_config:=', self.events.read_text())
+        self.assertLess(self.events.read_text().index('pocket-check '),
+                        self.events.read_text().index('guard\n'))
+        self.assertEqual(self.run_entry('shutdown').returncode, 0)
+        self.child.communicate(timeout=5)
+        self.assertEqual(self.child.returncode, 0)
+        self.events.unlink()
+        second = self.launch('--no-actuate', '--pocket3', '--pocket4')
+        self.assertNotEqual(first, second)
+        events = self.events.read_text()
+        self.assertIn('pocket3_config:=', events)
+        self.assertIn('pocket4_config:=', events)
+        self.assertNotIn('launch navigation_bridge', events)
+
+    def test_pocket_conflict_leaves_healthy_fusion_running(self):
+        first_pid = self.launch('--no-actuate')
+        result = self.run_entry('restart', '--no-actuate', '--pocket4', TEST_POCKET_GUARD_RESULT='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(int(self.launched.read_text()), first_pid)
+        self.assertIsNone(self.child.poll())
+        self.assertEqual(self.events.read_text().splitlines().count('guard'), 1)
+
+    def test_duplicate_pocket_flag_is_rejected_before_startup(self):
+        self.assertEqual(self.run_entry('start', '--pocket4', '--pocket4').returncode, 2)
+        self.assertFalse(self.events.exists())
 
     def test_parallel_start_transaction_is_not_allowed_to_cleanup(self):
         import fcntl

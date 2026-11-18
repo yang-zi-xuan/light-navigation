@@ -31,6 +31,13 @@ def node(pid=11, name='phone_camera_node', **kwargs):
     return process(pid, ['python3', '/other/install/sensor_hub/lib/sensor_hub/' + name], **kwargs)
 
 
+def fusion(pid=30, root='/fusion', domain='0'):
+    return process(pid, ['/usr/bin/python3', root + '/scripts/g1_process_lifecycle.py',
+                         '--run-owned', root, '--', 'ros2', 'launch',
+                         'g1_navigation_bringup', 'fusion.launch.py',
+                         'pocket4_config:=/profiles/p4.yaml'], domain=domain)
+
+
 class SelectionTests(unittest.TestCase):
     def selected(self, *items, domain='0', protected=()):
         return guard.select_targets({item.pid: item for item in items}, UID, set(protected), domain)
@@ -100,6 +107,35 @@ class SelectionTests(unittest.TestCase):
         for value in ('-1', '233', 'nonsense', '', '0000'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 guard.normalized_domain(value)
+
+    def test_replacing_phone_leaves_fusion_camera_alive(self):
+        owned = replace(node(12, 'pocket4_node'), fusion_pocket_root='/fusion')
+        self.assertEqual(set(self.selected(launch(), node(ppid=10), owned)), {10, 11})
+
+    def test_camera_reservations_survive_without_running_camera_nodes(self):
+        with patch.object(guard, 'configured_pockets', return_value={'pocket4'}):
+            with self.assertRaisesRegex(RuntimeError, 'pocket4'):
+                guard.check_collection_start({30: fusion()}, '0', '/selection.yaml')
+            guard.check_collection_start({30: fusion(domain='185')}, '0', '/selection.yaml')
+        with patch.object(guard, 'configured_pockets', return_value=set()):
+            guard.check_collection_start({30: fusion()}, '0', '/phone-only.yaml')
+
+    def test_fusion_start_will_not_take_over_other_camera_collector(self):
+        own_camera = replace(node(12, 'pocket4_node'), fusion_pocket_root='/fusion')
+        guard.check_fusion_start({30: fusion(), 12: own_camera}, '0', '/fusion', {'pocket4'})
+        with self.assertRaisesRegex(RuntimeError, '其他融合实例'):
+            guard.check_fusion_start({30: fusion(root='/other')}, '0', '/fusion', {'pocket4'})
+        with self.assertRaisesRegex(RuntimeError, '已有采集进程'):
+            guard.check_fusion_start({12: node(12, 'pocket4_node')}, '0', '/fusion', {'pocket4'})
+
+    def test_fusion_start_sees_legacy_selection_before_camera_exists(self):
+        collector = process(14, ['/usr/bin/python3', '/opt/ros/foxy/bin/ros2', 'launch',
+                                 'sensor_hub', 'sensor_hub.launch.py', 'config:=/camera.yaml'])
+        with patch.object(guard, 'configured_pockets', return_value={'pocket3'}) as parse:
+            guard.check_fusion_start({14: collector}, '0', '/fusion', {'pocket4'})
+            parse.assert_called_once_with(Path('/camera.yaml'))
+            with self.assertRaisesRegex(RuntimeError, '同款 Pocket'):
+                guard.check_fusion_start({14: collector}, '0', '/fusion', {'pocket3'})
 
 
 class World:

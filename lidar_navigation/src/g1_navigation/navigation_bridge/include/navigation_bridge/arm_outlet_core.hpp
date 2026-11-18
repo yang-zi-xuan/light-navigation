@@ -8,7 +8,8 @@
 // this core enforces joint limits, joint speed, continuity with the commanded
 // pose and clearance from the robot's own body, and it decides alone what
 // happens when something goes wrong:
-//   handheld input, pause, cancel      -> slow to a stop and keep holding
+//   handheld input, pause              -> hand back in the regular mode
+//   cancel                            -> slow to a stop and keep holding
 //   official controller loses arm capability -> hand the arms back at once
 //   joint feedback or outlet status lost -> hand the arms back
 //   arm not following its command      -> hold where the arm actually is
@@ -32,7 +33,10 @@ constexpr double kMinRate=0.1;           // slowest approach to the last waypoin
 constexpr double kNativeFreshS=0.1;
 constexpr double kNativeAnchorLimit=0.05;
 constexpr double kNativeTrackingLimit=0.05;
+constexpr double kRegularStatusFreshS=0.25;
+constexpr double kHandbackTimeoutS=2.0;
 enum class ArmAdmissionMode {Qualified,Integration};
+enum class ArmControllerPolicy {Legacy,RegularReserved};
 
 struct NativeArmReference {
   bool seen{false},valid{false};
@@ -73,8 +77,9 @@ class ArmOutletCore {
 public:
   enum class State {Released,Engaging,Holding,Moving,Releasing};
 
-  explicit ArmOutletCore(const Model &model,ArmAdmissionMode admission_mode=ArmAdmissionMode::Qualified)
-  : model_(model),admission_mode_(admission_mode) {
+  explicit ArmOutletCore(const Model &model,ArmAdmissionMode admission_mode=ArmAdmissionMode::Qualified,
+                         ArmControllerPolicy controller_policy=ArmControllerPolicy::Legacy)
+  : model_(model),admission_mode_(admission_mode),controller_policy_(controller_policy) {
     if(admission_mode!=ArmAdmissionMode::Qualified&&admission_mode!=ArmAdmissionMode::Integration)
       throw std::invalid_argument("invalid arm admission mode");
   }
@@ -85,10 +90,13 @@ public:
     Json::Value result(Json::objectValue);
     std::string error;
     if(state_==State::Releasing)error="arm_releasing";
+    else if(handbackUnconfirmed())error="arm_handback_unconfirmed";
+    else if(regularOnly()&&!(error=blocked(conditions,now)).empty()) {}
+    else if(regularOnly()&&!controllerArmReady(conditions,now))error="regular_mode_not_reserved";
     else if(state_!=State::Released){result["ok"]=true;result["accepted"]=true;result["already_engaged"]=true;return result;}
     else if(!feedbackFresh(feedback,now))error="joint_state_unavailable";
     else if(!controllerArmReady(conditions,now))error="controller_not_ready";
-    else if(!(error=blocked(conditions,now)).empty()) {}
+    else if(!regularOnly()&&!(error=blocked(conditions,now)).empty()) {}
     else if(!sane(feedback.q))error="joint_state_invalid";
     Config candidate_kp{},candidate_kd{},candidate_tau{};
     const bool stationary=conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly);
@@ -105,6 +113,11 @@ public:
         measured_clearance_[side].emplace(model_.clearances(feedback.q,side));
     }
     q_cmd_=feedback.q;weight_=0;state_=State::Engaging;fault_.clear();
+    if(regularOnly()) {
+      handback_pending_=true;
+      handback_confirmed_=false;
+      handback_evidence_=NativeHandbackEvidence{};
+    }
     source_reference_change_detail_=Json::Value();
     fault_snapshot_=Json::Value();
     resetJointVelocityEvidence();
@@ -203,9 +216,13 @@ public:
 
   // Process exit: hand the arms back within the configured ramp.
   void shutdown(std::int64_t wall_ns) {
-    if(state_==State::Released||state_==State::Releasing)return;
+    if(state_==State::Released)return;
+    if(state_==State::Releasing) {
+      if(regularOnly()&&fault_.empty())fault_="arm_outlet_stopping";
+      return;
+    }
     finishActive("interrupted","arm_outlet_stopping",wall_ns);
-    beginRelease(model_.control().release_s,"");
+    beginRelease(model_.control().release_s,regularOnly()?"arm_outlet_stopping":"");
   }
   // Adapter-side publication failure: never restart or lengthen a hand-back.
   void faultRelease(const std::string &reason,std::int64_t wall_ns) {
@@ -219,10 +236,16 @@ public:
   // A previous instance died while holding the arms: take them where they are
   // and blend out, instead of leaving the last command in effect.
   bool recover(const Feedback &feedback,std::int64_t now) {
-    if(state_!=State::Released||!feedbackFresh(feedback,now)||!sane(feedback.q))return false;
+    if(regularOnly()||state_!=State::Released||!feedbackFresh(feedback,now)||!sane(feedback.q))return false;
     q_cmd_=feedback.q;weight_=1;last_tick_=now;
     beginRelease(model_.control().release_s,"recovered_after_restart");
     return true;
+  }
+
+  void publicationResult(const Output &output,bool success,std::int64_t now,std::int64_t wall_ns) {
+    if(!regularOnly()||!output.publish||state_==State::Released)return;
+    if(state_==State::Releasing)handback_evidence_.wrote(now,output.weight,success);
+    if(!success)faultRelease("arm_publication_failed",wall_ns);
   }
 
   // ---- control tick -----------------------------------------------------------
@@ -249,9 +272,14 @@ public:
     }
     if(state_!=State::Releasing) {
       // Conditions under which the arms must go back to the official controller.
+      const auto regular_block=regularOnly()?blocked(conditions,now):std::string{};
       if(!statusFresh(conditions,now)){finishActive("interrupted","controller_status_lost",wall_ns);
         captureNativeFault("controller_status_lost",feedback,conditions,now);
-        beginRelease(native_pd_?model_.control().fast_release_s:model_.control().release_s,"controller_status_lost");}
+        beginRelease(native_pd_||regularOnly()?model_.control().fast_release_s:model_.control().release_s,"controller_status_lost");}
+      else if(!regular_block.empty()) {
+        finishActive("interrupted",regular_block,wall_ns);
+        beginRelease(model_.control().fast_release_s,regular_block);
+      }
       else if(!controllerArmReady(conditions,now)){finishActive("interrupted","controller_not_ready",wall_ns);
         captureNativeFault("controller_not_ready",feedback,conditions,now);
         beginRelease(model_.control().fast_release_s,"controller_not_ready");}
@@ -280,6 +308,10 @@ public:
       captureNativeFault(measured_collision,feedback,conditions,now);
       faultRelease(measured_collision,wall_ns);
     }
+    if(releasing_at_start&&regularOnly()&&fault_.empty()) {
+      const auto reason=statusFresh(conditions,now)?blocked(conditions,now):"controller_status_lost";
+      if(!reason.empty())faultRelease(reason,wall_ns);
+    }
     if(state_==State::Engaging) {
       weight_=std::min(1.0,weight_+dt/model_.control().engage_s);
       if(weight_>=1.0)state_=State::Holding;
@@ -303,7 +335,16 @@ public:
       }
     } else if(state_==State::Releasing) {
       weight_=std::max(0.0,weight_-dt/release_duration_);
-      if(weight_<=0.0&&--tail_ticks_<0){state_=State::Released;native_pd_=false;return out;}
+      if(weight_<=0.0) {
+        if(handback_zero_ns_==0)handback_zero_ns_=now;
+        const bool tail_done=--tail_ticks_<0;
+        if(regularOnly())handback_confirmed_=handback_evidence_.confirmed();
+        if(tail_done&&(!regularOnly()||handback_confirmed_||handback_evidence_.failed()||
+           now-handback_zero_ns_>=ns(kHandbackTimeoutS))) {
+          if(handback_confirmed_)handback_pending_=false;
+          state_=State::Released;native_pd_=false;return out;
+        }
+      }
     }
     if(!native_pd_&&(state_==State::Holding||state_==State::Moving))watchTracking(feedback,now,wall_ns);
     out.publish=true;out.weight=weight_;out.q=q_cmd_;
@@ -320,9 +361,11 @@ public:
   Json::Value status(const Feedback &feedback,const Conditions &conditions,std::int64_t now) const {
     Json::Value out(Json::objectValue);
     out["state"]=stateName();out["engaged"]=engaged();out["weight"]=round6(weight_);
+    out["handback_confirmed"]=handbackConfirmed();
     out["end_effector"]=model_.endEffector();
     std::string hold=blocked(conditions,now);
-    if(hold.empty()&&conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly)&&
+    if(regularOnly()&&hold.empty()&&!controllerArmReady(conditions,now))hold="regular_mode_not_reserved";
+    if(!regularOnly()&&hold.empty()&&conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly)&&
        conditions.sink==static_cast<std::uint8_t>(SinkKind::Loco)) {
       if(native_pd_)hold=stationaryProblem(feedback,conditions,now);
       else {Config kp{},kd{},tau{};hold=nativeReferenceProblem(feedback,now,feedback.q,kp,kd,tau);}
@@ -347,6 +390,7 @@ public:
       conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly)?"engage_anchor":"model_joint_limits";
     controller["motion_validated"]=false;  // configuration/reference checks never establish real motion acceptance
     controller["walking"]=controllerWalking(conditions,now);
+    controller["arm_regular_reserved"]=regularOnly()&&regularModeReserved(conditions,now)&&hold.empty();
     controller["arm_sdk_available"]=controllerArmReady(conditions,now)&&hold.empty()&&feedbackFresh(feedback,now);
     controller["scope"]=conditions.sink==static_cast<std::uint8_t>(SinkKind::Loco)&&
       conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly)?"stationary":
@@ -397,6 +441,8 @@ public:
   bool engaged() const {return state_==State::Engaging||state_==State::Holding||state_==State::Moving;}
   // True while a command of this process may still be in effect on the robot.
   bool holdsArms() const {return state_!=State::Released;}
+  bool handbackConfirmed() const {return regularOnly()&&state_==State::Released&&handback_confirmed_;}
+  bool handbackUnconfirmed() const {return state_==State::Released&&handback_pending_;}
   bool nativePdActive() const {return native_pd_&&state_!=State::Released;}
   const Json::Value &faultSnapshot() const {return fault_snapshot_;}
   const char *stateName() const {
@@ -461,7 +507,8 @@ private:
     return feedback.seen&&now-feedback.stamp_ns<=ns(model_.control().lowstate_hold_s);
   }
   bool statusFresh(const Conditions &c,std::int64_t now) const {
-    return c.status_seen&&now-c.status_ns<=ns(model_.control().status_stale_s);
+    const double max_age=regularOnly()?std::min(kRegularStatusFreshS,model_.control().status_stale_s):model_.control().status_stale_s;
+    return c.status_seen&&c.status_ns>0&&now>=c.status_ns&&now-c.status_ns<=ns(max_age);
   }
   bool qualifiedAdmission() const {return admission_mode_==ArmAdmissionMode::Qualified;}
   bool integrationMeasuredCollisionCheck() const {
@@ -766,7 +813,13 @@ private:
     return statusFresh(c,now)&&c.sink==static_cast<std::uint8_t>(SinkKind::Loco)&&
            c.controller_state==static_cast<std::uint8_t>(ControllerState::Walking);
   }
+  bool regularOnly() const {return controller_policy_==ArmControllerPolicy::RegularReserved;}
+  bool regularModeReserved(const Conditions &c,std::int64_t now) const {
+    constexpr auto required=ArmRegularReserved|ArmVelocityInhibited;
+    return controllerWalking(c,now)&&c.fsm_id==501&&c.fsm_mode==0&&(c.flags&required)==required&&!(c.flags&Ready);
+  }
   bool controllerArmReady(const Conditions &c,std::int64_t now) const {
+    if(regularOnly())return regularModeReserved(c,now);
     return controllerWalking(c,now)||
       (statusFresh(c,now)&&c.sink==static_cast<std::uint8_t>(SinkKind::Loco)&&
        c.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly));
@@ -777,6 +830,7 @@ private:
     if(!statusFresh(c,now))return "";
     if(c.flags&(ManualLatched|RemoteActive))return "manual_takeover";
     if(c.flags&Paused)return "paused";
+    if(regularOnly())return regularModeReserved(c,now)?"":"regular_mode_not_reserved";
     // ArmsOnly's Holding flag closes the velocity outlet, not the verified
     // stationary arm SDK. Operator pause and takeover above still take priority.
     if((c.flags&Holding)&&!(controllerArmReady(c,now)&&
@@ -913,7 +967,9 @@ private:
 
   void beginRelease(double duration,const std::string &fault) {
     state_=State::Releasing;release_duration_=duration;
-    tail_ticks_=native_pd_?std::max(kReleaseTailTicks,static_cast<int>(std::ceil(0.22*model_.control().rate_hz))+1):kReleaseTailTicks;
+    tail_ticks_=native_pd_||regularOnly()?
+      std::max(kReleaseTailTicks,static_cast<int>(std::ceil(0.22*model_.control().rate_hz))+1):kReleaseTailTicks;
+    handback_zero_ns_=0;
     clearTrajectory();
     if(!fault.empty())fault_=fault;
   }
@@ -947,6 +1003,10 @@ private:
 
   const Model &model_;
   const ArmAdmissionMode admission_mode_;
+  const ArmControllerPolicy controller_policy_;
+  bool handback_pending_{false},handback_confirmed_{false};
+  NativeHandbackEvidence handback_evidence_;
+  std::int64_t handback_zero_ns_{0};
   bool native_pd_{false};
   Config native_anchor_{},native_kp_{},native_kd_{},native_tau_{};
   NativeArmReference native_reference_;

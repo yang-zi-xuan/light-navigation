@@ -19,10 +19,13 @@ struct Rig {
   std::int64_t now{100*kS},wall{5000};
   bool follow{true},feedback_alive{true},status_alive{true},native_alive{true};
   bool simulate_native_dynamics{false},native_arm_reference_follows{false};
+  bool publication_succeeds{true};
   Output last;
   double fastest{0},largest_weight_step{0};
   int published{0};
-  explicit Rig(const Model &m,ArmAdmissionMode admission_mode=ArmAdmissionMode::Qualified) : model(m),core(m,admission_mode) {
+  explicit Rig(const Model &m,ArmAdmissionMode admission_mode=ArmAdmissionMode::Qualified,
+               ArmControllerPolicy controller_policy=ArmControllerPolicy::Legacy)
+    : model(m),core(m,admission_mode,controller_policy) {
     feedback.seen=true;feedback.stamp_ns=now;
     conditions.status_seen=true;conditions.status_ns=now;
     conditions.flags=Fusion|Ready;
@@ -38,6 +41,7 @@ struct Rig {
       if(native_alive)feedback.native.stamp_ns=now;
       if(status_alive)conditions.status_ns=now;
       const Output out=core.tick(feedback,conditions,now,wall);
+      core.publicationResult(out,publication_succeeds,now,wall);
       if(out.publish) {
         if(last.publish) {
           for(int j=0;j<kJoints;++j)fastest=std::max(fastest,std::abs(out.q[j]-last.q[j])/0.02);
@@ -110,6 +114,90 @@ int main(int argc,char **argv) {
   model_data["control"]["integration_measured_collision_check"]=false;
   const Model planned_only_model(model_data,"rubber_hand");
   const double limit=model.limits().max_joint_speed;
+
+  {  // The hardware policy needs both velocity inhibition and verified regular mode.
+    Rig rig(model,ArmAdmissionMode::Qualified,ArmControllerPolicy::RegularReserved);
+    check(!rig.core.handbackConfirmed(),"idle startup does not claim a published handback");
+    check(!rig.core.recover(rig.feedback,rig.now),"the regular-only outlet cannot recover using positive arm weight");
+    check(!rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"FSM 500 cannot bypass the reservation");
+    stationary(rig);
+    rig.conditions.flags|=ArmRegularReserved|ArmVelocityInhibited;
+    check(!rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"FSM 802 is rejected even with reservation flags");
+    rig.conditions.controller_state=static_cast<std::uint8_t>(ControllerState::Walking);
+    rig.conditions.fsm_id=501;rig.conditions.fsm_mode=1;
+    check(!rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"FSM 501 needs mode zero");
+    rig.conditions.fsm_mode=0;
+    rig.conditions.flags=Fusion|Holding|ArmRegularReserved;
+    check(!rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"the arm reservation alone is insufficient");
+    rig.conditions.flags=Fusion|Holding|ArmVelocityInhibited;
+    check(!rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"velocity inhibition alone is insufficient");
+    rig.conditions.flags|=ArmRegularReserved;
+    rig.conditions.flags|=Ready;
+    check(!rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"velocity Ready cannot overlap the reservation");
+    rig.conditions.flags&=~Ready;
+    rig.conditions.status_ns=rig.now-251*kMs;
+    check(!rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),"stale reservations are rejected");
+    rig.conditions.status_ns=rig.now;
+    rig.conditions.flags|=Paused;
+    check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["error"]=="paused","operator pause outranks the arm reservation");
+    rig.conditions.flags&=~Paused;
+    check(rig.engage()&&!rig.core.nativePdActive(),"regular reservation allows the arm SDK during velocity Holding");
+    const auto status=rig.core.status(rig.feedback,rig.conditions,rig.now);
+    check(status["controller"]["arm_regular_reserved"].asBool()&&!status["handback_confirmed"].asBool(),
+          "status reports the verified reservation and that handback is pending");
+    check(rig.move(rig.request("regular_success",0.02,1.0))["accepted"].asBool(),"the reserved arm move is accepted");
+    rig.seconds(2.0);
+    check(rig.core.query("regular_success")["status"]=="finished","reserved motion uses measured completion");
+    check(rig.core.release("alice","operator_release",false,rig.wall)["accepted"].asBool(),"release is accepted");
+    rig.seconds(model.control().release_s+0.15);
+    check(!rig.core.handbackConfirmed(),"handback confirmation waits for a sustained zero-weight tail");
+    rig.seconds(0.3);
+    check(rig.core.handbackConfirmed()&&!rig.last.publish&&rig.core.fault().empty(),
+          "successful zero-weight publication precedes released state");
+  }
+  {  // A direct caller cannot bypass an expired reservation by reusing engagement.
+    Rig rig(model,ArmAdmissionMode::Qualified,ArmControllerPolicy::RegularReserved);
+    rig.conditions.fsm_id=501;rig.conditions.flags=Fusion|Holding|ArmRegularReserved|ArmVelocityInhibited;
+    check(rig.engage(),"take the arms under reservation");
+    rig.conditions.flags&=~ArmRegularReserved;
+    check(!rig.core.engage(rig.feedback,rig.conditions,rig.now)["accepted"].asBool(),
+          "existing engagement cannot bypass reservation admission");
+    check(!rig.move(rig.request("reservation_lost",0.02,1.0))["accepted"].asBool(),"direct moves need a current reservation");
+    rig.tick();
+    check(rig.core.state()==ArmOutletCore::State::Releasing&&rig.core.fault()=="regular_mode_not_reserved",
+          "reservation loss starts handback even while idle");
+    rig.publication_succeeds=false;
+    rig.seconds(0.3);
+    rig.publication_succeeds=true;
+    rig.seconds(0.3);
+    check(rig.core.state()==ArmOutletCore::State::Released&&!rig.core.handbackConfirmed(),
+          "failed release publication never reports confirmed handback");
+    rig.conditions.flags|=ArmRegularReserved;
+    check(rig.core.engage(rig.feedback,rig.conditions,rig.now)["error"]=="arm_handback_unconfirmed",
+          "a new session cannot hide the previous failed handback");
+  }
+  {  // Loss of IPC and local shutdown keep their fault through a confirmed release.
+    Rig rig(model,ArmAdmissionMode::Qualified,ArmControllerPolicy::RegularReserved);
+    rig.conditions.fsm_id=501;rig.conditions.flags=Fusion|Holding|ArmRegularReserved|ArmVelocityInhibited;
+    check(rig.engage(),"take the arms before status loss");
+    rig.status_alive=false;
+    rig.seconds(0.8);
+    check(rig.core.handbackConfirmed()&&rig.core.fault()=="controller_status_lost","stale IPC releases with a fault");
+    rig.status_alive=true;rig.tick();
+    check(rig.engage(),"new session after verified handback and restored IPC");
+    rig.core.release("alice","operator_release",false,rig.wall);
+    rig.core.shutdown(rig.wall);
+    rig.seconds(model.control().release_s+0.5);
+    check(rig.core.handbackConfirmed()&&rig.core.fault()=="arm_outlet_stopping","shutdown suppresses a clean-release result");
+    check(rig.engage(),"start a new session before a local handheld interrupt");
+    rig.core.release("alice","operator_release",false,rig.wall);
+    rig.conditions.takeover=true;
+    rig.tick();
+    rig.conditions.takeover=false;
+    rig.seconds(model.control().fast_release_s+0.5);
+    check(rig.core.handbackConfirmed()&&rig.core.fault()=="manual_takeover",
+          "handheld input during release is recorded even after it becomes neutral");
+  }
 
   {  // ---- taking the arms -------------------------------------------------
     Rig rig(model);

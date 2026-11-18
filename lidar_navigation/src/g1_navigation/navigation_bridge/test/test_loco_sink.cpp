@@ -1,3 +1,4 @@
+#include "navigation_bridge/arm_mode_coordinator.hpp"
 #include "navigation_bridge/loco_sink.hpp"
 #include <cstdlib>
 #include <iostream>
@@ -33,6 +34,86 @@ constexpr std::int64_t kMs = 1000000;
 OutletAxes axes(float lx, float ly, float rx)
 {
   OutletAxes value; value.lx = lx; value.ly = ly; value.rx = rx; return value;
+}
+
+LocoObservation observed(int fsm_id, bool fresh = true)
+{
+  const bool walking = fsm_id == 501;
+  return {walking, fsm_id, 0, walking ? ControllerState::Walking : ControllerState::ArmsOnly, "ai", fresh};
+}
+
+void testArmMode()
+{
+  constexpr std::uint64_t owner = 7;
+  std::int64_t now = 10000 * kMs;
+  ArmModeCoordinator disabled(false, 700 * kMs);
+  disabled.observe(observed(802), now);
+  check(!disabled.command(IpcKind::ArmReserve, owner, now, true, true) &&
+        disabled.state() == 2U << 8U, "unvalidated automatic changes stay disabled");
+  disabled.observe(observed(501), now);
+  check(disabled.command(IpcKind::ArmReserve, owner, now, true, true),
+        "automatic switching need not be enabled for manually selected regular mode");
+  check(!disabled.command(IpcKind::ArmEnter, owner + 1, now, true, true) &&
+        disabled.inhibited() && !disabled.ready(), "only the owner can continue an arm reservation");
+  check(disabled.command(IpcKind::ArmAbort, owner, now, true, true) &&
+        !disabled.inhibited(), "an unused reservation can be cancelled");
+
+  ArmModeCoordinator mode(true, 700 * kMs);
+  mode.observe(observed(802), now);
+  check(mode.command(IpcKind::ArmReserve, owner, now, true, true), "reserve in exact ai/802/0");
+  check(mode.command(IpcKind::ArmEnter, owner, now, true, true), "enter after queue acknowledgement");
+  auto step = [&](int fsm, bool body_still = true) {
+    now += 50 * kMs;
+    mode.bodySample(body_still, now);
+    mode.observe(observed(fsm), now);
+    return mode.advance(now, true, true);
+  };
+  for (int i = 0; i < 33; ++i)
+    check(!step(802), "wait for previous velocity expiry and a standing dwell");
+  check(step(802) == 501 && !mode.ready(), "a standing walk-run source requests regular mode once");
+  mode.complete(0, now);
+  for (int i = 0; i < 19; ++i)
+    check(!step(501) && !mode.ready(), "successful RPC alone grants no arm permission");
+  check(!step(501) && mode.ready() && mode.inhibited(), "fresh stable regular mode grants arm permission only");
+  check(!mode.command(IpcKind::ArmFinish, owner, now, true, false),
+        "the native arm marker blocks mode restoration");
+  check(mode.command(IpcKind::ArmFinish, owner, now, true, true), "confirmed arm handback requests restoration");
+  for (int i = 0; i < 19; ++i)
+    check(!step(501) && mode.inhibited() && !mode.ready(), "restoring revokes arm permission and keeps velocity blocked");
+  check(step(501) == 802, "request the original mode once");
+  mode.complete(0, now);
+  for (int i = 0; i < 19; ++i)
+    check(!step(802) && mode.inhibited(), "restore result alone cannot reopen navigation");
+  check(!step(802) && !mode.inhibited() && mode.state() == 0, "fresh stable walk-run readback completes restoration");
+
+  check(mode.command(IpcKind::ArmReserve, owner, now, true, true) &&
+        mode.command(IpcKind::ArmEnter, owner, now, true, true), "a new reservation can begin after handback");
+  mode.watch(now, false);
+  check(mode.inhibited() && !mode.ready() && mode.state() == ((3U << 8U) | 5U),
+        "operator takeover latches a transition fault without issuing a mode write");
+  check(!mode.resume(now, false, true) && !mode.resume(now, true, false) &&
+        mode.resume(now, true, true) && !mode.inhibited(), "explicit idle, still, verified recovery");
+
+  mode.observe(observed(501, false), now);
+  check(!mode.command(IpcKind::ArmReserve, owner, now, true, true), "cached FSM status cannot authorize an arm lease");
+  mode.observe(observed(501), now);
+  check(mode.command(IpcKind::ArmReserve, owner, now, true, true) &&
+        mode.command(IpcKind::ArmEnter, owner, now, true, true), "a fresh manual 501 can reserve");
+  for (int i = 0; i < 34; ++i) check(!step(501), "a stationary regular source never writes a mode");
+  check(mode.ready(), "verified regular mode arms without an FSM RPC");
+  mode.observe(observed(501, false), now);
+  check(mode.inhibited() && !mode.ready(), "a failed official readback revokes the arm grant and keeps velocity inhibited");
+
+  check(mode.resume(now + 1, true, true) == false, "recovery cannot use a failed readback");
+  mode.observe(observed(501), ++now);
+  check(mode.resume(now, true, true), "resume in the verified regular state after external handback");
+  check(mode.command(IpcKind::ArmReserve, owner, now, true, true) &&
+        mode.command(IpcKind::ArmEnter, owner, now, true, true), "reserve again after recovery");
+  for (int i = 0; i < 34; ++i) step(501);
+  check(mode.ready(), "a new regular reservation reaches ready");
+  for (int i = 0; i < 100; ++i) step(501);
+  check(!mode.ready() && mode.inhibited(), "an unused reservation expires without reopening velocity");
+  check(mode.resume(now, true, true), "the operator can recover an expired reservation");
 }
 }
 
@@ -143,7 +224,7 @@ int main()
     check(seen && seen->walking, "the controller is seen once it answers");
     api.mode_code = 3104;
     seen = driver.step(t + 1020 * kMs, api, sink);
-    check(seen && seen->walking, "first lost reply: still walking");
+    check(seen && seen->walking && !seen->fresh, "first lost reply: still walking, but cannot qualify arms");
     seen = driver.step(t + 1530 * kMs, api, sink);
     check(seen && seen->walking, "second lost reply: still walking");
     seen = driver.step(t + 2040 * kMs, api, sink);
@@ -268,5 +349,28 @@ int main()
     driver.step(t + 10 * kMs, api, sink); driver.finish(api, sink);
     check(api.sent.empty(), "paused and resumed stationary arm mode still sends zero velocity RPCs");
   }
+  {
+    FakeApi api;
+    LocoSink sink(config);
+    LocoDriver driver(config);
+    OutletCore outlet(300, true, sink, 0.2, SinkKind::Loco, true);
+    const auto seen = driver.step(t, api, sink);
+    outlet.observe(seen->walking, seen->fsm_id, seen->fsm_mode, seen->state);
+    IpcCommand movement;
+    IpcStatus reply;
+    movement.sequence = 1;
+    movement.ly = 1;
+    outlet.packet(movement, t, reply);
+    outlet.inhibitArmVelocity(true);
+    outlet.flush(t);
+    driver.step(t, api, sink);
+    check(api.sent.empty(), "arm reservation discards velocity already waiting for the SDK mailbox");
+    IpcCommand resume;
+    resume.kind = IpcKind::Resume;
+    outlet.packet(resume, t, reply);
+    check((reply.flags & ArmVelocityInhibited) && !(reply.flags & (Ready | OperationAccepted)),
+          "ordinary resume cannot reopen velocity during an arm reservation");
+  }
+  testArmMode();
   std::cout << "loco_sink checks=" << checks << "\n";
 }

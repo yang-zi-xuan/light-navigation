@@ -17,6 +17,7 @@ NODES = frozenset({
     'buffer_manager', 'lifecycle_node', 'supervisor_node',
 })
 PHONE_NODES = frozenset({'phone_camera_node', 'phone_gps_node', 'phone_navigation_node'})
+POCKETS = frozenset({'pocket3', 'pocket4'})
 SERVICES = ('astra-sensors.service', 'astra-phone-sensors.service')
 ACTIVE = {'active', 'activating', 'reloading', 'deactivating'}
 
@@ -31,6 +32,8 @@ class Process:
     state: str = 'S'
     domain: str = '0'
     user_service: str = None
+    fusion_pocket_root: str = ''
+    cwd: str = ''
 
 
 def normalized_domain(value):
@@ -67,6 +70,87 @@ def classify(process):
     return None
 
 
+def pocket_node(process):
+    if classify(process) != 'node':
+        return None
+    entry, args = entrypoint(process.argv)
+    name = Path(entry).name if entry != '-m' else args[0].split('.', 1)[1]
+    camera, suffix = name.rsplit('_', 1)
+    return camera if suffix == 'node' and camera in POCKETS else None
+
+
+def fusion_selection(process):
+    """Read reserved cameras even before launch starts or during its backoff."""
+    if process.state in {'Z', 'X'}:
+        return '', set()
+    entry, args = entrypoint(process.argv)
+    if Path(entry).name != 'g1_process_lifecycle.py' or '--run-owned' not in args or '--' not in args:
+        return '', set()
+    begin = args.index('--run-owned')
+    split = args.index('--')
+    if begin + 1 >= split or args[split + 1:split + 5] != (
+            'ros2', 'launch', 'g1_navigation_bringup', 'fusion.launch.py'):
+        return '', set()
+    root = str(Path(args[begin + 1]).resolve())
+    if Path(entry).resolve() != Path(root) / 'scripts/g1_process_lifecycle.py':
+        return '', set()
+    cameras = {camera for camera in POCKETS
+               if any(value.startswith(camera + '_config:=') and value.split(':=', 1)[1]
+                      for value in args[split + 5:])}
+    return root, cameras
+
+
+def configured_pockets(path):
+    from sensor_hub.config import active_streams, load_yaml
+
+    config = load_yaml(path)
+    streams = active_streams(config)
+    drivers = config.get('drivers', {})
+    return {camera for camera in POCKETS if drivers.get(camera, {}).get('enabled', True)
+            and ('streams' not in config or any(stream.startswith(camera + '_') for stream in streams))}
+
+
+def check_fusion_start(processes, domain, root, selected):
+    """Only report conflicts; the existing radar owner handles its own takeover."""
+    for process in processes.values():
+        if process.domain not in {None, domain}:
+            continue
+        owner_root, reserved = fusion_selection(process)
+        if owner_root and owner_root != root and selected & reserved:
+            raise RuntimeError('所选 Pocket 已由其他融合实例采集，PID: ' + str(process.pid))
+        if process.fusion_pocket_root == root:
+            continue
+        if pocket_node(process) in selected:
+            raise RuntimeError('所选 Pocket 已有采集进程，请先停止原采集，PID: ' + str(process.pid))
+        if classify(process) != 'launch':
+            continue
+        _, args = entrypoint(process.argv)
+        config = next((value[8:] for value in reversed(args) if value.startswith('config:=')), '')
+        try:
+            path = Path(process.cwd) / (config or 'sensor_hub/config/sensors.yaml')
+            active = configured_pockets(path)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError('无法检查同域采集的 Pocket 配置，PID: ' + str(process.pid)) from exc
+        if selected & active:
+            raise RuntimeError('同域旧采集已选择同款 Pocket，请先停止原采集，PID: ' + str(process.pid))
+
+
+def check_collection_start(processes, domain, config):
+    reserved = set()
+    for process in processes.values():
+        if process.domain not in {None, domain}:
+            continue
+        reserved.update(fusion_selection(process)[1])
+        camera = pocket_node(process)
+        if camera and process.fusion_pocket_root:
+            reserved.add(camera)
+    if reserved:
+        conflict = reserved & configured_pockets(config)
+        if conflict:
+            raise RuntimeError('Pocket 已由融合控制采集，请使用手机单采入口或先停止融合实例：'
+                               + ', '.join(sorted(conflict)))
+
+
 def is_phone_driver(process):
     name = Path(entrypoint(process.argv)[0]).name
     return (name in {'scrcpy', 'gst-launch-1.0'} or
@@ -94,11 +178,20 @@ def read_process(pid):
             environment = dict(part.split(b'=', 1) for part in
                                (directory / 'environ').read_bytes().split(b'\0') if b'=' in part)
             domain = normalized_domain(environment.get(b'ROS_DOMAIN_ID', b'0').decode())
+            token = environment.get(b'G1_PROCESS_OWNER', b'')
+            fusion_pocket_root = (environment.get(b'G1_FUSION_POCKET_ROOT', b'').decode()
+                                  if re.fullmatch(b'[0-9a-f]{32}', token) else '')
         except (PermissionError, ValueError, UnicodeError):
             domain = None
+            fusion_pocket_root = ''
+        try:
+            cwd = os.readlink(directory / 'cwd')
+        except OSError:
+            cwd = ''
         return Process(int(pid), int(fields[1]), int(fields[19]), directory.stat().st_uid,
                        argv, fields[0], domain,
-                       user_service_from_cgroup((directory / 'cgroup').read_text()))
+                       user_service_from_cgroup((directory / 'cgroup').read_text()),
+                       fusion_pocket_root, cwd)
     except (OSError, ValueError, IndexError):
         return None
 
@@ -122,6 +215,8 @@ def select_targets(processes, uid, protected, domain):
     for pid, process in processes.items():
         role = classify(process)
         if not role or pid in protected:
+            continue
+        if process.fusion_pocket_root and pocket_node(process):
             continue
         source_domain = process.domain
         if role == 'launch':
@@ -270,9 +365,22 @@ def stop_services(processes, protected, domain):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--domain', required=True, type=normalized_domain)
+    parser.add_argument('--config')
+    parser.add_argument('--check-only', action='store_true')
+    parser.add_argument('--check-fusion', nargs='+', metavar='ROOT_OR_POCKET')
     args = parser.parse_args()
     try:
         processes = scan_processes()
+        if args.check_fusion:
+            root, *selected = args.check_fusion
+            if not selected or not set(selected) <= POCKETS:
+                parser.error('--check-fusion requires a workspace and pocket3 and/or pocket4')
+            check_fusion_start(processes, args.domain, str(Path(root).resolve()), set(selected))
+            return
+        if args.config:
+            check_collection_start(processes, args.domain, args.config)
+        if args.check_only:
+            return
         protected = {os.getpid()}
         process = processes.get(os.getpid())
         while process is not None and process.ppid not in protected:

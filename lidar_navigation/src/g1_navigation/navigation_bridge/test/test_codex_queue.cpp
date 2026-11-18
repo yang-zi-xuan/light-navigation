@@ -131,6 +131,17 @@ int main() {
   core.bridgeState(false,true,false);core.confirmedResume();
   check(!core.acceptsGoals(),"SDK confirmation does not invent a cleared active remote observation");
 
+  core.bridgeState(false,false,false);
+  check(core.submit(single("before-arm"))["accepted"].asBool()&&
+        core.manage(point("arm-intermediate","arm-waypoint",1,"alice",.5))["accepted"].asBool(),
+        "arm clearance fixture has a final goal and intermediate");
+  const auto before_arm=queue.generation();
+  core.clearForArm();
+  check(queue.generation()>before_arm&&!queue.active()&&queue.intermediates().empty()&&
+        core.query("before-arm")["status"]=="cancelled"&&core.query("arm-intermediate")["status"]=="cancelled"&&
+        core.acceptsGoals(),
+        "arm clearance invalidates all targets without setting an operator pause");
+
   core.bridgeState(false,false,false);core.submit(single("before-recovery"));
   const auto old_map_session=core.state()["map_session_id"].asString();
   queue.clear();core.onChanged("lio_recovery");

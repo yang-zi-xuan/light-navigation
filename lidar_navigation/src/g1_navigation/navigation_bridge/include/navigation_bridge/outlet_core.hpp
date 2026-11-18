@@ -55,6 +55,34 @@ public:
   }
   const IpcOutput &output() const {return output_;}
 
+  void inhibitArmVelocity(bool inhibit)
+  {
+    arm_velocity_inhibited_ = inhibit;
+    if (inhibit) {
+      pending_ = false;
+      neutral();
+    }
+  }
+
+  void holdForResume()
+  {
+    gate_.setHolding(true);
+    pending_ = false;
+    neutral();
+  }
+
+  IpcStatus status(std::int64_t now, std::uint64_t sequence = 0, bool accepted = false)
+  {
+    auto reply = gate_.status(now, sequence, accepted);
+    reply.sink = output_.sink; reply.controller_state = output_.state;
+    reply.fsm_id = output_.fsm_id; reply.fsm_mode = output_.fsm_mode;
+    if (arm_velocity_inhibited_) {
+      reply.flags = (reply.flags & ~Ready) | ArmVelocityInhibited;
+      if (reply.reason == GateReason::Ready) reply.reason = GateReason::Holding;
+    }
+    return reply;
+  }
+
   // A handheld sample from either source: physical input wins at once.
   void remote(const RemoteInput &input, RemoteSource source, std::int64_t now)
   {
@@ -67,7 +95,7 @@ public:
   bool packet(const IpcCommand &packet, std::int64_t now, IpcStatus &reply)
   {
     bool accepted = false;
-    if (packet.kind == IpcKind::Resume) {
+    if (packet.kind == IpcKind::Resume && !arm_velocity_inhibited_) {
       if (output_.sink == static_cast<std::uint8_t>(SinkKind::Loco) &&
           output_.state == static_cast<std::uint8_t>(ControllerState::ArmsOnly)) {
         // Explicit operator resume may clear a pause/takeover for arm control,
@@ -84,19 +112,18 @@ public:
     }
     else if (packet.kind == IpcKind::Pause) {
       gate_.setEnabled(false); pending_ = false; neutral(); accepted = true;
-    } else if (packet.kind == IpcKind::Enable) {
+    } else if (packet.kind == IpcKind::Enable && !arm_velocity_inhibited_) {
       gate_.setEnabled(true); accepted = true;
     } else if (packet.kind == IpcKind::Clear) {
       pending_ = false; neutral(); accepted = true;
-    } else if (packet.kind == IpcKind::Command && packet.sequence > last_sequence_ && gate_.accept(packet, now)) {
+    } else if (packet.kind == IpcKind::Command && !arm_velocity_inhibited_ &&
+        packet.sequence > last_sequence_ && gate_.accept(packet, now)) {
       last_sequence_ = packet.sequence;
       newest_ = {packet.lx, packet.ly, packet.rx, packet.ry, packet.keys};
       pending_ = true; accepted = true;
     }
     if (packet.kind == IpcKind::Command) return false;
-    reply = gate_.status(now, packet.sequence, accepted);
-    reply.sink = output_.sink; reply.controller_state = output_.state;
-    reply.fsm_id = output_.fsm_id; reply.fsm_mode = output_.fsm_mode;
+    reply = status(now, packet.sequence, accepted);
     return true;
   }
 
@@ -107,7 +134,7 @@ public:
     if (!pending_) return true;
     pending_ = false;
     gate_.tick(now);
-    if (!gate_.ready(now)) return true;
+    if (arm_velocity_inhibited_ || !gate_.ready(now)) return true;
     if (!sink_.write(newest_)) return false;
     last_output_ns_ = now; neutral_sent_ = false;
     return true;
@@ -117,7 +144,8 @@ public:
   void tick(std::int64_t now)
   {
     gate_.tick(now);
-    if (!gate_.ready(now) || (last_output_ns_ && now - last_output_ns_ > timeout_ns_)) neutral();
+    if (arm_velocity_inhibited_ || !gate_.ready(now) ||
+        (last_output_ns_ && now - last_output_ns_ > timeout_ns_)) neutral();
   }
 
   void stop() {neutral();}
@@ -139,5 +167,6 @@ private:
   std::uint64_t last_sequence_{0};
   OutletAxes newest_;
   bool pending_{false}, neutral_sent_{true}, neutral_failed_{false}, awaiting_first_{false};
+  bool arm_velocity_inhibited_{false};
 };
 }  // namespace navigation_bridge

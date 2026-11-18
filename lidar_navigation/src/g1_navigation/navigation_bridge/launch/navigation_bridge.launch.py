@@ -107,6 +107,10 @@ def sdk_command(executable, values, fusion, controller):
         if loco.get("arm_only_fsm_ids"):
             command += ["--loco-arm-only-fsm", ",".join(str(int(item)) for item in loco["arm_only_fsm_ids"])]
             command += ["--loco-arm-only-modes", ",".join(str(int(item)) for item in loco.get("arm_only_fsm_modes", [0]))]
+        auto_arm_mode = loco.get("auto_arm_mode", False)
+        if not isinstance(auto_arm_mode, bool):
+            raise ValueError("loco.auto_arm_mode must be a boolean")
+        command += ["--loco-auto-arm-mode", "true" if auto_arm_mode else "false"]
     return command
 
 

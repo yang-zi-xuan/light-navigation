@@ -212,7 +212,8 @@ class LidarSensorBridgeTests(unittest.TestCase):
                     and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)}
         clients = service_names(Path(__import__("agent_harness.lidar_ros", fromlist=["x"]).__file__).read_text(encoding="utf8"), "create_client")
         lidar = {"/g1/navigation/submit", "/g1/navigation/query", "/g1/navigation/cancel",
-                 "/g1/navigation/manage_queue", "/g1/navigation/manage_queue_v2"}
+                 "/g1/navigation/manage_queue", "/g1/navigation/manage_queue_v2",
+                 "/g1/navigation/clear_for_arm"}
         # Direct moves are served by the actuator bridge, outside the lidar group.
         control = {"/g1/control/manual_step", "/g1/control/query", "/g1/control/cancel"}
         self.assertEqual(clients, lidar | control)

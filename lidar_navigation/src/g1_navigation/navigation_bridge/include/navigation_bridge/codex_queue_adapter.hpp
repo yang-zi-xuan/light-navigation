@@ -226,6 +226,9 @@ public:
     paused_=true;
     clearQueue();finishChange("operator_pause");
   }
+  void clearForArm() {
+    clearQueue();finishChange("arm_mode_transition");
+  }
   bool resume() {
     if(manual_latched_||remote_active_||sdk_paused_)return false;
     paused_=false;reason_="resumed";return true;
@@ -480,8 +483,9 @@ class CodexQueueAdapter {
 public:
   using State=plan_interfaces::msg::NavigationQueueState;
   CodexQueueAdapter(rclcpp::Node &node,Queue &queue,std::string frame,std::string session,
-      CodexQueueCore::Changed changed,std::function<State()> state,std::function<void()> clear)
-    : node_(node),frame_(std::move(frame)),state_(std::move(state)),core_(queue,std::move(session),std::move(changed),std::move(clear)),session_(core_.state()["map_session_id"].asString()) {
+      CodexQueueCore::Changed changed,std::function<State()> state,std::function<void()> clear,
+      std::function<bool()> clear_persisted)
+    : node_(node),frame_(std::move(frame)),state_(std::move(state)),core_(queue,std::move(session),std::move(changed),std::move(clear)) {
     publisher_=node_.create_publisher<std_msgs::msg::String>("/g1/navigation/adapter_state",rclcpp::QoS(1).reliable().transient_local());
     submit_=node_.create_service<Submit>("/g1/navigation/submit",[this](const std::shared_ptr<Submit::Request> request,std::shared_ptr<Submit::Response> response){
       auto body=pointRequest(*request);body["goal_id"]=request->goal_id;body["kind"]="submit";
@@ -512,6 +516,8 @@ public:
         // reason/freshness strings are historical diagnostics, never a latch.
         core_.bridgeState(value["manual_latched"].asBool(),value["remote_active"].asBool(),value["sdk_paused"].asBool());
         core_.manualStepObserved(value["manual_step"]);
+        arm_inhibit_seen_ns_=value["arm_velocity_inhibited"].isBool()&&value["arm_velocity_inhibited"].asBool()&&
+          value["sdk_status_fresh"].isBool()&&value["sdk_status_fresh"].asBool()?steadyNs():0;
         publish();
       });
     controller_=node_.create_subscription<std_msgs::msg::String>("/g1/controller/status",10,
@@ -529,6 +535,18 @@ public:
       });
     pause_=node_.create_service<std_srvs::srv::Trigger>("/g1/navigation/pause",[this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,std::shared_ptr<std_srvs::srv::Trigger::Response> response){
       core_.pause();response->success=true;response->message="paused";publish();
+    });
+    clear_for_arm_=node_.create_service<std_srvs::srv::Trigger>("/g1/navigation/clear_for_arm",[this,clear_persisted](
+        const std::shared_ptr<std_srvs::srv::Trigger::Request>,std::shared_ptr<std_srvs::srv::Trigger::Response> response){
+      if(!arm_inhibit_seen_ns_||steadyNs()-arm_inhibit_seen_ns_>500000000) {
+        response->message="arm_velocity_inhibit_not_seen";return;
+      }
+      core_.clearForArm();
+      if(!clear_persisted()){response->message="arm_queue_persistence_failed";return;}
+      const auto state=state_();
+      Json::Value identity;
+      identity["session_id"]=state.session_id;identity["generation"]=Json::UInt64(state.generation);
+      response->success=true;response->message=codexJson(identity);
     });
     resume_group_=node_.create_callback_group(rclcpp::CallbackGroupType::Reentrant);
     resume_client_=node_.create_client<std_srvs::srv::Trigger>("/g1/navigation/bridge_resume",rmw_qos_profile_services_default,resume_group_);
@@ -571,12 +589,13 @@ private:
     body["x"]=request.x;body["y"]=request.y;body["has_yaw"]=request.has_yaw;body["yaw"]=request.yaw;body["reason"]=request.reason;return body;
   }
   void publish(){std_msgs::msg::String message;auto value=core_.state();value["frame_id"]=frame_;value["adapter_stamp_ns"]=Json::Int64(node_.now().nanoseconds());message.data=codexJson(value);publisher_->publish(message);}
-  rclcpp::Node &node_;std::string frame_;std::function<State()> state_;CodexQueueCore core_;std::string session_;
+  rclcpp::Node &node_;std::string frame_;std::function<State()> state_;CodexQueueCore core_;
+  std::int64_t arm_inhibit_seen_ns_{};
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr publisher_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr bridge_,controller_;
   rclcpp::Service<Submit>::SharedPtr submit_;rclcpp::Service<Query>::SharedPtr query_;
   rclcpp::Service<Cancel>::SharedPtr cancel_;rclcpp::Service<Manage>::SharedPtr manage_,manage_v2_;
-  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr pause_,resume_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr pause_,resume_,clear_for_arm_;
   rclcpp::CallbackGroup::SharedPtr resume_group_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr resume_client_;
   rclcpp::TimerBase::SharedPtr timer_;

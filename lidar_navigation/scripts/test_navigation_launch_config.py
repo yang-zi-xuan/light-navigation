@@ -83,6 +83,19 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         entry = (Path(__file__).with_name('fusion_control.sh')).read_text()
         self.assertIn('--companion "ros2 launch navigation_bridge navigation_bridge.launch.py fusion_mode:=true"', entry)
 
+    def test_optional_pocket_nodes_are_independent_of_the_motor_mode(self):
+        context = LaunchContext()
+        context.launch_configurations.update(pocket3_config='', pocket4_config='', actuate='false')
+        self.assertEqual(self.fusion._pocket_nodes(context), [])
+        context.launch_configurations['pocket4_config'] = '/pocket4.yaml'
+        with patch.object(self.fusion, 'Node', side_effect=lambda **kwargs: SimpleNamespace(**kwargs)):
+            self.assertEqual([x.executable for x in self.fusion._pocket_nodes(context)], ['pocket4_node'])
+            context.launch_configurations['pocket3_config'] = '/pocket3.yaml'
+            nodes = self.fusion._pocket_nodes(context)
+        self.assertEqual([x.executable for x in nodes], ['pocket3_node', 'pocket4_node'])
+        self.assertEqual([x.arguments for x in nodes], [['--config', '/pocket3.yaml'], ['--config', '/pocket4.yaml']])
+        self.assertTrue(all(x.package == 'sensor_hub' and x.respawn for x in nodes))
+
     def bridge_values(self, name):
         import yaml
         path = Path(__file__).resolve().parents[1] / 'src/g1_navigation/navigation_bridge/config' / name
@@ -109,10 +122,14 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         self.assertNotIn('--loco-walking-modes', options)
         self.assertEqual(options['--loco-arm-only-fsm'], '802')
         self.assertEqual(options['--loco-arm-only-modes'], '0')
+        self.assertEqual(options['--loco-auto-arm-mode'], 'false')
         # A command must outlive the interval between two commands, or the robot stutters.
         self.assertGreater(float(options['--loco-duration']), 2.0 / float(options['--loco-send-rate']))
         values['loco']['walking_fsm_modes'] = [0, 3]
         self.assertIn('--loco-walking-modes', self.bridge.sdk_command('/sdk', values, True, 'official'))
+        values['loco']['auto_arm_mode'] = True
+        command = self.bridge.sdk_command('/sdk', values, True, 'official')
+        self.assertEqual(dict(zip(command[1::2], command[2::2]))['--loco-auto-arm-mode'], 'true')
 
     def test_upper_body_qualification_does_not_extend_velocity_states(self):
         values = self.bridge_values('navigation_bridge_official.yaml')

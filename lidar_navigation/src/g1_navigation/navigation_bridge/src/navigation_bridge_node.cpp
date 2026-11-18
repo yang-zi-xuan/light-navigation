@@ -308,7 +308,7 @@ private:
     value.ready = value.seen && (status_.flags & Ready);
     value.takeover = value.seen && (status_.flags & (ManualLatched | RemoteActive));
     value.paused = !control_enabled_ || (value.seen && (status_.flags & Paused));
-    value.holding = value.seen && (status_.flags & Holding);
+    value.holding = value.seen && (status_.flags & (Holding | ArmVelocityInhibited));
     return value;
   }
   void manualTick()
@@ -377,15 +377,20 @@ private:
          << ",\"ready_is_diagnostic\":true"
          << ",\"sdk_status_age_s\":" << age
          // A controller hold stops the route exactly like a pause: queues clear and wait for resume.
-         << ",\"sdk_paused\":" << ((status_.flags & (Paused | Holding)) ? "true" : "false")
+         << ",\"sdk_paused\":" << ((status_.flags & (Paused | Holding | ArmVelocityInhibited)) ? "true" : "false")
          << ",\"sdk_explicitly_paused\":" << ((status_.flags & Paused) ? "true" : "false")
          << ",\"controller_holding\":" << ((status_.flags & Holding) ? "true" : "false")
+         << ",\"arm_velocity_inhibited\":" << ((status_.flags & ArmVelocityInhibited) ? "true" : "false")
+         << ",\"arm_regular_reserved\":" << ((status_.flags & ArmRegularReserved) ? "true" : "false")
+         << ",\"arm_mode_phase\":" << (status_.reserved2 & 0xff)
+         << ",\"arm_mode_error\":" << (status_.reserved2 >> 8)
          << ",\"sink\":\"" << sinkName(seen ? status_.sink : 0) << "\""
          << ",\"controller_state\":\"" << controllerStateName(seen ? status_.controller_state : 0) << "\""
          << ",\"outlet_arm_sdk_available\":" << (seen && age <= 1.0 &&
               status_.sink == static_cast<std::uint8_t>(SinkKind::Loco) &&
-              (status_.controller_state == static_cast<std::uint8_t>(ControllerState::Walking) ||
-               status_.controller_state == static_cast<std::uint8_t>(ControllerState::ArmsOnly)) ? "true" : "false")
+              status_.controller_state == static_cast<std::uint8_t>(ControllerState::Walking) &&
+              status_.fsm_id == 501 && status_.fsm_mode == 0 &&
+              (status_.flags & ArmRegularReserved) ? "true" : "false")
          << ",\"fsm_id\":" << status_.fsm_id << ",\"fsm_mode\":" << status_.fsm_mode
          << ",\"control_enabled\":" << (control_enabled_ ? "true" : "false")
          << ",\"fusion_mode\":" << (fusion_mode_ ? "true" : "false")

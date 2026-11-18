@@ -7,6 +7,7 @@ import time
 import uuid
 import zmq
 from .arm_control import ARM_OPS, ARM_WRITES, ArmOutletClient
+from .arm_mode import ArmModeBridge
 from .config import Settings
 from .decision_journal import safe_emit
 from .pocket3_control import Pocket3Controller
@@ -24,9 +25,7 @@ CACHE_READS = frozenset({
     "pocket3_image_hd", "pocket3_state", "phone_gps", "phone_navigation",
     "pocket4_image", "pocket4_image_hd", "pocket4_state",
 })
-# Arm operations go to the arm outlet over their own local socket, each on its own
-# connection: none of them touches ROS, so none needs the serial service lane and
-# a stop never waits behind another request.
+# Arm preparation uses a dedicated ROS client, independent of the serial route lane.
 CACHE_READ_OPS = frozenset({"capabilities", "lidar_state", "observe_lidar", "status", "archive_information"}) | ARM_OPS
 
 
@@ -237,7 +236,7 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                   "cancel_manual_step"}:
             return lidar.request(payload) if lidar else {"ok": False, "error": "lidar_backend_disabled"}
         if op in ARM_OPS:
-            arm = getattr(node, "arm", None)
+            arm = getattr(node, "arm_mode", None) or getattr(node, "arm", None)
             if arm is None:
                 return {"ok": False, "accepted": False, "error": "arm_outlet_unavailable", "dispatched": False}
             return arm.request(payload)
@@ -307,11 +306,20 @@ def is_cache_read(request):
         return False
 
 
+def is_arm_cancel(request):
+    try:
+        payload = json.loads(request)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("op") == "arm_cancel"
+
+
 def serve_requests(socket, executor_thread, node, lidar, pocket3, cfg, ros_ok):
     # ROS caches return locked snapshots. Keep all service calls (including
     # queries) and writes in one FIFO lane; no new rclpy Client concurrency.
     readers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bridge-read")
     commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-command")
+    arm_stops = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-arm-stop")
     pending = {}
     replay = None
     last_replay = 0.0
@@ -343,7 +351,7 @@ def serve_requests(socket, executor_thread, node, lidar, pocket3, cfg, ros_ok):
                 frames = socket.recv_multipart()
                 received_ns = time.monotonic_ns()
                 request = frames[-1]
-                pool = readers if is_cache_read(request) else commands
+                pool = arm_stops if is_arm_cancel(request) else readers if is_cache_read(request) else commands
                 future = pool.submit(encode_response, request, node, lidar, pocket3, cfg, received_ns)
                 # Preserve the REQ identity/delimiter (and optional request ID).
                 # Only this thread touches the ZeroMQ socket.
@@ -352,6 +360,10 @@ def serve_requests(socket, executor_thread, node, lidar, pocket3, cfg, ros_ok):
         # Do not start queued writes after ROS failure or bridge shutdown.
         for future in pending:
             future.cancel()
+        arm_mode = getattr(node, "arm_mode", None)
+        if arm_mode is not None:
+            arm_mode.cancel_transitions()
+        arm_stops.shutdown(wait=True)
         readers.shutdown(wait=True)
         commands.shutdown(wait=True)
 
@@ -414,6 +426,7 @@ def main():
     node.pocket4 = Pocket4Controller(node, cfg)
     # A socket client only: it works whether or not an arm outlet is running.
     node.arm = ArmOutletClient()
+    node.arm_mode = ArmModeBridge(node.arm, lidar)
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     spin_thread = threading.Thread(target=executor.spin, daemon=True)

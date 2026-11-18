@@ -28,6 +28,7 @@ def outlet_controller(value):
 class LidarRosBridge:
     def __init__(self, node):
         from std_msgs.msg import String
+        from std_srvs.srv import Trigger
         from nav_msgs.msg import OccupancyGrid
         from sensor_msgs.msg import PointCloud2
         from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
@@ -82,8 +83,12 @@ class LidarRosBridge:
             node.create_subscription(PointCloud2, OBSTACLES_TOPIC, self.update_obstacles, obstacle_qos),
             node.create_subscription(OccupancyGrid, LOCAL_GRID_TOPIC, self.update_local_grid, qos),
             # The actuator bridge publishes its own state, independent of the lidar group.
-            node.create_subscription(String, "/g1/navigation/bridge_state", self.update_control, qos)]
+            node.create_subscription(String, "/g1/navigation/bridge_state", self.update_control, qos),
+            node.create_subscription(String, "/g1/controller/status", self.update_tracker, 10)]
         self.control_cache = None
+        self.tracker_cache = None
+        self.clear_for_arm_client = node.create_client(Trigger, "/g1/navigation/clear_for_arm")
+        self.clear_for_arm_request = Trigger.Request
         self.clients = {
             "set_lidar_goal": (node.create_client(SubmitNavigationGoal, "/g1/navigation/submit"), SubmitNavigationGoal),
             "query_lidar_goal": (node.create_client(QueryNavigationGoal, "/g1/navigation/query"), QueryNavigationGoal),
@@ -109,6 +114,52 @@ class LidarRosBridge:
                 self.control_cache = value
                 self.received["control"] = time.monotonic()
 
+    def update_tracker(self, msg):
+        try:
+            value = json.loads(msg.data)
+        except (ValueError, TypeError):
+            return
+        if isinstance(value, dict):
+            with self.lock:
+                self.tracker_cache = value
+
+    def clear_for_arm(self, cancelled):
+        """Confirm the new empty queue generation has reached the tracker."""
+        client = self.clear_for_arm_client
+        deadline = time.monotonic() + 2.0
+        while not cancelled.is_set() and time.monotonic() < deadline:
+            with self.lock:
+                control = self.control_cache or {}
+                fresh = time.monotonic() - self.received.get("control", 0) < 0.5
+            if (fresh and control.get("sdk_status_fresh") and control.get("arm_velocity_inhibited")
+                    and (control.get("manual_step") or {}).get("active") is False and client.service_is_ready()):
+                break
+            cancelled.wait(0.03)
+        else:
+            return {"error": "arm_navigation_barrier_unavailable"}
+        try:
+            future = client.call_async(self.clear_for_arm_request())
+            while not future.done() and time.monotonic() < deadline and not cancelled.wait(0.02):
+                pass
+            if not future.done():
+                future.cancel()
+                return {"error": "arm_navigation_clear_unconfirmed"}
+            response = future.result()
+            if not response.success:
+                return {"error": response.message or "arm_navigation_clear_refused"}
+            identity = json.loads(response.message)
+            session, generation = identity["session_id"], identity["generation"]
+        except (AttributeError, RuntimeError, TypeError, ValueError, KeyError):
+            return {"error": "arm_navigation_clear_failed"}
+        while not cancelled.is_set() and time.monotonic() < deadline:
+            with self.lock:
+                tracker = self.tracker_cache or {}
+            if (tracker.get("session_id") == session and tracker.get("generation") == generation and
+                    tracker.get("has_goal") is False and tracker.get("has_path") is False):
+                return {"ok": True, "session_id": session, "generation": generation}
+            cancelled.wait(0.02)
+        return {"error": "arm_tracker_clear_unconfirmed"}
+
     def control_status(self):
         """Direct-move outlet state; works whether or not the lidar group is up."""
         with self.lock:
@@ -130,8 +181,11 @@ class LidarRosBridge:
             result["available"] = available
             # ArmsOnly deliberately keeps the velocity outlet's Holding/paused
             # flags. Its separate capability never enables locomotion.
-            arm_mode = (state == "arms_only" or
-                        (state == "walking" and not value.get("controller_holding")))
+            if "arm_regular_reserved" in value:
+                arm_mode = state == "walking" and value["arm_regular_reserved"] is True
+            else:
+                arm_mode = (state == "arms_only" or
+                            (state == "walking" and not value.get("controller_holding")))
             arm_capability = value.get("outlet_arm_sdk_available", state == "walking") is True
             arm_available = bool(fresh and arm_mode and arm_capability
                                  and not value.get("sdk_explicitly_paused", value.get("sdk_paused"))
@@ -140,6 +194,10 @@ class LidarRosBridge:
             result["official"] = {"walking": walking, "velocity_available": available,
                                   "arm_sdk_available": arm_available,
                                   "fsm_id": value.get("fsm_id"), "fsm_mode": value.get("fsm_mode")}
+            if "arm_mode_phase" in value:
+                result["official"].update(arm_mode_phase=value["arm_mode_phase"],
+                                          arm_mode_error=value.get("arm_mode_error"),
+                                          arm_velocity_inhibited=bool(value.get("arm_velocity_inhibited")))
             if state == "arms_only":
                 result["official"]["scope"] = "stationary"
         if not available:

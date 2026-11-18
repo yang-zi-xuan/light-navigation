@@ -1,0 +1,240 @@
+#pragma once
+
+#include "navigation_bridge/loco_sink.hpp"
+
+namespace navigation_bridge
+{
+// Serialized by the SDK outlet lock. The worker runs any requested RPC once
+// outside that lock; telemetry received while the RPC is in flight remains live.
+class ArmModeCoordinator
+{
+public:
+  explicit ArmModeCoordinator(bool automatic, std::int64_t velocity_duration_ns)
+  : automatic_(automatic), velocity_duration_ns_(velocity_duration_ns) {}
+
+  bool inhibited() const {return phase_ != ArmModePhase::Idle;}
+  std::uint16_t state() const
+  {
+    return static_cast<std::uint16_t>(static_cast<std::uint16_t>(failure_) << 8U) |
+           static_cast<std::uint8_t>(phase_);
+  }
+
+  void observe(const LocoObservation &observation, std::int64_t now)
+  {
+    mode_sample_ns_ = observation.fresh ? now : 0;
+    const bool supported = (observation.fsm_id == kRegular && observation.walking) ||
+      (observation.fsm_id == kWalkRun && !observation.walking);
+    observed_id_ = observation.fresh && observation.mode_name == "ai" &&
+      observation.fsm_mode == 0 && supported ? observation.fsm_id : 0;
+    if (phase_ == ArmModePhase::Ready && (!observation.fresh || observed_id_ != kRegular))
+      fail(observation.fresh ? ArmModeFailure::UnexpectedMode : ArmModeFailure::ReadbackTimeout);
+    if (!target_ || observed_id_ != target_) {
+      target_samples_ = 0;
+    } else if (mode_sample_ns_ > confirm_after_ns_ && target_samples_ < 2) {
+      ++target_samples_;
+    }
+  }
+
+  void bodySample(bool stationary, std::int64_t now)
+  {
+    if (!stationary) {
+      still_since_ns_ = 0;
+    } else if (!still_since_ns_ || !bodyFresh(now)) {
+      still_since_ns_ = now;
+    }
+    body_sample_ns_ = now;
+  }
+
+  bool ready() const {return phase_ == ArmModePhase::Ready;}
+
+  void requireRecovery() {fail(ArmModeFailure::Unsafe);}
+
+  // An operator may resume the observed mode once the arm is back and the
+  // robot is still. Recovery never writes the motion mode.
+  bool resume(std::int64_t now, bool remote_neutral, bool arm_idle)
+  {
+    if (phase_ != ArmModePhase::Failed || !remote_neutral || !arm_idle ||
+        !modeFresh(now) || !observed_id_ || !bodyFresh(now) ||
+        !still_since_ns_ || now - still_since_ns_ < kStillDwellNs) return false;
+    finish(false);
+    failure_ = ArmModeFailure::None;
+    return true;
+  }
+
+  // Poll on status requests as well as on the worker, so a delayed RPC cannot
+  // extend the lifetime of arm permission after feedback or the handheld is lost.
+  void watch(std::int64_t now, bool safe)
+  {
+    if (!inhibited() || phase_ == ArmModePhase::Failed) return;
+    if (!safe) {
+      fail(ArmModeFailure::Unsafe);
+    } else if (ready() && (!modeFresh(now) || !bodyFresh(now))) {
+      fail(ArmModeFailure::TelemetryTimeout);
+    } else if (!ready() && now >= deadline_ns_) {
+      fail(requested_ ? ArmModeFailure::ReadbackTimeout : ArmModeFailure::TelemetryTimeout);
+    }
+  }
+
+  bool command(IpcKind kind, std::uint64_t owner, std::int64_t now, bool safe, bool arm_idle)
+  {
+    watch(now, safe);
+    if (!owner) return false;
+    if (kind == IpcKind::ArmReserve) {
+      if (owner == owner_ && phase_ == ArmModePhase::Reserved) return true;
+      if (inhibited()) return false;
+      failure_ = ArmModeFailure::None;
+      if (!safe || !arm_idle) {failure_ = ArmModeFailure::Unsafe; return false;}
+      if (!modeFresh(now)) {failure_ = ArmModeFailure::ReadbackTimeout; return false;}
+      if (!observed_id_) {failure_ = ArmModeFailure::UnsupportedMode; return false;}
+      if (observed_id_ == kWalkRun && !automatic_) {failure_ = ArmModeFailure::Disabled; return false;}
+      owner_ = owner;
+      finished_owner_ = 0;
+      source_ = observed_id_;
+      reserved_ns_ = now;
+      handoff_started_ = false;
+      phase_ = ArmModePhase::Reserved;
+      deadline_ns_ = now + kReserveTimeoutNs;
+      return true;
+    }
+    if (kind == IpcKind::ArmFinish && !inhibited()) return owner == finished_owner_;
+    if (owner != owner_) return false;
+    if (kind == IpcKind::ArmAbort) {
+      if (!handoff_started_ && arm_idle) {
+        finish(false);
+        failure_ = ArmModeFailure::Aborted;
+      } else if (phase_ != ArmModePhase::Failed) {
+        fail(ArmModeFailure::Aborted);
+      }
+      return true;
+    }
+    if (kind == IpcKind::ArmEnter) {
+      if (phase_ == ArmModePhase::Entering || ready()) return true;
+      if (phase_ != ArmModePhase::Reserved || !arm_idle) return false;
+      begin(ArmModePhase::Entering, kRegular, now);
+      return true;
+    }
+    if (kind == IpcKind::ArmFinish) {
+      if (phase_ == ArmModePhase::Restoring) return true;
+      if (!ready() || !arm_idle) return false;
+      begin(ArmModePhase::Restoring, source_, now);
+      return true;
+    }
+    return false;
+  }
+
+  // A callback supplies advancing, CRC-checked body samples. A full dwell
+  // after the last possible non-neutral velocity expires is required before
+  // writing the FSM. Both readbacks must follow the command/SDK response.
+  int advance(std::int64_t now, bool safe, bool arm_idle)
+  {
+    watch(now, safe);
+    if (ready()) {
+      if (!arm_idle) arm_activity_ns_ = now;
+      else if (now - arm_activity_ns_ >= kUnclaimedNs) fail(ArmModeFailure::Aborted);
+      return 0;
+    }
+    if (phase_ != ArmModePhase::Entering && phase_ != ArmModePhase::Restoring) return 0;
+    if (!arm_idle) {fail(ArmModeFailure::Unsafe); return 0;}
+    if (!modeFresh(now) || mode_sample_ns_ <= confirm_after_ns_) return 0;
+    const int from = phase_ == ArmModePhase::Entering ? source_ : kRegular;
+    if (observed_id_ != from && observed_id_ != target_) {
+      fail(ArmModeFailure::UnexpectedMode);
+      return 0;
+    }
+    if (!requested_ && observed_id_ != from) {
+      fail(ArmModeFailure::UnexpectedMode);
+      return 0;
+    }
+    const auto still_after_ns = std::max(confirm_after_ns_, reserved_ns_ + velocity_duration_ns_);
+    if (!bodyFresh(now) || !still_since_ns_ ||
+        now - std::max(still_since_ns_, still_after_ns) < kStillDwellNs) return 0;
+    if (observed_id_ == target_) {
+      if (target_samples_ < 2) return 0;
+      if (phase_ == ArmModePhase::Entering) {
+        handoff_started_ = true;
+        arm_activity_ns_ = now;
+        phase_ = ArmModePhase::Ready;
+      } else {
+        finish(true);
+      }
+    } else if (!requested_ && mode_sample_ns_ == now) {
+      requested_ = true;
+      handoff_started_ = true;
+      return target_;
+    }
+    return 0;
+  }
+
+  void complete(int code, std::int64_t now)
+  {
+    if (phase_ != ArmModePhase::Entering && phase_ != ArmModePhase::Restoring) return;
+    if (code) {
+      fail(ArmModeFailure::Refused);
+    } else {
+      confirm_after_ns_ = now;
+      target_samples_ = 0;
+    }
+  }
+
+  bool permitWrite(std::int64_t now, bool safe, bool arm_idle)
+  {
+    watch(now, safe);
+    if (phase_ != ArmModePhase::Entering && phase_ != ArmModePhase::Restoring) return false;
+    if (!arm_idle || !modeFresh(now) || !bodyFresh(now) || !still_since_ns_) {
+      fail(ArmModeFailure::Unsafe);
+      return false;
+    }
+    return requested_;
+  }
+
+private:
+  static constexpr int kRegular = 501;
+  static constexpr int kWalkRun = 802;
+  static constexpr std::int64_t kBodyFreshNs = 100000000;
+  static constexpr std::int64_t kModeFreshNs = 1500000000;
+  static constexpr std::int64_t kStillDwellNs = 1000000000;
+  static constexpr std::int64_t kReserveTimeoutNs = 5000000000;
+  static constexpr std::int64_t kTransitionTimeoutNs = 6000000000;
+  // An unused reservation or out-of-band handback must remain recoverable
+  // even when the tool bridge lost the token. Allow its normal handback ACK.
+  static constexpr std::int64_t kUnclaimedNs = 5000000000;
+
+  bool bodyFresh(std::int64_t now) const
+  {return body_sample_ns_ && now >= body_sample_ns_ && now - body_sample_ns_ <= kBodyFreshNs;}
+  bool modeFresh(std::int64_t now) const
+  {return mode_sample_ns_ && now >= mode_sample_ns_ && now - mode_sample_ns_ <= kModeFreshNs;}
+
+  void begin(ArmModePhase phase, int target, std::int64_t now)
+  {
+    phase_ = phase;
+    target_ = target;
+    requested_ = false;
+    target_samples_ = 0;
+    deadline_ns_ = now + kTransitionTimeoutNs;
+    confirm_after_ns_ = now;
+  }
+  void fail(ArmModeFailure failure)
+  {
+    phase_ = ArmModePhase::Failed;
+    failure_ = failure;
+  }
+  void finish(bool completed)
+  {
+    phase_ = ArmModePhase::Idle;
+    finished_owner_ = completed ? owner_ : 0;
+    owner_ = 0;
+    target_ = 0;
+  }
+
+  bool automatic_;
+  std::int64_t velocity_duration_ns_;
+  ArmModePhase phase_{ArmModePhase::Idle};
+  ArmModeFailure failure_{ArmModeFailure::None};
+  std::uint64_t owner_{0}, finished_owner_{0};
+  int source_{0}, target_{0}, observed_id_{0}, target_samples_{0};
+  std::int64_t mode_sample_ns_{0}, body_sample_ns_{0}, still_since_ns_{0}, reserved_ns_{0};
+  std::int64_t deadline_ns_{0}, confirm_after_ns_{0};
+  std::int64_t arm_activity_ns_{0};
+  bool requested_{false}, handoff_started_{false};
+};
+}  // namespace navigation_bridge

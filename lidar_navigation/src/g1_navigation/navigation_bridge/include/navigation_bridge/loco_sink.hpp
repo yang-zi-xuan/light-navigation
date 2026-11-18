@@ -23,6 +23,7 @@ public:
   virtual int fsm(int &fsm_id, int &fsm_mode) = 0;
   // Name of the active motion mode; empty when the official controller is released.
   virtual int mode(std::string &name) = 0;
+  virtual int setFsmId(int) {return -1;}
 };
 
 struct LocoConfig
@@ -119,6 +120,7 @@ struct LocoObservation
   int fsm_id{0}, fsm_mode{0};
   ControllerState state{ControllerState::Unknown};
   std::string mode_name;
+  bool fresh{false};
 };
 
 // The worker thread's work, one step at a time so it can be tested without threads.
@@ -189,12 +191,15 @@ private:
         // observation. Never refresh its IPC lifetime from a cached RPC result.
         ++poll_failures_; out.state = ControllerState::Unreachable;
       } else if (++poll_failures_ < config_.failure_limit && last_.state != ControllerState::Unknown) {
-        return last_;  // one lost reply does not stop a walking robot
+        auto cached = last_;
+        cached.fresh = false; // a lost reply may keep walking but cannot authorize arm control
+        return cached;
       } else {
         out.state = ControllerState::Unreachable;
       }
     } else {
       poll_failures_ = 0;
+      out.fresh = true;
       out.fsm_id = fsm_id; out.fsm_mode = fsm_mode;
       if (out.mode_name.empty()) out.state = ControllerState::Released;
       else if (armOnlyState(fsm_id, fsm_mode, out.mode_name)) out.state = ControllerState::ArmsOnly;
