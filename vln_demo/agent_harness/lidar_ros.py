@@ -131,8 +131,11 @@ class LidarRosBridge:
             with self.lock:
                 control = self.control_cache or {}
                 fresh = time.monotonic() - self.received.get("control", 0) < 0.5
+            # The outlet reports null until the first direct move, then its last move with an active flag.
+            step = control.get("manual_step", {})
+            step_idle = step is None or (isinstance(step, dict) and step.get("active") is False)
             if (fresh and control.get("sdk_status_fresh") and control.get("arm_velocity_inhibited")
-                    and (control.get("manual_step") or {}).get("active") is False and client.service_is_ready()):
+                    and step_idle and client.service_is_ready()):
                 break
             cancelled.wait(0.03)
         else:

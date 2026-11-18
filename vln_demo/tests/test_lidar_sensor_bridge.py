@@ -2,6 +2,7 @@
 import ast
 import copy
 from pathlib import Path
+from concurrent.futures import Future
 import json
 import math
 import os
@@ -30,6 +31,38 @@ class FakeNode:
 
 
 class LidarSensorBridgeTests(unittest.TestCase):
+    def test_arm_clear_accepts_only_explicit_idle_direct_motion_reports(self):
+        identity = {"session_id": "queue-session", "generation": 4}
+        for report, idle in (({"manual_step": None}, True),
+                             ({"manual_step": {"active": False}}, True),
+                             ({"manual_step": {"active": True}}, False),
+                             ({}, False), ({"manual_step": {}}, False),
+                             ({"manual_step": {"active": 0}}, False),
+                             ({"manual_step": "idle"}, False)):
+            with self.subTest(report=report):
+                bridge = object.__new__(LidarRosBridge)
+                bridge.lock = threading.Lock()
+                bridge.received = {"control": time.monotonic()}
+                bridge.control_cache = {"sdk_status_fresh": True, "sdk_paused": True,
+                                        "arm_velocity_inhibited": True, **report}
+                bridge.tracker_cache = dict(identity, has_goal=False, has_path=False)
+                bridge.clear_for_arm_request = object
+                client = bridge.clear_for_arm_client = Mock()
+                client.service_is_ready.return_value = True
+                reply = Future()
+                reply.set_result(SimpleNamespace(success=True, message=json.dumps(identity)))
+                client.call_async.return_value = reply
+                cancelled = threading.Event()
+                # End the attempt once it would have to wait for another control report.
+                with patch.object(cancelled, "wait", side_effect=lambda _: cancelled.set()):
+                    result = bridge.clear_for_arm(cancelled)
+                if idle:
+                    client.call_async.assert_called_once()
+                    self.assertEqual(result, dict(identity, ok=True))
+                else:
+                    client.call_async.assert_not_called()
+                    self.assertFalse(result.get("ok"))
+
     def test_unavailable_service_is_definitively_unsent(self):
         bridge = object.__new__(LidarRosBridge)
         client = Mock()

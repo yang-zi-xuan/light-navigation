@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -19,12 +20,13 @@ if ENABLED:
     import rclpy
     from ament_index_python.packages import get_package_prefix
     from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
+    from geometry_msgs.msg import PoseStamped
     from nav_msgs.msg import Odometry, OccupancyGrid
     from sensor_msgs.msg import PointCloud2, PointField
     from std_msgs.msg import String
     from std_srvs.srv import Trigger
     from point_lio_enhance.msg import LioInfo
-    from plan_interfaces.msg import NavigationGoal, NavigationProgress
+    from plan_interfaces.msg import MincoTrajectory, NavigationGoal, NavigationProgress
     sys.path.insert(0, str(Path(__file__).resolve().parents[5] / 'vln_demo'))
     from agent_harness.lidar_ros import LidarRosBridge
 
@@ -221,6 +223,56 @@ class NativeQueuePipeline(unittest.TestCase):
         # A successful SDK reply cannot erase a still-active remote observation.
         still_remote = self.edit('remote-after-resume', 2, 'blocked-again')
         self.assertFalse(still_remote.get('accepted'), still_remote)
+
+    def test_arm_clear_after_sdk_hold_without_manual_step_history(self):
+        self.start('mpc_tracking', 'forward_path_tracking', '-p', 'queue.enabled:=true')
+        goal_pub = self.node.create_publisher(PoseStamped, '/g1/goal_pose', 10)
+        trajectory_pub = self.node.create_publisher(MincoTrajectory, '/minco_trajectory', 10)
+        self.until(lambda: goal_pub.get_subscription_count() > 0 and
+                   trajectory_pub.get_subscription_count() > 0 and self.bridge.clear_for_arm_client.service_is_ready())
+        pose = PoseStamped()
+        pose.header.frame_id = 'map'
+        pose.header.stamp = self.node.get_clock().now().to_msg()
+        pose.pose.position.x = 2.0
+        pose.pose.orientation.w = 1.0
+        goal_pub.publish(pose)
+        self.until(lambda: self.goals and self.goals[-1].active and
+                   (self.bridge.tracker_cache or {}).get('has_goal') and
+                   self.bridge.tracker_cache['generation'] == self.goals[-1].generation)
+        goal = self.goals[-1]
+        trajectory = MincoTrajectory()
+        trajectory.header.frame_id = 'map'
+        trajectory.header.stamp = self.node.get_clock().now().to_msg()
+        trajectory.navigation_session = goal.session_id
+        trajectory.navigation_generation = goal.generation
+        trajectory.tail_position = [2.0, 0.0, 0.0]
+        trajectory.piece_n = 1
+        trajectory.times = [4.0]
+        trajectory_pub.publish(trajectory)
+        self.until(lambda: self.bridge.tracker_cache.get('has_path'))
+
+        # Reserving the arm inhibits walking while the direct-move history is empty.
+        hold = String(data=json.dumps({
+            'manual_latched': False, 'remote_active': False, 'manual_step': None,
+            'sdk_status_fresh': True, 'sdk_paused': True, 'sdk_explicitly_paused': False,
+            'arm_velocity_inhibited': True, 'control_enabled': True}))
+        self.node.create_timer(.05, lambda: self.manual.publish(hold))
+        self.until(lambda: not self.goals[-1].active and
+                   self.bridge.tracker_cache.get('generation') == self.goals[-1].generation)
+        held_generation = self.goals[-1].generation
+        self.assertGreater(held_generation, goal.generation)
+
+        future = self.pool.submit(self.bridge.clear_for_arm, threading.Event())
+        self.until(future.done)
+        result = future.result()
+        self.assertTrue(result.get('ok'), result)
+        self.assertEqual(result['session_id'], goal.session_id)
+        self.assertGreater(result['generation'], held_generation)
+        tracker = self.bridge.tracker_cache
+        self.assertEqual((tracker['session_id'], tracker['generation']),
+                         (result['session_id'], result['generation']))
+        self.assertFalse(tracker['has_goal'])
+        self.assertFalse(tracker['has_path'])
 
     def cleanup(self):
         for process in self.processes:
