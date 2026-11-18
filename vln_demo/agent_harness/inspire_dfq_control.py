@@ -270,7 +270,88 @@ class InspireDFQController(InspireHandController):
         except (InspireHandError, OSError, ValueError) as exc:
             self._discard(side)
             error = self._exception(exc, wrote)
-            return self._save(request_id, {**error, "side": side, "reached": False,
+            context = {"finger": FINGER_ORDER[axis]} if axis is not None else {}
+            return self._save(request_id, {**error, **context, "side": side, "reached": False,
                 "status": "outcome_unknown" if error["outcome_unknown"] else "failed"})
+        finally:
+            hand.lock.release()
+
+    @_operation
+    def stop_axis(self, request_id, reason, side, finger):
+        """Hold one idle axis and resolve only receipts for that axis."""
+        if not self._valid_request(request_id, reason):
+            return failure("invalid_request")
+        if finger not in FINGER_ORDER:
+            return failure("invalid_axis_target")
+        error = self._preflight(side, write=True)
+        if error:
+            return error
+        signature = self._signature("dfq_stop_axis", dict(
+            request_id=request_id, reason=reason, side=side, finger=finger))
+        cached = self._cached(request_id, signature)
+        if cached is not None:
+            return cached
+        hand = self.hands[side]
+        if not hand.lock.acquire(blocking=False):
+            return failure("hand_busy", side=side)
+        axis = FINGER_ORDER.index(finger)
+        wrote = False
+        try:
+            with self._mutex:
+                if hand.stopping or self._closed:
+                    return failure("hand_stopping", side=side)
+                cached = self._begin(request_id, signature, side)
+            if cached is not None:
+                return cached
+            state = self._read(side)
+            protected = tuple(i for i, code in enumerate(state["statuses"]) if i != axis and code == 5)
+            problem = self._healthy(state, protected)
+            if problem is None:
+                previous = state["positions"]
+                state = self._read(side)
+                problem = self._healthy(state, protected)
+                if problem is None and _distance(previous, state["positions"]) > STATIONARY_TOLERANCE:
+                    problem = "hand_not_stationary"
+            if problem is None and (
+                    state["force_limits"][axis] > self.force_limit or
+                    state["speed_settings"][axis] > self.speed_limit):
+                problem = "hand_axis_limits_not_set"
+            if self._closed or hand.stopping:
+                problem = "hand_stopping"
+            if problem:
+                return self._save(request_id, failure(
+                    problem, side=side, finger=finger, state=state, physical_hold_confirmed=False))
+            target = list(state["positions"])
+            expected_register = list(state["angle_targets"])
+            expected_register[axis] = target[axis]
+            wrote = True
+            self._protocol(side).write_axis_angle(axis, target[axis])
+            problem, state = self._wait_for_position(
+                side, target, 2.0, expected_register=expected_register,
+                existing_current_protection=protected)
+            held = problem is None
+            result = {"ok": held, "accepted": True, "side": side, "finger": finger,
+                      "status": "holding" if held else "outcome_unknown",
+                      "dispatched": True, "outcome_unknown": not held,
+                      "physical_hold_confirmed": held, "hold_target": target[axis],
+                      "positions": state["positions"]}
+            if problem is not None:
+                result["error"] = problem
+            saved = self._save(request_id, result)
+            if held:
+                with self._mutex:
+                    for old_id in self._unknown_requests(side):
+                        old = self._cached(old_id)
+                        if old["side"] == side and old.get("finger") == finger:
+                            old.update(ok=False, status="interrupted", outcome_unknown=False,
+                                       historical_outcome_unknown=True, superseded_by_stop=request_id)
+                            self._save(old_id, old)
+            return saved
+        except (InspireHandError, OSError, ValueError) as exc:
+            self._discard(side)
+            error = self._exception(exc, wrote)
+            return self._save(request_id, {**error, "side": side, "finger": finger,
+                                          "physical_hold_confirmed": False,
+                                          "status": "outcome_unknown" if wrote else "failed"})
         finally:
             hand.lock.release()

@@ -33,6 +33,7 @@ move 只给设备发送一次目标，由设备运动；duration_s 是发送后�
 唯一 request_id 用于查询回执；超时或结果未知时查询原 ID，不换 ID 重发。
 stop 取消等待，并尝试以当前实测位置保持；须检查 physical_hold_confirmed，
 软件取消不等于实体已停止，也不是卸力、硬件急停或本体停止。
+stop 可在 side=left/right 时指定 finger，只保持该指；省略 finger 保留原整手停止行为。
 端口仅供一个手部进程使用，不为此接口启动或重启机器人本体/手臂控制。
 本接口使用独立持久回执目录，写历史绑定端口和 ID；不要删除历史来重放请求。
 退出等待在途请求入库并关闭串口，不追加动作；手可能继续最后目标并保持受力。
@@ -43,7 +44,7 @@ _NAMES = {"inspire_dfq_" + operation: "inspire_hand_" + operation
 _DESCRIPTIONS = {
     "state": "只读检查 RH56DFQ 实测角度、错误、温度及原始电流/力反馈。状态255按不可用显示，不猜运动状态或固件版本。side默认both；无端口时只列设备，串口编号不能证明左右。",
     "move": "给单只 RH56DFQ 发送一次六轴目标，再等实测位置确认。angles为0–1000整数，小指/无名指/中指/食指/拇指弯曲/拇指旋转；每轴相对实测最多变化200。duration_s默认2秒，是确认等待期限。需显式--actuate；检查reached，确认要求回读目标并连续三次读到稳定位置。固件保护、电流、错误和温度检查仍启用。状态255不可用。未知结果查询原request_id。",
-    "stop": "取消 RH56DFQ 当前等待，再尝试保持实测位置。side默认both，需显式--actuate；固件保护、电流、错误和温度检查仍启用。检查physical_hold_confirmed 确认保持结果。",
+    "stop": "取消 RH56DFQ 当前等待，再尝试保持实测位置。side默认both；可在side为left/right时指定finger，只保持该指，其余角度目标不变。省略finger保留整手停止。需显式--actuate；固件保护、电流、错误和温度检查仍启用。检查physical_hold_confirmed 确认保持结果。",
     "query": "只读查询本独立 DFQ 接口的持久request_id回执。超时或结果未知时先查原ID；查询不会重发目标或自行恢复运动。",
 }
 TOOLS = {}
@@ -53,6 +54,11 @@ for _name, _old_name in _NAMES.items():
     TOOLS[_name] = _definition
 TOOLS["inspire_dfq_move"]["inputSchema"]["properties"]["duration_s"]["default"] = 2.0
 _FINGERS = ("pinky", "ring", "middle", "index", "thumb_bend", "thumb_rotation")
+_stop_schema = TOOLS["inspire_dfq_stop"]["inputSchema"]
+_stop_schema["properties"]["finger"] = {"type": "string", "enum": list(_FINGERS)}
+_stop_schema["allOf"] = [{"if": {"required": ["finger"]}, "then": {
+    "required": ["side"], "properties": {"side": {"enum": ["left", "right"]}}}}]
+_STOP_VALIDATOR = Draft202012Validator(_stop_schema)
 _move_properties = TOOLS["inspire_dfq_move"]["inputSchema"]["properties"]
 TOOLS["inspire_dfq_move_axis"] = {
     "description": "只更新单只 RH56DFQ 的指定手指角度目标，其余角度目标不变。finger为pinky/ring/middle/index/thumb_bend/thumb_rotation；angle为0–1000整数，相对该指实测最多变化200。指定手指状态5仍拒绝动作，其余轴已有电流保护保留。需显式--actuate；duration_s默认2秒，为单次目标写入后的实测位置确认等待期限。ACK不等于到位，未知结果查询原request_id。",
@@ -74,6 +80,16 @@ _AXIS_VALIDATOR = Draft202012Validator(TOOLS["inspire_dfq_move_axis"]["inputSche
 
 async def dispatch_tool(controller, name, arguments):
     """Reuse the existing schema/type validation without changing its globals."""
+    if name == "inspire_dfq_stop" and isinstance(arguments, dict) and "finger" in arguments:
+        if next(_STOP_VALIDATOR.iter_errors(arguments), None) is not None:
+            return {"ok": False, "error": "invalid_arguments", "dispatched": False}
+        try:
+            return await asyncio.to_thread(controller.stop_axis, **arguments)
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "error": "invalid_hand_request", "detail": str(exc)}
+        except (OSError, RuntimeError) as exc:
+            return {"ok": False, "error": "hand_interface_error", "detail": str(exc),
+                    "outcome_unknown": True}
     if name == "inspire_dfq_move_axis":
         if (not isinstance(arguments, dict) or
                 next(_AXIS_VALIDATOR.iter_errors(arguments), None) is not None or
@@ -175,8 +191,8 @@ def parser():
     action.add_argument("--query", metavar="ID", help="Print an existing DFQ receipt and exit; never resend.")
     target = result.add_mutually_exclusive_group()
     target.add_argument("--angles", nargs=6, type=int, metavar="RAW", help="Six target integers, each 0..1000, for --move.")
-    target.add_argument("--finger", choices=_FINGERS, help="Single finger for --move; other angle targets are unchanged.")
-    result.add_argument("--angle", type=int, metavar="RAW", help="One target integer, 0..1000; required with --finger.")
+    target.add_argument("--finger", choices=_FINGERS, help="Single finger for --move or --stop left/right; other angle targets are unchanged.")
+    result.add_argument("--angle", type=int, metavar="RAW", help="One target integer, 0..1000; required with --move --finger, forbidden for --stop.")
     result.add_argument("--request-id", help="Unique ID for --move/--stop; query it after an unknown result.")
     result.add_argument("--reason", help="Reason for --move/--stop.")
     result.add_argument("--duration-s", type=float, help="Move confirmation timeout, 0.5..15 seconds (default 2).")
@@ -198,6 +214,11 @@ def main(argv=None):
             arg_parser.error("--finger requires --angle")
         if args.finger is None and args.angle is not None:
             arg_parser.error("--angle requires --finger")
+    elif args.stop:
+        if any(value is not None for value in (args.angles, args.angle, args.duration_s)):
+            arg_parser.error("--angles/--angle/--duration-s require --move")
+        if args.finger is not None and args.stop == "both":
+            arg_parser.error("--stop --finger requires side left or right")
     elif any(value is not None for value in (args.angles, args.finger, args.angle, args.duration_s)):
         arg_parser.error("--angles/--finger/--angle/--duration-s require --move")
     operation, request = None, {}
@@ -214,6 +235,8 @@ def main(argv=None):
     elif args.stop:
         operation = "stop"
         request = {"side": args.stop, "request_id": args.request_id, "reason": args.reason}
+        if args.finger is not None:
+            request["finger"] = args.finger
     elif args.query is not None:
         operation, request = "query", {"request_id": args.query}
     options = {name: getattr(args, name) for name in (

@@ -7,7 +7,7 @@
 | `inspire_dfq_state` | `side` 可为 `left`、`right`、`both`，默认双手。读取实测位置、目标、状态、故障、电流和温度。 |
 | `inspire_dfq_move` | `side` 为左或右，另填 `angles`、唯一 `request_id` 和 `reason`。可用 `duration_s` 调整反馈确认等待时间，默认 2 秒。 |
 | `inspire_dfq_move_axis` | 用 `finger` 和 `angle` 指定一个轴及其目标，其他参数同上。只写该轴的角度。 |
-| `inspire_dfq_stop` | 指定 `side`、唯一 `request_id` 和 `reason`，尝试保持手指当前的实测位置。回执的 `physical_hold_confirmed` 表示保持已确认。 |
+| `inspire_dfq_stop` | 指定 `side`、唯一 `request_id` 和 `reason`，尝试保持当前实测位置。对于一只手，可再指定 `finger` 保持该轴并处理该轴的未确认回执。回执的 `physical_hold_confirmed` 表示保持已确认。 |
 | `inspire_dfq_query` | 按 `request_id` 查看回执，包括设备是否收到和反馈是否到位。 |
 
 `angles` 依次为小指、无名指、中指、食指、拇指弯曲、拇指旋转，使用 0–1000 的协议原始值。增大角度设定通常是张开，每次各轴最多改变 200。先从 `positions` 取六轴起点，然后只修改需要运动的轴。
