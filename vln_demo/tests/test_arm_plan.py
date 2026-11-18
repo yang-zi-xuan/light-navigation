@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from agent_harness.arm_kinematics import ARM, JOINTS, WAIST, ArmModel
+from agent_harness.arm_kinematics import (ARM, JOINTS, WAIST, ArmModel, matrix_rpy, rotation_at_fraction,
+                                          rotation_vector, rpy_matrix)
 from agent_harness.arm_plan import (DEFAULT_SPEED_M_S, JOINT_SPEED_SHARE, MAX_SPEED_M_S, POSITION_TOLERANCE_M,
                                     ArmPlanError, check_path, interpolate, plan_arm_move, ready_point,
                                     rest_posture, solve_position)
@@ -100,6 +101,105 @@ class ArmPlanTests(unittest.TestCase):
         # A second relative step starts where the first one was commanded to end.
         again = plan_arm_move(self.model, plan['q_end'], 'right', [0.0, -0.05, 0.08], relative=True)
         np.testing.assert_allclose(again['target'], start + [0.0, -0.10, 0.16], atol=2.5e-3)
+
+    def test_absolute_pose_and_relative_rotation_in_place_on_both_arms(self):
+        for side in ('left', 'right'):
+            model = self.dfq
+            q = np.zeros(JOINTS)
+            q[:WAIST] = [.1, -.07, .08]
+            mirror = np.ones(ARM) if side == 'left' else MIRROR
+            q[model.arm_slice(side)] = np.array([-.4, .34, .15, .55, .2, -.14, .3]) * mirror
+            start = model.arm(q, side)
+            angles = np.array([.27, -.05, .11]) * ([1, 1, 1] if side == 'left' else [-1, 1, -1])
+            expected = rpy_matrix(angles) @ start['rotation']
+            self.assertGreater(np.linalg.norm(expected - start['rotation'] @ rpy_matrix(angles)), .03)
+            for relative in (False, True):
+                target = np.zeros(3) if relative else start['tool'] + [.014, .008, .012]
+                rpy = angles if relative else matrix_rpy(expected)
+                plan = plan_arm_move(model, q, side, target, relative=relative, orientation_rpy_rad=rpy)
+                np.testing.assert_allclose(rpy_matrix(plan['target_rpy_rad']), expected, atol=1e-12)
+                np.testing.assert_allclose(plan['target_xyz_m'], start['tool'] if relative else target, atol=1e-12)
+                self.assertEqual(plan['detour_kind'], 'none')
+                path = full(plan)
+                displacement = rotation_vector(expected @ start['rotation'].T)
+                self.assertGreater(len(path), 1)
+                goal = start['tool'] if relative else target
+                previous = q
+                for i, (point, dt) in enumerate(zip(path, plan['dt']), start=1):
+                    fraction = i / len(path)
+                    arm = model.arm(point, side)
+                    waypoint = rotation_at_fraction(start['rotation'], displacement, fraction)
+                    self.assertLess(np.linalg.norm(rotation_vector(waypoint @ arm['rotation'].T)), arm_plan.ORIENTATION_TOLERANCE_RAD)
+                    self.assertLess(np.linalg.norm(arm['tool'] - (start['tool'] + fraction * (goal - start['tool']))), POSITION_TOLERANCE_M)
+                    if relative:
+                        for sample in interpolate(previous, point, .01):
+                            self.assertLess(np.linalg.norm(model.tool_position(sample, side) - goal), POSITION_TOLERANCE_M)
+                    self.assertLessEqual(np.max(np.abs(point - previous)) / dt,
+                                         model.data['limits']['max_joint_speed_rad_s'] * JOINT_SPEED_SHARE + 1e-9)
+                    previous = point
+                self.assertEqual(check_path(model, q, path), (None, None))
+
+    def test_an_unreachable_pose_at_a_reachable_position_is_refused(self):
+        model = self.dfq
+        q = self.forward.copy()
+        q[model.arm_slice('left')] = [-.9, .25, 0, .65, 0, 0, 0]
+        # Point already reached. Flipping the tool requires a wrist origin beyond total link length.
+        target = model.tool_position(q, 'left')
+        with self.assertRaises(ArmPlanError) as raised:
+            plan_arm_move(model, q, 'left', target, orientation_rpy_rad=[0, 0, np.pi])
+        self.assertEqual(raised.exception.code, 'target_unreachable')
+
+    def test_joint_space_fallback_preserves_the_pose_goal(self):
+        model = self.dfq
+        q = self.forward.copy()
+        q[model.arm_slice('left')] = [-.4, .34, .15, .55, .2, -.14, .3]
+        target = model.arm(q, 'left')
+        angles = [.06, -.10, .15]
+        direct = ArmPlanError('target_unreachable', nearest_reachable=target['tool'].tolist())
+        with patch.object(arm_plan, '_line', side_effect=direct), patch.object(arm_plan, '_MAX_GOALS', 1):
+            plan = plan_arm_move(model, q, 'left', [.015, 0, .008], relative=True, orientation_rpy_rad=angles)
+        self.assertEqual(plan['detour_kind'], 'joint_space')
+        reached = model.arm(plan['q_end'], 'left')
+        self.assertLess(np.linalg.norm(reached['tool'] - target['tool'] - [.015, 0, .008]), POSITION_TOLERANCE_M)
+        error = rotation_vector(rpy_matrix(angles) @ target['rotation'] @ reached['rotation'].T)
+        self.assertLess(np.linalg.norm(error), arm_plan.ORIENTATION_TOLERANCE_RAD)
+
+    def test_in_place_rotation_refuses_a_joint_detour_that_translates_the_hand(self):
+        model = self.dfq
+        q = self.forward.copy()
+        q[model.arm_slice('left')] = [-.4, .34, .15, .55, .2, -.14, .3]
+        args = dict(relative=True, orientation_rpy_rad=[.27, -.05, .11])
+        plan = plan_arm_move(model, q, 'left', [0, 0, 0], **args)
+        wander = q.copy()
+        wander[model.arm_slice('left').start] += .4
+        path = [wander, np.array(plan['q_end'])]
+        self.assertFalse(arm_plan._SearchChecks(model, 'left', model.tool_position(q, 'left'), POSITION_TOLERANCE_M).path(q, path))
+        with patch.object(arm_plan, '_line', return_value=(path, [])), \
+                patch.object(arm_plan, 'ready_point', side_effect=AssertionError('unexpected retreat')), \
+                patch.object(arm_plan, '_joint_detour', return_value=(path, True, None)), self.assertRaises(ArmPlanError) as raised:
+            plan_arm_move(model, q, 'left', [0, 0, 0], **args)
+        self.assertEqual(raised.exception.code, 'arm_rotation_position_drift')
+
+    def test_dfq_in_place_yaw_uses_a_feasible_branch_without_leaving_the_palm_position(self):
+        model = self.dfq
+        q = pose(model, left_elbow=.3, right_elbow=.3)
+        start = model.arm(q, 'left')
+        rpy = [0, 0, math.radians(15)]
+        plan = plan_arm_move(model, q, 'left', [0, 0, 0], relative=True, orientation_rpy_rad=rpy)
+        previous = q
+        for point in full(plan):
+            for sample in interpolate(previous, point, .005):
+                self.assertLess(np.linalg.norm(model.tool_position(sample, 'left') - start['tool']), POSITION_TOLERANCE_M)
+            previous = point
+        end = model.arm(previous, 'left')
+        self.assertLess(np.linalg.norm(rotation_vector(rpy_matrix(rpy) @ start['rotation'] @ end['rotation'].T)),
+                        arm_plan.ORIENTATION_TOLERANCE_RAD)
+
+    def test_orientation_requires_three_finite_angles(self):
+        for bad in ([0, 0], [0, 0, np.nan], [0, float('inf'), 0], ['0', 0, 0], [0, False, 0], '123'):
+            with self.subTest(bad=bad), self.assertRaises(ArmPlanError) as raised:
+                plan_arm_move(self.model, self.forward, 'left', [0, 0, 0], relative=True, orientation_rpy_rad=bad)
+            self.assertEqual(raised.exception.code, 'invalid_arm_target')
 
     def test_speed_is_the_hands_speed_and_is_bounded(self):
         target = [0.3, 0.3, 0.2]

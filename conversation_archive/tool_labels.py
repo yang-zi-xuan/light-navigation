@@ -294,10 +294,14 @@ def _description(name, arguments):
                 for key, positive, negative in (('x', '向前', '向后'), ('y', '向左', '向右'), ('z', '向上', '向下')):
                     if args[key]:
                         items.append('{} {:g} 米'.format(positive if args[key] > 0 else negative, abs(args[key])))
-                details.append('{}相对当前位置：{}'.format(sides[args['side']], '，'.join(items) or '不动'))
+                details.append('{}相对当前位置：{}'.format(sides[args['side']], '，'.join(items) or '平移 0 米'))
             else:
                 details.append('{}移到机身坐标：x={:g} 米，y={:g} 米，z={:g} 米'.format(
                     sides[args['side']], args['x'], args['y'], args['z']))
+            if all(_number(args.get(key)) for key in ('roll_deg', 'pitch_deg', 'yaw_deg')):
+                label = '绕机身轴相对旋转' if args.get('relative') is True else '机身系目标朝向'
+                details.append('{} 横滚 {:g}°，俯仰 {:g}°，偏航 {:g}°'.format(
+                    label, args['roll_deg'], args['pitch_deg'], args['yaw_deg']))
         if _number(args.get('speed_m_s')):
             details.append('手的速度：{:g} 米/秒'.format(args['speed_m_s']))
     if short == 'robot_camera':

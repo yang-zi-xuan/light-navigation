@@ -8,7 +8,8 @@ import unittest
 import numpy as np
 
 from agent_harness.arm_kinematics import (ARM, JOINTS, MODEL_PATH, OTHER_ARM, SIDES, ArmModel, PathClearance,
-                                          axis_rotation, point_box, point_segment, quat_matrix, segment_samples)
+                                          axis_rotation, matrix_rpy, point_box, point_segment, quat_matrix,
+                                          rotation_at_fraction, rotation_vector, rpy_matrix, segment_samples)
 
 FIXTURE = MODEL_PATH.parents[1] / 'test/fixtures/arm_kinematics_cases.json'
 # Torso origin in the pelvis frame with the waist at zero (waist_roll offset in the model).
@@ -93,6 +94,35 @@ class ArmKinematicsTests(unittest.TestCase):
                     step = np.zeros(JOINTS); step[first + index] = 1e-6
                     numeric = (self.model.tool_position(q + step, side) - self.model.tool_position(q - step, side)) / 2e-6
                     np.testing.assert_allclose(jacobian[:, index], numeric, atol=1e-7)
+
+    def test_so3_log_and_fixed_axis_rpy_at_singularities(self):
+        for pitch in (-np.pi / 2, np.pi / 2, np.pi / 2 - 1e-8):
+            rotation = rpy_matrix([.4, pitch, -.7])
+            expected = axis_rotation([0, 0, 1], -.7) @ axis_rotation([0, 1, 0], pitch) @ axis_rotation([1, 0, 0], .4)
+            np.testing.assert_allclose(rotation, expected)
+            np.testing.assert_allclose(rpy_matrix(matrix_rpy(rotation)), expected, atol=1e-8)
+        axis = np.array([1., -2., 3.]) / np.sqrt(14)
+        for angle in (0., 1e-10, np.pi - 1e-9, np.pi, np.pi + 1e-9):
+            rotation = axis_rotation(axis, angle)
+            vector = rotation_vector(rotation)
+            self.assertLessEqual(np.linalg.norm(vector), np.pi + 1e-12)
+            np.testing.assert_allclose(rotation_at_fraction(np.eye(3), vector, 1.), rotation, atol=1e-12)
+        # Across the +/-pi RPY boundary the shortest arc is two degrees.
+        start, end = (rpy_matrix([0, 0, np.deg2rad(angle)]) for angle in (179, -179))
+        np.testing.assert_allclose(rotation_vector(end @ start.T), [0, 0, np.deg2rad(2)], atol=1e-12)
+
+    def test_spatial_angular_jacobian_matches_body_frame_fk_differences(self):
+        q = np.random.default_rng(37).uniform(self.model.lower, self.model.upper)
+        for side in SIDES:
+            arm = self.model.arm(q, side)
+            jacobian = self.model.arm_pose_jacobian(arm)
+            np.testing.assert_array_equal(jacobian[:3], self.model.jacobian(q, side))
+            for i in range(ARM):
+                step = q.copy()
+                step[self.model.arm_slice(side).start + i] += 1e-6
+                after = self.model.arm(step, side)["rotation"]
+                numeric = rotation_vector(after @ arm["rotation"].T) / 1e-6
+                np.testing.assert_allclose(jacobian[3:, i], numeric, atol=1e-8)
 
     def test_end_effector_profile_moves_the_tool_point_not_the_arm(self):
         dex3 = ArmModel.load('dex3')

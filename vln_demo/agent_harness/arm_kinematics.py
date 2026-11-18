@@ -44,6 +44,47 @@ def axis_rotation(axis, angle):
     return np.eye(3) + s * k + (1 - c) * (k @ k)
 
 
+def rpy_matrix(rpy):
+    """Tool-to-body rotation for fixed body X/Y/Z roll, pitch and yaw in radians."""
+    roll, pitch, yaw = rpy
+    return (axis_rotation((0, 0, 1), yaw) @ axis_rotation((0, 1, 0), pitch)
+            @ axis_rotation((1, 0, 0), roll))
+
+
+def matrix_rpy(rotation):
+    """Canonical fixed-axis RPY; at gimbal lock choose roll = 0."""
+    horizontal = math.hypot(rotation[0, 0], rotation[1, 0])
+    pitch = math.atan2(-rotation[2, 0], horizontal)
+    if horizontal < 1e-10:
+        return np.array([0.0, pitch, math.atan2(-rotation[0, 1], rotation[1, 1])])
+    return np.array([math.atan2(rotation[2, 1], rotation[2, 2]), pitch,
+                     math.atan2(rotation[1, 0], rotation[0, 0])])
+
+
+def rotation_vector(rotation):
+    """Principal SO(3) logarithm, including the small-angle and half-turn limits."""
+    skew = np.array([rotation[2, 1] - rotation[1, 2], rotation[0, 2] - rotation[2, 0],
+                     rotation[1, 0] - rotation[0, 1]]) / 2
+    sine = float(np.linalg.norm(skew))
+    cosine = (float(np.trace(rotation)) - 1) / 2
+    angle = math.atan2(sine, cosine)
+    if cosine < 0 and sine < 1e-6:
+        # The symmetric part has a unique +1 eigenaxis even at an exact half turn.
+        _, vectors = np.linalg.eigh((rotation + rotation.T) / 2)
+        axis = vectors[:, -1]
+        sign = axis @ skew if sine > 1e-14 else axis[np.argmax(np.abs(axis))]
+        return (axis if sign >= 0 else -axis) * angle
+    return skew * (angle / sine) if sine > 1e-12 else skew
+
+
+def rotation_at_fraction(start, displacement, fraction):
+    """Interpolate along a body-frame rotation vector, left-multiplied onto start."""
+    angle = float(np.linalg.norm(displacement))
+    if angle < 1e-12:
+        return start
+    return axis_rotation(displacement / angle, fraction * angle) @ start
+
+
 def point_segment(point, a, b):
     """Distance from ``point`` to the segment a-b."""
     ab = b - a
@@ -214,6 +255,11 @@ class ArmModel:
         """d(tool position) / d(arm joint angles), 3 x 7, from one ``arm()`` result."""
         return np.column_stack([np.cross(axis, arm["tool"] - origin)
                                 for axis, origin in zip(arm["axes"], arm["origins"])])
+
+    @staticmethod
+    def arm_pose_jacobian(arm):
+        """Spatial velocity of the tool origin and its angular velocity, both in body axes."""
+        return np.vstack((ArmModel.arm_jacobian(arm), np.asarray(arm["axes"]).T))
 
     def jacobian(self, q, side):
         return self.arm_jacobian(self.arm(q, side))

@@ -27,6 +27,24 @@ from .decision_journal import DecisionJournal, safe_emit
 # timeout; a longer move returns status=executing and robot_query follows it.
 ARM_WAIT_CAP_S = 20.0
 ARM_MODE_RPC_MS = 15000
+ARM_POSE_POSITION_TOLERANCE_M = 0.01
+ARM_POSE_ORIENTATION_TOLERANCE_DEG = 3.0
+_ARM_RPY_FIELDS = ("roll_deg", "pitch_deg", "yaw_deg")
+
+
+def _degrees(radians):
+    return [round(math.degrees(float(value)), 3) for value in radians]
+
+
+def _hand_poses(model, q):
+    from .arm_kinematics import matrix_rpy
+    poses = {}
+    for side in ("left", "right"):
+        hand = model.arm(q, side)
+        pose = dict(zip("xyz", (round(float(v), 3) for v in hand["tool"])))
+        pose.update(zip(_ARM_RPY_FIELDS, _degrees(matrix_rpy(hand["rotation"]))))
+        poses[side] = pose
+    return poses
 
 
 def failure(error, **extra):
@@ -756,15 +774,14 @@ class RobotRuntime:
                 result["collision_policy"] = controller["collision_policy"]
             if isinstance(controller.get("measured_collision_check_enabled"), bool):
                 result["measured_collision_check_enabled"] = controller["measured_collision_check_enabled"]
-        # Hand positions from the commanded pose while the arms are held, else from the measured one.
+        # Hand poses from the command while the arms are held, else from measured joints.
         joints = arm.get("q_cmd") if arm.get("engaged") else arm.get("q")
         try:
             import numpy as np
             model = self.load_arm_model(arm.get("end_effector") or active_end_effector())
             q = np.array(joints, dtype=float)
             if q.shape == (17,) and np.all(np.isfinite(q)):
-                for side in ("left", "right"):
-                    result[side] = dict(zip("xyz", (round(float(v), 3) for v in model.tool_position(q, side))))
+                result.update(_hand_poses(model, q))
         except Exception as exc:
             result["position_error"] = type(exc).__name__
         trajectory = arm.get("trajectory")
@@ -794,9 +811,7 @@ class RobotRuntime:
                 q = np.array(measured, dtype=float)
                 if np.all(np.isfinite(q)):
                     # Where the hands really are; the `arm` part reports the commanded pose while they are held.
-                    result["hands_measured"] = {
-                        side: dict(zip("xyz", (round(float(v), 3) for v in model.tool_position(q, side))))
-                        for side in ("left", "right")}
+                    result["hands_measured"] = _hand_poses(model, q)
             except Exception as exc:
                 result["position_error"] = type(exc).__name__
         else:
@@ -812,6 +827,15 @@ class RobotRuntime:
         import numpy as np
         from .arm_plan import ArmPlanError, plan_arm_move
         rid = args["request_id"]
+        orientation = None
+        if any(key in args for key in _ARM_RPY_FIELDS):
+            try:
+                angles = [args[key] for key in _ARM_RPY_FIELDS]
+                if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in angles):
+                    raise ValueError("invalid angle")
+                orientation = [math.radians(v) for v in angles]
+            except (KeyError, ValueError, OverflowError):
+                return failure("invalid_arm_orientation", dispatched=False)
         signature = json.dumps(["robot_arm_move", args], sort_keys=True, allow_nan=False)
         stop_generation = self.arm_stop_generation
         async with self.arm_lock:
@@ -893,13 +917,17 @@ class RobotRuntime:
                 plan = await asyncio.get_running_loop().run_in_executor(None, functools.partial(
                     plan_arm_move, model, copy.deepcopy(arm.get("q_cmd")), args["side"],
                     [args["x"], args["y"], args["z"]], relative=bool(args.get("relative", False)),
-                    speed_m_s=args.get("speed_m_s")))
+                    speed_m_s=args.get("speed_m_s"), orientation_rpy_rad=orientation))
             except ArmPlanError as exc:
                 # Nothing was sent: the arm keeps holding where it is.
                 if stop_generation != self.arm_stop_generation:
                     return cancelled_before_dispatch()
+                facts = dict(exc.facts)
+                for key in ("target_rpy", "nearest_rpy"):
+                    if key + "_rad" in facts:
+                        facts[key + "_deg"] = _degrees(facts.pop(key + "_rad"))
                 return failure(exc.code, detail=str(exc), dispatched=False, side=args["side"],
-                               **exc.facts, **transition)
+                               **facts, **transition)
             if stop_generation != self.arm_stop_generation:
                 return cancelled_before_dispatch()
             wire_id = hashlib.sha256((self.arm_owner() + ":" + rid).encode()).hexdigest()[:32]
@@ -913,6 +941,9 @@ class RobotRuntime:
             record = {"signature": signature, "wire_id": wire_id, "owner": self.owner, "backend": "arm",
                       "plan": summary, "end_effector": model.end_effector,
                       "receipt": failure("receipt_pending", arm_outcome_unknown=True, request_id=rid)}
+            if orientation is not None:
+                summary["target_rpy_deg"] = _degrees(plan["target_rpy_rad"])
+                record["pose_target"] = {"xyz_m": plan["target_xyz_m"], "rpy_rad": plan["target_rpy_rad"]}
             self.records[rid] = record
             self.save()  # write-ahead: a killed client must never blindly resubmit
             reply = await self.rpc({"op": "arm_move", "owner": self.arm_owner(), "id": wire_id,
@@ -962,7 +993,7 @@ class RobotRuntime:
             receipt["via"] = plan["via"]
         if "mode_transition" in plan:
             receipt["mode_transition"] = plan["mode_transition"]
-        for key in ("path_m", "speed_m_s", "detour", "detour_kind"):
+        for key in ("path_m", "speed_m_s", "detour", "detour_kind", "target_rpy_deg"):
             if key in plan:
                 receipt[key] = plan[key]
         if plan.get("warnings"):
@@ -975,15 +1006,44 @@ class RobotRuntime:
             if isinstance(remaining, (int, float)):
                 receipt["remaining_s"] = round(float(remaining), 1)
         arm = final.get("arm") if isinstance(final.get("arm"), dict) else {}
+        pose_target = record.get("pose_target")
+        measurement = arm.get("q")
+        same_trajectory = (arm.get("trajectory") or {}).get("id") == record["wire_id"]
+        if pose_target:
+            # Only a frozen sample can certify the completed trajectory. Even if
+            # it is still the latest record, a release/re-engage can change live q.
+            if status == "finished":
+                measurement = final.get("final_q")
+            else:
+                age = arm.get("joint_state_age_s")
+                fresh = isinstance(age, (int, float)) and 0 <= age <= model.data["control"]["lowstate_hold_s"]
+                if not (fresh and same_trajectory):
+                    measurement = None
+        pose_errors = None
         try:
-            q = np.array(arm.get("q"), dtype=float)
+            q = np.array(measurement, dtype=float)
             if q.shape == (17,) and np.all(np.isfinite(q)):
-                reached = model.tool_position(q, plan["side"])
+                hand = model.arm(q, plan["side"])
+                reached = hand["tool"]
+                target = pose_target["xyz_m"] if pose_target else plan["target"]
+                distance = float(np.linalg.norm(reached - np.asarray(target)))
                 receipt["reached"] = [round(float(v), 3) for v in reached]
-                receipt["error_m"] = round(float(np.linalg.norm(reached - np.array(plan["target"]))), 3)
+                receipt["error_m"] = round(distance, 3)
+                if pose_target:
+                    from .arm_kinematics import matrix_rpy, rotation_vector, rpy_matrix
+                    relative_rotation = rpy_matrix(pose_target["rpy_rad"]) @ hand["rotation"].T
+                    angle = math.degrees(float(np.linalg.norm(rotation_vector(relative_rotation))))
+                    receipt["reached_rpy_deg"] = _degrees(matrix_rpy(hand["rotation"]))
+                    receipt["orientation_error_deg"] = round(angle, 3)
+                    pose_errors = distance, angle
         except Exception as exc:
             receipt["position_error"] = type(exc).__name__
-        if arm.get("fault"):
+        if pose_target and status == "finished":
+            if pose_errors is None:
+                receipt.update(ok=False, arrived=False, status="not_reached", reason="pose_feedback_unavailable")
+            elif pose_errors[0] > ARM_POSE_POSITION_TOLERANCE_M or pose_errors[1] > ARM_POSE_ORIENTATION_TOLERANCE_DEG:
+                receipt.update(ok=False, arrived=False, status="not_reached", reason="pose_tolerance_exceeded")
+        if arm.get("fault") and (not pose_target or same_trajectory):
             receipt["fault"] = arm["fault"]
         return receipt
 
@@ -991,7 +1051,7 @@ class RobotRuntime:
         if not record.get("wire_id") or not record["receipt"].get("accepted") and \
                 not record["receipt"].get("arm_outcome_unknown"):
             return dict(record["receipt"])
-        if record["receipt"].get("status") in ("arrived", "interrupted", "cancelled"):
+        if record["receipt"].get("status") in ("arrived", "not_reached", "interrupted", "cancelled"):
             return dict(record["receipt"])
         import numpy as np
         polled = await self.rpc({"op": "arm_query", "id": record["wire_id"]}, 1000)

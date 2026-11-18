@@ -100,6 +100,10 @@ class ToolLabelTests(unittest.TestCase):
         for arguments in ({'side': 'both', 'x': 1, 'y': 2, 'z': 3}, {'side': 'left', 'x': 'a', 'y': 2, 'z': 3},
                           {'side': 'left', 'x': 1}):
             self.assertEqual(describe_call('robot_arm_move', arguments=arguments)['calls'][0]['details'], [])
+        rotation = describe_call('robot_arm_move', arguments={
+            'side': 'left', 'relative': True, 'x': 0, 'y': 0, 'z': 0,
+            'roll_deg': 0, 'pitch_deg': -8, 'yaw_deg': 15})
+        self.assertIn('绕机身轴相对旋转 横滚 0°，俯仰 -8°，偏航 15°', call_text(rotation))
 
     def test_unknown_tool_and_bad_arguments_do_not_break_rendering(self):
         tool = describe_call('custom_unknown', arguments='not JSON')

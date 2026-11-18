@@ -168,6 +168,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                             schema = listed['robot_arm_move'].input_schema
                             self.assertEqual(schema['required'], ['request_id', 'reason', 'side', 'x', 'y', 'z'])
                             self.assertFalse({'anyOf', 'oneOf'} & set(schema))
+                            angles = {'roll_deg': 0, 'pitch_deg': 0, 'yaw_deg': 15}
+                            self.assertTrue(angles.keys() <= schema['properties'].keys())
                             self.assertIn('机身坐标', listed['robot_arm_move'].description)
                             move_schema = listed['robot_move'].input_schema['properties']['segments']['items']
                             self.assertEqual(move_schema['properties']['speed_m_s']['maximum'], 0.6)
@@ -177,6 +179,16 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                             self.assertTrue(reply.is_error)
                             body = json.loads(reply.content[0].text)
                             self.assertEqual(body['error'], 'arm_unavailable')
+                            rotation = {'request_id': 'rotate', 'reason': 'test', 'side': 'left',
+                                        'x': 0, 'y': 0, 'z': 0, 'relative': True}
+                            complete = await client.call_tool('robot_arm_move', {**rotation, **angles})
+                            self.assertEqual(payload(complete)['error'], 'arm_unavailable')
+                            calls_before = len(robot.backend.calls)
+                            for missing in angles:
+                                partial = {k: v for k, v in angles.items() if k != missing}
+                                refused = await client.call_tool('robot_arm_move', {**rotation, **partial})
+                                self.assertTrue(refused.is_error)
+                            self.assertEqual(len(robot.backend.calls), calls_before)
                             invalid = await client.call_tool('robot_arm_move', {
                                 'request_id': 'a2', 'reason': 'test', 'side': 'both', 'x': 0.3, 'y': 0.2, 'z': 0.2})
                             self.assertTrue(invalid.is_error)

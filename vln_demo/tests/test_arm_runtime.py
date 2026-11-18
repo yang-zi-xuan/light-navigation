@@ -9,7 +9,7 @@ import unittest
 import numpy as np
 
 from agent_harness import ros_sensor_bridge as bridge
-from agent_harness.arm_kinematics import ArmModel
+from agent_harness.arm_kinematics import ArmModel, matrix_rpy, rpy_matrix
 from agent_harness.codex_runtime import RobotRuntime
 from agent_harness.codex_tools import catalogue
 from agent_harness.model_projection import compact_codex_result
@@ -122,6 +122,38 @@ class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result['ok'], bad)
         self.assertEqual(backend.arm_ops(), [])
 
+    def test_pose_receipt_uses_the_requests_final_sample_and_checks_both_errors(self):
+        runtime = RobotRuntime(request=ArmBackend().request, controller='official')
+        model = ArmModel.load()
+        q = np.zeros(17)
+        q[6] = 0.6
+        hand = model.arm(q, 'left')
+        target = {'xyz_m': hand['tool'].tolist(), 'rpy_rad': matrix_rpy(hand['rotation']).tolist()}
+        plan = {'side': 'left', 'target': target['xyz_m'], 'target_rpy_deg': np.rad2deg(target['rpy_rad']).tolist(),
+                'duration_s': 1}
+        record = {'plan': plan, 'pose_target': target, 'wire_id': 'move', 'end_effector': model.end_effector}
+        live = {'q': np.zeros(17).tolist(), 'trajectory': {'id': 'newer'}, 'state': 'holding', 'joint_state_age_s': 0}
+
+        def finished(**fields):
+            return runtime.arm_receipt('a', record, {'status': 'finished', 'arm': live, **fields}, model, np)
+
+        self.assertTrue(finished(final_q=q.tolist())['arrived'])
+        for fields in ({'final_q': None}, {}):
+            receipt = finished(**fields)
+            self.assertEqual((receipt['arrived'], receipt['reason']), (False, 'pose_feedback_unavailable'))
+            self.assertNotIn('reached', receipt)
+        live.update(q=q.tolist(), trajectory={'id': 'move'}, joint_state_age_s=5)
+        self.assertFalse(finished()['arrived'], 'stale feedback on an older outlet')
+        live['joint_state_age_s'] = 0
+        self.assertFalse(finished()['arrived'], 'live q can change while an older outlet retains the same id')
+        target['xyz_m'][0] += 0.0101
+        self.assertEqual(finished(final_q=q.tolist())['reason'], 'pose_tolerance_exceeded')
+        target['xyz_m'] = hand['tool'].tolist()
+        target['rpy_rad'][2] += np.deg2rad(3.01)
+        missed = finished(final_q=q.tolist())
+        self.assertEqual((missed['status'], missed['ok'], missed['arrived']), ('not_reached', False, False))
+        self.assertAlmostEqual(missed['orientation_error_deg'], 3.01, places=3)
+
 
 @unittest.skipUnless(simulator_binary(), 'needs g1_arm_outlet_sim built with navigation_bridge')
 class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -145,7 +177,7 @@ class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(arm['left']['y'], -arm['right']['y'], places=2)
         self.assertNotIn('q', arm, 'raw joint vectors do not belong in the model-facing status')
         self.assertNotIn('q_cmd', arm, 'raw commanded joints do not belong in the model-facing status')
-        self.assertLess(len(json.dumps(arm)), 400)
+        self.assertLess(len(json.dumps(arm)), 560)
         # A healthy idle arm block must not make the status look like a failure to the compactor.
         self.assertTrue(status['ok'])
         self.assertEqual(compact_codex_result('robot_status', status)['arm'], arm)
@@ -178,6 +210,45 @@ class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
         np.testing.assert_allclose([joints['hands_measured']['left'][k] for k in 'xyz'], self.hand('left', False),
                                    atol=2e-3)
         self.assertEqual(set(compact_codex_result('robot_status', held)) & {'arm', 'arm_joints'}, {'arm', 'arm_joints'})
+
+    async def test_poses_from_commanded_and_measured_joints_and_rotation_only_move(self):
+        # Start away from the straight-arm singularity.
+        first, _ = await self.runtime.call('robot_arm_move', move('setup'))
+        self.assertTrue(first['arrived'], first)
+        raw = self.sim.state()
+        q = np.array(raw['q_cmd'])
+        q[6] += 0.07
+        q[9] += 0.12
+        goal = self.model.arm(q, 'left')
+        goal_rpy = np.rad2deg(matrix_rpy(goal['rotation']))
+        target = move('pose', x=goal['tool'][0], y=goal['tool'][1], z=goal['tool'][2],
+                      roll_deg=goal_rpy[0], pitch_deg=goal_rpy[1], yaw_deg=goal_rpy[2])
+        received, _ = await self.runtime.call('robot_arm_move', target)
+        self.assertTrue(received['arrived'], received)
+        self.assertLess(received['error_m'], 0.01)
+        self.assertLess(received['orientation_error_deg'], 3.0)
+        np.testing.assert_allclose(rpy_matrix(np.deg2rad(received['target_rpy_deg'])), goal['rotation'], atol=2e-5)
+        replay, _ = await self.runtime.call('robot_arm_move', target)
+        self.assertTrue(replay['replayed'])
+        conflict, _ = await self.runtime.call('robot_arm_move', dict(target, yaw_deg=target['yaw_deg'] + 1))
+        self.assertEqual(conflict['error'], 'request_id_conflict')
+        self.assertEqual(self.backend.arm_ops().count('arm_move'), 2)
+
+        raw = self.sim.state()
+        start = self.model.arm(raw['q_cmd'], 'left')
+        step, _ = await self.runtime.call('robot_arm_move', move('rotate', x=0, y=0, z=0, relative=True,
+                                                                  roll_deg=0, pitch_deg=0, yaw_deg=8))
+        self.assertTrue(step['arrived'], step)
+        wanted = rpy_matrix(np.deg2rad([0, 0, 8])) @ start['rotation']
+        np.testing.assert_allclose(rpy_matrix(np.deg2rad(step['target_rpy_deg'])), wanted, atol=2e-5)
+        np.testing.assert_allclose(step['reached'], start['tool'], atol=0.004)
+        held, _ = await self.runtime.call('robot_status', {'sections': ['arm', 'arm_joints']})
+        raw = self.sim.state()
+        for pose, joints in ((held['arm']['left'], raw['q_cmd']),
+                             (held['arm_joints']['hands_measured']['left'], raw['q'])):
+            angles = [pose[key] for key in ('roll_deg', 'pitch_deg', 'yaw_deg')]
+            np.testing.assert_allclose(rpy_matrix(np.deg2rad(angles)), self.model.arm(joints, 'left')['rotation'],
+                                       atol=2e-5)
 
     async def test_first_move_takes_the_arms_then_the_hand_arrives(self):
         target = [0.33, 0.22, 0.25]

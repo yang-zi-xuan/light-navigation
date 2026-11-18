@@ -930,6 +930,10 @@ private:
       const double arrival_tolerance=native_pd_?std::min(0.01,model_.control().arrival_error_rad):model_.control().arrival_error_rad;
       if(!model_.control().runtime_threshold_protection_enabled||
          (feedbackFresh(feedback,now)&&trackingError(feedback)<=arrival_tolerance)) {
+        // A query for this move can arrive after another move has changed the arm.
+        auto &result=records_.at(active_).result;
+        result["final_q"]=feedbackFresh(feedback,now)&&sane(feedback.q)
+            ?array(feedback.q):Json::Value(Json::nullValue);
         finishActive("finished","arrived",wall_ns);state_=State::Holding;clearTrajectory();
         if(fault_=="tracking_error")fault_.clear();
       } else if(now-settle_since_>ns(model_.control().arrival_wait_s)) {

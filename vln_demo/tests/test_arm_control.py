@@ -198,6 +198,21 @@ class ArmOutletClientTests(unittest.TestCase):
         final = self.sim.wait(lambda value: value['state'] == 'released')
         self.assertEqual((final['weight'], final['engaged']), (0.0, False))
 
+    def test_finished_receipt_keeps_its_measured_pose_after_another_move(self):
+        arm = self.engage()
+        self.sim.sim(follow=False)
+        self.assertTrue(self.client.request(elbow_move(arm, 'first', 0.03, 1.0))['accepted'])
+        held = self.sim.wait(lambda value: value['state'] == 'holding')
+        self.assertNotEqual(held['q_cmd'], arm['q'])
+        first = self.client.request({'op': 'arm_query', 'id': 'first'})
+        self.assertEqual(first['status'], 'finished')
+        self.assertEqual(first['final_q'], arm['q'])
+        self.sim.sim(follow=True)
+        self.assertTrue(self.client.request(elbow_move(held, 'next', 0.1, 1.0))['accepted'])
+        after = self.sim.wait(lambda value: value['state'] == 'holding')
+        self.assertNotEqual(after['q'], first['final_q'])
+        self.assertEqual(self.client.request({'op': 'arm_query', 'id': 'first'})['final_q'], first['final_q'])
+
     def test_the_outlet_refuses_what_the_planner_must_not_send(self):
         arm = self.engage()
         fast = self.client.request(elbow_move(arm, 'fast', 1.0, 0.5))

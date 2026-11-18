@@ -81,8 +81,8 @@ STATUS_SECTION_TEXT = {
     "pose": "位姿、定位和雷达是否可用",
     "queue": "目标、队列和进度",
     "control": "运控出口、直控和手柄接管",
-    "arm": "两只手的位置和是否被保持",
-    "arm_joints": "腰和双臂的关节角、实测的手位置",
+    "arm": "两只手的末端位姿和是否被保持",
+    "arm_joints": "腰和双臂的关节角、由实测关节角算出的手部位姿",
     "sensors": "各传感器是否有新数据",
     "diagnostics": "各数据的时效和内部标识",
 }
@@ -188,12 +188,18 @@ def catalogue(camera=None, controller=None):
              "x": coordinate("机身坐标 x，米，向前为正；relative=true 时是向前的位移。"),
              "y": coordinate("机身坐标 y，米，向左为正；relative=true 时是向左的位移。"),
              "z": coordinate("机身坐标 z，米，向上为正，原点在骨盆中心；relative=true 时是向上的位移。"),
+             "roll_deg": described(NUMBER, "绕机身 +X 轴的横滚角，单位为度。三个姿态角需一起给出。"),
+             "pitch_deg": described(NUMBER, "绕机身 +Y 轴的俯仰角，单位为度。"),
+             "yaw_deg": described(NUMBER, "绕机身 +Z 轴的偏航角，单位为度。按固定轴 X、Y、Z 的顺序组合。"),
              "relative": {"type": "boolean", "default": False,
-                          "description": "false：x/y/z 是机身坐标里的位置；true：是相对这只手当前指令位置的位移。"},
+                          "description": "false 指定机身系绝对目标。true 在当前指令位姿上增加机身系位移，并绕机身固定轴旋转。"},
              "speed_m_s": {"type": "number", "exclusiveMinimum": 0, "maximum": ARM_MAX_SPEED_M_S,
                            "description": "可选，手的移动速度上限 m/s，省略时 %s；关节转速另有上限，"
                                           "实际常比它慢，回执的 duration_s 是实际用时。" % _speed(ARM_DEFAULT_SPEED_M_S)}},
             ["request_id", "reason", "side", "x", "y", "z"])
+        angles = ("roll_deg", "pitch_deg", "yaw_deg")
+        tools["robot_arm_move"]["inputSchema"]["dependentRequired"] = {
+            angle: [other for other in angles if other != angle] for angle in angles}
         tools["robot_arm_release"] = spec(
             describe("robot_arm_release"),
             {"request_id": REQUEST_ID, "reason": REASON}, ["request_id", "reason"])

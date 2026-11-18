@@ -10,16 +10,22 @@ collision-free path exists.
 from __future__ import annotations
 
 import math
+from numbers import Real
 
 import numpy as np
 
-from .arm_kinematics import ARM, JOINTS, SIDES, WAIST, PathClearance
+from .arm_kinematics import (ARM, JOINTS, SIDES, WAIST, PathClearance, matrix_rpy, rotation_at_fraction,
+                             rotation_vector, rpy_matrix)
 
 DEFAULT_SPEED_M_S = 0.15
 MAX_SPEED_M_S = 0.3
 # The planner keeps below the joint speed the outlet refuses.
 JOINT_SPEED_SHARE = 0.8
 POSITION_TOLERANCE_M = 0.002
+ORIENTATION_TOLERANCE_RAD = 0.01
+# Scale angular rows to a hand-length moment arm for the mixed-unit least squares solve.
+_ANGULAR_WEIGHT_M = 0.15
+_ORIENTATION_SAMPLE_RAD = 0.10
 MIN_MOVE_M = 0.005
 MAX_TARGET_M = 2.0
 _MAX_STEP_RAD = 0.15
@@ -60,7 +66,7 @@ class ArmPlanError(ValueError):
 def _vector(value, name):
     try:
         out = np.array([float(item) for item in value], dtype=float)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ArmPlanError("invalid_arm_target", name + " must be three numbers") from None
     if out.shape != (3,) or not np.all(np.isfinite(out)):
         raise ArmPlanError("invalid_arm_target", name + " must be three finite numbers")
@@ -75,28 +81,37 @@ def rest_posture(side):
     return _REST_LEFT if side == "left" else _REST_LEFT * _MIRROR
 
 
-def solve_position(model, q, side, target):
-    """Move the tool point of one arm to ``target``; returns (configuration, reached).
+def solve_position(model, q, side, target, target_rotation=None):
+    """Solve for the tool point and optional tool-to-body rotation of one arm.
 
-    Damped least squares on the arm's seven joints, weighted so the wrist stays
-    still, with a posture term in the null space. A joint that reaches its limit
-    stays there for the rest of the solve.
+    A position-only request favors a quiet wrist. A pose request uses all seven
+    joints with a body-frame angular error and the corresponding spatial Jacobian.
     """
     q = np.array(q, dtype=float)
     index = model.arm_slice(side)
     lower, upper = model.arm_limits(side)
     rest = rest_posture(side)
-    inverse_cost = 1.0 / _JOINT_COST
+    pose = target_rotation is not None
+    inverse_cost = np.ones(ARM) if pose else 1.0 / _JOINT_COST
+    damping = 0.008 if pose else _DAMPING
+    regularization = damping ** 2 * np.eye(6 if pose else 3)
     locked = np.zeros(ARM, dtype=bool)
     for _ in range(_ITERATIONS):
         arm = model.arm(q, side)
         error = target - arm["tool"]
-        if float(np.linalg.norm(error)) <= POSITION_TOLERANCE_M / 2:
+        angular = rotation_vector(target_rotation @ arm["rotation"].T) if pose else None
+        if (float(np.linalg.norm(error)) <= POSITION_TOLERANCE_M / 2
+                and (not pose or np.linalg.norm(angular) <= ORIENTATION_TOLERANCE_RAD / 2)):
             return q, True
-        jacobian = model.arm_jacobian(arm)
+        if pose:
+            jacobian = model.arm_pose_jacobian(arm)
+            jacobian[3:] *= _ANGULAR_WEIGHT_M
+            error = np.concatenate((error, angular * _ANGULAR_WEIGHT_M))
+        else:
+            jacobian = model.arm_jacobian(arm)
         jacobian[:, locked] = 0.0
         weighted = jacobian * inverse_cost
-        inverse = np.linalg.inv(weighted @ jacobian.T + _DAMPING ** 2 * np.eye(3))
+        inverse = np.linalg.inv(weighted @ jacobian.T + regularization)
         pseudo = weighted.T @ inverse
         step = pseudo @ error
         step += (np.eye(ARM) - pseudo @ jacobian) @ (_POSTURE_GAIN * (rest - q[index]))
@@ -107,7 +122,10 @@ def solve_position(model, q, side, target):
         moved = q[index] + step
         locked |= (moved < lower) | (moved > upper)
         q[index] = np.clip(moved, lower, upper)
-    return q, float(np.linalg.norm(target - model.tool_position(q, side))) <= POSITION_TOLERANCE_M
+    arm = model.arm(q, side)
+    return q, bool(np.linalg.norm(target - arm["tool"]) <= POSITION_TOLERANCE_M and
+                   (not pose or np.linalg.norm(rotation_vector(target_rotation @ arm["rotation"].T))
+                    <= ORIENTATION_TOLERANCE_RAD))
 
 
 def interpolate(a, b, max_step_rad):
@@ -165,12 +183,39 @@ class _SearchExhausted(Exception):
     pass
 
 
+def _tool_acceleration_bound(model, side, delta):
+    """Bound |p''(t)| on a joint-linear edge with t in [0, 1]."""
+    cumulative = np.cumsum(np.abs(delta))
+    bound = np.linalg.norm(model.tool) * cumulative[-1] ** 2
+    for j, (offset, _, _) in enumerate(model.chains[side][1:]):
+        bound += np.linalg.norm(offset) * cumulative[j] ** 2
+    return float(bound)
+
+
+def _keeps_position(model, side, start, end, anchor, radius):
+    """Certify the continuous TCP path stays inside the requested position tolerance."""
+    delta = end - start
+    acceleration = _tool_acceleration_bound(model, side, delta[model.arm_slice(side)])
+    # Linear interpolation of p has an error of at most max|p''| * h² / 8.
+    # The norm of a straight chord relative to anchor is largest at an endpoint.
+    count = max(1, math.ceil(math.sqrt(acceleration / (8 * POSITION_TOLERANCE_M * .05))))
+    remainder = acceleration / (8 * count ** 2)
+    for sample in (0, count, *range(1, count)):
+        tool = model.tool_position(start + delta * (sample / count), side)
+        if np.linalg.norm(tool - anchor) + remainder > radius:
+            return False
+    return True
+
+
 class _SearchChecks:
-    def __init__(self, model, side):
+    def __init__(self, model, side, anchor=None, radius=0.0):
         self.model, self.side, self.remaining = model, side, _CLEARANCE_BUDGET
+        self.anchor, self.radius = anchor, radius
 
     def edge(self, start, end, clearance):
         if not self.model.within_limits(end):
+            return None
+        if self.anchor is not None and not _keeps_position(self.model, self.side, start, end, self.anchor, self.radius):
             return None
         checked = _copy_clearance(clearance)
         for q in interpolate(start, end, float(self.model.data["limits"]["max_check_step_rad"])):
@@ -234,13 +279,21 @@ def _posture_seeds(model, q_start, side):
     return seeds
 
 
-def _joint_detour(model, q_start, side, goal):
+def _joint_detour(model, q_start, side, goal, goal_rotation=None, anchor=None, radius=0.0):
     """Bounded goal-biased tree over this arm, followed by checked shortcuts."""
+    if goal_rotation is not None:
+        # A fully specified pose fixes the wrist origin, irrespective of IK branch.
+        wrist_goal = goal - goal_rotation @ model.tool
+        shoulder = model.arm(q_start, side)["shoulder"]
+        reach = sum(np.linalg.norm(offset) for offset, _, _ in model.chains[side][1:])
+        slack = POSITION_TOLERANCE_M + np.linalg.norm(model.tool) * ORIENTATION_TOLERANCE_RAD
+        if np.linalg.norm(wrist_goal - shoulder) > reach + slack:
+            return None, False, None
     seeds = _posture_seeds(model, q_start, side)
     index = model.arm_slice(side)
     goals, reached_any, blocking = [], False, None
     for seed in seeds:
-        solved, reached = solve_position(model, seed, side, goal)
+        solved, reached = solve_position(model, seed, side, goal, goal_rotation)
         if not reached or not model.within_limits(solved):
             continue
         reached_any = True
@@ -254,7 +307,7 @@ def _joint_detour(model, q_start, side, goal):
     if not goals:
         return None, reached_any, blocking
     goals.sort(key=lambda q: float(np.linalg.norm(q[index] - q_start[index])))
-    checks = _SearchChecks(model, side)
+    checks = _SearchChecks(model, side, anchor, radius)
     initial = PathClearance(_moving_clearances(model, q_start, side))
     nodes = [(q_start, -1, initial)]
 
@@ -344,8 +397,6 @@ def _time_path(model, start, points, side, speed):
     """Tool arc length and speed bounds for the actual joint-linear segments."""
     joint_speed = float(model.data["limits"]["max_joint_speed_rad_s"]) * JOINT_SPEED_SHARE
     durations, path_m, previous = [], 0.0, start
-    translations = [float(np.linalg.norm(item[0])) for item in model.chains[side]]
-    tool_length = float(np.linalg.norm(model.tool))
     index = model.arm_slice(side)
     for point in points:
         delta = point[index] - previous[index]
@@ -356,9 +407,7 @@ def _time_path(model, start, points, side, speed):
         # p'' along a joint-linear segment is bounded by the sum of each link
         # translation's length times its ancestor angular-speed sum squared.
         # Three p' samples plus this Lipschitz remainder bound the entire edge.
-        cumulative = np.cumsum(np.abs(delta))
-        acceleration = tool_length * cumulative[-1] ** 2
-        acceleration += sum(length * cumulative[j - 1] ** 2 for j, length in enumerate(translations) if j)
+        acceleration = _tool_acceleration_bound(model, side, delta)
         sampled_speed = max(float(np.linalg.norm(model.jacobian(previous + (point - previous) * t, side) @ delta))
                             for t in (0.0, 0.5, 1.0))
         duration = max((sampled_speed + acceleration / 4) / speed,
@@ -370,21 +419,32 @@ def _time_path(model, start, points, side, speed):
     return durations, path_m
 
 
-def _line(model, q_from, side, start_tool, goal, speed, clearance, budget):
-    """Joint waypoints taking the tool point straight from ``start_tool`` to ``goal``."""
+def _line(model, q_from, side, start_tool, goal, speed, clearance, budget, goal_rotation=None):
+    """Linear tool translation and optional shortest-arc tool rotation."""
     limits = model.data["limits"]
     distance = float(np.linalg.norm(goal - start_tool))
-    count = max(1, min(budget, int(math.ceil(distance / float(model.data["sample_spacing_m"]) - 1e-9))))
+    samples = distance / float(model.data["sample_spacing_m"])
+    if goal_rotation is not None:
+        start_rotation = model.arm(q_from, side)["rotation"]
+        displacement = rotation_vector(goal_rotation @ start_rotation.T)
+        samples = max(samples, float(np.linalg.norm(displacement)) / _ORIENTATION_SAMPLE_RAD)
+    count = max(1, min(budget, int(math.ceil(samples - 1e-9))))
     joint_speed = float(limits["max_joint_speed_rad_s"]) * JOINT_SPEED_SHARE
     check_step = float(limits["max_check_step_rad"])
     q, hand = q_from.copy(), start_tool
     points, durations = [], []
     for step in range(1, count + 1):
-        wanted = start_tool + (goal - start_tool) * (step / count)
-        solved, reached = solve_position(model, q, side, wanted)
+        fraction = step / count
+        wanted = start_tool + (goal - start_tool) * fraction
+        rotation = rotation_at_fraction(start_rotation, displacement, fraction) if goal_rotation is not None else None
+        solved, reached = solve_position(model, q, side, wanted, rotation)
         if not reached:
-            raise ArmPlanError("target_unreachable", "the hand cannot reach this far along the line",
-                               target=_round(goal), nearest_reachable=_round(hand))
+            facts = {}
+            if goal_rotation is not None:
+                facts["target_rpy_rad"] = matrix_rpy(goal_rotation).tolist()
+                facts["nearest_rpy_rad"] = matrix_rpy(model.arm(q, side)["rotation"]).tolist()
+            raise ArmPlanError("target_unreachable", "the hand cannot reach this target along the line",
+                               target=_round(goal), nearest_reachable=_round(hand), **facts)
         for between in interpolate(q, solved, check_step):
             blocking = clearance.step(_moving_clearances(model, between, side))
             if blocking is not None:
@@ -398,12 +458,13 @@ def _line(model, q_from, side, start_tool, goal, speed, clearance, budget):
     return points, durations
 
 
-def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None):
-    """Joint path that takes one hand's tool point to ``target``.
+def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None, orientation_rpy_rad=None):
+    """Joint path that takes one hand's tool point and optional orientation to a goal.
 
     ``q_command`` is the 17-joint configuration the outlet is commanding now;
     ``target`` is in the body frame, or an offset from the commanded hand
-    position when ``relative``. Straight/ready Cartesian paths are preferred;
+    position when ``relative``. RPY is fixed-axis XYZ radians; a relative rotation
+    is applied in the body frame to the commanded orientation. Straight/ready Cartesian paths are preferred;
     bounded joint-space detours are allowed when those are blocked. Returns the
     actual path length and timing, or raises ArmPlanError.
     """
@@ -421,15 +482,26 @@ def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None
     if speed > MAX_SPEED_M_S:
         speed = MAX_SPEED_M_S
         warnings.append("speed_limited")
-    start_tool = model.tool_position(q_start, side)
+    start_arm = model.arm(q_start, side)
+    start_tool, start_rotation = start_arm["tool"], start_arm["rotation"]
     goal = _vector(target, "target")
     if relative:
         goal = start_tool + goal
+    goal_rotation, angle = None, 0.0
+    if orientation_rpy_rad is not None:
+        angles = np.asarray(orientation_rpy_rad, dtype=object)
+        if angles.shape != (3,) or any(isinstance(v, bool) or not isinstance(v, Real) for v in angles):
+            raise ArmPlanError("invalid_arm_target", "orientation_rpy_rad must contain three finite numbers")
+        goal_rotation = rpy_matrix(_vector(angles, "orientation_rpy_rad"))
+        if relative:
+            goal_rotation = goal_rotation @ start_rotation
+        displacement = rotation_vector(goal_rotation @ start_rotation.T)
+        angle = float(np.linalg.norm(displacement))
     if float(np.linalg.norm(goal)) > MAX_TARGET_M:
         raise ArmPlanError("invalid_arm_target", "target is more than %.0f m from the body" % MAX_TARGET_M)
     distance = float(np.linalg.norm(goal - start_tool))
-    if distance < MIN_MOVE_M:
-        raise ArmPlanError("empty_arm_move", "the hand is already within 5 mm of the target",
+    if distance < MIN_MOVE_M and angle < ORIENTATION_TOLERANCE_RAD:
+        raise ArmPlanError("empty_arm_move", "the commanded hand is already at the requested target",
                            target=_round(goal), hand=_round(start_tool))
     limits = model.data["limits"]
     budget = int(limits["max_points"])
@@ -438,34 +510,55 @@ def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None
     start_clearance = _moving_clearances(model, q_start, side)
     via = None
     detour_kind = "none"
+    anchor = start_tool if goal_rotation is not None and distance <= POSITION_TOLERANCE_M else None
+    radius = distance + POSITION_TOLERANCE_M
 
-    def endpoint(points):
+    def validate_candidate(points):
+        if goal_rotation is not None:
+            end = model.arm(points[-1], side)
+            if (np.linalg.norm(end["tool"] - goal) > POSITION_TOLERANCE_M or
+                    np.linalg.norm(rotation_vector(goal_rotation @ end["rotation"].T)) > ORIENTATION_TOLERANCE_RAD):
+                raise ArmPlanError("target_unreachable", "the planned endpoint misses the requested pose",
+                                   target=_round(goal), target_rpy_rad=matrix_rpy(goal_rotation).tolist(),
+                                   nearest_reachable=_round(start_tool))
         blocking = _endpoint_blocking(model, points[-1], side)
         if blocking is not None:
             raise ArmPlanError("path_through_body", "the endpoint collides with " + blocking,
                                target=_round(goal), blocking=blocking,
                                nearest_reachable=_round(start_tool), endpoint_collision=True)
+        if anchor is not None:
+            previous = q_start
+            for point in points:
+                if not _keeps_position(model, side, previous, point, anchor, radius):
+                    raise ArmPlanError("arm_rotation_position_drift", "the hand would leave the requested position",
+                                       nearest_reachable=_round(start_tool), target=_round(goal))
+                previous = point
 
     try:
         points, durations = _line(model, q_start, side, start_tool, goal, speed,
-                                  PathClearance(start_clearance), budget)
-        endpoint(points)
+                                  PathClearance(start_clearance), budget, goal_rotation)
+        validate_candidate(points)
     except ArmPlanError as direct:
-        if direct.code not in ("path_through_body", "target_unreachable"):
+        if direct.code not in ("path_through_body", "target_unreachable", "arm_rotation_position_drift"):
             raise
         points = None
-        if direct.code == "path_through_body" and budget >= 2:
+        if direct.code == "path_through_body" and budget >= 2 and anchor is None:
             ready = ready_point(model, q_start, side)
+            ready_rotation = None
+            if goal_rotation is not None:
+                first_length = float(np.linalg.norm(ready - start_tool))
+                length = first_length + float(np.linalg.norm(goal - ready))
+                ready_rotation = rotation_at_fraction(start_rotation, displacement, first_length / length if length else 0.0)
             clearance = PathClearance(start_clearance)
             try:
-                first, _ = _line(model, q_start, side, start_tool, ready, speed, clearance, budget // 2)
-                second, _ = _line(model, first[-1], side, ready, goal, speed, clearance, budget - len(first))
-                endpoint(second)
+                first, _ = _line(model, q_start, side, start_tool, ready, speed, clearance, budget // 2, ready_rotation)
+                second, _ = _line(model, first[-1], side, ready, goal, speed, clearance, budget - len(first), goal_rotation)
+                validate_candidate(second)
                 points, via, detour_kind = first + second, ready, "ready"
             except ArmPlanError:
                 pass
         if points is None:
-            coarse, reached, blocking = _joint_detour(model, q_start, side, goal)
+            coarse, reached, blocking = _joint_detour(model, q_start, side, goal, goal_rotation, anchor, radius)
             if coarse is None:
                 if reached and blocking is not None:
                     raise ArmPlanError("path_through_body", "no collision-free endpoint was found within the IK budget",
@@ -483,6 +576,8 @@ def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None
                 previous = point
             axis = goal - start_tool
             def departure(hand):
+                if distance < 1e-9:
+                    return float(np.linalg.norm(hand - start_tool))
                 along = np.clip(float((hand - start_tool) @ axis) / float(axis @ axis), 0.0, 1.0)
                 return float(np.linalg.norm(hand - start_tool - along * axis))
             via = max(between, key=departure)
@@ -494,7 +589,7 @@ def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None
     if len(points) > budget or any(not model.within_limits(q) or not np.array_equal(q[inactive], q_start[inactive])
                                    for q in points):
         raise ArmPlanError("arm_path_invalid", "the path exceeds its joint or waypoint limits")
-    endpoint(points)
+    validate_candidate(points)
     blocked_index, blocking = check_path(model, q_start, points)
     if blocked_index is not None:
         raise ArmPlanError("path_through_body", "the complete path collides with " + blocking,
@@ -521,4 +616,8 @@ def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None
             "q_end": [float(value) for value in points[-1]], "warnings": warnings}
     if via is not None:
         plan["via"] = _round(via)
+    if goal_rotation is not None:
+        plan["target_xyz_m"] = goal.tolist()
+        plan["start_rpy_rad"] = matrix_rpy(start_rotation).tolist()
+        plan["target_rpy_rad"] = matrix_rpy(goal_rotation).tolist()
     return plan
