@@ -1,0 +1,34 @@
+# Independent RH56DFQ finger server; this initial configuration is read-only.
+# Merge alongside existing MCP entries; do not replace the robot/arm server.
+[mcp_servers.inspire_dfq]
+command = "/home/unitree/astra-navigation/vln_demo/.venv-codex/bin/python"
+args = ["-m", "agent_harness.inspire_dfq_mcp"]
+cwd = "/home/unitree/astra-navigation/vln_demo"
+startup_timeout_sec = 20
+tool_timeout_sec = 30
+
+# Confirm physical left/right wiring, then add --left-port/--right-port with
+# distinct real /dev/serial/by-id/... or /dev/serial/by-path/... devices.
+# UART numbering and the official bridge's example mapping do not prove sides.
+# IDs default to 1; change --left-id/--right-id only for verified device IDs.
+# Without --actuate, state/query work but target/hold writes are refused.
+# Add --actuate only for authorized operation after inspecting read-only state.
+# Optional --state-dir must remain separate from the old inspire_hand server;
+# the DFQ controller defaults to its own persistent directory. Keep receipts
+# after timeouts; query the same request_id instead of retrying a new request.
+# Existing write history binds this directory to the configured ports and IDs.
+# Each move sends one target; duration_s is its confirmation timeout (default 2s),
+# not a software interpolation duration. Every axis is limited to a 200raw change.
+# inspire_dfq_move_axis sets one finger's target and leaves other angle targets
+# unchanged. The active finger's status5 still rejects movement; current
+# protection on the other axes remains enabled. CLI equivalent:
+# --move left --finger index --angle RAW --request-id UNIQUE --reason TEXT
+# Use either --finger/--angle or --angles (six values), never both.
+# Raw state 255 is unavailable, not evidence of motion, stopping or fault-free
+# completion. Position confirmation, errors, protection states, temperature and current
+# checks determine the result; an ACK alone is never an arrival confirmation.
+# Raw --force-limit and --speed-limit default to 100, not physical units.
+# Stop other HAND processes using the same ports before using this server.
+# Do not start, stop or replace robot locomotion/arm services for this interface.
+# Exit drains in-flight receipts and closes serial without an additional target.
+# The hand may still follow its last accepted target and retain holding force.

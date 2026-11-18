@@ -1,0 +1,78 @@
+"""DFQ feedback tests for mixed statuses and acknowledgment without movement."""
+from pathlib import Path
+import tempfile
+import unittest
+
+from agent_harness.inspire_dfq_control import InspireDFQController
+from test_inspire_hand_control import FakeHand
+
+
+class DFQHand(FakeHand):
+    def __init__(self, follows=True):
+        super().__init__(follows=follows)
+        self.data.update(positions=[100] * 6, angle_targets=[100] * 6,
+                         statuses=[255] * 6, current_ma=[0] * 6)
+        self.angle_callback = lambda hand: hand.data.update(statuses=[255, 2, 255, 255, 255, 255])
+
+    def read_force_limits(self):
+        return self.data["force_limits"]
+
+    def read_speed_settings(self):
+        return self.data["speed_settings"]
+
+    def write_axis_angle(self, axis, angle):
+        self.events.append(("axis_angle", axis, angle))
+        self.data["angle_targets"][axis] = angle
+        if self.follows:
+            self.data["positions"][axis] = angle
+
+
+class DFQControllerTests(unittest.TestCase):
+    def controller(self, hand, directory):
+        return InspireDFQController(right_port=str(Path(directory) / "fake-right"),
+                                    actuate=True, state_dir=directory,
+                                    protocol_factory=lambda *args: hand)
+
+    def move(self, controller):
+        return controller.move("attempt", "test", "right", [100, 150, 100, 100, 100, 100], .5)
+
+    def test_motion_with_partial_status_reports_is_verified_from_positions(self):
+        hand = DFQHand()
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            result = self.move(controller)
+            self.assertTrue(result["reached"], result)
+            self.assertEqual(150, result["positions"][1])
+            self.assertEqual(1, len(hand.writes("angles")))
+
+    def test_protection_status_wins_over_ff_on_other_axes(self):
+        hand = DFQHand()
+        hand.data["statuses"][1] = 5
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            result = self.move(controller)
+            self.assertEqual("hand_protection_active", result["error"])
+            self.assertFalse(result["dispatched"])
+            self.assertEqual([], hand.writes())
+
+    def test_ack_without_measured_motion_attempts_position_hold(self):
+        hand = DFQHand(follows=False)
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            result = self.move(controller)
+            self.assertFalse(result["reached"])
+            self.assertTrue(result["hold_confirmed"], result)
+            self.assertEqual([100] * 6, hand.writes("angles")[-1][1])
+
+    def test_single_axis_move_preserves_unrelated_protected_axis_target(self):
+        hand = DFQHand()
+        hand.data.update(force_limits=[100] * 6, speed_settings=[100] * 6)
+        hand.data["statuses"][3] = 5
+        hand.data["angle_targets"][3] = 300
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            result = controller.move_axis("release", "test", "right", "thumb_bend", 150)
+            self.assertTrue(result["reached"], result)
+            self.assertEqual(300, hand.data["angle_targets"][3])
+            self.assertEqual(5, hand.data["statuses"][3])
+            self.assertEqual([("axis_angle", 4, 150)], [e for e in hand.events if e[0] == "axis_angle"])
+            self.assertEqual([], hand.writes())
+            blocked = controller.move_axis("blocked", "test", "right", "index", 150)
+            self.assertEqual("hand_protection_active", blocked["error"])
+            self.assertFalse(blocked["dispatched"])
