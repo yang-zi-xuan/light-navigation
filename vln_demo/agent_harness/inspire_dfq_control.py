@@ -79,15 +79,13 @@ class InspireDFQController(InspireHandController):
         if self.finger_force is not None:
             state["configured_finger_force"] = self.finger_force
         state["feedback_mode"] = "position_and_current"
-        state["motion_blocker"] = self._healthy(state)
         return state
 
     @_operation
     def state(self, side="both"):
         result = super().state(side)
-        for name, hand in result.get("hands", {}).items():
+        for hand in result.get("hands", {}).values():
             hand["configured_speed_limit"] = self.speed_limit
-            hand["unresolved_request_ids"] = self._unknown_requests(name)
         return result
 
     @staticmethod
@@ -119,7 +117,7 @@ class InspireDFQController(InspireHandController):
 
     def _wait_for_position(self, side, target, wait_s, *, start=None, tolerances=None,
                            expected_register=None, existing_current_protection=(), settled_axis=None,
-                           planned_axis=None, superseded=None):
+                           planned_axis=None, superseded=None, next_goal=None):
         """Require matching target and three consecutive stable measurements."""
         deadline = time.monotonic() + wait_s
         hand = self.hands[side]
@@ -134,7 +132,8 @@ class InspireDFQController(InspireHandController):
             problem = self._healthy(state, existing_current_protection)
             if problem:
                 return problem, state
-            if superseded is not None and superseded.is_set():
+            if ((superseded is not None and superseded.is_set()) or
+                    (next_goal is not None and next_goal.is_set())):
                 return "superseded", state
             if any(state["angle_targets"][i] != expected_register[i] for i in axes):
                 return "hand_target_readback_mismatch", state
@@ -179,18 +178,41 @@ class InspireDFQController(InspireHandController):
         problem, state = self._wait_for_position(side, target, wait_s)
         return problem is None, state
 
+    def _fence(self, side, stop_id):
+        # DFQ commands are independent. A hold never resolves historical writes.
+        pass
+
+    def _save(self, request_id, result):
+        # Only keep the disposition for ID deduplication after a disconnect.
+        # Positions and planning details belong to the current hardware sample.
+        fields = ("ok", "status", "error", "outcome_unknown")
+        super()._save(request_id, {key: result[key] for key in fields if key in result})
+        return result
+
+    def submission_signature(self, operation, arguments):
+        arguments = dict(arguments)
+        if operation.startswith("move"):
+            arguments["duration_s"] = float(arguments.get("duration_s", 2.0))
+        if operation == "stop":
+            arguments.setdefault("side", "both")
+        else:
+            operation = "dfq_" + operation
+        return self._signature(operation, arguments)
+
     @_operation
-    def move(self, request_id, reason, side, angles, duration_s=2.0):
+    def move(self, request_id, reason, side, angles, duration_s=2.0, *, _cancelled=None, _next_goal=None):
         if not isinstance(angles, (list, tuple)) or len(angles) != 6 or any(
                 type(v) is not int or not 0 <= v <= 1000 for v in angles):
             return failure("invalid_angles")
-        return self._move(request_id, reason, side, list(angles), duration_s)
+        return self._move(request_id, reason, side, list(angles), duration_s,
+                          cancelled=_cancelled, next_goal=_next_goal)
 
     @_operation
-    def move_axis(self, request_id, reason, side, finger, angle, duration_s=2.0):
+    def move_axis(self, request_id, reason, side, finger, angle, duration_s=2.0, *, _cancelled=None, _next_goal=None):
         if finger not in FINGER_ORDER or type(angle) is not int or not 0 <= angle <= 1000:
             return failure("invalid_axis_target")
-        return self._move(request_id, reason, side, angle, duration_s, FINGER_ORDER.index(finger))
+        return self._move(request_id, reason, side, angle, duration_s, FINGER_ORDER.index(finger),
+                          _cancelled, _next_goal)
 
     def _lower_axis_limits(self, protocol, state, axis, mark_write=None):
         for field, cap, write_axis, read_all in (
@@ -231,7 +253,7 @@ class InspireDFQController(InspireHandController):
         self._validate_state(state, ("positions", "force_limits", "speed_settings"))
         return state
 
-    def _move(self, request_id, reason, side, goal, duration_s, axis=None):
+    def _move(self, request_id, reason, side, goal, duration_s, axis=None, cancelled=None, next_goal=None):
         if not self._valid_request(request_id, reason):
             return failure("invalid_request")
         if type(duration_s) not in (int, float) or not math.isfinite(duration_s) or not .5 <= duration_s <= 15:
@@ -241,15 +263,14 @@ class InspireDFQController(InspireHandController):
             return error
         arguments = dict(request_id=request_id, reason=reason, side=side, duration_s=float(duration_s))
         if axis is None:
-            signature = self._signature("dfq_move", dict(arguments, angles=goal))
+            signature = self.submission_signature("move", dict(arguments, angles=goal))
         else:
-            signature = self._signature("dfq_move_axis", dict(arguments, finger=FINGER_ORDER[axis], angle=goal))
+            signature = self.submission_signature("move_axis", dict(arguments, finger=FINGER_ORDER[axis], angle=goal))
         hand = self.hands[side]
-        superseded = threading.Event()
+        superseded = cancelled or threading.Event()
         owns_hand = False
         any_ack = final_ack = writing_angle = False
         step_axis = axis
-        plan_detail = {}
 
         try:
             with self._mutex:
@@ -293,14 +314,6 @@ class InspireDFQController(InspireHandController):
                 if steps is None:
                     return self._save(request_id, failure(
                         "index_path_blocked", side=side, state=state, status="rejected"))
-                plan_detail["planned_steps"] = [
-                    {"finger": FINGER_ORDER[i], "target": value} for i, value in steps]
-                plan_detail["completed_steps"] = []
-
-            target = list(goal) if axis is None else start.copy()
-            if axis is not None:
-                for planned_axis, value in steps:
-                    target[planned_axis] = value
             protocol = self._protocol(side)
             for index, (step_axis, value) in enumerate(steps):
                 final = index == len(steps) - 1
@@ -318,7 +331,7 @@ class InspireDFQController(InspireHandController):
                     if hand.stopping or hand.cancel.is_set() or self._closed:
                         problem = "hand_stopping"
                         break
-                    if superseded.is_set():
+                    if superseded.is_set() or (index > 0 and next_goal is not None and next_goal.is_set()):
                         problem = "superseded"
                         break
                     if step_axis is None:
@@ -342,16 +355,13 @@ class InspireDFQController(InspireHandController):
                     waypoint[step_axis] = value
                     tolerance = [POSITION_TOLERANCE] * 6
                     tolerance[step_axis] = max(1, min(POSITION_TOLERANCE, abs(value - pose[step_axis]) // 2))
-                    problem, measured = self._wait_for_position(
+                    problem, _ = self._wait_for_position(
                         side, waypoint, duration_s, start=pose, tolerances=tolerance,
                         existing_current_protection=protected,
                         settled_axis=step_axis if step_axis == THUMB_ROTATION else None,
-                        planned_axis=step_axis, superseded=superseded)
+                        planned_axis=step_axis, superseded=superseded, next_goal=next_goal)
                     if problem:
                         break
-                    plan_detail["completed_steps"].append({
-                        "finger": FINGER_ORDER[step_axis], "target": value,
-                        "position": measured["positions"][step_axis]})
 
             status = "sent"
             if problem == "superseded":
@@ -362,11 +372,9 @@ class InspireDFQController(InspireHandController):
                 status = "interrupted" if any_ack else "rejected"
             result = {"ok": final_ack, "accepted": any_ack, "side": side, "status": status,
                       "dispatched": any_ack, "angle_acknowledged": final_ack, "reached": None,
-                      "outcome_unknown": False, "target": target, "start_positions": start, **plan_detail}
+                      "outcome_unknown": False}
             if axis is not None:
                 result["finger"] = FINGER_ORDER[step_axis]
-            if axis == INDEX:
-                result["requested_finger"] = "index"
             if problem:
                 result["error"] = problem
             return self._save(request_id, result)
@@ -379,7 +387,7 @@ class InspireDFQController(InspireHandController):
             error = failure(getattr(exc, "code", type(exc).__name__), detail=str(exc), side=side,
                             dispatched=dispatched, accepted=dispatched, outcome_unknown=unknown,
                             angle_acknowledged=final_ack, reached=None,
-                            status="outcome_unknown" if unknown else "failed", **plan_detail)
+                            status="outcome_unknown" if unknown else "failed")
             if step_axis is not None:
                 error["finger"] = FINGER_ORDER[step_axis]
             return self._save(request_id, error)
@@ -392,7 +400,7 @@ class InspireDFQController(InspireHandController):
 
     @_operation
     def stop_axis(self, request_id, reason, side, finger):
-        """Hold one idle axis and resolve only receipts for that axis."""
+        """Hold one idle axis at its measured position."""
         if not self._valid_request(request_id, reason):
             return failure("invalid_request")
         if finger not in FINGER_ORDER:
@@ -400,7 +408,7 @@ class InspireDFQController(InspireHandController):
         error = self._preflight(side, write=True)
         if error:
             return error
-        signature = self._signature("dfq_stop_axis", dict(
+        signature = self.submission_signature("stop_axis", dict(
             request_id=request_id, reason=reason, side=side, finger=finger))
         cached = self._cached(request_id, signature)
         if cached is not None:
@@ -464,16 +472,7 @@ class InspireDFQController(InspireHandController):
                       "positions": state["positions"]}
             if problem is not None:
                 result["error"] = problem
-            saved = self._save(request_id, result)
-            if held:
-                with self._mutex:
-                    for old_id in self._unknown_requests(side):
-                        old = self._cached(old_id)
-                        if old["side"] == side and old.get("finger") == finger:
-                            old.update(ok=False, status="interrupted", outcome_unknown=False,
-                                       historical_outcome_unknown=True, superseded_by_stop=request_id)
-                            self._save(old_id, old)
-            return saved
+            return self._save(request_id, result)
         except (InspireHandError, OSError, ValueError) as exc:
             self._discard(side)
             error = self._exception(exc, wrote)

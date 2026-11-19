@@ -78,20 +78,18 @@ class ArmStepRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.arm_engaged = True
 
     async def step(self, rid='step', **axes):
-        reply, _ = await self.runtime.call('robot_arm_step', {'request_id': rid, 'reason': '调站位', **axes})
-        return reply
+        return await self.runtime.arm_step({'request_id': rid, 'reason': '调站位', **axes})
 
     async def query(self, rid='step'):
-        reply, _ = await self.runtime.call('robot_query', {'request_id': rid})
-        return reply
+        return await self.runtime.arm_step_update(self.runtime.records[rid], 'arm_step_query')
 
     async def test_same_arm_lease_accepts_while_arm_lock_is_busy(self):
         self.bridge.arm['state'] = 'moving'
         async with self.runtime.arm_lock:
             reply = await asyncio.wait_for(self.step(forward_m=0.03, left_m=-0.04, turn_deg=2), 1)
         self.assertTrue(reply['accepted'], reply)
-        self.assertEqual(reply['status'], 'finished')
-        self.assertGreaterEqual(len(self.bridge.calls_for('arm_step_query')), 2)
+        self.assertEqual(reply['status'], 'executing')
+        self.assertFalse(self.bridge.calls_for('arm_step_query'))
         probe, = self.bridge.calls_for('arm_state')
         start, = self.bridge.calls_for('arm_step')
         self.assertEqual(probe['owner'], self.runtime.arm_owner())
@@ -155,7 +153,7 @@ class ArmStepRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.hide_start_reply = True
         await self.step(left_m=.02)
         wire_id, = self.bridge.steps
-        await self.runtime.call('robot_stop', {'reason': '停下'})
+        await self.runtime.arm_stop('停下')
         cancel, = self.bridge.calls_for('arm_step_cancel')
         self.assertEqual((cancel['id'], cancel['owner'], cancel['reservation_id']),
                          (wire_id, self.runtime.arm_owner(), '1701'))
@@ -176,7 +174,7 @@ class ArmStepRuntimeTests(unittest.IsolatedAsyncioTestCase):
             return await original_rpc(payload, *args, **kwargs)
 
         with patch.object(self.runtime, 'rpc', side_effect=refused_zero):
-            stopped, _ = await self.runtime.call('robot_stop', {'reason': '停下'})
+            stopped = await self.runtime.arm_stop('停下')
             self.assertFalse(stopped['ok'])
             receipt = await self.query()
             self.assertTrue(receipt['stop_unconfirmed'])
@@ -187,7 +185,7 @@ class ArmStepRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_confirmed_handback_closes_prior_unknown_without_claiming_its_result(self):
         self.bridge.hide_start_reply = self.bridge.hide_cancel_reply = True
         await self.step('old', left_m=.02)
-        released, _ = await self.runtime.call('robot_arm_release', {'reason': '交还手臂', 'request_id': 'release'})
+        released = await self.runtime.arm_release({'reason': '交还手臂', 'request_id': 'release'})
         self.assertTrue(released['ok'] and released['released'], released)
         previous = await self.query('old')
         self.assertTrue(previous.get('command_outcome_unknown'), previous)
@@ -198,7 +196,7 @@ class ArmStepRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.arm_engaged = True
         self.bridge.hide_cancel_reply = False
         await self.step('new', forward_m=.02)
-        stopped, _ = await self.runtime.call('robot_stop', {'reason': '停止当前走位'})
+        stopped = await self.runtime.arm_stop('停止当前走位')
         self.assertTrue(stopped['ok'], stopped)
         self.assertEqual((await self.query('new'))['status'], 'interrupted')
         self.assertEqual([c for c in self.bridge.calls_for('arm_step_cancel') if c['id'] == old_id], old_cancels)
@@ -227,7 +225,9 @@ class ArmStepRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     task = asyncio.create_task(self.step(tool + '-race', forward_m=.02))
                     try:
                         await asyncio.wait_for(seen.wait(), 1)
-                        await asyncio.wait_for(self.runtime.call(tool, request), 1)
+                        operation = (self.runtime.arm_release(request) if tool == 'robot_arm_release'
+                                     else self.runtime.arm_stop(request['reason']))
+                        await asyncio.wait_for(operation, 1)
                     finally:
                         deliver.set()
                         result = await asyncio.wait_for(task, 1)
@@ -249,7 +249,7 @@ class ArmStepRuntimeTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(self.step(turn_deg=-3))
             try:
                 await asyncio.wait_for(sent.wait(), 1)
-                stopped, _ = await self.runtime.call('robot_stop', {'reason': '停止当前走位'})
+                stopped = await self.runtime.arm_stop('停止当前走位')
                 self.assertTrue(stopped['ok'], stopped)
             finally:
                 deliver.set()

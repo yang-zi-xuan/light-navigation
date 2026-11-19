@@ -10,38 +10,29 @@ import os
 import signal
 import sys
 
-import anyio
 from jsonschema import Draft202012Validator
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool, ToolAnnotations
 
 from . import inspire_hand_mcp as _hand_mcp
+from .inspire_dfq_broker import BrokerClient
 
 
 INSTRUCTIONS = """因时 RH56DFQ 独立手指接口。默认只读，启动参数 --actuate 启用动作。
-左右手分别使用已核实的独立串口和设备 ID，每个串口只供一个手部进程使用。
-controller_in_use 表示另一个客户端已连接，继续用该客户端，或断开它并重新连接本手部工具。
-move 发送整手六轴目标。angles 顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转，均取 0–1000 的协议整数。
-小指到食指以及拇指弯曲轴随数值增大而伸展，0 为收拢端，1000 为伸展端。thumb_rotation 单独控制拇指侧摆。
-move_axis 发送单轴目标。请求使用当前硬件反馈检查设备故障、过温和保护状态，并应用配置的速度和力限。
-设备确认写入最终目标后，move 和 move_axis 返回 status=sent、reached=null。实际指位可随时用 state 读取。
-每个新目标使用新的 request_id，先前动作超时、保持未确认或串口回执未知都不会阻挡新请求。
-重复提交同一 ID 的相同请求只返回原回执。客户端丢失回复时，用 query 和原 ID 查询那次写入。
-食指张开受阻时，move_axis 可先移动拇指让路，根据实测姿态重新检查路径后再发送食指目标。
-duration_s 只用于等待本次规划中的拇指让路，每段默认 2 秒。planned_steps 给出计划，找不到路径时返回 index_path_blocked。
-stop 显式尝试保持实测位置，physical_hold_confirmed 表示反馈确认保持。可对一只手指定 finger，仅保持该指。
-原始状态 255 表示硬件未报告该轴状态。设备可继续执行最后写入的目标并保持受力。
-回执持久保存在独立目录，并绑定串口和设备 ID。
+多个进程可共享左右手。move 发送六轴目标，顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转，均为 0–1000。
+前五轴 0 为收拢端，1000 为伸展端。thumb_rotation 控制拇指侧摆。
+move_axis 发送单轴目标，食指张开时可自动移动拇指让路。duration_s 是每段让路的等待时间，默认 2 秒。
+stop 尝试保持当前实测位置，可指定手或单指。动作提交后立即返回空内容，实际位置可用 state 读取。
+每个新动作使用唯一 request_id。重发相同请求使用原 ID，以免重复执行。状态 255 表示该轴未报告。
 """
 
 _NAMES = {"inspire_dfq_" + operation: "inspire_hand_" + operation
-          for operation in ("state", "move", "stop", "query")}
+          for operation in ("state", "move", "stop")}
 _DESCRIPTIONS = {
     "state": "只读检查 RH56DFQ 实测角度、错误、温度及原始电流/力反馈。先核对 actuate、目标手的 available 和 positions。状态 255 表示该轴未报告。side 默认 both。",
-    "move": "向一只 RH56DFQ 发送六轴目标。angles 依次为小指、无名指、中指、食指、拇指弯曲、拇指旋转。设备确认写入后返回 status=sent、reached=null。下一个目标可用新的 request_id 直接发送。需启用 --actuate。",
-    "stop": "取消 RH56DFQ 当前等待，再尝试保持实测位置。side默认both；可在side为left/right时指定finger，只保持该指，其余角度目标不变。省略finger保留整手停止。需显式--actuate；固件保护、错误和温度检查仍启用。检查physical_hold_confirmed 确认保持结果。",
-    "query": "用原 request_id 只读查询那次请求的回执，包括已发送、写入错误或结果未知等记录。当前实测指位使用 state 查询。",
+    "move": "提交一只手的六轴目标，顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转。需启用 --actuate。",
+    "stop": "提交保持当前位置的指令。side 默认 both；指定单手时可用 finger 只保持该指。需启用 --actuate。",
 }
 TOOLS = {}
 for _name, _old_name in _NAMES.items():
@@ -53,13 +44,12 @@ _stop_schema = TOOLS["inspire_dfq_stop"]["inputSchema"]
 _stop_schema["properties"]["finger"] = {"type": "string", "enum": list(_FINGERS)}
 _stop_schema["allOf"] = [{"if": {"required": ["finger"]}, "then": {
     "required": ["side"], "properties": {"side": {"enum": ["left", "right"]}}}}]
-_STOP_VALIDATOR = Draft202012Validator(_stop_schema)
 _move_properties = TOOLS["inspire_dfq_move"]["inputSchema"]["properties"]
 _angle_direction = "弯曲轴 0 为收拢端，1000 为伸展端。thumb_rotation 控制拇指侧摆。"
 _move_properties["angles"]["description"] = "依次为小指、无名指、中指、食指、拇指弯曲、拇指旋转。" + _angle_direction
 _move_properties["duration_s"].update(default=2.0, description="整手发送时可省略。此参数仅用于单轴食指绕行。")
 TOOLS["inspire_dfq_move_axis"] = {
-    "description": "给 finger 指定的轴发送 0–1000 的整数目标 angle。食指路径受阻时可先移动拇指让路。设备确认写入最终目标后返回 status=sent、reached=null。新请求独立发送。需启用 --actuate。",
+    "description": "给 finger 指定的轴发送 0–1000 的整数目标 angle。食指路径受阻时可先移动拇指让路。提交后即可发送下一条指令。需启用 --actuate。",
     "read_only": False,
     "inputSchema": {
         "type": "object",
@@ -74,40 +64,26 @@ TOOLS["inspire_dfq_move_axis"] = {
         "additionalProperties": False,
     },
 }
-_AXIS_VALIDATOR = Draft202012Validator(TOOLS["inspire_dfq_move_axis"]["inputSchema"])
+_VALIDATORS = {name: Draft202012Validator(tool["inputSchema"]) for name, tool in TOOLS.items()}
 
 
-async def dispatch_tool(controller, name, arguments):
-    """Reuse the existing schema/type validation without changing its globals."""
-    if controller is None and name in TOOLS:
-        return {"ok": False, "error": "controller_in_use", "dispatched": False,
-                "hint": "另一个客户端已连接灵巧手。请使用原客户端，或断开原客户端的 inspire_dfq，再重新连接本手部工具。"}
-    if name == "inspire_dfq_stop" and isinstance(arguments, dict) and "finger" in arguments:
-        if next(_STOP_VALIDATOR.iter_errors(arguments), None) is not None:
-            return {"ok": False, "error": "invalid_arguments", "dispatched": False}
-        try:
-            return await asyncio.to_thread(controller.stop_axis, **arguments)
-        except (ValueError, TypeError) as exc:
-            return {"ok": False, "error": "invalid_hand_request", "detail": str(exc)}
-        except (OSError, RuntimeError) as exc:
-            return {"ok": False, "error": "hand_interface_error", "detail": str(exc),
-                    "outcome_unknown": True}
-    if name == "inspire_dfq_move_axis":
-        if (not isinstance(arguments, dict) or
-                next(_AXIS_VALIDATOR.iter_errors(arguments), None) is not None or
-                not math.isfinite(arguments.get("duration_s", 2.0))):
-            return {"ok": False, "error": "invalid_arguments", "dispatched": False}
-        try:
-            return await asyncio.to_thread(controller.move_axis, **arguments)
-        except (ValueError, TypeError) as exc:
-            return {"ok": False, "error": "invalid_hand_request", "detail": str(exc)}
-        except (OSError, RuntimeError) as exc:
-            return {"ok": False, "error": "hand_interface_error", "detail": str(exc),
-                    "outcome_unknown": True}
-    original = _NAMES.get(name)
-    if original is None:
-        return {"ok": False, "error": "unknown_tool", "dispatched": False}
-    return await _hand_mcp.dispatch_tool(controller, original, arguments)
+def valid_arguments(name, arguments):
+    return (name in TOOLS and isinstance(arguments, dict)
+            and _VALIDATORS[name].is_valid(arguments)
+            and all(type(angle) is int for angle in arguments.get("angles", ()))
+            and ("angle" not in arguments or type(arguments["angle"]) is int)
+            and math.isfinite(arguments.get("duration_s", 2.0)))
+
+
+async def dispatch_tool(client, name, arguments):
+    if name not in TOOLS:
+        return {"ok": False, "error": "unknown_tool"}
+    if not valid_arguments(name, arguments):
+        return {"ok": False, "error": "invalid_arguments"}
+    try:
+        return await client.call(name, arguments)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": "hand_interface_error", "detail": str(exc)}
 
 
 def create_server(controller):
@@ -121,6 +97,8 @@ def create_server(controller):
 
     async def call_tool(ctx, params):
         data = await dispatch_tool(controller, params.name, params.arguments or {})
+        if data is None:
+            return CallToolResult(content=[])
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(
             data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))],
             isError=not bool(data.get("ok")))
@@ -131,8 +109,6 @@ def create_server(controller):
 
 
 async def serve(controller):
-    # Keep the same cancellation/receipt-draining shutdown as the original
-    # adapter, but expose only this server's independently named tools.
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     stopping = False
@@ -170,9 +146,6 @@ async def serve(controller):
             transport.close()
         else:
             pipe.close()
-        if controller is not None:
-            with anyio.CancelScope(shield=True):
-                await asyncio.to_thread(controller.close)
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.remove_signal_handler(sig)
 
@@ -184,7 +157,7 @@ def parser():
     result.add_argument("--left-id", type=int, default=1)
     result.add_argument("--right-id", type=int, default=1)
     result.add_argument("--actuate", action="store_true", help="Explicitly allow finger writes; startup sends no motion.")
-    result.add_argument("--state-dir", help="DFQ-only persistent receipt directory; separate from the old hand interface.")
+    result.add_argument("--state-dir", help="Shared DFQ controller state directory.")
     result.add_argument("--force-limit", type=int, default=100, help="Raw protocol cap, not newtons (default 100).")
     result.add_argument("--finger-force", type=int, metavar="RAW",
                         help="Closing force threshold for each axis of both hands (1..1000). "
@@ -192,14 +165,13 @@ def parser():
     result.add_argument("--speed-limit", type=int, default=100, help="Raw protocol cap, not radians/second (default 100).")
     action = result.add_mutually_exclusive_group()
     action.add_argument("--status", action="store_true", help="Print read-only JSON state and exit.")
-    action.add_argument("--move", choices=("left", "right"), help="Send a target and return its device write receipt.")
+    action.add_argument("--move", choices=("left", "right"), help="Submit a hand target.")
     action.add_argument("--stop", choices=("left", "right", "both"), help="Cancel and request measured-position hold, then exit.")
-    action.add_argument("--query", metavar="ID", help="Print an existing DFQ receipt and exit; never resend.")
     target = result.add_mutually_exclusive_group()
     target.add_argument("--angles", nargs=6, type=int, metavar="RAW", help="Six target integers, each 0..1000, for --move.")
     target.add_argument("--finger", choices=_FINGERS, help="Axis for --move or --stop left/right. An index move may first move the thumb for clearance.")
     result.add_argument("--angle", type=int, metavar="RAW", help="One target integer, 0..1000; required with --move --finger, forbidden for --stop.")
-    result.add_argument("--request-id", help="Unique ID for --move/--stop; query it after an unknown result.")
+    result.add_argument("--request-id", help="Unique ID for --move/--stop.")
     result.add_argument("--reason", help="Reason for --move/--stop.")
     result.add_argument("--duration-s", type=float, help="Seconds to allow each prerequisite thumb movement on an index detour (0.5..15, default 2).")
     return result
@@ -243,28 +215,16 @@ def main(argv=None):
         request = {"side": args.stop, "request_id": args.request_id, "reason": args.reason}
         if args.finger is not None:
             request["finger"] = args.finger
-    elif args.query is not None:
-        operation, request = "query", {"request_id": args.query}
     options = {name: getattr(args, name) for name in (
         "left_port", "right_port", "left_id", "right_id", "actuate", "state_dir",
         "force_limit", "finger_force", "speed_limit")}
-    from .inspire_dfq_control import InspireDFQController
-    try:
-        controller = InspireDFQController(**options)
-    except BlockingIOError:
-        # Publish the port-ownership diagnostic through MCP without acquiring another lease.
-        controller = None
-    except (ValueError, OSError, RuntimeError) as exc:
-        print("inspire-dfq: " + str(exc), file=sys.stderr)
-        return 2
+    controller = BrokerClient(**options)
     if operation:
-        try:
-            data = asyncio.run(dispatch_tool(controller, "inspire_dfq_" + operation, request))
-            print(json.dumps(data, ensure_ascii=False, allow_nan=False))
-            return 0 if data.get("ok") else 1
-        finally:
-            if controller is not None:
-                controller.close()
+        data = asyncio.run(dispatch_tool(controller, "inspire_dfq_" + operation, request))
+        if data is None:
+            return 0
+        print(json.dumps(data, ensure_ascii=False, allow_nan=False))
+        return 0 if data.get("ok") else 1
     try:
         asyncio.run(serve(controller))
     except (asyncio.CancelledError, KeyboardInterrupt):

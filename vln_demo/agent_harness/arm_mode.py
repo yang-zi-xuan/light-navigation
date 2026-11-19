@@ -168,6 +168,14 @@ class ArmModeBridge:
                     operation[1].set()
         self.stop_current_step(lease)
 
+    def release_on_shutdown(self, owner):
+        with self.lock:
+            if self.lease is None or self.lease["owner"] != owner:
+                return
+            reservation = self.lease["id"]
+        return self.release({"op": "arm_release", "owner": owner, "reservation_id": reservation,
+                             "reason": "arm_command_service_shutdown", "force": False})
+
     def wait_mode(self, lease, predicate, cancelled, timeout=7.0):
         deadline = time.monotonic() + timeout
         while not cancelled.is_set() and time.monotonic() < deadline:

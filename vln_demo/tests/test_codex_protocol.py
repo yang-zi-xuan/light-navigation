@@ -272,16 +272,16 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIn('机身坐标', listed['robot_arm_move'].description)
                             move_schema = listed['robot_move'].input_schema['properties']['segments']['items']
                             self.assertEqual(move_schema['properties']['speed_m_s']['maximum'], 0.6)
-                            # No arm outlet behind this fake bridge: the tool answers, and says why not.
+                            # This older bridge has no shared arm command input.
                             reply = await client.call_tool('robot_arm_move', {
                                 'request_id': 'a1', 'reason': 'test', 'side': 'left', 'x': 0.3, 'y': 0.2, 'z': 0.2})
                             self.assertTrue(reply.is_error)
                             body = json.loads(reply.content[0].text)
-                            self.assertEqual(body['error'], 'arm_unavailable')
+                            self.assertEqual(body['error'], 'arm_dispatch_update_required')
                             rotation = {'request_id': 'rotate', 'reason': 'test', 'side': 'left',
                                         'x': 0, 'y': 0, 'z': 0, 'relative': True}
                             complete = await client.call_tool('robot_arm_move', {**rotation, **angles})
-                            self.assertEqual(payload(complete)['error'], 'arm_unavailable')
+                            self.assertEqual(payload(complete)['error'], 'arm_dispatch_update_required')
                             calls_before = len(robot.backend.calls)
                             for missing in angles:
                                 partial = {k: v for k, v in angles.items() if k != missing}

@@ -179,7 +179,7 @@ bash /home/unitree/astra-navigation/vln_demo/run_codex.sh --bridge-service start
 
 每一步都需要人在现场；手臂步骤先在吊架或有人扶持的情况下做。发现与下面不符就停下，不要继续后面的步骤。
 
-验证时不连模型，用命令行逐条下发，回执是一段 JSON。同一组验证用同一个 `--session`：
+命令行也可直接提交动作。手臂动作成功提交时没有输出。同一组验证用同一个 `--session`：
 
 ```bash
 cd /home/unitree/astra-navigation/vln_demo
@@ -191,7 +191,7 @@ bash run_codex.sh --cli --session verify robot_arm_release '{"request_id":"rel1"
 bash run_codex.sh --cli --session verify robot_stop '{"reason":"验证结束"}'
 ```
 
-每条指令换一个新的 `request_id`；重复使用同一个只会返回原回执，不会再执行。命令行两次调用之间手臂保持被接管的状态。
+每条指令换一个新的 `request_id`；同一会话重发相同 ID 和参数会去重。命令行两次调用之间手臂保持被接管的状态。
 
 模型用 `robot_status` 的 `sections` 选要看的部分，不传时只有位姿、队列、运控和手的位置。命令行打印的是完整状态，不受选择影响；要看关节角：
 
@@ -213,9 +213,9 @@ bash run_codex.sh --cli --session verify robot_status '{"sections":["arm_joints"
 
 1. `arm-status` 应显示 `released`、`walking: true`、关节状态年龄为几毫秒。
 2. 下发上面那条 `robot_arm_move`（左手向上 0.03 米）。预期：手臂在约 1 秒内被平稳接管，不跳动，另一只手和腰保持不动。接管瞬间有跳动、腰部发软或抖动，立即 `arm-release` 并停止验证。
-3. 再做几次 0.05–0.1 米的移动，对照回执的 `reached` 和实际位置；记下手臂伸出时的下垂量。
+3. 再做几次 0.05–0.1 米的移动，对照 `robot_status` 的 `arm_joints.hands_measured` 和实际位置；记下手臂伸出时的下垂量。
 4. 手臂保持时用遥控器切到阻尼：手臂应立即交还。
-5. 用 MCP 收回手臂，再调用 `robot_arm_release`，核对 `released` 和 `mode_restore_confirmed`。若由现场操作员用 `arm-release` 交还，核对输出的 `state=released` 及实际运控模式。
+5. 用 MCP 收回手臂，再调用 `robot_arm_release`，检查 `arm-status` 和实际运控模式。若由现场操作员用 `arm-release` 交还，核对输出的 `state=released` 及实际运控模式。
 6. 小幅走位验收使用手臂接入后的 `robot_arm_step`。走位后以新画面核对手和外物的间距。
 
 验证中核对出的数值回填配置文件后重新启动；验证记录放在 `.runtime/` 下，不写进本手册。
@@ -249,7 +249,7 @@ cd /home/unitree/astra-navigation
 codex
 ```
 
-Codex 使用[工作区配置](.codex/config.toml)，支持项目 `.mcp.json` 的客户端可加载[同机服务配置](.mcp.json)。导航使用 `longan_robot`，因时手使用 `inspire_dfq`。每个手部服务独占串口，切换客户端前先断开原客户端的手部服务。单独接入导航时，STDIO 入口如下。
+Codex 使用[工作区配置](.codex/config.toml)，支持项目 `.mcp.json` 的客户端可加载[同机服务配置](.mcp.json)。导航使用 `longan_robot`，因时手使用 `inspire_dfq`。多个客户端可以同时连接并调用灵巧手和官方手臂。单独接入导航时，STDIO 入口如下。
 
 ```bash
 bash /home/unitree/astra-navigation/vln_demo/run_codex.sh \

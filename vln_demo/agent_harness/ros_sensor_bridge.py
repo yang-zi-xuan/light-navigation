@@ -8,6 +8,7 @@ import uuid
 import zmq
 from .arm_control import ARM_OPS, ARM_STEP_OPS, ARM_WRITES, ArmOutletClient
 from .arm_mode import ArmModeBridge
+from .arm_submission import ArmSubmission
 from .config import Settings
 from .decision_journal import safe_emit
 from .pocket3_control import Pocket3Controller
@@ -19,7 +20,7 @@ ENDPOINT = os.getenv("VLN_SENSOR_BRIDGE_ENDPOINT", "ipc:///tmp/vln_sensor_bridge
 MOTION_WRITES = frozenset({
     "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "cancel_lidar_goal",
     "manual_step", "cancel_manual_step", "step", "direct_step", "direct_cancel", "stop",
-}) | ARM_WRITES
+}) | ARM_WRITES | {"arm_submit"}
 CACHE_READS = frozenset({
     "snapshot", "realsense_color", "phone_image", "phone_image_hd", "pocket3_image",
     "pocket3_image_hd", "pocket3_state", "phone_gps", "phone_navigation",
@@ -246,7 +247,17 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                   "query_lidar_goal", "cancel_lidar_goal", "manual_step", "query_manual_step",
                   "cancel_manual_step"}:
             return lidar.request(payload) if lidar else {"ok": False, "error": "lidar_backend_disabled"}
+        if op == "arm_submit":
+            submission = getattr(node, "arm_submission", None)
+            if submission is None:
+                return {"ok": False, "error": "arm_dispatch_unavailable"}
+            return submission.submit(payload)
         if op in ARM_OPS:
+            if "arm_worker_generation" in payload:
+                submission = getattr(node, "arm_submission", None)
+                if (submission is None or submission.closed or
+                        submission.generation != payload["arm_worker_generation"]):
+                    return {"ok": False, "accepted": False, "error": "stale_arm_worker", "dispatched": False}
             arm = getattr(node, "arm_mode", None)
             if arm is None and op in ARM_STEP_OPS:
                 return {"ok": False, "accepted": False, "error": "arm_step_unavailable", "dispatched": False}
@@ -334,6 +345,7 @@ def serve_requests(socket, executor_thread, node, lidar, pocket3, cfg, ros_ok):
     readers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bridge-read")
     commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-command")
     arm_stops = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-arm-stop")
+    arm_submissions = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-arm-submit")
     pending = {}
     replay = None
     last_replay = 0.0
@@ -365,19 +377,30 @@ def serve_requests(socket, executor_thread, node, lidar, pocket3, cfg, ros_ok):
                 frames = socket.recv_multipart()
                 received_ns = time.monotonic_ns()
                 request = frames[-1]
-                pool = arm_stops if is_arm_cancel(request) else readers if is_cache_read(request) else commands
+                try:
+                    payload = json.loads(request)
+                except (TypeError, ValueError):
+                    payload = None
+                if isinstance(payload, dict) and payload.get("op") == "arm_submit":
+                    pool = arm_submissions
+                else:
+                    pool = arm_stops if is_arm_cancel(request) else readers if is_cache_read(request) else commands
                 future = pool.submit(encode_response, request, node, lidar, pocket3, cfg, received_ns)
                 # Preserve the REQ identity/delimiter (and optional request ID).
                 # Only this thread touches the ZeroMQ socket.
                 pending[future] = frames[:-1]
     finally:
         # Do not start queued writes after ROS failure or bridge shutdown.
+        submission = getattr(node, "arm_submission", None)
+        if submission is not None:
+            submission.close()
         for future in pending:
             future.cancel()
         arm_mode = getattr(node, "arm_mode", None)
         if arm_mode is not None:
             arm_mode.cancel_transitions()
         arm_stops.shutdown(wait=True)
+        arm_submissions.shutdown(wait=True)
         readers.shutdown(wait=True)
         commands.shutdown(wait=True)
 
@@ -441,6 +464,7 @@ def main():
     # A socket client only: it works whether or not an arm outlet is running.
     node.arm = ArmOutletClient()
     node.arm_mode = ArmModeBridge(node.arm, lidar)
+    node.arm_submission = ArmSubmission(ENDPOINT)
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     spin_thread = threading.Thread(target=executor.spin, daemon=True)
@@ -455,6 +479,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        node.arm_submission.close()
+        node.arm_mode.release_on_shutdown("arm_shared_" + node.arm_submission.generation)
         socket.close(0)
         if lidar is not None:
             lidar.close()

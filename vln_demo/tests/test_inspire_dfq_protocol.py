@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import pty
+from itertools import count as forever
 import select
 import struct
 import tempfile
@@ -40,20 +41,24 @@ class VirtualDFQ:
         self.protocol = InspireDFQProtocol(self.transport)
         self.requests, self.errors = [], []
         self.worker = None
+        self.stop = threading.Event()
 
-    def run(self, handler, count=1):
-        self.transport.open()
+    def run(self, handler, count=1, *, external_client=False):
+        if not external_client:
+            self.transport.open()
         def receive():
             try:
                 buffered = bytearray()
-                for _ in range(count):
+                for _ in (forever() if count is None else range(count)):
                     deadline = time.monotonic() + 2
                     while True:
+                        if count is None and self.stop.is_set():
+                            return
                         if len(buffered) >= 2:
                             size = 8 if buffered[1] == 3 else (9 + buffered[6] if len(buffered) >= 7 else None)
                             if size is not None and len(buffered) >= size:
                                 break
-                        if time.monotonic() >= deadline:
+                        if count is not None and time.monotonic() >= deadline:
                             raise AssertionError('emulated DFQ did not receive a complete request')
                         if select.select([self.master], [], [], .02)[0]:
                             buffered.extend(os.read(self.master, 1024))
@@ -70,6 +75,7 @@ class VirtualDFQ:
         os.write(self.master, data)
 
     def close(self):
+        self.stop.set()
         if self.worker:
             self.worker.join(timeout=3)
         self.transport.close()

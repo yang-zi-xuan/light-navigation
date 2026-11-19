@@ -193,7 +193,7 @@ def catalogue(camera=None, controller=None):
         coordinate = lambda axis: {"type": "number", "minimum": -2, "maximum": 2, "description": axis}  # noqa: E731
         tools["robot_arm_move"] = spec(
             describe("robot_arm_move"),
-            {"request_id": described(ID, "新动作使用新 ID，可替换本会话未完成的手臂动作。相同 ID 和参数只执行一次。"), "reason": REASON,
+            {"request_id": described(ID, "本会话内每个新动作使用新 ID。相同 ID 和参数只提交一次。"), "reason": REASON,
              "side": {"type": "string", "enum": ["left", "right"], "description": "移动哪只手。"},
              "x": coordinate("机身坐标 x，米，向前为正；relative=true 时是向前的位移。"),
              "y": coordinate("机身坐标 y，米，向左为正；relative=true 时是向左的位移。"),
@@ -203,18 +203,16 @@ def catalogue(camera=None, controller=None):
              "yaw_deg": described(NUMBER, "绕机身 +Z 轴的偏航角，单位为度。按固定轴 X、Y、Z 的顺序组合。"),
              "relative": {"type": "boolean", "default": False,
                           "description": "false 指定机身系绝对目标。true 沿机身轴平移、绕机身轴旋转。通常以当前指令掌位为起点，替换运动时以停稳后的实测掌位为起点。"},
-             "wait_for_arrival": {"type": "boolean", "default": True,
-                                  "description": "设为 false 时轨迹受理后立即返回，可接着调用 robot_arm_step 调整站位。"},
              "speed_m_s": {"type": "number", "exclusiveMinimum": 0, "maximum": ARM_MAX_SPEED_M_S,
                            "description": "可选，手的移动速度上限 m/s，省略时 %s；关节转速另有上限，"
-                                          "实际常比它慢，回执的 duration_s 是实际用时。" % _speed(ARM_DEFAULT_SPEED_M_S)}},
+                                          "实际速度可能更低。" % _speed(ARM_DEFAULT_SPEED_M_S)}},
             ["request_id", "reason", "side", "x", "y", "z"])
         angles = ("roll_deg", "pitch_deg", "yaw_deg")
         tools["robot_arm_move"]["inputSchema"]["dependentRequired"] = {
             angle: [other for other in angles if other != angle] for angle in angles}
         tools["robot_arm_step"] = spec(
             describe("robot_arm_step"),
-            {"request_id": REQUEST_ID, "reason": REASON,
+            {"request_id": ID, "reason": REASON,
              "forward_m": {"type": "number", "minimum": -ARM_STEP_MAX_TRANSLATION_M,
                            "maximum": ARM_STEP_MAX_TRANSLATION_M, "default": 0,
                            "description": "机身前向位移，单位米，负值后退。"},
@@ -227,7 +225,7 @@ def catalogue(camera=None, controller=None):
             ["request_id", "reason"])
         tools["robot_arm_release"] = spec(
             describe("robot_arm_release"),
-            {"request_id": REQUEST_ID, "reason": REASON}, ["request_id", "reason"])
+            {"request_id": ID, "reason": REASON}, ["request_id", "reason"])
     if camera == "pocket4":
         tools["set_pocket4_view"] = spec(
             describe("set_pocket4_view"),

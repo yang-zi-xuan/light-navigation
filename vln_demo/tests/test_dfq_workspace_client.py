@@ -1,51 +1,124 @@
-"""Discover the hand tools through the workspace JSON client, without robot hardware."""
+"""Independent workspace MCP clients share one simulated Modbus hand."""
+import asyncio
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
+import threading
 import unittest
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from test_inspire_dfq_protocol import VirtualDFQ, frame
+
+
+@asynccontextmanager
+async def connected(parameters):
+    async with stdio_client(parameters) as (read, write):
+        async with ClientSession(read, write) as client:
+            await client.initialize()
+            yield client
+
 
 class WorkspaceHandClientTests(unittest.IsolatedAsyncioTestCase):
-    async def test_new_client_discovers_hand_with_direction_and_independent_status(self):
+    async def test_clients_share_state_and_write_each_distinct_target_once(self):
         project = Path(__file__).resolve().parents[2]
         servers = json.loads((project / ".mcp.json").read_text())["mcpServers"]
-        self.assertIn("longan_robot", servers)
         hand = servers["inspire_dfq"]
         args = hand["args"].copy()
         package_dir = Path(hand["env"]["PYTHONPATH"]).relative_to("/home/unitree/astra-navigation")
-        self.assertEqual(package_dir, Path("vln_demo"))
+        device = VirtualDFQ()
+        self.addCleanup(device.close)
+        registers = {
+            1486: [100] * 6, 1498: [500] * 6, 1522: [100] * 6,
+            1546: [100] * 6, 1582: [0] * 6, 1594: [0] * 6,
+            1606: [0] * 6, 1612: [2] * 6, 1618: [30] * 6,
+        }
+        writes = []
+        submission_returned = threading.Event()
+
+        def respond(request):
+            self.assertEqual(request, frame(request[:-2]))
+            hand_id, op, address, count = struct.unpack(">BBHH", request[:6])
+            self.assertEqual(hand_id, 1)
+            if op == 3:
+                self.assertEqual(count, 6)
+                device.answer(frame(bytes((1, 3, 12)) + struct.pack(">6H", *registers[address])))
+            else:
+                self.assertEqual((op, address), (16, 1486))
+                self.assertIn(count, (1, 6))
+                angles = list(struct.unpack(f">{count}H", request[7:-2]))
+                writes.append(angles)
+                registers[1486][:count] = angles
+                if angles == [250]:
+                    self.assertTrue(submission_returned.wait(3), "MCP waited for the device's write reply")
+                device.answer(frame(request[:6]))
+
+        device.run(respond, count=None, external_client=True)
+
+        async def state(client, *, actuate=True):
+            result = await client.call_tool("inspire_dfq_state", {"side": "right"})
+            self.assertFalse(result.is_error, result.content)
+            snapshot = json.loads(result.content[0].text)
+            self.assertEqual(snapshot["actuate"], actuate)
+            self.assertTrue(snapshot["hands"]["right"]["available"])
+            return snapshot["hands"]["right"]
+
+        def axis_request(request_id, angle):
+            return {"side": "right", "finger": "pinky", "angle": angle,
+                    "reason": "shared hand test", "request_id": request_id}
+
+        async def submit(client, tool, arguments):
+            result = await client.call_tool(tool, arguments)
+            self.assertFalse(result.is_error, result.content)
+            self.assertEqual(result.content, [])
+
+        async def wait_for_target(client, target):
+            async def poll():
+                while (await state(client))["angle_targets"][0] != target:
+                    await asyncio.sleep(.02)
+            await asyncio.wait_for(poll(), timeout=5)
+
         with tempfile.TemporaryDirectory() as directory:
-            for side, expected_channel in (("left", "if02"), ("right", "if01")):
+            for side, channel in (("left", "if02"), ("right", "if01")):
                 port = args.index(f"--{side}-port") + 1
-                self.assertIn(expected_channel, args[port])
-                args[port] = str(Path(directory) / f"absent-{side}")
+                self.assertIn(channel, args[port])
+                args[port] = device.path if side == "right" else str(Path(directory) / "missing-left")
             args.extend(["--state-dir", directory])
             parameters = StdioServerParameters(
                 command=sys.executable, args=args, cwd=directory,
                 env={"PYTHONPATH": str(project / package_dir)})
-            async with stdio_client(parameters) as (read, write):
-                async with ClientSession(read, write) as client:
-                    await client.initialize()
-                    tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-                    angle = tools["inspire_dfq_move_axis"].input_schema["properties"]["angle"]
-                    self.assertIn("1000 为伸展端", angle["description"])
-                    result = await client.call_tool("inspire_dfq_state", {"side": "left"})
-                    state = json.loads(result.content[0].text)
-                    self.assertTrue(state["actuate"])
-                    self.assertFalse(state["hands"]["left"]["available"])
-
-                    async with stdio_client(parameters) as (other_read, other_write):
-                        async with ClientSession(other_read, other_write) as other:
-                            await other.initialize()
-                            blocked = await other.call_tool("inspire_dfq_state", {"side": "left"})
-                            self.assertEqual(json.loads(blocked.content[0].text)["error"], "controller_in_use")
-                            move = {"side": "left", "finger": "index", "angle": 1000,
-                                    "reason": "check duplicate client", "request_id": "busy-hand"}
-                            rejected = await other.call_tool("inspire_dfq_move_axis", move)
-                            self.assertFalse(json.loads(rejected.content[0].text)["dispatched"])
-                    again = await client.call_tool("inspire_dfq_state", {"side": "left"})
-                    self.assertIn("left", json.loads(again.content[0].text)["hands"])
+            async with connected(parameters) as first:
+                tools = {tool.name: tool for tool in (await first.list_tools()).tools}
+                self.assertEqual(set(tools), {"inspire_dfq_state", "inspire_dfq_move",
+                                               "inspire_dfq_move_axis", "inspire_dfq_stop"})
+                angle = tools["inspire_dfq_move_axis"].input_schema["properties"]["angle"]
+                self.assertIn("1000 为伸展端", angle["description"])
+                single_axis = "inspire_dfq_move_axis"
+                move_a = axis_request("shared-a", 250)
+                async with connected(parameters) as second:
+                    initial = await asyncio.gather(state(first), state(second))
+                    for snapshot in initial:
+                        self.assertEqual(snapshot["positions"], [100] * 6)
+                    try:
+                        await submit(second, single_axis, move_a)
+                    finally:
+                        submission_returned.set()
+                    await wait_for_target(first, 250)
+                    await submit(first, single_axis, move_a)
+                    await submit(first, "inspire_dfq_move", {"side": "right", "angles": [310] * 6,
+                                 "reason": "whole hand", "request_id": "shared-b"})
+                    await wait_for_target(second, 310)
+                readonly = parameters.model_copy(update={"args": [arg for arg in args if arg != "--actuate"]})
+                async with connected(readonly) as reader:
+                    self.assertEqual((await state(reader, actuate=False))["angle_targets"], [310] * 6)
+                    denied = await reader.call_tool(single_axis, axis_request("readonly", 999))
+                    self.assertTrue(denied.is_error)
+                await submit(first, "inspire_dfq_stop", {"side": "right", "finger": "pinky",
+                             "reason": "hold", "request_id": "shared-c"})
+                await wait_for_target(first, 100)
+                self.assertEqual((await state(first))["positions"], [100] * 6)
+                self.assertEqual(writes, [[250], [310] * 6, [100]])

@@ -17,6 +17,7 @@ import uuid
 from types import SimpleNamespace
 
 from .arm_control import valid_arm_step
+from .arm_submission import ARM_ACTIONS
 from .codex_tools import ACTIVE_CONTROLLER, ACTIVE_POCKET_CAMERA, catalogue, validate
 from .motion_plan import MovePlanError, plan_move
 from .robot_controller import CONTROLLERS, active_end_effector, active_selection, arm_enabled
@@ -25,10 +26,7 @@ from .decision_journal import DecisionJournal, safe_emit
 
 # robot_arm_move waits for the arm this long at most, well inside the client's tool
 # timeout; a longer move returns status=executing and robot_query follows it.
-ARM_WAIT_CAP_S = 20.0
 ARM_MODE_RPC_MS = 15000
-ARM_POSE_POSITION_TOLERANCE_M = 0.02
-ARM_POSE_ORIENTATION_TOLERANCE_DEG = 6.0
 _ARM_RPY_FIELDS = ("roll_deg", "pitch_deg", "yaw_deg")
 
 
@@ -129,16 +127,15 @@ class RobotRuntime:
         self.records = saved.get("records", {})
         self.dispatched = saved.get("dispatched", False)
         self.lock = asyncio.Lock()
-        # Serialize handoff, planning and dispatch; arrival is polled outside the lock.
+        # Serialize handoff, planning and dispatch.
         self.arm_lock = asyncio.Lock()
         self.arm_requests = {}
         self.arm_stop_generation = 0
         self.arm_step_generation = 0
-        self.arm_preparing = False
         self.arm_model = None
         self.arm_end_effector = None
-        self.arm_engaged = saved.get("arm_engaged", False)
-        self.arm_lease_id = saved.get("arm_lease_id")
+        self.arm_engaged = False
+        self.arm_lease_id = None
         self.camera_lock = asyncio.Lock()
         self.phone_view_lock = asyncio.Lock()
         self.depth = None
@@ -159,8 +156,7 @@ class RobotRuntime:
 
     def export(self):
         return {"version": 1, "backend": self.backend, "owner": self.owner, "task_id": self.task_id,
-                "tokens": self.tokens, "records": self.records, "dispatched": self.dispatched,
-                "arm_engaged": self.arm_engaged, "arm_lease_id": self.arm_lease_id}
+                "tokens": self.tokens, "records": self.records, "dispatched": self.dispatched}
 
     def save(self):
         self.checkpoint(self.export())
@@ -711,14 +707,12 @@ class RobotRuntime:
         record = self.records.get(request_id)
         if not record:
             return failure("request_id_unknown")
+        if record["backend"] in ("arm", "arm_step"):
+            return failure("request_id_unknown")
         if record.get("closed"):
             return record["receipt"]
         if record["backend"] == "camera":
             return dict(record["receipt"])
-        if record["backend"] == "arm":
-            return await self.arm_query(request_id, record)
-        if record["backend"] == "arm_step":
-            return await self.arm_step_update(record, "arm_step_query")
         if record.get("channel") == "control":
             payload = {"op": "query_manual_step", "goal_id": record["wire_id"]}
         elif record["backend"] == "lidar":
@@ -742,21 +736,6 @@ class RobotRuntime:
             record["receipt"]["radar_archive"] = reply["radar_archive"]
             self.save()
         return {**record["receipt"], "query": reply, "current_status_unknown": True}
-
-    async def stop(self, reason):
-        # The arm first: its cancel goes straight to the arm outlet and is never queued.
-        arm = await self.arm_stop(reason)
-        reply = await self._stop_walking(reason)
-        if arm is None:
-            return reply
-        reply = {**reply, "arm_stop": arm}
-        if not arm.get("ok"):
-            reply.update(ok=False, arm_outcome_unknown=True)
-        elif arm.get("cancelled"):
-            reply["cancelled"] = True
-            if reply.get("reason") == "no_session_motion":
-                reply["reason"] = "arm_move_cancelled"
-        return reply
 
     async def _stop_walking(self, reason):
         async with self.lock:
@@ -911,8 +890,6 @@ class RobotRuntime:
             if existing["signature"] != signature:
                 return failure("request_id_conflict")
             return {**existing["receipt"], "replayed": True}
-        if not self.arm_engaged:
-            return failure("arm_step_requires_engaged_arm", dispatched=False)
         generation = self.arm_step_generation
         owner = self.arm_owner()
         state = await self.rpc({"op": "arm_state", "owner": owner}, 1000)
@@ -922,17 +899,18 @@ class RobotRuntime:
         if (not reservation or type(sequence) is not int or not 0 < sequence < (1 << 64) or
                 not arm.get("engaged") or arm.get("state") not in ("holding", "moving")):
             return failure(state.get("error") or "arm_step_requires_engaged_arm", dispatched=False)
+        self.close_released_steps(current_reservation=reservation)
+        active = [r for r in self.records.values() if r["backend"] == "arm_step" and not r.get("closed")]
+        for prior in active:
+            await self.arm_step_update(prior, "arm_step_query")
         if generation != self.arm_step_generation:
             return failure("arm_step_cancelled_before_dispatch", dispatched=False)
-        self.close_released_steps(current_reservation=reservation)
-        # Check again after the RPC. A second tool call can run while planning or walking.
-        if rid in self.records:
-            existing = self.records[rid]
-            if existing["signature"] == signature:
-                return {**existing["receipt"], "replayed": True}
-            return failure("request_id_conflict")
-        if any(r["backend"] == "arm_step" and r["reservation_id"] == reservation and not r.get("closed")
-               for r in self.records.values()):
+        existing = self.records.get(rid)
+        if existing:
+            if existing["signature"] != signature:
+                return failure("request_id_conflict")
+            return {**existing["receipt"], "replayed": True}
+        if any(r["backend"] == "arm_step" and not r.get("closed") for r in self.records.values()):
             return failure("arm_step_pending", dispatched=False)
         if len(self.records) >= 4096:
             return failure("session_receipt_limit: stop and start a new session")
@@ -943,12 +921,7 @@ class RobotRuntime:
                               "displacement_verified": False}}
         self.records[rid] = record
         self.save()
-        receipt = await self.arm_step_update(record, "arm_step", **axes)
-        deadline = self.clock() + 7.0  # Includes the outlet's six-second watchdog.
-        while receipt.get("status") == "executing" and self.clock() < deadline:
-            await asyncio.sleep(0.08)
-            receipt = await self.arm_step_update(record, "arm_step_query")
-        return receipt
+        return await self.arm_step_update(record, "arm_step", **axes)
 
     async def arm_step_update(self, record, operation, **axes):
         if record.get("closed"):
@@ -1110,7 +1083,7 @@ class RobotRuntime:
         return result
 
     async def arm_move(self, args):
-        """Plan a hand move, send it to the arm outlet and wait for the arm to arrive."""
+        """Plan a hand move and dispatch it to the arm outlet."""
         rid = args["request_id"]
         orientation = None
         if any(key in args for key in _ARM_RPY_FIELDS):
@@ -1147,7 +1120,6 @@ class RobotRuntime:
             del self.arm_requests[rid]
 
     async def arm_move_request(self, args, request, orientation, stop_generation):
-        import numpy as np
         from .arm_plan import ArmPlanError, measured_relative_target, planning_seed
         from .official_arm_ik import request_health, request_plan
         rid = args["request_id"]
@@ -1167,7 +1139,7 @@ class RobotRuntime:
                 if rid in self.records:
                     return failure("request_id_conflict", dispatched=False)
                 receipt = {**failure("arm_move_cancelled_before_dispatch", dispatched=False),
-                           "request_id": rid, "status": "cancelled", "arrived": False}
+                           "request_id": rid, "status": "cancelled"}
                 if request.get("superseded_by"):
                     receipt.update(reason="superseded", superseded_by=request["superseded_by"])
                 self.records[rid] = {"signature": signature, "owner": self.owner, "backend": "arm",
@@ -1199,11 +1171,7 @@ class RobotRuntime:
             transition = {}
             if not arm.get("engaged"):
                 # Take the arms where they are; the plan then starts from a pose that holds still.
-                self.arm_preparing = True
-                try:
-                    taken = await self.rpc({"op": "arm_engage", "owner": self.arm_owner()}, ARM_MODE_RPC_MS)
-                finally:
-                    self.arm_preparing = False
+                taken = await self.rpc({"op": "arm_engage", "owner": self.arm_owner()}, ARM_MODE_RPC_MS)
                 if "mode_transition" in taken:
                     transition["mode_transition"] = taken["mode_transition"]
                 if not taken.get("accepted"):
@@ -1290,19 +1258,8 @@ class RobotRuntime:
             if rid in self.records:  # An independent body step may have claimed it during IK.
                 return failure("request_id_conflict", dispatched=False)
             wire_id = hashlib.sha256((self.arm_owner() + ":" + rid).encode()).hexdigest()[:32]
-            summary = {key: plan[key] for key in ("side", "target", "start", "distance_m", "duration_s", "warnings")}
-            summary.update(transition)
-            for key in ("path_m", "speed_m_s", "detour", "detour_kind"):
-                if key in plan:
-                    summary[key] = plan[key]
-            if "via" in plan:
-                summary["via"] = plan["via"]
             record = {"signature": signature, "wire_id": wire_id, "owner": self.owner, "backend": "arm",
-                      "plan": summary, "end_effector": model.end_effector,
                       "receipt": failure("receipt_pending", arm_outcome_unknown=True, request_id=rid)}
-            if orientation is not None:
-                summary["target_rpy_deg"] = _degrees(plan["target_rpy_rad"])
-            record["pose_target"] = {"xyz_m": plan["target_xyz_m"], "rpy_rad": plan.get("target_rpy_rad")}
             pelvis_target = {"side": args["side"], "xyz": plan["target_xyz_m"],
                              "rpy": plan.get("target_rpy_rad"), "waist_reference": plan["q_start"][:3]}
             self.records[rid] = record
@@ -1311,27 +1268,22 @@ class RobotRuntime:
                                     "reason": args["reason"], "start": plan["q_start"][3:],
                                     "points": plan["points"], "dt": plan["dt"],
                                     "pelvis_target": pelvis_target}, 2000)
-            if record["receipt"].get("status") in ("arrived", "not_reached", "cancelled", "interrupted", "rejected"):
+            if record["receipt"].get("status") in ("finished", "cancelled", "interrupted", "rejected"):
                 return dict(record["receipt"])
             if "accepted" not in reply or reply.get("transport_unknown") or reply.get("outcome_unknown"):
                 record["receipt"] = {**failure(reply.get("error", "arm_outlet_timeout"), arm_outcome_unknown=True),
-                                     "request_id": rid, **summary}
+                                     "request_id": rid}
                 self.save()
                 return record["receipt"]
             if not reply["accepted"]:
                 record["receipt"] = {**failure(reply.get("error", "arm_move_refused"),
                                                dispatched=reply.get("dispatched") is not False,
-                                               accepted=False, status="rejected"), "request_id": rid, **summary,
+                                               accepted=False, status="rejected"), "request_id": rid,
                                      **{key: reply[key] for key in ("joint", "blocking", "waypoint") if key in reply}}
                 self.save()
                 return record["receipt"]
-            deadline = self.clock() + min(plan["duration_s"] * 1.5 + 3.0, ARM_WAIT_CAP_S)
-            record["receipt"] = self.arm_receipt(rid, record, reply, model, np)
+            self.arm_update_receipt(rid, record, reply)
             self.save()
-        while (args.get("wait_for_arrival", True) and record["receipt"].get("status") == "executing"
-               and self.clock() < deadline):
-            await asyncio.sleep(0.1)
-            await self.arm_query(rid, record)
         return dict(record["receipt"])
 
     async def arm_replace_motion(self, arm, rid):
@@ -1420,96 +1372,26 @@ class RobotRuntime:
             arm = await self.arm_state()
         return arm
 
-    def arm_receipt(self, rid, record, final, model, np):
-        """The model-facing receipt of one arm move from the outlet's own record."""
-        plan = record["plan"]
-        status = final.get("status")
-        receipt = {"ok": status == "finished", "accepted": True, "request_id": rid, "side": plan["side"],
-                   "status": {"finished": "arrived"}.get(status, status), "arrived": status == "finished",
-                   "trajectory_completed": status == "finished",
-                   "reason": final.get("reason"), "target": plan["target"], "end_effector": record["end_effector"],
-                   "duration_s": plan["duration_s"], "arm_outcome_unknown": False}
-        if "via" in plan:
-            receipt["via"] = plan["via"]
-        if "mode_transition" in plan:
-            receipt["mode_transition"] = plan["mode_transition"]
-        for key in ("path_m", "speed_m_s", "detour", "detour_kind", "target_rpy_deg"):
-            if key in plan:
-                receipt[key] = plan[key]
-        if plan.get("warnings"):
-            receipt["warnings"] = plan["warnings"]
-        if status == "executing":
-            # Still moving when the wait ended; robot_query follows it.
-            receipt.update(ok=True, reason="still_moving")
-            trajectory = (final.get("arm") or {}).get("trajectory") if isinstance(final.get("arm"), dict) else None
-            remaining = final.get("remaining_s", (trajectory or {}).get("remaining_s"))
-            if isinstance(remaining, (int, float)):
-                receipt["remaining_s"] = round(float(remaining), 1)
-        arm = final.get("arm") if isinstance(final.get("arm"), dict) else {}
-        pose_target = record.get("pose_target")
-        target_rpy = pose_target.get("rpy_rad") if pose_target else None
-        measurement = arm.get("q")
-        same_trajectory = (arm.get("trajectory") or {}).get("id") == record["wire_id"]
-        if pose_target:
-            # Only a frozen sample can certify the completed trajectory. Even if
-            # it is still the latest record, a release/re-engage can change live q.
-            if status == "finished":
-                measurement = final.get("final_q")
-            else:
-                age = arm.get("joint_state_age_s")
-                fresh = isinstance(age, (int, float)) and 0 <= age <= model.data["control"]["lowstate_hold_s"]
-                if not (fresh and same_trajectory):
-                    measurement = None
-        pose_errors = None
-        try:
-            q = np.array(measurement, dtype=float)
-            if q.shape == (17,) and np.all(np.isfinite(q)):
-                hand = model.arm(q, plan["side"])
-                reached = hand["tool"]
-                target = pose_target["xyz_m"] if pose_target else plan["target"]
-                distance = float(np.linalg.norm(reached - np.asarray(target)))
-                receipt["reached"] = [round(float(v), 3) for v in reached]
-                receipt["error_m"] = round(distance, 3)
-                angle = 0.0
-                if target_rpy is not None:
-                    from .arm_kinematics import matrix_rpy, rotation_vector, rpy_matrix
-                    relative_rotation = rpy_matrix(target_rpy) @ hand["rotation"].T
-                    angle = math.degrees(float(np.linalg.norm(rotation_vector(relative_rotation))))
-                    receipt["reached_rpy_deg"] = _degrees(matrix_rpy(hand["rotation"]))
-                    receipt["orientation_error_deg"] = round(angle, 3)
-                pose_errors = distance, angle
-        except Exception as exc:
-            receipt["position_error"] = type(exc).__name__
-        if pose_target and status == "finished":
-            if pose_errors is None:
-                receipt.update(ok=False, arrived=False, status="not_reached", reason="pose_feedback_unavailable")
-            elif pose_errors[0] > ARM_POSE_POSITION_TOLERANCE_M or pose_errors[1] > ARM_POSE_ORIENTATION_TOLERANCE_DEG:
-                receipt.update(ok=False, arrived=False, status="not_reached", reason="pose_tolerance_exceeded")
-        if arm.get("fault") and (not pose_target or same_trajectory):
-            receipt["fault"] = arm["fault"]
-        return receipt
-
     def arm_update_receipt(self, rid, record, reply):
-        import numpy as np
-        if reply.get("status") == "rejected":
-            record["receipt"] = {**failure(reply.get("error") or "arm_move_refused"),
-                                 "request_id": rid, "status": "rejected", "arm_outcome_unknown": False}
-        else:
-            record["receipt"] = self.arm_receipt(rid, record, reply, self.load_arm_model(record["end_effector"]), np)
-            if reply.get("accepted") is False:
-                record["receipt"]["accepted"] = False
-            if (reply.get("status") == "cancelled" and reply.get("reason") in ("superseded", "cancelled_before_acceptance")
-                    and record.get("replacement_request_id")):
-                record["receipt"]["superseded_by"] = record["replacement_request_id"]
+        """Keep only the outlet disposition needed for fencing and deduplication."""
+        status = reply.get("status")
+        record["receipt"] = {"request_id": rid, "ok": status in ("executing", "finished"),
+                             "status": status, "reason": reply.get("reason"),
+                             "accepted": reply.get("accepted", status != "rejected"),
+                             "arm_outcome_unknown": False}
+        if status == "rejected":
+            record["receipt"]["error"] = reply.get("error") or "arm_move_refused"
+        if status == "cancelled" and record.get("replacement_request_id"):
+            record["receipt"]["superseded_by"] = record["replacement_request_id"]
 
     async def arm_query(self, request_id, record):
         if not record.get("wire_id") or not record["receipt"].get("accepted") and \
                 not record["receipt"].get("arm_outcome_unknown"):
             return dict(record["receipt"])
-        if record["receipt"].get("status") in ("arrived", "not_reached", "interrupted", "cancelled"):
+        if record["receipt"].get("status") in ("finished", "interrupted", "cancelled"):
             return dict(record["receipt"])
         polled = await self.rpc({"op": "arm_query", "id": record["wire_id"]}, 1000)
-        if record["receipt"].get("status") in ("arrived", "not_reached", "interrupted", "cancelled", "rejected"):
+        if record["receipt"].get("status") in ("finished", "interrupted", "cancelled", "rejected"):
             return dict(record["receipt"])
         if polled.get("found") is True:
             self.arm_update_receipt(request_id, record, polled)
@@ -1518,7 +1400,7 @@ class RobotRuntime:
         if polled.get("found") is False and polled.get("error") == "request_id_unknown":
             # A delayed write can still arrive; a named cancellation fences it before replacement.
             record["receipt"] = {**failure("arm_move_unconfirmed", arm_outcome_unknown=True),
-                                 "request_id": request_id, **record["plan"]}
+                                 "request_id": request_id}
             self.save()
             return dict(record["receipt"])
         return {**record["receipt"], "query": polled, "current_status_unknown": True}
@@ -1533,16 +1415,10 @@ class RobotRuntime:
         return reply.get("dispatched") is False and reply.get("error") == "arm_outlet_unavailable"
 
     async def arm_stop(self, reason):
-        """Stop a moving arm of this session; the arms stay held. None when the arms were never used."""
+        """Fence pending writes and stop this bridge generation."""
         self.arm_stop_generation += 1
         steps = asyncio.create_task(self.cancel_arm_steps())
         records = [record for record in self.records.values() if record["backend"] == "arm" and record.get("wire_id")]
-        if not self.arm_engaged and not self.arm_preparing and not records:
-            stopped_steps = await steps
-            if not stopped_steps:
-                return None
-            return {"ok": all(not r.get("command_outcome_unknown") and r.get("status") != "executing"
-                              for r in stopped_steps), "arm_steps": stopped_steps}
         fenced, stopped = True, False
         for record in records:
             if record["receipt"].get("arm_outcome_unknown"):
@@ -1576,18 +1452,13 @@ class RobotRuntime:
                     rid = record["receipt"]["request_id"]
                     settled = await self.arm_query(rid, record)
                     if settled.get("arm_outcome_unknown") or settled.get("status") == "executing":
-                        record["receipt"].update(ok=False, status="cancelled", reason=reason, arrived=False,
+                        record["receipt"].update(ok=False, status="cancelled", reason=reason,
                                                  arm_outcome_unknown=False)
             self.save()
         return result
 
     async def arm_handback(self, reason):
-        """Give the arms back because nobody will command them any more; None when they are not taken.
-
-        Not a model request, so it leaves no receipt. ``close()`` does this for a
-        connection that ends. A host that closes with ``cancel=False``, which
-        leaves the robot as it is, calls it itself when its session is over.
-        """
+        """Release an engagement whose acknowledgement arrived after cancellation."""
         if not self.arm_engaged:
             return None
         payload = {"op": "arm_release", "owner": self.arm_owner(), "reason": reason, "force": False}
@@ -1740,7 +1611,13 @@ class RobotRuntime:
             validate(name, args, self.tools)
             if name in {"robot_observe", "robot_camera", "set_phone_navigation_view", "set_pocket4_view"}:
                 archive_args = copy.deepcopy(args)
-            if name == "robot_status":
+            if name in ARM_ACTIONS:
+                if name == "robot_arm_step" and not valid_arm_step(
+                        *(args.get(axis, 0) for axis in ("forward_m", "left_m", "turn_deg"))):
+                    return failure("invalid_arm_step"), []
+                data = await self.submit_arm(name, args)
+                images = []
+            elif name == "robot_status":
                 data, images = await self.status(**args), []
             elif name == "robot_observe":
                 data, images = await self.observe(**args)
@@ -1750,12 +1627,6 @@ class RobotRuntime:
                 data, images = await self.set_phone_navigation_view(args)
             elif name == "set_pocket4_view":
                 data, images = await self.pocket4_view(args)
-            elif name == "robot_arm_move":
-                data, images = await self.arm_move(args), []
-            elif name == "robot_arm_step":
-                data, images = await self.arm_step(args), []
-            elif name == "robot_arm_release":
-                data, images = await self.arm_release(args), []
             elif name in ("robot_move", "robot_relative_goal", "robot_goal", "robot_set_final", "robot_append_final",
                           "robot_add_waypoint", "robot_remove_waypoints"):
                 data, images = await self.motion(name, args, self.controller), []
@@ -1763,7 +1634,12 @@ class RobotRuntime:
                 async with self.lock:
                     data, images = await self.query(**args), []
             elif name == "robot_stop":
-                data, images = await self.stop(**args), []
+                arm_submission = None
+                if arm_enabled(self.controller):
+                    arm_submission = await self.submit_arm(name, args)
+                data, images = await self._stop_walking(**args), []
+                if arm_submission and not arm_submission.get("ok"):
+                    data.update(ok=False, arm_stop_error=arm_submission["error"])
             else:
                 data, images = await self.camera(args, name)
         except Exception as exc:
@@ -1778,16 +1654,23 @@ class RobotRuntime:
         data = {**data, "elapsed_ms": round((self.clock() - start) * 1000, 2)}
         return data, images
 
+    async def submit_arm(self, tool, args):
+        reply = await self.rpc({"op": "arm_submit", "tool": tool, "args": args, "client": self.task_id}, 2000)
+        if reply.get("ok") is True:
+            return {"ok": True}
+        error = reply.get("error") or "arm_dispatch_unavailable"
+        if error in ("unknown request", "unexpected_request"):
+            error = "arm_dispatch_update_required"
+        return {"ok": False, "error": error}
+
     async def close(self, cancel=True):
         safe_emit(self.journal, "runtime.closing", task_id=self.task_id,
                   owner_id=self.owner, cancel=cancel)
         try:
             if cancel:
-                receipt = await self.stop("codex_connection_closed")
+                receipt = await self._stop_walking("codex_connection_closed")
                 safe_emit(self.journal, "runtime.shutdown_stop", task_id=self.task_id,
                           result=receipt)
-                # Nobody will command the arms after this connection: give them back.
-                await self.arm_handback("codex_connection_closed")
             if self.depth is not None:
                 self.depth.close()
         finally:
