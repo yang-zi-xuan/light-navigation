@@ -178,9 +178,9 @@ class InspireHandController:
             except Exception:
                 pass
 
-    def _read(self, side):
-        value = self._protocol(side).read_state()
-        for field_name in ("positions", "angle_targets", "force_limits", "speed_settings"):
+    @staticmethod
+    def _validate_state(value, angle_fields):
+        for field_name in angle_fields:
             values = value.get(field_name)
             minimum = -1 if field_name == "angle_targets" else 0
             if not isinstance(values, (list, tuple)) or len(values) != 6 or any(
@@ -191,6 +191,10 @@ class InspireHandController:
             if not isinstance(values, (list, tuple)) or len(values) != 6 or any(
                     type(v) is not int or not 0 <= v <= 255 for v in values):
                 raise ValueError("invalid_" + field_name)
+
+    def _read(self, side):
+        value = self._protocol(side).read_state()
+        self._validate_state(value, ("positions", "angle_targets", "force_limits", "speed_settings"))
         value = dict(value)
         hand = self.hands[side]
         hand.last_state, hand.last_state_at = value, time.monotonic()

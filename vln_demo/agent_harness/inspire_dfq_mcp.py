@@ -19,46 +19,33 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool, ToolAn
 from . import inspire_hand_mcp as _hand_mcp
 
 
-INSTRUCTIONS = """因时 RH56DFQ 独立手指接口，不导入机器人运行时、不接管手臂或本体。
-默认只读；动作必须由启动参数显式启用 --actuate。未配置端口时 state 只列设备。
-串口编号不证明左右，需核实实际接线；左右必须是不同真实串口，ID 也需明确。
-angles 顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转，数值是 0–1000
-原始协议整数而非弧度；一次每轴相对实测最多变化 1000。
-move_axis 检查指定手指的状态、错误及温度。速度设定超过上限时先调低对应轴的速度并回读，再写角度。单轴食指请求会检查整段自身碰撞路径。
-食指张开受阻时，可先让开拇指并确认实测姿态，再执行食指动作。回执给出 planned_steps，
-找不到路径时返回 index_path_blocked。其余单轴动作只更新指定的角度目标；
-其余轴已有电流保护仍保留。指定手指状态5仍拒绝动作，不绕过设备保护。
-move 一次更新六轴目标，duration_s 是每次写入后的到位确认期限，默认 2 秒。
-到期仍未到位时保存 status=expired、reached=false 的回执，本次动作结束，不补发保持指令或重试。
-新请求可更新对应轴的目标。设备可能继续执行最后写入的目标。需要保持当前位置时显式调用 stop。
-原始状态 255 表示状态信息不可用，不能据此宣称运动、停止、到位或固件版本匹配。
-确认到位须回读目标和连续三个稳定的实测位置。
-控制器检查报告的保护状态、故障、电流和温度。写入 ACK 只确认设备接收。
-同手等待到位时，新的有效移动请求可替换旧动作，旧回执记为 status=superseded。
-每个新动作使用唯一 request_id。重复提交相同请求只返回原回执。客户端丢失回复或写入结果未知时，用原 ID 查询回执。
-state 的 unresolved_request_ids 列出待核对的回执。已写入的单轴保持目标确认超时时，下一条动作先核对目标寄存器和稳定反馈。若仍有未决写入，按返回的 ID 查询原始回执。
-stop 取消等待，并尝试以当前实测位置保持；须检查 physical_hold_confirmed，
-软件取消不等于实体已停止，也不是卸力、硬件急停或本体停止。
-stop 可在 side=left/right 时指定 finger，只保持该指；省略 finger 保留原整手停止行为。
-端口仅供一个手部进程使用，不为此接口启动或重启机器人本体/手臂控制。
-本接口使用独立持久回执目录，写历史绑定端口和 ID；不要删除历史来重放请求。
-退出等待在途请求入库并关闭串口，不追加动作；手可能继续最后目标并保持受力。
+INSTRUCTIONS = """因时 RH56DFQ 独立手指接口。默认只读，启动参数 --actuate 启用动作。
+左右手分别使用已核实的独立串口和设备 ID，每个串口只供一个手部进程使用。
+move 发送整手六轴目标。angles 顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转，均取 0–1000 的协议整数。
+move_axis 发送单轴目标。请求使用当前硬件反馈检查设备故障、过温和保护状态，并应用配置的速度和力限。
+设备确认写入最终目标后，move 和 move_axis 返回 status=sent、reached=null。实际指位可随时用 state 读取。
+每个新目标使用新的 request_id，先前动作超时、保持未确认或串口回执未知都不会阻挡新请求。
+重复提交同一 ID 的相同请求只返回原回执。客户端丢失回复时，用 query 和原 ID 查询那次写入。
+食指张开受阻时，move_axis 可先移动拇指让路，根据实测姿态重新检查路径后再发送食指目标。
+duration_s 只用于等待本次规划中的拇指让路，每段默认 2 秒。planned_steps 给出计划，找不到路径时返回 index_path_blocked。
+stop 显式尝试保持实测位置，physical_hold_confirmed 表示反馈确认保持。可对一只手指定 finger，仅保持该指。
+原始状态 255 表示硬件未报告该轴状态。设备可继续执行最后写入的目标并保持受力。
+回执持久保存在独立目录，并绑定串口和设备 ID。
 """
 
 _NAMES = {"inspire_dfq_" + operation: "inspire_hand_" + operation
           for operation in ("state", "move", "stop", "query")}
 _DESCRIPTIONS = {
     "state": "只读检查 RH56DFQ 实测角度、错误、温度及原始电流/力反馈。状态255按不可用显示，不猜运动状态或固件版本。side默认both；无端口时只列设备，串口编号不能证明左右。",
-    "move": "给单只 RH56DFQ 发送一次六轴目标，再等实测位置确认。angles 为 0–1000 整数，依次为小指、无名指、中指、食指、拇指弯曲、拇指旋转。每轴相对实测最多变化 1000。duration_s 默认 2 秒。到位回执为 reached=true。到期未到位时返回 status=expired，可下发新目标。工具不补发保持指令。需显式 --actuate。固件保护、错误和温度检查仍启用。状态 255 不可用。写入结果未知时查询原 request_id。",
+    "move": "向一只 RH56DFQ 发送六轴目标。angles 依次为小指、无名指、中指、食指、拇指弯曲、拇指旋转。设备确认写入后返回 status=sent、reached=null。下一个目标可用新的 request_id 直接发送。需启用 --actuate。",
     "stop": "取消 RH56DFQ 当前等待，再尝试保持实测位置。side默认both；可在side为left/right时指定finger，只保持该指，其余角度目标不变。省略finger保留整手停止。需显式--actuate；固件保护、错误和温度检查仍启用。检查physical_hold_confirmed 确认保持结果。",
-    "query": "用原 request_id 只读查询动作回执，包括到位、到期、被新请求替换及写入结果未知的记录。",
+    "query": "用原 request_id 只读查询那次请求的回执，包括已发送、写入错误或结果未知等记录。当前实测指位使用 state 查询。",
 }
 TOOLS = {}
 for _name, _old_name in _NAMES.items():
     _definition = copy.deepcopy(_hand_mcp.TOOLS[_old_name])
     _definition["description"] = _DESCRIPTIONS[_name.removeprefix("inspire_dfq_")]
     TOOLS[_name] = _definition
-TOOLS["inspire_dfq_move"]["inputSchema"]["properties"]["duration_s"]["default"] = 2.0
 _FINGERS = ("pinky", "ring", "middle", "index", "thumb_bend", "thumb_rotation")
 _stop_schema = TOOLS["inspire_dfq_stop"]["inputSchema"]
 _stop_schema["properties"]["finger"] = {"type": "string", "enum": list(_FINGERS)}
@@ -66,14 +53,16 @@ _stop_schema["allOf"] = [{"if": {"required": ["finger"]}, "then": {
     "required": ["side"], "properties": {"side": {"enum": ["left", "right"]}}}}]
 _STOP_VALIDATOR = Draft202012Validator(_stop_schema)
 _move_properties = TOOLS["inspire_dfq_move"]["inputSchema"]["properties"]
+_move_properties["duration_s"].update(default=2.0, description="整手发送时可省略。此参数仅用于单轴食指绕行。")
 TOOLS["inspire_dfq_move_axis"] = {
-    "description": "控制单只 RH56DFQ 的一个轴。finger=index 时检查食指自身碰撞路径，张开受阻时可能先移动拇指。其他 finger 只更新所选轴。finger 为 pinky/ring/middle/index/thumb_bend/thumb_rotation，angle 为 0–1000 整数。被移动轴处于保护时拒绝动作。需显式 --actuate。duration_s 是每段写入后的到位确认期限，默认 2 秒。某段到期未到位时返回 status=expired，剩余计划结束，可下发新目标。回执列出 planned_steps、completed_steps 和 reached。写入结果未知时查询原 request_id。",
+    "description": "给 finger 指定的轴发送 0–1000 的整数目标 angle。食指路径受阻时可先移动拇指让路。设备确认写入最终目标后返回 status=sent、reached=null。新请求独立发送。需启用 --actuate。",
     "read_only": False,
     "inputSchema": {
         "type": "object",
         "properties": {
             **{key: copy.deepcopy(_move_properties[key])
-               for key in ("request_id", "reason", "side", "duration_s")},
+               for key in ("request_id", "reason", "side")},
+            "duration_s": {**_move_properties["duration_s"], "description": "等待每段拇指让路动作的最长秒数，默认 2 秒。"},
             "finger": {"type": "string", "enum": list(_FINGERS)},
             "angle": copy.deepcopy(_move_properties["angles"]["items"]),
         },
@@ -195,16 +184,16 @@ def parser():
     result.add_argument("--speed-limit", type=int, default=100, help="Raw protocol cap, not radians/second (default 100).")
     action = result.add_mutually_exclusive_group()
     action.add_argument("--status", action="store_true", help="Print read-only JSON state and exit.")
-    action.add_argument("--move", choices=("left", "right"), help="Send one target and wait for confirmation, then exit.")
+    action.add_argument("--move", choices=("left", "right"), help="Send a target and return its device write receipt.")
     action.add_argument("--stop", choices=("left", "right", "both"), help="Cancel and request measured-position hold, then exit.")
     action.add_argument("--query", metavar="ID", help="Print an existing DFQ receipt and exit; never resend.")
     target = result.add_mutually_exclusive_group()
     target.add_argument("--angles", nargs=6, type=int, metavar="RAW", help="Six target integers, each 0..1000, for --move.")
-    target.add_argument("--finger", choices=_FINGERS, help="Single finger for --move or --stop left/right; other angle targets are unchanged.")
+    target.add_argument("--finger", choices=_FINGERS, help="Axis for --move or --stop left/right. An index move may first move the thumb for clearance.")
     result.add_argument("--angle", type=int, metavar="RAW", help="One target integer, 0..1000; required with --move --finger, forbidden for --stop.")
     result.add_argument("--request-id", help="Unique ID for --move/--stop; query it after an unknown result.")
     result.add_argument("--reason", help="Reason for --move/--stop.")
-    result.add_argument("--duration-s", type=float, help="Move confirmation timeout, 0.5..15 seconds (default 2).")
+    result.add_argument("--duration-s", type=float, help="Seconds to allow each prerequisite thumb movement on an index detour (0.5..15, default 2).")
     return result
 
 

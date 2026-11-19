@@ -233,6 +233,13 @@ class InspireDFQProtocol:
     def read_temperatures(self):
         return self._read(REG_TEMPERATURE)
 
+    def read_move_state(self):
+        """Current geometry, limits and device protection for a new target."""
+        with self._mutex:
+            return {"positions": self.read_positions(), "force_limits": self.read_force_limits(),
+                    "speed_settings": self.read_speed_settings(), "errors": self.read_errors(),
+                    "statuses": self.read_statuses(), "temperatures_c": self.read_temperatures()}
+
     def read_state(self):
         # Separate RTU transactions, not an atomic hardware snapshot.
         with self._mutex:

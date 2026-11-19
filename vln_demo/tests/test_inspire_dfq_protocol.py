@@ -160,6 +160,21 @@ class DFQProtocolTests(unittest.TestCase):
             self.assertEqual(state[field], registers[address][1])
         self.assertEqual([int.from_bytes(q[2:4], 'big') for q in device.requests], list(registers))
 
+    def test_move_preflight_reads_current_limits_geometry_and_faults_only(self):
+        device = VirtualDFQ()
+        self.addCleanup(device.close)
+        fields = {'positions': 1546, 'force_limits': 1498, 'speed_settings': 1522,
+                  'errors': 1606, 'statuses': 1612, 'temperatures_c': 1618}
+
+        def respond(request):
+            address, count = struct.unpack('>HH', request[2:6])
+            self.assertEqual(count, 6)
+            device.answer(frame(b'\x01\x03\x0c' + struct.pack('>6H', *([address] * 6))))
+
+        hand = device.run(respond, count=len(fields))
+        self.assertEqual({name: [address] * 6 for name, address in fields.items()}, hand.read_move_state())
+        self.assertCountEqual(fields.values(), [int.from_bytes(q[2:4], 'big') for q in device.requests])
+
     def test_only_three_six_word_writes_and_exact_echo_acknowledgements(self):
         device = VirtualDFQ()
         self.addCleanup(device.close)

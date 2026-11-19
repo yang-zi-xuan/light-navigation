@@ -2,11 +2,10 @@
 
 On the tested DFQ, some actuator status registers return FF while idle and
 report defined status codes after a command. Keep those values visible and
-confirm motion from consecutive actual positions and the target register.
+use positional confirmation for explicit holds and planned clearance steps.
 """
 from __future__ import annotations
 
-import json
 import math
 import os
 from pathlib import Path
@@ -25,7 +24,6 @@ from .inspire_hand_control import (
 from .inspire_hand_protocol import FINGER_ORDER, InspireHandError
 
 
-MAX_MOVE_DELTA = 1000
 POSITION_TOLERANCE = 10
 STATIONARY_TOLERANCE = 5
 STATIONARY_SAMPLES = 3
@@ -34,18 +32,6 @@ SAMPLE_INTERVAL_S = 0.05
 
 def _distance(left, right):
     return max(abs(a - b) for a, b in zip(left, right))
-
-
-def _move_status(problem, dispatched, unconfirmed):
-    if problem is None:
-        return "reached"
-    if problem == "target_not_reached":
-        return "expired"
-    if problem == "superseded":
-        return "superseded"
-    if unconfirmed:
-        return "outcome_unknown"
-    return "interrupted" if dispatched else "rejected"
 
 
 class InspireDFQController(InspireHandController):
@@ -68,15 +54,6 @@ class InspireDFQController(InspireHandController):
                          right_id=right_id, actuate=actuate, state_dir=state_dir,
                          force_limit=force_limit, speed_limit=speed_limit,
                          protocol_factory=protocol_factory)
-        # Old moves could time out a second time while trying to hold. Retain
-        # their evidence and IDs without fencing future writes to this hand.
-        for side in self.hands:
-            for request_id in self._unknown_requests(side):
-                receipt = self._cached(request_id)
-                if (receipt.get("error") == "target_not_reached" and receipt.get("target")
-                        and "physical_hold_confirmed" not in receipt):
-                    receipt.update(status="expired", outcome_unknown=False, historical_outcome_unknown=True)
-                    self._save(request_id, receipt)
 
     @staticmethod
     def _open_protocol(side, port, hand_id):
@@ -111,8 +88,6 @@ class InspireDFQController(InspireHandController):
         for name, hand in result.get("hands", {}).items():
             hand["configured_speed_limit"] = self.speed_limit
             hand["unresolved_request_ids"] = self._unknown_requests(name)
-            if hand["unresolved_request_ids"] and not hand.get("motion_blocker"):
-                hand["motion_blocker"] = "unresolved_hand_motion"
         return result
 
     @staticmethod
@@ -128,17 +103,15 @@ class InspireDFQController(InspireHandController):
             return "hand_status_unknown"
         return None
 
-    def _limits(self, protocol, state, mark_write, *, moving=False):
+    def _limits(self, protocol, state, mark_write=None):
         # Whole-hand stop also calls this method. It may lower limits, never raise them.
         for field, cap, writer, reader in (
                 ("force_limits", self.finger_force or self.force_limit, protocol.write_forces, protocol.read_force_limits),
                 ("speed_settings", self.speed_limit, protocol.write_speeds, protocol.read_speed_settings)):
-            if moving and self.finger_force is not None and field == "force_limits":
-                # The move applies its exact force setting after checking retained targets.
-                continue
             expected = [min(value, cap) for value in state[field]]
             if list(state[field]) != expected:
-                mark_write()
+                if mark_write is not None:
+                    mark_write()
                 writer(expected)
             if list(reader()) != expected:
                 raise InspireHandError("hand_limit_readback_mismatch")
@@ -146,7 +119,7 @@ class InspireDFQController(InspireHandController):
 
     def _wait_for_position(self, side, target, wait_s, *, start=None, tolerances=None,
                            expected_register=None, existing_current_protection=(), settled_axis=None,
-                           planned_axis=None, measured_axis=None, superseded=None):
+                           planned_axis=None, superseded=None):
         """Require matching target and three consecutive stable measurements."""
         deadline = time.monotonic() + wait_s
         hand = self.hands[side]
@@ -155,7 +128,7 @@ class InspireDFQController(InspireHandController):
         tolerances = tolerances or [POSITION_TOLERANCE] * 6
         if expected_register is None:
             expected_register = target
-        axes = range(6) if measured_axis is None else (measured_axis,)
+        axes = range(6) if planned_axis is None else (planned_axis,)
         while True:
             state = self._read(side)
             problem = self._healthy(state, existing_current_protection)
@@ -163,13 +136,14 @@ class InspireDFQController(InspireHandController):
                 return problem, state
             if superseded is not None and superseded.is_set():
                 return "superseded", state
-            if list(state["angle_targets"]) != expected_register:
+            if any(state["angle_targets"][i] != expected_register[i] for i in axes):
                 return "hand_target_readback_mismatch", state
             positions = state["positions"]
-            if planned_axis is not None and any(
-                    abs(actual - initial) > POSITION_TOLERANCE
-                    for i, (actual, initial) in enumerate(zip(positions, start)) if i != planned_axis):
-                return "hand_pose_changed", state
+            if planned_axis is not None:
+                other_fingers_moved = any(abs(positions[i] - start[i]) > POSITION_TOLERANCE
+                                          for i in range(6) if i != planned_axis)
+                if other_fingers_moved and not finger_step_clear(side, positions, planned_axis, target[planned_axis]):
+                    return "index_path_changed", state
             close = all(
                 abs(positions[i] - target[i]) <= (
                     max(tolerances[i], ARRIVAL_TOLERANCE)
@@ -218,137 +192,44 @@ class InspireDFQController(InspireHandController):
             return failure("invalid_axis_target")
         return self._move(request_id, reason, side, angle, duration_s, FINGER_ORDER.index(finger))
 
-    def _lower_axis_limits(self, protocol, state, axis, mark_write, *, moving):
-        limits = [("speed_settings", self.speed_limit, protocol.write_axis_speed, protocol.read_speed_settings)]
-        if not moving or self.finger_force is None:
-            limits.append(("force_limits", self.finger_force or self.force_limit,
-                           protocol.write_axis_force, protocol.read_force_limits))
-        for field, cap, write_axis, read_all in limits:
+    def _lower_axis_limits(self, protocol, state, axis, mark_write=None):
+        for field, cap, write_axis, read_all in (
+                ("speed_settings", self.speed_limit, protocol.write_axis_speed, protocol.read_speed_settings),
+                ("force_limits", self.finger_force or self.force_limit,
+                 protocol.write_axis_force, protocol.read_force_limits)):
             if state[field][axis] > cap:
                 expected = list(state[field])
                 expected[axis] = cap
-                mark_write()
+                if mark_write is not None:
+                    mark_write()
                 write_axis(axis, cap)
                 if list(read_all()) != expected:
                     raise InspireHandError("hand_limit_readback_mismatch")
                 state[field] = expected
 
-    def _reconcile_hold_timeouts(self, side, unknown, request_id):
-        """Account for acknowledged hold targets that settled slightly off target.
-
-        Called with the hand locked. A newer acknowledged hold of the same
-        axis replaces the older register value. A lost write, failed stop,
-        fault, moving axis or different register must remain unresolved.
-        """
-        receipts = [self._cached(old_id) for old_id in unknown]
-        targets = {}
-        for old in receipts:
-            finger = old.get("finger")
-            target = old.get("hold_target")
-            if (old.get("side") != side or finger not in FINGER_ORDER or type(target) is not int
-                    or old.get("error") != "target_not_reached" or old.get("dispatched") is not True
-                    or old.get("physical_hold_confirmed") is not False):
-                return False
-            targets[FINGER_ORDER.index(finger)] = target
-        first = None
-        for sample in range(STATIONARY_SAMPLES):
-            if sample:
-                if self.hands[side].cancel.wait(SAMPLE_INTERVAL_S):
-                    return False
-            state = self._read(side)
-            positions = state["positions"]
-            if first is None:
-                first = positions
-            if self._closed or self._healthy(state) or any(
-                    state["angle_targets"][axis] != target or state["statuses"][axis] not in (2, 255)
-                    or state["current_ma"][axis] != 0 or abs(positions[axis] - target) > ARRIVAL_TOLERANCE
-                    or abs(positions[axis] - first[axis]) > STATIONARY_TOLERANCE
-                    for axis, target in targets.items()):
-                return False
-        for old in receipts:
-            old.update(status="expired", outcome_unknown=False, historical_outcome_unknown=True,
-                       reconciled_by=request_id)
-        with self._mutex, self._db:
-            self._db.executemany("UPDATE requests SET receipt=? WHERE id=?",
-                                 [(json.dumps(old, allow_nan=False), old["request_id"]) for old in receipts])
-        return True
-
-    def _apply_move_force(self, protocol, axis, target, state, mark_write):
+    def _apply_move_force(self, protocol, axis, state):
+        # Lower caps before motion. Raise only after the device acknowledged
+        # the new angle, so a retained old target never receives extra force.
         if self.finger_force is None:
-            return None
-        current = list(state["force_limits"])
-        expected = list(current)
-        axes = range(6) if axis is None else (axis,)
-        for i in axes:
-            retained = state["angle_targets"][i]
-            if (self.finger_force > current[i] and retained != target[i]
-                    and abs(retained - state["positions"][i]) > POSITION_TOLERANCE):
-                return "stop_before_force_increase"
-            expected[i] = self.finger_force
-        if current != expected:
-            mark_write(axis)
-            if axis is None:
-                protocol.write_forces(expected)
-            else:
-                protocol.write_axis_force(axis, self.finger_force)
-            if list(protocol.read_force_limits()) != expected:
-                raise InspireHandError("hand_limit_readback_mismatch")
-        return None
+            return
+        expected = list(state["force_limits"])
+        if axis is None:
+            expected = [self.finger_force] * 6
+        else:
+            expected[axis] = self.finger_force
+        if expected == list(state["force_limits"]):
+            return
+        if axis is None:
+            protocol.write_forces(expected)
+        else:
+            protocol.write_axis_force(axis, self.finger_force)
+        if list(protocol.read_force_limits()) != expected:
+            raise InspireHandError("hand_limit_readback_mismatch")
 
-    def _write_move_target(self, side, axis, target, mark_write, superseded, state):
-        # Order the last cancellation check and the write against new submissions.
-        with self._mutex:
-            hand = self.hands[side]
-            if self._closed or hand.stopping or hand.cancel.is_set():
-                return "hand_stopping"
-            if superseded.is_set():
-                return "superseded"
-            protocol = self._protocol(side)
-            if axis is not None:
-                self._lower_axis_limits(protocol, state, axis, lambda: mark_write(axis), moving=True)
-            problem = self._apply_move_force(protocol, axis, target, state, mark_write)
-            if problem:
-                return problem
-            mark_write(axis)
-            if axis is None:
-                protocol.write_angles(target)
-            else:
-                protocol.write_axis_angle(axis, target[axis])
-        return None
-
-    def _run_index_detour(self, side, state, plan, wait_s, protected, mark_write, completed, superseded):
-        """The caller owns the hand and the request journal for the whole plan."""
-        hand = self.hands[side]
-        for axis, goal in plan:
-            if superseded.is_set():
-                return "superseded", state, None
-            if hand.stopping or hand.cancel.is_set() or self._closed:
-                return "hand_stopping", state, None
-            state = self._read(side)
-            if problem := self._healthy(state, tuple(i for i in protected if i != axis)):
-                return problem, state, None
-            start = list(state["positions"])
-            if not finger_step_clear(side, start, axis, goal):
-                return "index_path_changed", state, None
-            target = start.copy()
-            target[axis] = goal
-            register = list(state["angle_targets"])
-            register[axis] = goal
-            problem = self._write_move_target(side, axis, target, mark_write, superseded, state)
-            if problem:
-                return problem, state, None
-            tolerance = [POSITION_TOLERANCE] * 6
-            tolerance[axis] = max(1, min(POSITION_TOLERANCE, abs(goal - start[axis]) // 2))
-            problem, state = self._wait_for_position(
-                side, target, wait_s, start=start, tolerances=tolerance,
-                expected_register=register, existing_current_protection=protected,
-                settled_axis=axis if axis == THUMB_ROTATION else None, planned_axis=axis,
-                superseded=superseded)
-            if problem:
-                return problem, state, axis
-            completed.append({"finger": FINGER_ORDER[axis], "target": goal,
-                              "position": state["positions"][axis]})
-        return None, state, None
+    def _read_move_state(self, side):
+        state = self._protocol(side).read_move_state()
+        self._validate_state(state, ("positions", "force_limits", "speed_settings"))
+        return state
 
     def _move(self, request_id, reason, side, goal, duration_s, axis=None):
         if not self._valid_request(request_id, reason):
@@ -366,14 +247,9 @@ class InspireDFQController(InspireHandController):
         hand = self.hands[side]
         superseded = threading.Event()
         owns_hand = False
-        wrote = False
-        last_axis = axis
+        any_ack = final_ack = writing_angle = False
+        step_axis = axis
         plan_detail = {}
-
-        def mark_write(moved_axis=axis):
-            nonlocal wrote, last_axis
-            wrote = True
-            last_axis = moved_axis
 
         try:
             with self._mutex:
@@ -404,114 +280,109 @@ class InspireDFQController(InspireHandController):
                 if superseded.is_set():
                     return self._save(request_id, failure("superseded", side=side, status="superseded",
                                                           reached=False))
-            unknown = self._unknown_requests(side)
-            if unknown and not self._reconcile_hold_timeouts(side, unknown, request_id):
-                return self._save(request_id, failure("unresolved_hand_motion", side=side,
-                                                      status="rejected", request_ids=unknown))
-            state = self._read(side)
+            state = self._read_move_state(side)
+            start = list(state["positions"])
             protected = tuple(i for i, code in enumerate(state["statuses"])
                               if axis is not None and i != axis and code == 5)
             problem = self._healthy(state, protected)
             if problem:
                 return self._save(request_id, failure(problem, side=side, state=state, status="rejected"))
-            start = list(state["positions"])
-            target = list(goal) if axis is None else list(start)
-            expected_register = target
-            if axis is not None:
-                target[axis] = goal
-                expected_register = list(state["angle_targets"])
-                expected_register[axis] = goal
-            if _distance(start, target) > MAX_MOVE_DELTA:
-                return self._save(request_id, failure("move_delta_exceeded", side=side,
-                                                      max_delta=MAX_MOVE_DELTA, status="rejected"))
+            steps = [(axis, goal)]
             if axis == INDEX:
-                state = self._read(side)
-                problem = self._healthy(state, protected)
-                if problem or _distance(start, state["positions"]) > STATIONARY_TOLERANCE:
-                    return self._save(request_id, failure(
-                        problem or "hand_not_stationary", side=side, state=state, status="rejected"))
-                start = list(state["positions"])
-                target = start.copy()
-                target[axis] = goal
-                expected_register = list(state["angle_targets"])
-                expected_register[axis] = goal
-                plan = plan_index_move(side, start, goal)
-                if plan is None:
+                steps = plan_index_move(side, start, goal)
+                if steps is None:
                     return self._save(request_id, failure(
                         "index_path_blocked", side=side, state=state, status="rejected"))
-                plan_detail = {"planned_steps": [
-                    {"finger": FINGER_ORDER[i], "target": value} for i, value in plan]}
-                if len(plan) > 1:
-                    if any(state["statuses"][i] == 5 for i, _ in plan):
-                        return self._save(request_id, failure(
-                            "hand_protection_active", side=side, state=state, status="rejected",
-                            **plan_detail))
-                    completed = plan_detail["completed_steps"] = []
-                    problem, state, pending_axis = self._run_index_detour(
-                        side, state, plan, duration_s, protected, mark_write, completed, superseded)
-                    reached = problem is None
-                    status = _move_status(problem, wrote, pending_axis is not None)
-                    for moved, value in plan:
-                        target[moved] = value
-                    result = {"ok": reached, "accepted": True, "side": side,
-                              "finger": FINGER_ORDER[INDEX if pending_axis is None else pending_axis],
-                              "requested_finger": FINGER_ORDER[INDEX],
-                              "status": status,
-                              "reached": reached, "target": target, "positions": state["positions"],
-                              "dispatched": wrote, "outcome_unknown": status == "outcome_unknown",
-                              "current_ma": state["current_ma"], "statuses": state["statuses"],
-                              **plan_detail}
-                    if problem:
-                        result["error"] = problem
-                    return self._save(request_id, result)
-            # An axis that already reached its existing target need not track
-            # closer merely because other axes are being moved.
-            measured_targets = target.copy()
-            if axis is None:
-                for i, goal in enumerate(target):
-                    if (goal == state["angle_targets"][i] and state["statuses"][i] == 2
-                            and state["current_ma"][i] == 0 and abs(start[i] - goal) <= ARRIVAL_TOLERANCE):
-                        measured_targets[i] = start[i]
-            if hand.cancel.is_set() or self._closed:
-                return self._save(request_id, failure("hand_stopping", side=side, status="rejected"))
-            if superseded.is_set():
-                return self._save(request_id, failure("superseded", side=side, status="superseded", reached=False))
-            protocol = self._protocol(side)
-            if axis is None:
-                self._limits(protocol, state, mark_write, moving=True)
-            problem = self._write_move_target(side, axis, target, mark_write, superseded, state)
-            if problem:
-                return self._save(request_id, failure(problem, side=side, reached=False, dispatched=wrote,
-                                                      status=_move_status(problem, wrote, False)))
-            tolerances = [max(1, min(POSITION_TOLERANCE, abs(initial - goal) // 2))
-                          if initial != goal else POSITION_TOLERANCE
-                          for initial, goal in zip(start, measured_targets)]
-            problem, state = self._wait_for_position(
-                side, measured_targets, duration_s, start=start, tolerances=tolerances,
-                expected_register=expected_register, existing_current_protection=protected,
-                settled_axis=axis if axis == THUMB_ROTATION else None,
-                planned_axis=axis if axis == INDEX else None,
-                measured_axis=None if axis == INDEX else axis, superseded=superseded)
-            reached = problem is None
-            status = _move_status(problem, True, True)
-            result = {"ok": reached, "accepted": True, "side": side,
-                      "status": status, "reached": reached, "dispatched": True,
-                      "outcome_unknown": status == "outcome_unknown",
-                      "start_positions": start, "target": target, "positions": state["positions"],
-                      "current_ma": state["current_ma"], "statuses": state["statuses"],
-                      "status_codes_available": state["status_codes_available"],
-                      "hold_confirmed": False, **plan_detail}
+                plan_detail["planned_steps"] = [
+                    {"finger": FINGER_ORDER[i], "target": value} for i, value in steps]
+                plan_detail["completed_steps"] = []
+
+            target = list(goal) if axis is None else start.copy()
             if axis is not None:
-                result["finger"] = FINGER_ORDER[axis]
-            if not reached:
+                for planned_axis, value in steps:
+                    target[planned_axis] = value
+            protocol = self._protocol(side)
+            for index, (step_axis, value) in enumerate(steps):
+                final = index == len(steps) - 1
+                if axis == INDEX:
+                    # Planning may take time. Check the pending sweep against
+                    # the current hand geometry, including after thumb detours.
+                    state = self._read_move_state(side)
+                    problem = self._healthy(state, tuple(i for i in protected if i != step_axis))
+                    if not problem and not finger_step_clear(side, state["positions"], step_axis, value):
+                        problem = "index_path_changed"
+                    if problem:
+                        break
+                # Serialize cancellation with the full register transaction.
+                with self._mutex:
+                    if hand.stopping or hand.cancel.is_set() or self._closed:
+                        problem = "hand_stopping"
+                        break
+                    if superseded.is_set():
+                        problem = "superseded"
+                        break
+                    if step_axis is None:
+                        self._limits(protocol, state)
+                    else:
+                        self._lower_axis_limits(protocol, state, step_axis)
+                    writing_angle = True
+                    if step_axis is None:
+                        protocol.write_angles(value)
+                    else:
+                        protocol.write_axis_angle(step_axis, value)
+                    writing_angle = False
+                    any_ack, final_ack = True, final
+                    self._apply_move_force(protocol, step_axis, state)
+
+                if not final:
+                    # Only the clearance waypoint must settle before sending
+                    # the next target. Other registers may retain old goals.
+                    pose = list(state["positions"])
+                    waypoint = pose.copy()
+                    waypoint[step_axis] = value
+                    tolerance = [POSITION_TOLERANCE] * 6
+                    tolerance[step_axis] = max(1, min(POSITION_TOLERANCE, abs(value - pose[step_axis]) // 2))
+                    problem, measured = self._wait_for_position(
+                        side, waypoint, duration_s, start=pose, tolerances=tolerance,
+                        existing_current_protection=protected,
+                        settled_axis=step_axis if step_axis == THUMB_ROTATION else None,
+                        planned_axis=step_axis, superseded=superseded)
+                    if problem:
+                        break
+                    plan_detail["completed_steps"].append({
+                        "finger": FINGER_ORDER[step_axis], "target": value,
+                        "position": measured["positions"][step_axis]})
+
+            status = "sent"
+            if problem == "superseded":
+                status = "superseded"
+            elif problem == "target_not_reached":
+                status = "expired"
+            elif problem:
+                status = "interrupted" if any_ack else "rejected"
+            result = {"ok": final_ack, "accepted": any_ack, "side": side, "status": status,
+                      "dispatched": any_ack, "angle_acknowledged": final_ack, "reached": None,
+                      "outcome_unknown": False, "target": target, "start_positions": start, **plan_detail}
+            if axis is not None:
+                result["finger"] = FINGER_ORDER[step_axis]
+            if axis == INDEX:
+                result["requested_finger"] = "index"
+            if problem:
                 result["error"] = problem
             return self._save(request_id, result)
         except (InspireHandError, OSError, ValueError) as exc:
             self._discard(side)
-            error = self._exception(exc, wrote)
-            context = {"finger": FINGER_ORDER[last_axis]} if last_axis is not None else {}
-            return self._save(request_id, {**error, **context, **plan_detail, "side": side, "reached": False,
-                "status": "outcome_unknown" if error["outcome_unknown"] else "failed"})
+            # An error exchanging a speed or force register is not a lost ACK
+            # for the angle. Preserve known angle acceptance on partial failure.
+            unknown = writing_angle and getattr(exc, "outcome_unknown", True)
+            dispatched = any_ack or (writing_angle and getattr(exc, "dispatched", True))
+            error = failure(getattr(exc, "code", type(exc).__name__), detail=str(exc), side=side,
+                            dispatched=dispatched, accepted=dispatched, outcome_unknown=unknown,
+                            angle_acknowledged=final_ack, reached=None,
+                            status="outcome_unknown" if unknown else "failed", **plan_detail)
+            if step_axis is not None:
+                error["finger"] = FINGER_ORDER[step_axis]
+            return self._save(request_id, error)
         finally:
             with self._mutex:
                 if self._latest_moves.get(side) is superseded:
@@ -567,7 +438,7 @@ class InspireDFQController(InspireHandController):
             if problem:
                 return self._save(request_id, failure(
                     problem, side=side, finger=finger, state=state, physical_hold_confirmed=False))
-            self._lower_axis_limits(self._protocol(side), state, axis, mark_write, moving=False)
+            self._lower_axis_limits(self._protocol(side), state, axis, mark_write)
             target = list(state["positions"])
             expected_register = list(state["angle_targets"])
             hold_tolerance = ARRIVAL_TOLERANCE

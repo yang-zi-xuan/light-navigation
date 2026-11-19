@@ -15,21 +15,21 @@ tool_timeout_sec = 60
 # Add --actuate only for authorized operation after inspecting read-only state.
 # Optional --state-dir must remain separate from the old inspire_hand server;
 # the DFQ controller defaults to its own persistent directory. Keep receipts
-# after timeouts; query the same request_id instead of retrying a new request.
+# after timeouts. Query the original request_id for that write.
 # Existing write history binds this directory to the configured ports and IDs.
-# Each move sends one target; duration_s is its confirmation timeout (default 2s),
-# not a software interpolation duration. Every axis is limited to a 1000 raw change.
-# inspire_dfq_move_axis sets one finger's target and leaves other angle targets
-# unchanged. The active finger's status5 still rejects movement; current
-# protection on the other axes remains enabled. CLI equivalent:
+# move and move_axis return status=sent, reached=null once the final target
+# write is acknowledged. Send a new target with a new request_id independently
+# of previous receipts. Inspect present positions with inspire_dfq_state.
+# A single-axis index move may first move the thumb. duration_s sets the wait
+# for each prerequisite thumb movement (default 2s). Example CLI arguments:
 # --move left --finger index --angle RAW --request-id UNIQUE --reason TEXT
 # Use either --finger/--angle or --angles (six values), never both.
-# Raw state 255 is unavailable, not evidence of motion, stopping or fault-free
-# completion. Position confirmation, errors, protection states and temperature
-# checks determine the result; an ACK alone is never an arrival confirmation.
+# Raw state 255 means the hardware did not report the axis status.
+# Current faults, protection states and temperature are checked before dispatch.
 # The default force and speed caps are both 100 in protocol units.
 # This robot uses --finger-force 500 for all six axes of both hands.
-# Each move applies the configured threshold to the axes it moves and verifies it.
+# Lower limits are applied before the new target. Force increases are applied
+# after the device acknowledges the new target.
 # Stop other HAND processes using the same ports before using this server.
 # Do not start, stop or replace robot locomotion/arm services for this interface.
 # Exit drains in-flight receipts and closes serial without an additional target.
