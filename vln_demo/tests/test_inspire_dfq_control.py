@@ -4,7 +4,10 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
+import numpy as np
+from agent_harness import inspire_dfq_index_plan as index_plan
 from agent_harness.inspire_dfq_control import InspireDFQController
 from agent_harness.inspire_hand_protocol import InspireHandError
 from test_inspire_hand_control import FakeHand
@@ -242,6 +245,34 @@ class DFQControllerTests(unittest.TestCase):
             self.assertEqual(("axis_angle", 3, 260), writes[-1])
             self.assertFalse(hand.writes())
 
+    def test_index_opens_from_recorded_tucked_right_hand(self):
+        hand = self.index_hand([3, 1, 0, 165, 171, 226])
+        hand.data.update(angle_targets=[0, 0, 0, 1000, 0, 1000], statuses=[2, 2, 2, 255, 2, 255])
+        # On the robot the thumb settled 2 and 13 units short of its two targets.
+        observed_offsets = {4: 2, 5: 13}
+        write_axis = hand.write_axis_angle
+
+        def settle_short_of_thumb_target(axis, target):
+            write_axis(axis, target)
+            if axis in observed_offsets:
+                hand.data["positions"][axis] = max(0, target - observed_offsets[axis])
+
+        hand.write_axis_angle = settle_short_of_thumb_target
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            result = controller.move_axis("open-right-index", "test", "right", "index", 1000, 2)
+            self.assert_sent(result)
+            writes = [event for event in hand.events if event[0] == "axis_angle"]
+            self.assertEqual([("axis_angle", 3, 1000)], [event for event in writes if event[1] == 3])
+            self.assertEqual(("axis_angle", 3, 1000), writes[-1])
+            self.assertFalse(hand.writes("angles"))
+            confirmed = result["completed_steps"]
+            self.assertGreater(len(confirmed), 0)
+            self.assertEqual(len(confirmed), len(writes) - 1)
+            for step, (_, axis, target) in zip(confirmed, writes[:-1]):
+                self.assertIn(axis, (4, 5))
+                self.assertEqual("thumb_bend" if axis == 4 else "thumb_rotation", step["finger"])
+                self.assertEqual(max(0, target - observed_offsets[axis]), step["position"])
+
     def test_thumb_timeout_expires_the_index_plan_before_the_index_step(self):
         hand = self.index_hand([5, 0, 0, 225, 339, 222], follows=False)
         with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
@@ -298,6 +329,27 @@ class DFQControllerTests(unittest.TestCase):
             self.assertEqual("index_path_blocked", result["error"])
             self.assertFalse(result["dispatched"])
             self.assertFalse(any(e[0] == "axis_angle" for e in hand.events))
+
+    def test_thumb_escape_rejects_deeper_overlap_uncleared_endpoint_or_reentry(self):
+        # Six samples along a thumb extension. The small boxes report a dip
+        # in penetration before separating. Distances below are in millimetres.
+        axis = index_plan.THUMB_BEND
+        start = [0, 0, 0, 165, 950, 226]
+        small_boxes = [-5, -6, -3, -1, 2, 5]
+        cases = (
+            ("whole links approach first", small_boxes, [-8, -9, -6, -4, -2, 2]),
+            ("whole links never clear", small_boxes, [-8, -7, -6, -4, -2, 1]),
+            ("small boxes reenter after clearing", [-5, -6, -3, 2, -1, 5], [-8, -7, -6, -4, -2, 2]),
+            ("small boxes reenter before full clearance", [-5, -6, -3, .6, -.5, 5], [-8, -7, -6, -4, -2, 2]),
+        )
+        with patch.object(index_plan, "_geometry") as get_geometry:
+            geometry = get_geometry.return_value
+            geometry.pairs = {axis: (None, None, None, ((4, 6),))}
+            for name, small, whole in cases:
+                with self.subTest(name=name):
+                    geometry.margins.return_value = np.array(small)[:, None] / 1000
+                    geometry.link_face_gaps.return_value = np.array(whole) / 1000
+                    self.assertFalse(index_plan.finger_step_clear("right", start, axis, 1000))
 
     def test_acknowledged_final_write_returns_without_feedback_polling(self):
         hand = DFQHand(follows=False)

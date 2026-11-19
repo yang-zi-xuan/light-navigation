@@ -22,6 +22,8 @@
 
 `move_axis` 的 `finger=index` 以六轴实测位置为起点。路径有间隙时直接发送食指目标。需要拇指让路时，先发送拇指屈伸或侧摆目标，按本次实测位置确认间隙后再发送食指目标。`planned_steps` 列出计划，`completed_steps` 记录已确认的让路动作。拇指路径检查包含已观测到的过冲余量。找不到路径会返回 `index_path_blocked`。若拇指让路超时、实测路径受阻或触发保护，本次规划结束。下一条独立请求仍可发送。
 
+若起始手形里拇指与食指的几何模型已重叠，规划器会检查伸展拇指能否使两节指骨分开。分块包围盒给出的重叠深度跳变时，它再用整节指骨的外包盒复核脱离趋势，并检查分块包围盒在分开后是否再次相交。拇指让路后，食指整段路径仍须与拇指保持至少 4 毫米的模型间隙。
+
 碰撞几何采用宇树 [G1 DFQ URDF 和 STL](https://github.com/unitreerobotics/unitree_ros/tree/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description) 的连杆和关节。大部分连杆使用包围 STL 三角形分组的有向盒子，拇指近节与手掌凹槽之间使用每 40 个原始单位测算的网格距离，检查时取邻近样点的最小值。角度来自宇树 [仿真换算](https://github.com/unitreerobotics/unitree_sim_isaaclab/blob/main/dds/inspire_dds.py#L116)，实机尚未标定。此检查覆盖手内几何，外物、线缆和运动中的结构形变需要现场验证。
 
 ## 反馈与保护
