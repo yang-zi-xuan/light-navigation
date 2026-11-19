@@ -14,7 +14,7 @@
 //   joint feedback or outlet status lost -> hand the arms back
 //   arm not following its command      -> hold where the arm actually is
 // A move is "finished" only when the measured joints have reached the last
-// waypoint, not when the command has.
+// waypoint and settled on fresh feedback, not when the command has.
 #include "navigation_bridge/arm_kinematics.hpp"
 #include "navigation_bridge/ipc_protocol.hpp"
 #include "navigation_bridge/arm_sdk_startup.hpp"
@@ -37,6 +37,11 @@ constexpr double kRegularStatusFreshS=0.25;
 constexpr double kHandbackTimeoutS=2.0;
 constexpr double kPlanPositionToleranceM=0.010;
 constexpr double kPlanOrientationToleranceRad=0.0523598776;
+constexpr double kArrivalErrorRad=0.01;
+constexpr double kArrivalRelativeError=0.25;
+constexpr double kArrivalMinimumErrorRad=0.005;
+constexpr double kArrivalVelocityRadS=0.05;
+constexpr double kArrivalStableS=0.10;
 enum class ArmAdmissionMode {Qualified,Integration};
 enum class ArmControllerPolicy {Legacy,RegularReserved};
 
@@ -191,7 +196,8 @@ public:
     record.result["max_tracking_error_rad"]=0.0;
     store(id,std::move(record));
     points_=std::move(points);times_=std::move(times);
-    tau_=0;rate_=0;stopping_=false;settle_since_=-1;active_=id;state_=State::Moving;
+    tau_=0;rate_=0;stopping_=false;settle_since_=arrival_stable_since_=arrival_last_sample_=-1;
+    active_=id;state_=State::Moving;
     pose_=std::move(pose);
     move_deadline_=pose_?now+ns(model_.limits().max_duration_s+model_.control().arrival_wait_s):0;
     return records_.at(id).result;
@@ -460,6 +466,7 @@ public:
     out["pelvis_target_supported"]=true;
     out["arm_motion_policy"]="joint_trajectory";
     if(feedback.seen)out["q"]=array(feedback.q);
+    if(feedbackFresh(feedback,now)&&finite(feedback.dq))out["dq"]=array(feedback.dq);
     out["gravity_required"]=feedback.gravity_required;
     out["gravity_valid"]=gravityFresh(feedback,now);
     out["tau_ff"]=array(state_==State::Released?Config{}:last_feedforward_);
@@ -681,7 +688,11 @@ private:
     out["engage_s"]=model_.control().engage_s;out["release_s"]=model_.control().release_s;
     out["fast_release_s"]=model_.control().fast_release_s;
     out["native_zero_evidence_min_s"]=0.22;out["native_zero_evidence_min_frames"]=10;
-    out["native_arrival_error_rad"]=std::min(0.01,model_.control().arrival_error_rad);
+    out["native_arrival_error_rad"]=std::min(kArrivalErrorRad,model_.control().arrival_error_rad);
+    out["arrival_error_rad"]=model_.control().arrival_error_rad;
+    out["arrival_relative_error"]=kArrivalRelativeError;
+    out["arrival_minimum_error_rad"]=kArrivalMinimumErrorRad;
+    out["arrival_velocity_rad_s"]=kArrivalVelocityRadS;out["arrival_stable_s"]=kArrivalStableS;
     out["arrival_wait_s"]=model_.control().arrival_wait_s;
     Config torque{},kp{},kd{},lower{},upper{};
     for(int i=0;i<kJoints;++i) {
@@ -1082,15 +1093,32 @@ private:
       if(std::abs(q_cmd_[i]-points_.back()[i])>1e-9)arrived=false;
     }
     if(!stopping_&&arrived) {
-      // The command is at the last waypoint. The move is finished when the arm is.
+      // Completion is a feedback contract, independent of optional runtime
+      // threshold protection. A zero-speed command alone is not a stopped arm.
       if(settle_since_<0)settle_since_=now;
-      const double arrival_tolerance=native_pd_?std::min(0.01,model_.control().arrival_error_rad):model_.control().arrival_error_rad;
-      if(!model_.control().runtime_threshold_protection_enabled||
-         (feedbackFresh(feedback,now)&&trackingError(feedback)<=arrival_tolerance)) {
+      double displacement=0;
+      for(int i=native_pd_?0:kWaist;i<kJoints;++i)
+        displacement=std::max(displacement,std::abs(points_.back()[i]-points_.front()[i]));
+      const double configured_tolerance=native_pd_?std::min(kArrivalErrorRad,model_.control().arrival_error_rad):
+                                         model_.control().arrival_error_rad;
+      const double arrival_tolerance=std::min(configured_tolerance,
+        std::max(kArrivalMinimumErrorRad,kArrivalRelativeError*displacement));
+      bool measured_arrival=feedbackFresh(feedback,now)&&sane(feedback.q)&&finite(feedback.dq)&&
+                            trackingError(feedback)<=arrival_tolerance;
+      for(int i=native_pd_?0:kWaist;i<kJoints&&measured_arrival;++i)
+        measured_arrival=std::abs(feedback.dq[i])<=kArrivalVelocityRadS;
+      if(!measured_arrival)arrival_stable_since_=arrival_last_sample_=-1;
+      else if(feedback.stamp_ns!=arrival_last_sample_) {
+        if(arrival_last_sample_<0||feedback.stamp_ns<arrival_last_sample_||
+           feedback.stamp_ns-arrival_last_sample_>ns(model_.control().lowstate_hold_s))
+          arrival_stable_since_=feedback.stamp_ns;
+        arrival_last_sample_=feedback.stamp_ns;
+      }
+      if(measured_arrival&&arrival_stable_since_>=0&&
+         arrival_last_sample_-arrival_stable_since_>=ns(kArrivalStableS)) {
         // A query for this move can arrive after another move has changed the arm.
         // Include the measured waist so the client can report the actual palm pose.
-        if(!active_.empty())records_.at(active_).result["final_q"]=
-          feedbackFresh(feedback,now)&&sane(feedback.q)?array(feedback.q):Json::Value(Json::nullValue);
+        if(!active_.empty())records_.at(active_).result["final_q"]=array(feedback.q);
         finishActive("finished","arrived",wall_ns);state_=State::Holding;clearTrajectory();
         if(fault_=="tracking_error")fault_.clear();
       } else if(now-settle_since_>ns(model_.control().arrival_wait_s)) {
@@ -1138,7 +1166,8 @@ private:
     if(!fault.empty())fault_=fault;
   }
   void clearTrajectory() {
-    points_.clear();times_.clear();tau_=0;rate_=0;stopping_=false;settle_since_=-1;active_.clear();
+    points_.clear();times_.clear();tau_=0;rate_=0;stopping_=false;
+    settle_since_=arrival_stable_since_=arrival_last_sample_=-1;active_.clear();
     move_deadline_=0;
   }
   // Close the running move's receipt; the motion itself is handled by the caller.
@@ -1197,6 +1226,7 @@ private:
   std::optional<PelvisTarget> pose_;
   std::int64_t move_deadline_{0};
   std::int64_t last_tick_{0},over_since_{-1},clean_since_{-1},settle_since_{-1};
+  std::int64_t arrival_stable_since_{-1},arrival_last_sample_{-1};
   std::vector<Config> points_;std::vector<double> times_;
   std::map<std::string,Record> records_;std::deque<std::string> order_;
   std::string active_,last_,fault_;

@@ -27,7 +27,8 @@ CACHE_READS = frozenset({
     "pocket4_image", "pocket4_image_hd", "pocket4_state",
 })
 # Arm preparation uses a dedicated ROS client, independent of the serial route lane.
-CACHE_READ_OPS = frozenset({"capabilities", "lidar_state", "observe_lidar", "status", "archive_information"}) | ARM_OPS
+CACHE_READ_OPS = frozenset({"capabilities", "lidar_state", "observe_lidar", "status", "archive_information",
+                            "arm_submission_query"}) | ARM_OPS
 
 
 def journal_status(node):
@@ -247,11 +248,11 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                   "query_lidar_goal", "cancel_lidar_goal", "manual_step", "query_manual_step",
                   "cancel_manual_step"}:
             return lidar.request(payload) if lidar else {"ok": False, "error": "lidar_backend_disabled"}
-        if op == "arm_submit":
+        if op in {"arm_submit", "arm_submission_query"}:
             submission = getattr(node, "arm_submission", None)
             if submission is None:
                 return {"ok": False, "error": "arm_dispatch_unavailable"}
-            return submission.submit(payload)
+            return submission.submit(payload) if op == "arm_submit" else submission.query(payload)
         if op in ARM_OPS:
             if "arm_worker_generation" in payload:
                 submission = getattr(node, "arm_submission", None)

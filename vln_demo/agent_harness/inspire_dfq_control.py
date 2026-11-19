@@ -117,7 +117,8 @@ class InspireDFQController(InspireHandController):
 
     def _wait_for_position(self, side, target, wait_s, *, start=None, tolerances=None,
                            expected_register=None, existing_current_protection=(), settled_axis=None,
-                           planned_axis=None, superseded=None, next_goal=None):
+                           planned_axis=None, superseded=None, next_goal=None,
+                           observed_axes=None, cancelled=None):
         """Require matching target and three consecutive stable measurements."""
         deadline = time.monotonic() + wait_s
         hand = self.hands[side]
@@ -126,12 +127,15 @@ class InspireDFQController(InspireHandController):
         tolerances = tolerances or [POSITION_TOLERANCE] * 6
         if expected_register is None:
             expected_register = target
-        axes = range(6) if planned_axis is None else (planned_axis,)
+        axes = observed_axes if observed_axes is not None else (range(6) if planned_axis is None else (planned_axis,))
         while True:
             state = self._read(side)
             problem = self._healthy(state, existing_current_protection)
             if problem:
                 return problem, state
+            if start is not None and (hand.cancel.is_set() or self._closed or
+                                      (cancelled is not None and cancelled.is_set())):
+                return "hand_stopping", state
             if ((superseded is not None and superseded.is_set()) or
                     (next_goal is not None and next_goal.is_set())):
                 return "superseded", state
@@ -150,6 +154,7 @@ class InspireDFQController(InspireHandController):
                     else tolerances[i])
                 for i in axes
             )
+            close = close and all(state["statuses"][i] != 1 for i in axes)
             if settled_axis is not None:
                 # FF supplies no status. In that case the strict positional
                 # tolerance above, zero current and stable samples still apply.
@@ -183,9 +188,13 @@ class InspireDFQController(InspireHandController):
         pass
 
     def _save(self, request_id, result):
-        # Only keep the disposition for ID deduplication after a disconnect.
-        # Positions and planning details belong to the current hardware sample.
-        fields = ("ok", "status", "error", "outcome_unknown")
+        # Keep terminal confirmation across reconnects; never replay an old
+        # target just to obtain its completion receipt.
+        result = dict(result, request_id=request_id,
+                      completed=bool(result.get("reached") or result.get("physical_hold_confirmed")))
+        fields = ("ok", "status", "error", "outcome_unknown", "completed", "reached",
+                  "side", "finger", "accepted", "dispatched", "angle_acknowledged",
+                  "physical_hold_confirmed")
         super()._save(request_id, {key: result[key] for key in fields if key in result})
         return result
 
@@ -267,7 +276,7 @@ class InspireDFQController(InspireHandController):
         else:
             signature = self.submission_signature("move_axis", dict(arguments, finger=FINGER_ORDER[axis], angle=goal))
         hand = self.hands[side]
-        superseded = cancelled or threading.Event()
+        superseded = threading.Event()
         owns_hand = False
         any_ack = final_ack = writing_angle = False
         step_axis = axis
@@ -292,10 +301,11 @@ class InspireDFQController(InspireHandController):
 
             # Wait only for a preceding move to leave the serial port. A further
             # replacement or an explicit stop also cancels this wait.
-            while not owns_hand and not superseded.is_set() and not hand.cancel.is_set():
+            while (not owns_hand and not superseded.is_set() and not hand.cancel.is_set()
+                   and not (cancelled is not None and cancelled.is_set())):
                 owns_hand = hand.lock.acquire(timeout=SAMPLE_INTERVAL_S)
             with self._mutex:
-                if hand.cancel.is_set() or self._closed:
+                if hand.cancel.is_set() or self._closed or (cancelled is not None and cancelled.is_set()):
                     return self._save(request_id, failure("hand_stopping", side=side, status="interrupted",
                                                           reached=False))
                 if superseded.is_set():
@@ -328,7 +338,8 @@ class InspireDFQController(InspireHandController):
                         break
                 # Serialize cancellation with the full register transaction.
                 with self._mutex:
-                    if hand.stopping or hand.cancel.is_set() or self._closed:
+                    if (hand.stopping or hand.cancel.is_set() or self._closed or
+                            (cancelled is not None and cancelled.is_set())):
                         problem = "hand_stopping"
                         break
                     if superseded.is_set() or (index > 0 and next_goal is not None and next_goal.is_set()):
@@ -347,31 +358,35 @@ class InspireDFQController(InspireHandController):
                     any_ack, final_ack = True, final
                     self._apply_move_force(protocol, step_axis, state)
 
-                if not final:
-                    # Only the clearance waypoint must settle before sending
-                    # the next target. Other registers may retain old goals.
-                    pose = list(state["positions"])
-                    waypoint = pose.copy()
+                # Confirm the final target as well as clearance waypoints.
+                # A serial ACK only establishes acceptance, not completion.
+                pose = list(state["positions"])
+                waypoint = list(value) if step_axis is None else pose.copy()
+                if step_axis is not None:
                     waypoint[step_axis] = value
-                    tolerance = [POSITION_TOLERANCE] * 6
+                tolerance = [POSITION_TOLERANCE] * 6
+                if not final:
                     tolerance[step_axis] = max(1, min(POSITION_TOLERANCE, abs(value - pose[step_axis]) // 2))
-                    problem, _ = self._wait_for_position(
-                        side, waypoint, duration_s, start=pose, tolerances=tolerance,
-                        existing_current_protection=protected,
-                        settled_axis=step_axis if step_axis == THUMB_ROTATION else None,
-                        planned_axis=step_axis, superseded=superseded, next_goal=next_goal)
-                    if problem:
-                        break
+                problem, measured = self._wait_for_position(
+                    side, waypoint, duration_s, start=pose, tolerances=tolerance,
+                    existing_current_protection=protected,
+                    settled_axis=THUMB_ROTATION if step_axis in (None, THUMB_ROTATION) else None,
+                    planned_axis=step_axis if axis == INDEX else None,
+                    observed_axes=None if step_axis is None else (step_axis,),
+                    superseded=superseded, next_goal=next_goal, cancelled=cancelled)
+                if problem:
+                    break
 
-            status = "sent"
+            reached = final_ack and problem is None
+            status = "completed"
             if problem == "superseded":
                 status = "superseded"
             elif problem == "target_not_reached":
-                status = "expired"
+                status = "timeout"
             elif problem:
                 status = "interrupted" if any_ack else "rejected"
-            result = {"ok": final_ack, "accepted": any_ack, "side": side, "status": status,
-                      "dispatched": any_ack, "angle_acknowledged": final_ack, "reached": None,
+            result = {"ok": reached, "accepted": any_ack, "side": side, "status": status,
+                      "dispatched": any_ack, "angle_acknowledged": final_ack, "reached": reached,
                       "outcome_unknown": False}
             if axis is not None:
                 result["finger"] = FINGER_ORDER[step_axis]
@@ -382,7 +397,9 @@ class InspireDFQController(InspireHandController):
             self._discard(side)
             # An error exchanging a speed or force register is not a lost ACK
             # for the angle. Preserve known angle acceptance on partial failure.
-            unknown = writing_angle and getattr(exc, "outcome_unknown", True)
+            # A known write ACK still leaves physical completion uncertain if
+            # its subsequent feedback/limit exchange fails.
+            unknown = any_ack or (writing_angle and getattr(exc, "outcome_unknown", True))
             dispatched = any_ack or (writing_angle and getattr(exc, "dispatched", True))
             error = failure(getattr(exc, "code", type(exc).__name__), detail=str(exc), side=side,
                             dispatched=dispatched, accepted=dispatched, outcome_unknown=unknown,

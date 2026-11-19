@@ -38,7 +38,8 @@ class WorkspaceHandClientTests(unittest.IsolatedAsyncioTestCase):
             1606: [0] * 6, 1612: [2] * 6, 1618: [30] * 6,
         }
         writes = []
-        submission_returned = threading.Event()
+        angle_acknowledged = threading.Event()
+        follow_targets = threading.Event()
 
         def respond(request):
             self.assertEqual(request, frame(request[:-2]))
@@ -46,6 +47,8 @@ class WorkspaceHandClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(hand_id, 1)
             if op == 3:
                 self.assertEqual(count, 6)
+                if follow_targets.is_set():
+                    registers[1546] = list(registers[1486])
                 device.answer(frame(bytes((1, 3, 12)) + struct.pack(">6H", *registers[address])))
             else:
                 self.assertEqual((op, address), (16, 1486))
@@ -54,7 +57,7 @@ class WorkspaceHandClientTests(unittest.IsolatedAsyncioTestCase):
                 writes.append(angles)
                 registers[1486][:count] = angles
                 if angles == [250]:
-                    self.assertTrue(submission_returned.wait(3), "MCP waited for the device's write reply")
+                    angle_acknowledged.set()
                 device.answer(frame(request[:6]))
 
         device.run(respond, count=None, external_client=True)
@@ -74,7 +77,11 @@ class WorkspaceHandClientTests(unittest.IsolatedAsyncioTestCase):
         async def submit(client, tool, arguments):
             result = await client.call_tool(tool, arguments)
             self.assertFalse(result.is_error, result.content)
-            self.assertEqual(result.content, [])
+            receipt = json.loads(result.content[0].text)
+            self.assertEqual(receipt["request_id"], arguments["request_id"])
+            self.assertTrue(receipt["completed"], receipt)
+            self.assertEqual("holding" if tool == "inspire_dfq_stop" else "completed", receipt["status"])
+            return receipt
 
         async def wait_for_target(client, target):
             async def poll():
@@ -103,12 +110,16 @@ class WorkspaceHandClientTests(unittest.IsolatedAsyncioTestCase):
                     initial = await asyncio.gather(state(first), state(second))
                     for snapshot in initial:
                         self.assertEqual(snapshot["positions"], [100] * 6)
+                    pending = asyncio.create_task(submit(second, single_axis, move_a))
                     try:
-                        await submit(second, single_axis, move_a)
+                        self.assertTrue(await asyncio.to_thread(angle_acknowledged.wait, 3))
+                        await asyncio.sleep(.1)
+                        self.assertFalse(pending.done(), "write ACK must not be reported as physical completion")
                     finally:
-                        submission_returned.set()
+                        follow_targets.set()
+                    receipt = await pending
                     await wait_for_target(first, 250)
-                    await submit(first, single_axis, move_a)
+                    self.assertEqual(receipt, await submit(first, single_axis, move_a))
                     await submit(first, "inspire_dfq_move", {"side": "right", "angles": [310] * 6,
                                  "reason": "whole hand", "request_id": "shared-b"})
                     await wait_for_target(second, 310)
@@ -119,6 +130,6 @@ class WorkspaceHandClientTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(denied.is_error)
                 await submit(first, "inspire_dfq_stop", {"side": "right", "finger": "pinky",
                              "reason": "hold", "request_id": "shared-c"})
-                await wait_for_target(first, 100)
-                self.assertEqual((await state(first))["positions"], [100] * 6)
-                self.assertEqual(writes, [[250], [310] * 6, [100]])
+                await wait_for_target(first, 310)
+                self.assertEqual((await state(first))["positions"], [310] * 6)
+                self.assertEqual(writes, [[250], [310] * 6])

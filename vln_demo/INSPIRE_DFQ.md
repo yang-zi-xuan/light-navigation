@@ -1,12 +1,12 @@
 # RH56DFQ 灵巧手
 
-集成板 `if01` 对应右手，`if02` 对应左手，两路设备地址均为 1。Codex 加载[项目配置](../.codex/config.toml)，支持项目级 JSON 的客户端加载[同机配置](../.mcp.json)。多个客户端可同时连接同一套手，使用相同的串口、设备 ID 和状态目录。动作单向提交，每个新动作使用唯一的 `request_id`。
+集成板 `if01` 对应右手，`if02` 对应左手，两路设备地址均为 1。Codex 加载[项目配置](../.codex/config.toml)，支持项目级 JSON 的客户端加载[同机配置](../.mcp.json)。多个客户端可同时连接同一套手，使用相同的串口、设备 ID 和状态目录。动作等待实测完成后返回简短回执，每个新动作使用唯一的 `request_id`；重发相同 ID 等待原动作或返回原回执，不重复执行。
 
 | 工具 | 参数与结果 |
 |---|---|
 | `inspire_dfq_state` | `side` 可为 `left`、`right`、`both`，默认双手。读取实测位置、目标、状态、故障、电流和温度。 |
 | `inspire_dfq_move` | 用 `side` 和 `angles` 指定一只手的六轴目标，另填唯一 `request_id` 和 `reason`。 |
-| `inspire_dfq_move_axis` | 用 `side`、`finger` 和 `angle` 指定一只手的单轴目标，另填唯一 `request_id` 和 `reason`。食指需要拇指让路时，`duration_s` 指定每段让路动作的等待时间，默认 2 秒。 |
+| `inspire_dfq_move_axis` | 用 `side`、`finger` 和 `angle` 指定一只手的单轴目标，另填唯一 `request_id` 和 `reason`。`duration_s` 指定每段动作（含拇指让路和最终目标）的到位等待上限，默认 2 秒；整手移动也使用此参数。 |
 | `inspire_dfq_stop` | 指定 `side`、唯一 `request_id` 和 `reason`，尝试保持当前实测位置。对于一只手，可再指定 `finger` 保持该轴。 |
 
 `angles` 依次为小指、无名指、中指、食指、拇指弯曲、拇指旋转，使用 0–1000 的协议原始值。前五轴从 0 到 1000 表示从收拢端到伸展端。第六轴单独控制拇指侧摆。点按时可用 `inspire_dfq_move_axis` 的 `finger=index` 伸出食指。
@@ -24,6 +24,8 @@
 ## 反馈与保护
 
 本机两只手静止时会有轴返回 `255`，表示该轴状态未报告。
+
+移动回执的 `status=completed`、`completed=true` 表示目标寄存器一致且实测角度连续三个样本稳定到位，不能把角度写入 ACK 当成完成。停止回执为 `status=holding`、`completed=true`，表示实测保持已确认。未到位返回 `timeout`，被后续目标替换返回 `superseded`，被停止中断返回 `interrupted`；通信中断等无法确认的结果保留 `outcome_unknown=true`。等待完成期间仍接受其他客户端的替换和停止请求。
 
 发送时检查当前固件保护、故障和温度。串口断开或进程退出后，设备仍可能执行已收到的目标。
 

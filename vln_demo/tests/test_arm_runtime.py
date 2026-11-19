@@ -42,6 +42,14 @@ def move(request_id, side='left', x=0.33, y=0.22, z=0.25, **extra):
     return {'request_id': request_id, 'reason': 'test', 'side': side, 'x': x, 'y': y, 'z': z, **extra}
 
 
+async def lower_both(runtime, sim, prefix='lower'):
+    for side, sign in (('left', 1), ('right', -1)):
+        result = await runtime.arm_move(move(prefix + side, side=side, x=.04, y=sign * .25, z=-.12))
+        if not result.get('accepted'):
+            raise AssertionError(result)
+        await asyncio.to_thread(sim.wait, lambda arm: arm['state'] == 'holding', 12)
+
+
 class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
     async def test_stationary_arm_summary_keeps_walking_unavailable(self):
         from unittest.mock import patch
@@ -108,7 +116,9 @@ class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result['error'], result['dispatched']), ('arm_unavailable', False))
         self.assertEqual(runtime.records, {})
         released = await runtime.arm_release({'request_id': 'r', 'reason': 'done'})
-        self.assertTrue(released['ok'] and released['released'])
+        self.assertFalse(released['ok'] or released['released'])
+        self.assertEqual(released['error'], 'arm_outlet_unavailable')
+        self.assertNotIn('arm_release', backend.arm_ops())
 
 
     async def test_schema_rejects_malformed_arm_requests_before_any_bridge_call(self):
@@ -505,11 +515,12 @@ class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
         receipt = await task
         self.assertTrue(receipt['accepted'])
         # The same for handing the arms back.
+        await lower_both(self.runtime, self.sim)
         self.runtime.request = held_back
         released = await self.runtime.arm_release({'request_id': 'r', 'reason': 'done'})
         self.assertFalse(released['ok'], released)
         self.assertEqual(released['error'], 'task_gate_closed')
-        self.assertNotIn('released', released)
+        self.assertFalse(released.get('released'))
         self.assertTrue(self.runtime.arm_engaged)
         self.sim.wait(lambda arm: arm['state'] == 'holding')
         self.runtime.request = original
@@ -556,8 +567,14 @@ class ArmRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_release_hands_the_arms_back(self):
         await self.runtime.arm_move(move('m1'))
+        refused = await self.runtime.arm_release({'request_id': 'raised', 'reason': 'done'})
+        self.assertEqual(refused['error'], 'arms_not_lowered')
+        self.assertFalse(refused['released'])
+        self.assertTrue(self.sim.state()['engaged'])
+        await lower_both(self.runtime, self.sim)
         released = await self.runtime.arm_release({'request_id': 'r1', 'reason': 'done'})
         self.assertTrue(released['released'], released)
+        self.assertTrue(released['arms_lowered'])
         self.assertEqual(self.sim.state()['weight'], 0.0)
 
     async def test_replacement_fences_a_delayed_command_before_using_its_own_target(self):
@@ -605,6 +622,7 @@ class ArmThroughBridgeDispatchTests(unittest.IsolatedAsyncioTestCase):
         runtime = RobotRuntime(request=request, controller='official')
         receipt = await runtime.arm_move(move('m1'))
         self.assertTrue(receipt['accepted'], receipt)
+        await lower_both(runtime, sim)
         released = await runtime.arm_release({'request_id': 'r', 'reason': 'done'})
         self.assertTrue(released['released'], released)
 

@@ -228,9 +228,76 @@ void testPelvisAndGravity(const Model &model) {
   }
 }
 
+void testCompletion(const Model &model,const Json::Value &model_data) {
+  {  // Completion remains measured even when optional runtime guards are off.
+    auto no_guard_data=model_data;
+    no_guard_data["control"]["runtime_threshold_protection_enabled"]=false;
+    const Model no_guards(no_guard_data,"rubber_hand");
+    Rig immobile(no_guards);
+    check(immobile.engage(),"engaged without optional runtime thresholds");
+    immobile.follow=false;
+    check(immobile.move(immobile.request("unfollowed-small",0.04,0.4))["accepted"].asBool(),
+          "short ordinary move is admitted without runtime guards");
+    immobile.seconds(0.9);
+    check(immobile.core.query("unfollowed-small")["status"]=="executing",
+          "a .04 rad command cannot finish at the unchanged pose inside the old .1 rad tolerance");
+    immobile.seconds(model.control().arrival_wait_s);
+    check(immobile.core.query("unfollowed-small")["status"]=="interrupted"&&
+          !immobile.core.query("unfollowed-small")["ok"].asBool(),
+          "disabled optional guards do not turn an arrival timeout into success");
+
+    Rig moving(no_guards);
+    check(moving.engage(),"engaged for measured settling");
+    check(moving.move(moving.request("settling",0.04,0.4))["accepted"].asBool(),"settling move admitted");
+    moving.feedback.dq[6]=0.051;
+    moving.seconds(0.9);
+    check(moving.core.query("settling")["status"]=="executing",
+          "matching measured positions with nonzero joint speed are not completed");
+    moving.feedback.dq[6]=0.0;moving.tick(4);
+    check(moving.core.query("settling")["status"]=="executing","settling needs sustained feedback");
+    moving.feedback.dq[6]=0.06;moving.tick();
+    moving.feedback.dq[6]=0.0;moving.tick(4);
+    check(moving.core.query("settling")["status"]=="executing","renewed motion resets the settle window");
+    moving.tick(3);
+    check(moving.core.query("settling")["status"]=="finished"&&
+          moving.core.query("settling")["final_q"].size()==17,
+          "fresh low-speed feedback at the endpoint completes the action and records the measured joints");
+  }
+  {  // One cached sample cannot establish that an arm has remained still.
+    Rig rig(model);
+    check(rig.engage(),"engaged for arrival sample freshness");
+    const auto request=rig.request("sampled",0.04,0.4);
+    const double target=request["points"][3][3].asDouble();
+    check(rig.move(request)["accepted"].asBool(),"sampled move admitted");
+    for(int count=0;count<100&&std::abs(rig.core.command()[6]-target)>1e-9;++count)rig.tick();
+    rig.feedback_alive=false;rig.tick(4);
+    check(rig.core.query("sampled")["status"]=="executing",
+          "re-reading a single still-fresh endpoint sample cannot satisfy the settling interval");
+    rig.feedback_alive=true;rig.tick(6);
+    check(rig.core.query("sampled")["status"]=="finished","new samples establish the settling interval");
+    auto fresh=rig.core.status(rig.feedback,rig.conditions,rig.now);
+    check(fresh["dq"].size()==17&&fresh["dq"][6].asDouble()==0.0,
+          "fresh measured velocities are available for a normal handback guard");
+    rig.feedback.stamp_ns=rig.now-kS;
+    check(!rig.core.status(rig.feedback,rig.conditions,rig.now).isMember("dq"),
+          "stale joint velocities are never exposed as fresh handback evidence");
+
+    Rig takeover(model);
+    check(takeover.engage(),"engaged for arrival-window takeover");
+    check(takeover.move(takeover.request("takeover-at-end",0.04,0.4))["accepted"].asBool(),
+          "takeover-window move admitted");
+    takeover.feedback.dq[6]=0.051;takeover.seconds(0.9);
+    takeover.conditions.takeover=true;takeover.tick();
+    check(takeover.core.query("takeover-at-end")["status"]=="interrupted"&&
+          takeover.core.query("takeover-at-end")["reason"]=="manual_takeover",
+          "operator takeover outranks completion while waiting for settled feedback");
+  }
+}
+
 int main(int argc,char **argv) {
   const bool pelvis_only=argc==3&&std::string(argv[2])=="--pelvis-and-gravity-only";
-  if(argc!=2&&!pelvis_only){std::cerr<<"usage: test_arm_outlet_core MODEL.json [--pelvis-and-gravity-only]\n";return 2;}
+  const bool completion_only=argc==3&&std::string(argv[2])=="--completion-only";
+  if(argc!=2&&!pelvis_only&&!completion_only){std::cerr<<"usage: test_arm_outlet_core MODEL.json [--pelvis-and-gravity-only|--completion-only]\n";return 2;}
   const Model model=Model::load(argv[1],"rubber_hand");
   testPelvisAndGravity(model);
   if(pelvis_only) {
@@ -239,6 +306,8 @@ int main(int argc,char **argv) {
   }
   std::ifstream model_stream(argv[1]);Json::Value model_data;Json::CharReaderBuilder builder;std::string errors;
   if(!Json::parseFromStream(builder,model_stream,&model_data,&errors))throw std::runtime_error(errors);
+  testCompletion(model,model_data);
+  if(completion_only) {std::cout<<"arm completion checks="<<checks<<"\n";return 0;}
   model_data["control"]["integration_measured_collision_check"]=true;
   const Model monitored_model(model_data,"rubber_hand");
   model_data["control"]["integration_measured_collision_check"]=false;

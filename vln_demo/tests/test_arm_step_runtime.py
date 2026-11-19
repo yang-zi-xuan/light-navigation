@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from agent_harness.codex_runtime import RobotRuntime
 from test_codex_runtime import Backend
+from test_arm_handback import sample as lowered_arm
 
 
 class ArmStepBackend(Backend):
@@ -15,7 +16,7 @@ class ArmStepBackend(Backend):
         self.owner = None
         self.reservation = '1701'
         self.step_sequence = 0
-        self.arm = {'engaged': True, 'state': 'holding',
+        self.arm = {**lowered_arm(),
                     'controller': {'arm_regular_reserved': True, 'arm_sdk_available': True,
                                    'state': 'walking', 'fsm_id': 501, 'fsm_mode': 1}}
         self.steps = {}
@@ -213,7 +214,7 @@ class ArmStepRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
                 async def delay_state(payload, *args, **kwargs):
                     result = await original_rpc(payload, *args, **kwargs)
-                    if payload.get('op') == 'arm_state' and payload.get('owner'):
+                    if payload.get('op') == 'arm_state' and payload.get('owner') and not seen.is_set():
                         seen.set()
                         await deliver.wait()
                     return result

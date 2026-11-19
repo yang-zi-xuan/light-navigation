@@ -17,7 +17,7 @@ import uuid
 from types import SimpleNamespace
 
 from .arm_control import valid_arm_step
-from .arm_submission import ARM_ACTIONS
+from .arm_submission import ARM_ACTIONS, COMPLETION_TIMEOUT_S
 from .codex_tools import ACTIVE_CONTROLLER, ACTIVE_POCKET_CAMERA, catalogue, validate
 from .motion_plan import MovePlanError, plan_move
 from .robot_controller import CONTROLLERS, active_end_effector, active_selection, arm_enabled
@@ -1472,14 +1472,15 @@ class RobotRuntime:
         return result
 
     async def arm_release(self, args):
-        """Hand both arms and the waist back to the official controller."""
+        """Confirm both arms are lowered and still before normal official handback."""
+        from .arm_handback import wait_lowered
         rid = args["request_id"]
         signature = json.dumps(["robot_arm_release", args], sort_keys=True)
         if rid in self.arm_requests:
             return failure("request_id_conflict")
-        if rid not in self.records:
-            # A pending path search must not dispatch just before our handback.
-            self.arm_stop_generation += 1
+        # A normal release follows the lowering operation, including its path
+        # search. Only an explicit stop may cancel that operation.
+        generation = self.arm_stop_generation
         async with self.arm_lock:
             if rid in self.records:
                 if self.records[rid]["signature"] != signature:
@@ -1492,6 +1493,28 @@ class RobotRuntime:
             self.records[rid] = record
             self.save()
             await self.cancel_arm_steps()
+            arm = await self.arm_state()
+            problem = None
+            lowered = False
+            if generation != self.arm_stop_generation:
+                problem = "arm_release_interrupted"
+            elif arm.get("fault"):
+                problem = arm["fault"]
+            elif "unavailable" in arm:
+                problem = arm["unavailable"]
+            elif arm.get("engaged") or arm.get("state") in ("engaging", "moving", "holding"):
+                problem = await wait_lowered(self, generation)
+                lowered = problem is None
+            elif arm.get("state") != "released" or arm.get("engaged") is not False:
+                problem = "arm_lowering_state_unconfirmed"
+            if generation != self.arm_stop_generation:
+                problem = "arm_release_interrupted"
+            if problem:
+                record["receipt"] = {**failure(problem), "request_id": rid,
+                                     "completed": False, "released": False,
+                                     "arm_outcome_unknown": False}
+                self.save()
+                return dict(record["receipt"])
             payload = {"op": "arm_release", "owner": self.arm_owner(), "reason": args["reason"], "force": False}
             if self.arm_lease_id:
                 record["reservation_id"] = payload["reservation_id"] = self.arm_lease_id
@@ -1499,9 +1522,9 @@ class RobotRuntime:
             reply = await self.rpc(payload, ARM_MODE_RPC_MS)
             record["release_acknowledged"] = reply.get("accepted") is True
             if self.arm_outlet_absent(reply):
-                record["receipt"] = {"ok": True, "request_id": rid, "released": True, "state": "unavailable",
-                                     "reason": reply.get("error", "arm_outlet_unavailable"),
-                                     "arm_outcome_unknown": False}
+                record["receipt"] = {**failure("arm_outlet_unavailable", dispatched=False),
+                                     "request_id": rid, "released": False, "state": "unavailable",
+                                     "arm_outcome_unknown": True, "completed": False}
             elif "accepted" not in reply or reply.get("transport_unknown") or reply.get("outcome_unknown"):
                 record["receipt"] = {**failure(reply.get("error", "arm_outlet_timeout"), arm_outcome_unknown=True),
                                      "request_id": rid}
@@ -1509,27 +1532,38 @@ class RobotRuntime:
                 record["receipt"] = {**failure(reply.get("error", "arm_release_refused")), "request_id": rid,
                                      "arm_outcome_unknown": False}
             elif "mode_restore_confirmed" in reply:
-                record["receipt"] = {"request_id": rid, "ok": bool(reply.get("ok")),
+                confirmed = (reply.get("ok") is True and reply.get("released") is True
+                             and reply.get("mode_restore_confirmed") is True
+                             and not (reply.get("arm") or {}).get("fault"))
+                record["receipt"] = {"request_id": rid, "ok": confirmed,
                                      "released": bool(reply.get("released")),
                                      "state": (reply.get("arm") or {}).get("state", "unknown"),
-                                     "arm_outcome_unknown": not reply.get("released"),
+                                     "arm_outcome_unknown": not confirmed,
                                      **{key: reply[key] for key in ("mode_restore_confirmed", "restored_mode", "error")
                                         if key in reply}}
+                if not confirmed:
+                    record["receipt"].setdefault("error", "arm_official_handback_unconfirmed")
             else:
                 arm, deadline = reply.get("arm") or {}, self.clock() + 4.0
                 while arm.get("state") != "released" and self.clock() < deadline:
                     await asyncio.sleep(0.05)
                     arm = await self.arm_state()
                 released = arm.get("state") == "released"
-                record["receipt"] = {"ok": released, "request_id": rid, "released": released,
-                                     "state": arm.get("state", "unknown"), "arm_outcome_unknown": not released}
-                if not released:
-                    record["receipt"]["error"] = "arm_release_not_confirmed"
+                # Older outlets can report that SDK ownership ended, but cannot
+                # confirm the official locomotion mode was restored. Do not
+                # turn that partial fact (or a manual takeover) into completion.
+                record["receipt"] = {"ok": False, "request_id": rid, "released": released,
+                                     "state": arm.get("state", "unknown"), "arm_outcome_unknown": True,
+                                     "mode_restore_confirmed": False, "completed": False,
+                                     "error": arm.get("fault") or ("arm_official_handback_unconfirmed" if released
+                                                                   else "arm_release_not_confirmed")}
             if record["receipt"].get("released"):
                 self.arm_engaged = False
                 self.arm_lease_id = None
                 if reply.get("mode_restore_confirmed"):
                     self.close_released_steps()
+            if lowered:
+                record["receipt"]["arms_lowered"] = True
             self.save()
             return record["receipt"]
 
@@ -1649,12 +1683,35 @@ class RobotRuntime:
 
     async def submit_arm(self, tool, args):
         reply = await self.rpc({"op": "arm_submit", "tool": tool, "args": args, "client": self.task_id}, 2000)
-        if reply.get("ok") is True:
-            return {"ok": True}
-        error = reply.get("error") or "arm_dispatch_unavailable"
-        if error in ("unknown request", "unexpected_request"):
-            error = "arm_dispatch_update_required"
-        return {"ok": False, "error": error}
+        if tool == "robot_stop":
+            return reply if reply.get("ok") else {"ok": False, "error": reply.get("error") or "arm_dispatch_unavailable"}
+        rid = args["request_id"]
+        if reply.get("terminal") is True:
+            return {key: value for key, value in reply.items() if key != "terminal"}
+        if not reply.get("ok"):
+            error = reply.get("error") or "arm_dispatch_unavailable"
+            if error in ("unknown request", "unexpected_request"):
+                error = "arm_dispatch_update_required"
+            return {**reply, "ok": False, "completed": False, "request_id": rid, "error": error}
+        # Each bridge call is short: waiting here leaves the bridge command lane,
+        # other MCP sessions, and explicit stop/replacement requests responsive.
+        deadline = time.monotonic() + COMPLETION_TIMEOUT_S + 30.0
+        replayed = reply.get("replayed") is True
+        while time.monotonic() < deadline:
+            polled = await self.rpc({"op": "arm_submission_query", "client": self.task_id,
+                                     "request_id": rid}, 2000)
+            if polled.get("terminal") is True:
+                result = {key: value for key, value in polled.items() if key != "terminal"}
+                if replayed:
+                    result["replayed"] = True
+                return result
+            if polled.get("error") in ("unknown request", "unexpected_request", "arm_dispatch_unavailable"):
+                return {"ok": False, "completed": False, "request_id": rid,
+                        "error": "arm_dispatch_update_required" if polled["error"] != "arm_dispatch_unavailable"
+                                 else polled["error"], "arm_outcome_unknown": True}
+            await asyncio.sleep(0.1)
+        return {"ok": False, "completed": False, "request_id": rid, "status": "timed_out",
+                "error": "arm_completion_timeout", "arm_outcome_unknown": True}
 
     async def close(self, cancel=True):
         safe_emit(self.journal, "runtime.closing", task_id=self.task_id,

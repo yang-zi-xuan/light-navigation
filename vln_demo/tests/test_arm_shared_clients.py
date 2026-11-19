@@ -78,9 +78,12 @@ class SharedArmClients(unittest.IsolatedAsyncioTestCase):
                 cmd = [sys.executable, "-m", "agent_harness.codex_cli", "--state-dir", directory,
                        "--session", "second", tool, json.dumps(args)]
                 result = await asyncio.to_thread(subprocess.run, cmd, cwd=ROOT, env=env,
-                                                 capture_output=True, text=True, timeout=15)
+                                                 capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(result.stdout, "")
+                receipt = json.loads(result.stdout)
+                self.assertTrue(receipt["completed"], receipt)
+                self.assertEqual(receipt["status"], "finished")
+                return receipt
 
             def finished_moves():
                 return [c.args[0] for c in arm.request.call_args_list if c.args[0]["op"] == "arm_move"]
@@ -90,18 +93,25 @@ class SharedArmClients(unittest.IsolatedAsyncioTestCase):
                     await client.initialize()
                     sent = await client.call_tool("robot_arm_move", first)
                     self.assertFalse(sent.is_error, sent.content)
-                    self.assertEqual(sent.content, [])
+                    receipt = json.loads(sent.content[0].text)
+                    self.assertEqual(receipt["request_id"], "raise")
+                    self.assertTrue(receipt["completed"], receipt)
+                    self.assertEqual(receipt["status"], "finished")
                     await asyncio.to_thread(sim.wait, lambda a: len(finished_moves()) == 1 and
                                             a["state"] == "holding", 12)
                     await cli("robot_arm_move", first)
                     await asyncio.to_thread(sim.wait, lambda a: len(finished_moves()) == 2 and
                                             a["state"] == "holding", 12)
-                    await cli("robot_arm_move", first)
+                    replay = await cli("robot_arm_move", first)
+                    self.assertTrue(replay["replayed"])
             self.assertEqual(sim.state()["state"], "holding")
+            for side, sign in (("left", 1), ("right", -1)):
+                await cli("robot_arm_move", {"request_id": "lower-" + side, "reason": "lower before handback",
+                                            "side": side, "x": .04, "y": sign * .25, "z": -.12})
             await cli("robot_arm_release", {"request_id": "release", "reason": "finished"})
             await asyncio.to_thread(sim.wait, lambda a: a["state"] == "released")
             self.assertTrue(await asyncio.to_thread(restored.wait, 3))
-            self.assertEqual(len(finished_moves()), 2)
+            self.assertEqual(len(finished_moves()), 4)
             self.assertNotEqual(finished_moves()[0]["id"], finished_moves()[1]["id"])
             lidar.clear_for_arm.assert_called_once()
 

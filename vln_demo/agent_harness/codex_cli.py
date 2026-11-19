@@ -14,7 +14,6 @@ import sys
 import tempfile
 
 from .codex_runtime import RobotRuntime
-from .arm_submission import ARM_ACTIONS
 from .codex_tools import TOOLS
 
 
@@ -96,8 +95,7 @@ def main(argv=None):
             data = asyncio.run(run(args, directory, saved, lambda value: atomic_json(path, value)))
         except Exception as exc:
             data = {"ok": False, "error": str(exc).split("\n")[0][:500]}
-    if args.tool not in ARM_ACTIONS or not data.get("ok"):
-        print(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+    print(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
     if not data.get("ok"):
         sys.exit(1)
 

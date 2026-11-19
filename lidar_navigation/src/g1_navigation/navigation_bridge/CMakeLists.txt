@@ -146,6 +146,8 @@ if(BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/config/g1_arm_model.json)
   add_test(NAME test_arm_pelvis_and_gravity_control COMMAND test_arm_outlet_core
     ${CMAKE_CURRENT_SOURCE_DIR}/config/g1_arm_model.json --pelvis-and-gravity-only)
+  add_test(NAME test_arm_measured_completion COMMAND test_arm_outlet_core
+    ${CMAKE_CURRENT_SOURCE_DIR}/config/g1_arm_model.json --completion-only)
   add_executable(test_arm_sdk_startup test/test_arm_sdk_startup.cpp)
   target_compile_features(test_arm_sdk_startup PRIVATE cxx_std_17)
   target_compile_options(test_arm_sdk_startup PRIVATE -UNDEBUG)

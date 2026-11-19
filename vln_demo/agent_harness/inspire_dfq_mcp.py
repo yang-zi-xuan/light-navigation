@@ -22,8 +22,8 @@ from .inspire_dfq_broker import BrokerClient
 INSTRUCTIONS = """因时 RH56DFQ 独立手指接口。默认只读，启动参数 --actuate 启用动作。
 多个进程可共享左右手。move 发送六轴目标，顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转，均为 0–1000。
 前五轴 0 为收拢端，1000 为伸展端。thumb_rotation 控制拇指侧摆。
-move_axis 发送单轴目标，食指张开时可自动移动拇指让路。duration_s 是每段让路的等待时间，默认 2 秒。
-stop 尝试保持当前实测位置，可指定手或单指。动作提交后立即返回空内容。
+move_axis 发送单轴目标，食指张开时可自动移动拇指让路。duration_s 是每段动作（含最终目标）的到位等待上限，默认 2 秒。
+stop 尝试保持当前实测位置，可指定手或单指。动作等待实测到位后返回简短回执；completed=true 才表示完成，超时、被替换或失败会明确返回，写入成功不等于到位。
 每个新动作使用唯一 request_id。重发相同请求使用原 ID，以免重复执行。状态 255 表示该轴未报告。
 """
 
@@ -31,8 +31,8 @@ _NAMES = {"inspire_dfq_" + operation: "inspire_hand_" + operation
           for operation in ("state", "move", "stop")}
 _DESCRIPTIONS = {
     "state": "RH56DFQ 实测角度、温度及原始电流/力数据。状态 255 表示该轴未报告。side 默认 both。",
-    "move": "提交一只手的六轴目标，顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转。需启用 --actuate。",
-    "stop": "提交保持当前位置的指令。side 默认 both；指定单手时可用 finger 只保持该指。需启用 --actuate。",
+    "move": "发送一只手的六轴目标并等待实测到位回执，顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转。需启用 --actuate。",
+    "stop": "保持当前位置并返回实测保持确认。side 默认 both；指定单手时可用 finger 只保持该指。需启用 --actuate。",
 }
 TOOLS = {}
 for _name, _old_name in _NAMES.items():
@@ -47,16 +47,16 @@ _stop_schema["allOf"] = [{"if": {"required": ["finger"]}, "then": {
 _move_properties = TOOLS["inspire_dfq_move"]["inputSchema"]["properties"]
 _angle_direction = "弯曲轴 0 为收拢端，1000 为伸展端。thumb_rotation 控制拇指侧摆。"
 _move_properties["angles"]["description"] = "依次为小指、无名指、中指、食指、拇指弯曲、拇指旋转。" + _angle_direction
-_move_properties["duration_s"].update(default=2.0, description="整手发送时可省略。此参数仅用于单轴食指绕行。")
+_move_properties["duration_s"].update(default=2.0, description="每段动作（含最终目标）的到位等待上限，单位秒，默认 2 秒。")
 TOOLS["inspire_dfq_move_axis"] = {
-    "description": "给 finger 指定的轴发送 0–1000 的整数目标 angle。食指路径受阻时可先移动拇指让路。提交后即可发送下一条指令。需启用 --actuate。",
+    "description": "给 finger 指定的轴发送 0–1000 的整数目标 angle 并等待实测到位回执。食指路径受阻时可先移动拇指让路。需启用 --actuate。",
     "read_only": False,
     "inputSchema": {
         "type": "object",
         "properties": {
             **{key: copy.deepcopy(_move_properties[key])
                for key in ("request_id", "reason", "side")},
-            "duration_s": {**_move_properties["duration_s"], "description": "等待每段拇指让路动作的最长秒数，默认 2 秒。"},
+            "duration_s": copy.deepcopy(_move_properties["duration_s"]),
             "finger": {"type": "string", "enum": list(_FINGERS)},
             "angle": {**_move_properties["angles"]["items"], "description": _angle_direction},
         },
@@ -98,7 +98,14 @@ def create_server(controller):
     async def call_tool(ctx, params):
         data = await dispatch_tool(controller, params.name, params.arguments or {})
         if data is None:
-            return CallToolResult(content=[])
+            data = {"ok": False, "status": "outcome_unknown", "completed": False,
+                    "outcome_unknown": True, "error": "missing_completion_receipt"}
+        if params.name != "inspire_dfq_state":
+            data = {key: value for key, value in data.items() if key in (
+                "ok", "request_id", "side", "finger", "status", "completed", "reached",
+                "accepted", "angle_acknowledged", "physical_hold_confirmed", "error", "outcome_unknown")}
+            data.setdefault("request_id", (params.arguments or {}).get("request_id"))
+            data.setdefault("completed", False)
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(
             data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))],
             isError=not bool(data.get("ok")))
@@ -165,7 +172,7 @@ def parser():
     result.add_argument("--speed-limit", type=int, default=100, help="Raw protocol cap, not radians/second (default 100).")
     action = result.add_mutually_exclusive_group()
     action.add_argument("--status", action="store_true", help="Print read-only JSON state and exit.")
-    action.add_argument("--move", choices=("left", "right"), help="Submit a hand target.")
+    action.add_argument("--move", choices=("left", "right"), help="Move to a hand target and return measured completion.")
     action.add_argument("--stop", choices=("left", "right", "both"), help="Cancel and request measured-position hold, then exit.")
     target = result.add_mutually_exclusive_group()
     target.add_argument("--angles", nargs=6, type=int, metavar="RAW", help="Six target integers, each 0..1000, for --move.")
@@ -173,7 +180,7 @@ def parser():
     result.add_argument("--angle", type=int, metavar="RAW", help="One target integer, 0..1000; required with --move --finger, forbidden for --stop.")
     result.add_argument("--request-id", help="Unique ID for --move/--stop.")
     result.add_argument("--reason", help="Reason for --move/--stop.")
-    result.add_argument("--duration-s", type=float, help="Seconds to allow each prerequisite thumb movement on an index detour (0.5..15, default 2).")
+    result.add_argument("--duration-s", type=float, help="Seconds to confirm each movement, including the final target (0.5..15, default 2).")
     return result
 
 

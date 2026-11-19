@@ -15,7 +15,6 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent, Tool, ToolAnnotations
 
 from .codex_runtime import RobotRuntime
-from .arm_submission import ARM_ACTIONS
 from .codex_tools import TOOLS
 from .model_projection import compact_codex_result
 from .navigation_manual import read_manual
@@ -76,8 +75,6 @@ def create_server(runtime):
 
     async def call_tool(ctx, params):
         data, images = await runtime.call(params.name, params.arguments or {})
-        if params.name in ARM_ACTIONS and data.get("ok"):
-            return CallToolResult(content=[])
         model_data = compact_codex_result(params.name, data)
         content = [TextContent(type="text", text=json.dumps(model_data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))]
         content.extend(ImageContent(type="image", data=frame["data"], mimeType=frame["mime_type"])

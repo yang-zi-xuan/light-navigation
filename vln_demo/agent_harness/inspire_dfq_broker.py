@@ -21,6 +21,7 @@ from .inspire_dfq_control import InspireDFQController
 
 IDLE_SECONDS = 30
 QUEUE_LIMIT = 32
+COMPLETION_TIMEOUT_S = 90
 
 
 def _options(left_port=None, right_port=None, left_id=1, right_id=1, actuate=False,
@@ -82,9 +83,16 @@ class BrokerClient:
             writer.write(_line([self.options, name, arguments]))
             await writer.drain()
             # Once submitted, never reconnect and repeat an uncertain request.
-            reply = await asyncio.wait_for(reader.readline(), 15)
+            try:
+                reply = await asyncio.wait_for(reader.readline(), COMPLETION_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                return {"ok": False, "request_id": arguments.get("request_id"),
+                        "status": "outcome_unknown", "completed": False,
+                        "error": "completion_receipt_timeout", "outcome_unknown": True}
             if not reply:
-                raise ConnectionError("DFQ service disconnected before confirming submission")
+                return {"ok": False, "request_id": arguments.get("request_id"),
+                        "status": "outcome_unknown", "completed": False,
+                        "error": "completion_receipt_disconnected", "outcome_unknown": True}
             return json.loads(reply)
         finally:
             writer.close()
@@ -96,6 +104,7 @@ class _CommandService:
         self.controller, self.options = controller, options
         self.pending = {}
         self.tails = {}
+        self.state_lock = asyncio.Lock()
         self.reader = sqlite3.connect(str(controller.state_dir / "receipts.sqlite3"))
         self.reader.execute("PRAGMA query_only=ON")
 
@@ -127,7 +136,10 @@ class _CommandService:
         side = arguments.get("side", "both")
         sides = ("left", "right") if side == "both" else (side,)
         if name == "inspire_dfq_state":
-            result = await self.schedule(sides, self.controller.state, arguments)
+            # The controller returns cached feedback when its serial port is
+            # busy. A state call must not wait behind a whole move timeout.
+            async with self.state_lock:
+                result = await asyncio.to_thread(self.controller.state, **arguments)
             result["actuate"] = options["actuate"]
             return result
         if options["actuate"] is not True:
@@ -144,12 +156,14 @@ class _CommandService:
         signature = self.controller.submission_signature(operation, arguments)
         existing = self.pending.get(request_id)
         if existing is not None:
-            return None if existing[0] == signature else {"ok": False, "error": "request_id_conflict"}
+            if existing[0] != signature:
+                return {"ok": False, "error": "request_id_conflict"}
+            return await asyncio.shield(existing[-1])
         # A separate SQLite reader avoids blocking submissions on serial I/O
         # under the controller mutex and also deduplicates across broker restarts.
-        existing = self.reader.execute("SELECT signature FROM requests WHERE id=?", (request_id,)).fetchone()
+        existing = self.reader.execute("SELECT signature, receipt FROM requests WHERE id=?", (request_id,)).fetchone()
         if existing:
-            return None if existing[0] == signature else {"ok": False, "error": "request_id_conflict"}
+            return json.loads(existing[1]) if existing[0] == signature else {"ok": False, "error": "request_id_conflict"}
         if len(self.pending) >= QUEUE_LIMIT and not operation.startswith("stop"):
             return {"ok": False, "error": "hand_queue_full"}
         cancelled = threading.Event()
@@ -170,7 +184,9 @@ class _CommandService:
                 logging.error("DFQ worker failed for %s", request_id, exc_info=done.exception())
 
         task.add_done_callback(finished)
-        return None
+        # Waiting clients do not own the worker lifetime: disconnecting or
+        # cancelling one waiter must not abandon a submitted physical action.
+        return await asyncio.shield(task)
 
 
 async def serve_broker(options, *, controller_factory=InspireDFQController):
