@@ -20,6 +20,7 @@ from PIL import Image
 
 from agent_harness.codex_tools import TOOLS
 from agent_harness.navigation_manual import read_manual
+from agent_harness.robot_controller import _process_start_time
 from test_codex_runtime import Backend
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,6 +83,61 @@ class FakeRobot:
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_automatic_connection_initializes_from_live_official_before_start_record(self):
+        robot = FakeRobot()
+        self.addCleanup(robot.close)
+        robot.backend.state['control'] = {'available': True, 'controller': 'official'}
+        with tempfile.TemporaryDirectory() as directory:
+            parameters = StdioServerParameters(command=sys.executable,
+                args=['-m', 'agent_harness.codex_mcp'], cwd=str(ROOT),
+                env={**robot.env(), 'LONGAN_CONTROLLER_FILE': str(Path(directory) / 'missing.json')})
+            async with stdio_client(parameters) as (read, write):
+                async with ClientSession(read, write) as client:
+                    initialized = await client.initialize()
+                    self.assertIn('## 手臂', initialized.instructions)
+                    self.assertIn('robot_arm_move', {t.name for t in (await client.list_tools()).tools})
+                    self.assertFalse(robot.backend.motions())
+
+    async def test_stdio_reloads_catalogue_and_calibration_after_fusion_starts(self):
+        robot = FakeRobot()
+        self.addCleanup(robot.close)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'controller.json'
+            parameters = StdioServerParameters(command=sys.executable,
+                args=['-m', 'agent_harness.codex_mcp'], cwd=str(ROOT),
+                env={**robot.env(), 'LONGAN_CONTROLLER_FILE': str(path)})
+            changed = asyncio.Event()
+
+            async def notification(message):
+                if getattr(message, 'method', None) == 'notifications/tools/list_changed':
+                    changed.set()
+
+            async with stdio_client(parameters) as (read, write):
+                async with ClientSession(read, write, message_handler=notification) as client:
+                    init = await client.initialize()
+                    self.assertTrue(init.capabilities.tools.list_changed)
+                    self.assertNotIn('robot_arm_move', {t.name for t in (await client.list_tools()).tools})
+                    old_token = payload(await client.call_tool('robot_status', {}))['observation_token']
+                    path.write_text(json.dumps({'controller': 'official', 'end_effector': 'inspire_dfq',
+                        'owner_pid': os.getpid(), 'owner_start_time': _process_start_time(os.getpid(), '/proc')}))
+                    await asyncio.wait_for(changed.wait(), 5)
+                    names = {t.name for t in (await client.list_tools()).tools}
+                    self.assertTrue({'robot_arm_move', 'robot_arm_release', 'robot_arm_step'} <= names)
+                    args = {'request_id': 'after-start', 'reason': 'test profile',
+                            'segments': [{'forward_m': .3}], 'observation_token': old_token}
+                    refused = payload(await client.call_tool('robot_move', args))
+                    self.assertEqual(refused['error'], 'observation_controller_changed')
+                    self.assertFalse(robot.backend.motions())
+                    args['observation_token'] = payload(await client.call_tool('robot_status', {}))['observation_token']
+                    self.assertTrue(payload(await client.call_tool('robot_move', args))['accepted'])
+                    sent, = robot.backend.motions()
+                    self.assertEqual(sent['controller'], 'official')
+                    self.assertAlmostEqual(sent['segments'][0]['duration_s'], .5)
+                    changed.clear()
+                    path.unlink()
+                    await asyncio.wait_for(changed.wait(), 5)
+                    self.assertNotIn('robot_arm_move', {t.name for t in (await client.list_tools()).tools})
+
     async def test_disabled_sources_and_pixels_are_absent_and_rejected_before_bridge(self):
         robot = FakeRobot()
         try:

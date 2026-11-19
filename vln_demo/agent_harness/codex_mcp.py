@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
-from pathlib import Path
 import signal
 import sys
 
 import anyio
 from mcp.server import Server
+from mcp.server.lowlevel.server import NotificationOptions
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent, Tool, ToolAnnotations
 
@@ -19,11 +20,43 @@ from .model_projection import compact_codex_result
 from .navigation_manual import read_manual
 
 
-# CODEX.md links to this packaged source; MCP and handoff use identical instructions.
+# Also imported by manual consumers outside the stdio server.
 INSTRUCTIONS = read_manual()
 
+
 def create_server(runtime):
+    session = None
+    advertised_controller = None
+
+    async def watch_tools():
+        nonlocal advertised_controller
+        while True:
+            await anyio.sleep(1)
+            if session is None:
+                continue
+            runtime.refresh_controller()
+            if runtime.controller != advertised_controller:
+                advertised_controller = runtime.controller
+                try:
+                    await session.send_tool_list_changed()
+                except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                    return
+
+    @asynccontextmanager
+    async def lifespan(server):
+        async with anyio.create_task_group() as group:
+            if runtime.follow_controller:
+                group.start_soon(watch_tools)
+            try:
+                yield
+            finally:
+                group.cancel_scope.cancel()
+
     async def list_tools(ctx, params):
+        nonlocal session, advertised_controller
+        runtime.refresh_controller()
+        session = ctx.session
+        advertised_controller = runtime.controller
         client = ctx.session.client_params
         is_claude_code = client is not None and client.client_info.name == "claude-code"
         tools = []
@@ -48,7 +81,8 @@ def create_server(runtime):
                        for frame in images)
         return CallToolResult(content=content, isError=not bool(data.get("ok")))
 
-    return Server("longan-robot", version="1.0.0", instructions=INSTRUCTIONS,
+    return Server("longan-robot", version="1.0.0", instructions=read_manual(controller=runtime.controller),
+                  lifespan=lifespan,
                   get_tool_input_schema=lambda name: (getattr(runtime, "tools", None) or TOOLS).get(name, {}).get("inputSchema"),
                   on_list_tools=list_tools, on_call_tool=call_tool)
 
@@ -68,6 +102,11 @@ async def serve():
         loop.add_signal_handler(sig, request_shutdown)
     runtime = RobotRuntime(os.getenv("VLN_MOTION_BACKEND", "lidar"),
                            task_id=os.getenv("LONGAN_NAVIGATION_TASK_ID"))
+    # The usual launcher can connect to an existing outlet before a valid
+    # lifecycle record is visible. Discover its profile before initialize.
+    if (runtime.follow_controller and runtime.selection_key[0] == "default"
+            and os.getenv("LONGAN_CONTROLLER_FILE")):
+        runtime.refresh_controller(await runtime.state())
     server = create_server(runtime)
     # MCP's generic AsyncFile reader waits in a non-cancellable readline worker.
     # A pipe that stays open after SIGTERM would delay owner cancellation forever.
@@ -88,7 +127,8 @@ async def serve():
 
     try:
         async with stdio_server(stdin=Input()) as (read_stream, write_stream):
-            await server.run(read_stream, write_stream, server.create_initialization_options())
+            await server.run(read_stream, write_stream, server.create_initialization_options(
+                notification_options=NotificationOptions(tools_changed=runtime.follow_controller)))
     finally:
         stopping = True
         pipe_transport.close()

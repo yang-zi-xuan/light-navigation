@@ -256,6 +256,24 @@ print(json.dumps({"camera": camera, "source": manual.filter_manual(raw, camera),
 
 
 class RuntimeControllerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_automatic_connection_adopts_fresh_outlet_and_preserves_arm_disable(self):
+        fake = Backend()
+        with patch.dict(os.environ, {'LONGAN_CONTROLLER_FILE': '', 'LONGAN_CONTROLLER': '', 'LONGAN_ARM': '0'}):
+            runtime = RobotRuntime(request=fake.request)
+            fake.state['control'] = {'available': False, 'controller': 'official'}
+            await runtime.status()
+            self.assertEqual(runtime.controller, 'custom')
+            fake.state['control']['available'] = True
+            status = await runtime.status()
+            self.assertEqual(runtime.controller, 'official')
+            self.assertNotIn('arm', status)
+            self.assertNotIn('robot_arm_move', runtime.tools)
+            self.assertNotIn('controller_changed', status)
+            receipt, _ = await runtime.call('robot_move', {'request_id': 'one', 'reason': 'test',
+                'observation_token': status['observation_token'], 'segments': [{'forward_m': .3}]})
+            self.assertTrue(receipt['accepted'], receipt)
+            self.assertEqual(fake.motions()[0]['controller'], 'official')
+
     async def move(self, controller):
         fake = Backend()
         runtime = RobotRuntime(request=fake.request, controller=controller)

@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from .arm_control import valid_arm_step
 from .codex_tools import ACTIVE_CONTROLLER, ACTIVE_POCKET_CAMERA, catalogue, validate
 from .motion_plan import MovePlanError, plan_move
-from .robot_controller import CONTROLLERS, active_end_effector, arm_enabled
+from .robot_controller import CONTROLLERS, active_end_effector, active_selection, arm_enabled
 from .decision_journal import DecisionJournal, safe_emit
 
 
@@ -110,10 +110,10 @@ class RobotRuntime:
         if backend not in ("lidar", "direct"):
             raise ValueError("backend must be lidar or direct")
         self.backend, self.request, self.clock = backend, request or transport, clock
-        # The locomotion controller this tool set was loaded for. It is fixed for
-        # the life of the connection; the outlet reports the one actually running.
-        self.controller = controller or ACTIVE_CONTROLLER
-        # None: the catalogue loaded for this process, looked up at each call.
+        selection = active_selection()
+        self.follow_controller = controller is None and selection["source"] != "environment"
+        self.selection_key = (selection["source"], selection["controller"])
+        self.controller = controller or selection["controller"]
         self.tools = (None if self.controller == ACTIVE_CONTROLLER
                       else catalogue(ACTIVE_POCKET_CAMERA, self.controller)[1])
         self.checkpoint = checkpoint or (lambda _: None)
@@ -164,6 +164,21 @@ class RobotRuntime:
     def save(self):
         self.checkpoint(self.export())
 
+    def refresh_controller(self, state=None):
+        """Follow the fusion launch record and fresh outlet feedback on automatic connections."""
+        if not self.follow_controller:
+            return
+        selection = active_selection()
+        key = (selection["source"], selection["controller"])
+        selected = self.controller if key == self.selection_key else selection["controller"]
+        self.selection_key = key
+        control = (state or {}).get("control") or {}
+        if control.get("available") and control.get("controller") in CONTROLLERS:
+            selected = control["controller"]
+        if selected != self.controller:
+            self.controller = selected
+            self.tools = catalogue(ACTIVE_POCKET_CAMERA, selected)[1]
+
     async def rpc(self, payload, timeout_ms=4500):
         try:
             return await asyncio.to_thread(self.request, payload, timeout_ms)
@@ -174,6 +189,7 @@ class RobotRuntime:
         return await self.rpc({"op": "lidar_state" if self.backend == "lidar" else "status"}, 800)
 
     def bind(self, state, view=None):
+        self.refresh_controller(state)
         session_key = "map_session_id" if self.backend == "lidar" else "bridge_session_id"
         # With the lidar group down, the actuator bridge still answers: a direct
         # move only needs proof that this owner looked before moving.
@@ -183,7 +199,7 @@ class RobotRuntime:
             return None
         token = uuid.uuid4().hex
         entry = {session_key: state.get(session_key), "control_epoch": state.get("control_epoch"),
-                 "created": self.clock(), "owner": self.owner}
+                 "created": self.clock(), "owner": self.owner, "controller": self.controller}
         pose = state.get("pose")
         if isinstance(pose, dict) and all(self.pose_number(pose.get(k)) for k in ("x", "y")):
             # Where the robot stood when this observation was taken.
@@ -219,14 +235,18 @@ class RobotRuntime:
         reads = [self.state()]
         if want_sensors:
             reads.append(self.rpc("snapshot", 800))
-        if arm_enabled(self.controller):
+        requested_arm = arm_enabled(self.controller)
+        if requested_arm:
             reads.append(self.arm_state())
         replies = await asyncio.gather(*reads)
         state = replies[0]
         sensors = replies[1] if want_sensors else None
-        arm = replies[-1] if arm_enabled(self.controller) else None
+        token = self.bind(state)
+        arm = None
+        if arm_enabled(self.controller):
+            arm = replies[-1] if requested_arm else await self.arm_state()
         result = {"ok": bool(state.get("ok")), "backend": self.backend,
-                  "state": compact_state(state), "observation_token": self.bind(state)}
+                  "state": compact_state(state), "observation_token": token}
         if sections:
             result["sections"] = sections
         if arm is not None:
@@ -252,8 +272,8 @@ class RobotRuntime:
         if live not in CONTROLLERS or live == self.controller:
             return None
         return {"tools_loaded_for": self.controller, "running": live,
-                "effect": "walking speeds, open-loop amounts and the arm tools follow the controller "
-                          "these tools were loaded for; reconnect the navigation MCP to load the running one"}
+                "effect": "Use the running controller's profile for walking and arm tools. "
+                          "Check the controller override if this connection is pinned."}
 
     async def observation(self, source):
         if source in {"map_grid", "map_local", "map_overview", "gps"}:
@@ -406,7 +426,7 @@ class RobotRuntime:
             raise ValueError("pixel_outside_local_circle")
         return x, y
 
-    async def motion(self, name, args):
+    async def motion(self, name, args, planned_for):
         relative = name == "robot_relative_goal"
         direct = name == "robot_move" or (relative and args["method"] == "direct")
         # The direct backend only drives joystick steps; the lidar backend takes
@@ -445,7 +465,7 @@ class RobotRuntime:
                         if "speed_m_s" in args:
                             segment["speed_m_s"] = args["speed_m_s"]
                         segments = [segment]
-                    move_plan, wire_segments = plan_move(segments, self.controller)
+                    move_plan, wire_segments = plan_move(segments, planned_for)
                 except MovePlanError as exc:
                     return failure(exc.code, detail=str(exc), dispatched=False)
                 if self.backend == "direct" and len(wire_segments) != 1:
@@ -459,6 +479,11 @@ class RobotRuntime:
             # lidar target uses the pose recorded in the same map and epoch.
             binding = await (self.check_binding(token, strict=True)
                              if direct or relative else self.check_binding(token))
+            if direct:
+                self.refresh_controller()
+                if self.controller != planned_for or binding.get("controller") != planned_for:
+                    return failure("observation_controller_changed", dispatched=False,
+                                   detail="get robot_status or robot_observe for a new observation_token")
             if relative and not direct:
                 pose = binding.get("pose") or {}
                 if ("yaw" not in pose or not binding.get("map_session_id")
@@ -485,7 +510,7 @@ class RobotRuntime:
                            "plan": move_plan,
                            # The joystick values only mean these amounts on this controller;
                            # the bridge refuses them when the outlet drives the other one.
-                           "controller": self.controller,
+                           "controller": planned_for,
                            "archive_context": {"task_id": self.task_id, "request_id": rid, "tool": name}}
             else:
                 queue_operation = {"robot_set_final": 2, "robot_append_final": 5, "robot_add_waypoint": 1,
@@ -1457,6 +1482,7 @@ class RobotRuntime:
         requested_ns = time.time_ns()
         archive_args = None
         try:
+            self.refresh_controller()
             validate(name, args, self.tools)
             if name in {"robot_observe", "robot_camera", "set_phone_navigation_view", "set_pocket4_view"}:
                 archive_args = copy.deepcopy(args)
@@ -1478,7 +1504,7 @@ class RobotRuntime:
                 data, images = await self.arm_release(args), []
             elif name in ("robot_move", "robot_relative_goal", "robot_goal", "robot_set_final", "robot_append_final",
                           "robot_add_waypoint", "robot_remove_waypoints"):
-                data, images = await self.motion(name, args), []
+                data, images = await self.motion(name, args, self.controller), []
             elif name == "robot_query":
                 async with self.lock:
                     data, images = await self.query(**args), []
