@@ -135,36 +135,6 @@ def _geometry(side):
     return _Geometry(side)
 
 
-def index_tip_in_wrist(side, index_angle):
-    """Return the DFQ index pad centre and its model frame relative to wrist yaw.
-
-    The fixed mounting joints are L/R_base_link_joint in the same Unitree URDF
-    as GEOMETRY. In each Link16 STL, the pad point averages the unique vertices
-    within 1 mm of the link's distal Y extreme (left -Y, right +Y). The axis
-    from the last joint to that point is a model estimate of pointing direction.
-    """
-    from .arm_kinematics import rpy_matrix
-
-    side_geometry = {
-        "left": ((0, 0, math.pi / 2), [-0.00029229, -0.04483078, -0.00501079]),
-        "right": ((math.pi, 0, -math.pi / 2), [-0.00078574, 0.04483872, -0.00499295]),
-    }
-    mount_angles, pad = side_geometry[side]
-    # Only the index actuator affects its two joints. Use the same coupling
-    # and normalized actuator mapping as the hand's clearance planner.
-    positions = np.zeros((1, 6))
-    positions[0, INDEX] = index_angle
-    rotations, translations = _geometry(side).link_poses(positions)
-    mount = rpy_matrix(mount_angles)
-    last_link = mount @ rotations[6][0]
-    distal = last_link @ pad
-    tip = [0.0415, 0, 0] + mount @ translations[6][0] + distal
-    forward = distal / np.linalg.norm(distal)
-    lateral = np.cross(last_link[:, 2], forward)
-    lateral /= np.linalg.norm(lateral)
-    return tip, np.column_stack((forward, lateral, np.cross(forward, lateral)))
-
-
 def _separating(gaps):
     best = np.minimum(np.maximum.accumulate(gaps), _CLEARANCE_M)
     return np.all(gaps >= best - _ESCAPE_NOISE_M)

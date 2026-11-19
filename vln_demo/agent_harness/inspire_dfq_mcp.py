@@ -38,7 +38,7 @@ stop 显式尝试保持实测位置，physical_hold_confirmed 表示反馈确认
 _NAMES = {"inspire_dfq_" + operation: "inspire_hand_" + operation
           for operation in ("state", "move", "stop", "query")}
 _DESCRIPTIONS = {
-    "state": "只读检查 RH56DFQ 实测角度、错误、温度及原始电流/力反馈。先核对 actuate、目标手的 available 和 positions。按键是否被触动需要独立的接触证据。状态 255 表示该轴未报告。side 默认 both。",
+    "state": "只读检查 RH56DFQ 实测角度、错误、温度及原始电流/力反馈。先核对 actuate、目标手的 available 和 positions。状态 255 表示该轴未报告。side 默认 both。",
     "move": "向一只 RH56DFQ 发送六轴目标。angles 依次为小指、无名指、中指、食指、拇指弯曲、拇指旋转。设备确认写入后返回 status=sent、reached=null。下一个目标可用新的 request_id 直接发送。需启用 --actuate。",
     "stop": "取消 RH56DFQ 当前等待，再尝试保持实测位置。side默认both；可在side为left/right时指定finger，只保持该指，其余角度目标不变。省略finger保留整手停止。需显式--actuate；固件保护、错误和温度检查仍启用。检查physical_hold_confirmed 确认保持结果。",
     "query": "用原 request_id 只读查询那次请求的回执，包括已发送、写入错误或结果未知等记录。当前实测指位使用 state 查询。",

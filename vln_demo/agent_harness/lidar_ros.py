@@ -306,7 +306,7 @@ class LidarRosBridge:
         return False
 
     def update_point_pose(self, msg):
-        """Keep the full measured rigid-body odometry used for optical triangulation."""
+        """Keep measured rigid-body odometry to accompany nearby camera frames."""
         stamp = int(msg.header.stamp.sec) * 10**9 + int(msg.header.stamp.nanosec)
         pos, q = msg.pose.pose.position, msg.pose.pose.orientation
         xyz, quat = [pos.x, pos.y, pos.z], [q.w, q.x, q.y, q.z]
@@ -325,18 +325,15 @@ class LidarRosBridge:
                     return
             self.point_pose_history.append((session, stamp, xyz, quat))
 
-    def point_pose_at(self, stamp, session, exposure_interval=None):
+    def point_pose_at(self, stamp, session):
         """Match to this session and distinguish true rest in XYZ and orientation."""
-        start, end = exposure_interval or (stamp, stamp)
         with self.lock:
             nearby = [s for s in getattr(self, "point_pose_history", ())
-                      if s[0] == session and start-400000000 <= s[1] <= end+400000000]
+                      if s[0] == session and abs(s[1] - stamp) <= 400000000]
         if not nearby:
             return None
         _, closest, xyz, quat = min(nearby, key=lambda s: abs(s[1] - stamp))
-        if (abs(closest - stamp) > 150000000
-                or min(abs(s[1]-start) for s in nearby) > 150000000
-                or min(abs(s[1]-end) for s in nearby) > 150000000):
+        if abs(closest - stamp) > 150000000:
             return None
         sample_stamps = sorted(s[1] for s in nearby)
         stable = (sample_stamps[-1]-sample_stamps[0] >= 180000000
@@ -352,7 +349,7 @@ class LidarRosBridge:
                 "quaternion_wxyz": quat, "stationary": stable,
                 "observed_displacement_m": movement_m, "observed_rotation_rad": rotation_rad}
 
-    def pose_at(self, stamp_ns, max_offset_s=1.0, exposure_interval=None):
+    def pose_at(self, stamp_ns, max_offset_s=1.0):
         """Robot pose nearest to a sensor timestamp, for tagging pictures.
 
         Pictures give direction; distances come from the radar map, so the
@@ -387,7 +384,7 @@ class LidarRosBridge:
                 "yaw_deg": round(math.degrees(best["yaw"]), 1), "map_session_id": best.get("session"),
                 "offset_from_image_ms": round(offset_ms), "measured_stamp": best.get("measured_stamp", False),
                 "stationary_at_capture": stable,
-                "navigation_reference": self.point_pose_at(stamp_ns, best.get("session"), exposure_interval)}
+                "navigation_reference": self.point_pose_at(stamp_ns, best.get("session"))}
 
     def history(self, session, since_ns, until_ns):
         with self.lock:
@@ -781,10 +778,7 @@ class LidarRosBridge:
     def request(self, payload):
         op = payload.get("op")
         if op == "lidar_state":
-            result = self.observe()
-            if payload.get("include_point_pose") is True:
-                result["navigation_reference"] = self.point_pose_at(time.time_ns(), result.get("map_session_id"))
-            return result
+            return self.observe()
         if op == "observe_lidar":
             return self.observe(payload.get("include_image", False), payload.get("view", "fused"))
         if op not in self.clients:

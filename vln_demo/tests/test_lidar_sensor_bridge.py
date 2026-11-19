@@ -286,6 +286,28 @@ class LidarSensorBridgeTests(unittest.TestCase):
         self.assertTrue(bridge.localization_jumping("s"))
         self.assertFalse(bridge.localization_jumping("other-session"))
 
+    def test_full_odometry_on_camera_frames_matches_session_time_and_motion(self):
+        from agent_harness.ros_sensor_bridge import with_robot_pose
+        bridge = object.__new__(LidarRosBridge)
+        bridge.lock = threading.Lock()
+        now = time.time_ns()
+        bridge.state_cache = {"map_session_id": "s", "pose_stamp_ns": now,
+                              "pose": {"x": 0., "y": 0., "yaw": 0.}}
+        xyz, quat = [0., 0., 0.], [1., 0., 0., 0.]
+        bridge.point_pose_history = [("s", now + ms * 1_000_000, xyz, quat) for ms in (-280, -180, -80, 20)]
+        frame = with_robot_pose({"ok": True, "stamp_ns": now}, bridge)
+        odom = frame["robot_pose"]["navigation_reference"]
+        self.assertEqual((odom["xyz_m"], odom["quaternion_wxyz"]), (xyz, quat))
+        self.assertEqual(odom["stamp_ns"], now + 20_000_000)
+        self.assertTrue(odom["stationary"])
+        self.assertIsNone(bridge.point_pose_at(now, "other-map"))
+        self.assertIsNone(bridge.point_pose_at(now + 1_000_000_000, "s"))
+        first_stamp = bridge.point_pose_history[0][1]
+        bridge.point_pose_history[0] = ("s", first_stamp, [0., 0., .04], quat)
+        self.assertFalse(bridge.point_pose_at(now, "s")["stationary"])
+        bridge.point_pose_history[0] = ("s", first_stamp, xyz, [math.cos(.03), 0., math.sin(.03), 0.])
+        self.assertFalse(bridge.point_pose_at(now, "s")["stationary"])
+
     def test_pictures_are_tagged_with_the_pose_and_heading_they_were_taken_from(self):
         from agent_harness.ros_sensor_bridge import with_robot_pose
         bridge = object.__new__(LidarRosBridge)

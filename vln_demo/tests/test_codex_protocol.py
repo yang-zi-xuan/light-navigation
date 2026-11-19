@@ -118,7 +118,6 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         robot.backend.request = service
         with tempfile.TemporaryDirectory() as directory:
             env = {**robot.env(), 'LONGAN_CONTROLLER_FILE': str(Path(directory) / 'missing.json'),
-                   'LONGAN_POINT_CALIBRATION': str(Path(directory) / 'absent.json'),
                    'D435_ZMQ_ADDR': 'ipc://' + str(Path(directory) / 'no-depth-source')}
             parameters = StdioServerParameters(command=sys.executable,
                 args=['-m', 'agent_harness.codex_mcp'], env=env, cwd=str(ROOT))
@@ -127,7 +126,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     initialized = await client.initialize()
                     self.assertIn('## 手臂', initialized.instructions)
                     names = {t.name for t in (await client.list_tools()).tools}
-                    self.assertTrue({'robot_arm_preview', 'robot_check_press', 'robot_locate_point'} <= names)
+                    self.assertTrue({'robot_arm_move', 'robot_arm_release', 'robot_arm_step'} <= names)
                     result = payload(await client.call_tool('robot_status', {'sections': ['readiness']}))
                     ready = result['readiness']
                     self.assertTrue(ready['arm_tools_listed'])
@@ -161,8 +160,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                         'owner_pid': os.getpid(), 'owner_start_time': _process_start_time(os.getpid(), '/proc')}))
                     await asyncio.wait_for(changed.wait(), 5)
                     names = {t.name for t in (await client.list_tools()).tools}
-                    self.assertTrue({'robot_arm_move', 'robot_arm_release', 'robot_arm_step',
-                                     'robot_arm_preview', 'robot_check_press'} <= names)
+                    self.assertTrue({'robot_arm_move', 'robot_arm_release', 'robot_arm_step'} <= names)
                     args = {'request_id': 'after-start', 'reason': 'test profile',
                             'segments': [{'forward_m': .3}], 'observation_token': old_token}
                     refused = payload(await client.call_tool('robot_move', args))
@@ -260,10 +258,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                             self.assertNotIn('<!--', initialized.instructions)
                             listed = {tool.name: tool for tool in (await client.list_tools()).tools}
                             self.assertEqual(set(listed) - set(catalogue("pocket4", "custom")[1]), {
-                                'robot_arm_move', 'robot_arm_step', 'robot_arm_release', 'robot_arm_preview',
-                                'robot_check_press'})
-                            self.assertEqual(listed['robot_arm_preview'].input_schema['required'],
-                                             ['side', 'index_angle'])
+                                'robot_arm_move', 'robot_arm_step', 'robot_arm_release'})
                             step = listed['robot_arm_step'].input_schema
                             self.assertEqual(step['required'], ['request_id', 'reason'])
                             for axis, limit in (('forward_m', .10), ('left_m', .10), ('turn_deg', 10)):
@@ -312,8 +307,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn('robot_arm_move', initialized.instructions)
                     self.assertNotIn('robot_arm_step', initialized.instructions)
                     names = {tool.name for tool in (await client.list_tools()).tools}
-                    self.assertFalse({'robot_arm_move', 'robot_arm_step', 'robot_arm_release',
-                                      'robot_arm_preview', 'robot_check_press'} & names)
+                    self.assertFalse({'robot_arm_move', 'robot_arm_step', 'robot_arm_release'} & names)
                     reply = await client.call_tool('robot_arm_move', {
                         'request_id': 'a1', 'reason': 'test', 'side': 'left', 'x': 0.3, 'y': 0.2, 'z': 0.2})
                     self.assertTrue(reply.is_error)
@@ -321,6 +315,45 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                               if isinstance(call, dict) and str(call.get('op', '')).startswith('arm_')], [])
         finally:
             robot.close()
+
+    async def test_visual_judgments_are_left_to_the_client_in_both_controller_modes(self):
+        robot = FakeRobot()
+        self.addCleanup(robot.close)
+        removed = ('robot_locate_point', 'robot_arm_preview', 'robot_check_press')
+        for controller in ('custom', 'official'):
+            env = {**robot.env(), 'LONGAN_CONTROLLER': controller}
+            parameters = StdioServerParameters(command=sys.executable,
+                args=['-m', 'agent_harness.codex_mcp'], env=env, cwd=str(ROOT))
+            with self.subTest(controller=controller):
+                async with stdio_client(parameters) as (read, write):
+                    async with ClientSession(read, write) as client:
+                        initialized = await client.initialize()
+                        listed = {t.name: t for t in (await client.list_tools()).tools}
+                        self.assertTrue({'robot_observe', 'robot_status', 'robot_move'} <= listed.keys())
+                        self.assertEqual('robot_arm_move' in listed, controller == 'official')
+                        reads = len(robot.backend.calls)
+                        for name in removed:
+                            self.assertNotIn(name, listed)
+                            self.assertNotIn(name, initialized.instructions)
+                            rejected = await client.call_tool(name, {})
+                            self.assertTrue(rejected.is_error, rejected)
+                            self.assertEqual(payload(rejected)['error'], 'unknown_tool')
+                        self.assertNotIn('press_target_label', listed['robot_observe'].input_schema['properties'])
+                        rejected = await client.call_tool('robot_observe', {
+                            'sources': ['phone'], 'press_target_label': '5'})
+                        self.assertTrue(rejected.is_error)
+                        self.assertEqual(len(robot.backend.calls), reads)
+
+                        observed = await client.call_tool('robot_observe', {'sources': ['phone', 'pocket4']})
+                        data = payload(observed)
+                        self.assertTrue(data['ok'], data)
+                        self.assertEqual([item['source'] for item in data['observations']], ['phone', 'pocket4'])
+                        images = [part for part in observed.content if part.type == 'image']
+                        self.assertEqual([base64.b64decode(image.data) for image in images], [robot.jpeg] * 2)
+                        for item in data['observations']:
+                            self.assertFalse({'reachable', 'contact_confirmed', 'aligned_in_image',
+                                              'switch_activated', 'panel_switch', 'position_body_m'} & item.keys())
+                        self.assertFalse(robot.backend.motions())
 
     async def test_append_final_uses_one_native_mcp_write_and_replays_without_resending(self):
         robot = FakeRobot()
@@ -515,7 +548,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(initialized.instructions, read_manual())
                     listed = await client.list_tools()
                     self.assertEqual({t.name for t in listed.tools}, {'robot_status', 'robot_observe', 'robot_move',
-                                                                    'robot_goal', 'robot_relative_goal', 'robot_query', 'robot_locate_point',
+                                                                    'robot_goal', 'robot_relative_goal', 'robot_query',
                                                                     'robot_stop', 'robot_set_final', 'robot_append_final',
                                                                     'robot_add_waypoint', 'robot_remove_waypoints',
                                                                     'set_phone_navigation_target', 'set_phone_navigation_view',

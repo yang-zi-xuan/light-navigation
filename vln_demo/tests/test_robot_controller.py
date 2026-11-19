@@ -180,15 +180,11 @@ class ManualTagTests(unittest.TestCase):
     def test_motion_limits_and_arm_status_are_selected_per_controller(self):
         custom, official = catalogue('pocket4', 'custom')[1], catalogue('pocket4', 'official')[1]
         self.assertEqual(set(official) - set(custom), {
-            'robot_arm_move', 'robot_arm_step', 'robot_arm_release', 'robot_arm_preview', 'robot_check_press'})
+            'robot_arm_move', 'robot_arm_step', 'robot_arm_release'})
         self.assertFalse(set(custom) - set(official))
         for name in custom:
-            if name not in ('robot_move', 'robot_relative_goal', 'robot_status', 'robot_observe'):
+            if name not in ('robot_move', 'robot_relative_goal', 'robot_status'):
                 self.assertEqual(custom[name], official[name], name)
-        custom_observe = custom['robot_observe']['inputSchema']['properties']
-        official_observe = official['robot_observe']['inputSchema']['properties']
-        self.assertEqual(set(official_observe) - set(custom_observe), {'press_target_label'})
-        self.assertEqual(custom_observe, {key: official_observe[key] for key in custom_observe})
         for tools in (custom, official):
             relative = tools['robot_relative_goal']['inputSchema']['properties']['speed_m_s']
             direct = tools['robot_move']['inputSchema']['properties']['segments']['items']['properties']['speed_m_s']
