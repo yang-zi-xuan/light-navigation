@@ -128,7 +128,7 @@ def _wrap_deg(angle):
     return (angle + 180.0) % 360.0 - 180.0
 
 
-def with_robot_pose(frame, lidar, pocket3=None):
+def with_robot_pose(frame, lidar, pocket3=None, optical_source=None):
     """Tag a camera frame with where the robot stood and which way it looked.
 
     Pictures give direction; distances come from the radar map, so a picture
@@ -139,11 +139,18 @@ def with_robot_pose(frame, lidar, pocket3=None):
     stamp = frame.get("stamp_ns") if isinstance(frame, dict) else None
     if not frame.get("ok") or isinstance(stamp, bool) or not isinstance(stamp, int) or stamp <= 0:
         return frame  # Nothing to locate without a capture time.
+    if optical_source:
+        from .camera_timing import bind_exposure
+        bind_exposure(frame, optical_source)
+    earliest, latest = frame.get("exposure_earliest_ns"), frame.get("exposure_latest_ns")
     if lidar is None:
         pose = {"available": False, "reason": "lidar_backend_disabled"}
     else:
         try:
-            pose = lidar.pose_at(frame.get("stamp_ns"))
+            if earliest is not None and latest is not None:
+                pose = lidar.pose_at((earliest + latest)//2, exposure_interval=(earliest, latest))
+            else:
+                pose = lidar.pose_at(stamp)
         except Exception as exc:
             pose = {"available": False, "reason": "pose_lookup_failed", "exception": type(exc).__name__}
     frame["robot_pose"] = pose
@@ -177,9 +184,9 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
     if request == "realsense_color":
         return node.color_frame()
     if request == "phone_image":
-        return with_robot_pose(node.phone_frame(), lidar)
+        return with_robot_pose(node.phone_frame(), lidar, optical_source="phone")
     if request == "phone_image_hd":
-        return with_robot_pose(node.phone_hd_frame(), lidar)
+        return with_robot_pose(node.phone_hd_frame(), lidar, optical_source="phone_hd")
     if request == "pocket3_image":
         return with_robot_pose(node.pocket3_frame(), lidar, pocket3)
     if request == "pocket3_image_hd":
@@ -188,9 +195,18 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
         return pocket3.state()
     if request in ("pocket4_image", "pocket4_image_hd"):
         frame = node.pocket4_frame() if request == "pocket4_image" else node.pocket4_hd_frame()
+        frame = with_robot_pose(frame, lidar, optical_source="pocket4" if request == "pocket4_image" else "pocket4_hd")
+        frame.pop("view_heading", None)  # Pocket 4 pan is relative to the body and left-positive.
         pocket4 = getattr(node, "pocket4", None)
         if pocket4 is not None:
             frame["gimbal"] = pocket4.state()
+            state = frame["gimbal"]
+            pan = state.get("pan_deg")
+            if state.get("ok") and isinstance(pan, (float, int)):
+                frame["view_heading"] = {"body_bearing_deg": pan}
+                pose = frame.get("robot_pose") or {}
+                if pose.get("available"):
+                    frame["view_heading"]["map_yaw_deg"] = round(_wrap_deg(pose["yaw_deg"] + pan), 1)
         return frame
     if request == "pocket4_state":
         pocket4 = getattr(node, "pocket4", None)

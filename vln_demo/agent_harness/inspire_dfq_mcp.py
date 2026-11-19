@@ -21,7 +21,9 @@ from . import inspire_hand_mcp as _hand_mcp
 
 INSTRUCTIONS = """因时 RH56DFQ 独立手指接口。默认只读，启动参数 --actuate 启用动作。
 左右手分别使用已核实的独立串口和设备 ID，每个串口只供一个手部进程使用。
+controller_in_use 表示另一个客户端已连接，继续用该客户端，或断开它并重新连接本手部工具。
 move 发送整手六轴目标。angles 顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转，均取 0–1000 的协议整数。
+小指到食指以及拇指弯曲轴随数值增大而伸展，0 为收拢端，1000 为伸展端。thumb_rotation 单独控制拇指侧摆。
 move_axis 发送单轴目标。请求使用当前硬件反馈检查设备故障、过温和保护状态，并应用配置的速度和力限。
 设备确认写入最终目标后，move 和 move_axis 返回 status=sent、reached=null。实际指位可随时用 state 读取。
 每个新目标使用新的 request_id，先前动作超时、保持未确认或串口回执未知都不会阻挡新请求。
@@ -36,7 +38,7 @@ stop 显式尝试保持实测位置，physical_hold_confirmed 表示反馈确认
 _NAMES = {"inspire_dfq_" + operation: "inspire_hand_" + operation
           for operation in ("state", "move", "stop", "query")}
 _DESCRIPTIONS = {
-    "state": "只读检查 RH56DFQ 实测角度、错误、温度及原始电流/力反馈。状态255按不可用显示，不猜运动状态或固件版本。side默认both；无端口时只列设备，串口编号不能证明左右。",
+    "state": "只读检查 RH56DFQ 实测角度、错误、温度及原始电流/力反馈。先核对 actuate、目标手的 available 和 positions。按键是否被触动需要独立的接触证据。状态 255 表示该轴未报告。side 默认 both。",
     "move": "向一只 RH56DFQ 发送六轴目标。angles 依次为小指、无名指、中指、食指、拇指弯曲、拇指旋转。设备确认写入后返回 status=sent、reached=null。下一个目标可用新的 request_id 直接发送。需启用 --actuate。",
     "stop": "取消 RH56DFQ 当前等待，再尝试保持实测位置。side默认both；可在side为left/right时指定finger，只保持该指，其余角度目标不变。省略finger保留整手停止。需显式--actuate；固件保护、错误和温度检查仍启用。检查physical_hold_confirmed 确认保持结果。",
     "query": "用原 request_id 只读查询那次请求的回执，包括已发送、写入错误或结果未知等记录。当前实测指位使用 state 查询。",
@@ -53,6 +55,8 @@ _stop_schema["allOf"] = [{"if": {"required": ["finger"]}, "then": {
     "required": ["side"], "properties": {"side": {"enum": ["left", "right"]}}}}]
 _STOP_VALIDATOR = Draft202012Validator(_stop_schema)
 _move_properties = TOOLS["inspire_dfq_move"]["inputSchema"]["properties"]
+_angle_direction = "弯曲轴 0 为收拢端，1000 为伸展端。thumb_rotation 控制拇指侧摆。"
+_move_properties["angles"]["description"] = "依次为小指、无名指、中指、食指、拇指弯曲、拇指旋转。" + _angle_direction
 _move_properties["duration_s"].update(default=2.0, description="整手发送时可省略。此参数仅用于单轴食指绕行。")
 TOOLS["inspire_dfq_move_axis"] = {
     "description": "给 finger 指定的轴发送 0–1000 的整数目标 angle。食指路径受阻时可先移动拇指让路。设备确认写入最终目标后返回 status=sent、reached=null。新请求独立发送。需启用 --actuate。",
@@ -64,7 +68,7 @@ TOOLS["inspire_dfq_move_axis"] = {
                for key in ("request_id", "reason", "side")},
             "duration_s": {**_move_properties["duration_s"], "description": "等待每段拇指让路动作的最长秒数，默认 2 秒。"},
             "finger": {"type": "string", "enum": list(_FINGERS)},
-            "angle": copy.deepcopy(_move_properties["angles"]["items"]),
+            "angle": {**_move_properties["angles"]["items"], "description": _angle_direction},
         },
         "required": ["request_id", "reason", "side", "finger", "angle"],
         "additionalProperties": False,
@@ -75,6 +79,9 @@ _AXIS_VALIDATOR = Draft202012Validator(TOOLS["inspire_dfq_move_axis"]["inputSche
 
 async def dispatch_tool(controller, name, arguments):
     """Reuse the existing schema/type validation without changing its globals."""
+    if controller is None and name in TOOLS:
+        return {"ok": False, "error": "controller_in_use", "dispatched": False,
+                "hint": "另一个客户端已连接灵巧手。请使用原客户端，或断开原客户端的 inspire_dfq，再重新连接本手部工具。"}
     if name == "inspire_dfq_stop" and isinstance(arguments, dict) and "finger" in arguments:
         if next(_STOP_VALIDATOR.iter_errors(arguments), None) is not None:
             return {"ok": False, "error": "invalid_arguments", "dispatched": False}
@@ -163,8 +170,9 @@ async def serve(controller):
             transport.close()
         else:
             pipe.close()
-        with anyio.CancelScope(shield=True):
-            await asyncio.to_thread(controller.close)
+        if controller is not None:
+            with anyio.CancelScope(shield=True):
+                await asyncio.to_thread(controller.close)
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.remove_signal_handler(sig)
 
@@ -243,6 +251,9 @@ def main(argv=None):
     from .inspire_dfq_control import InspireDFQController
     try:
         controller = InspireDFQController(**options)
+    except BlockingIOError:
+        # Publish the port-ownership diagnostic through MCP without acquiring another lease.
+        controller = None
     except (ValueError, OSError, RuntimeError) as exc:
         print("inspire-dfq: " + str(exc), file=sys.stderr)
         return 2
@@ -252,7 +263,8 @@ def main(argv=None):
             print(json.dumps(data, ensure_ascii=False, allow_nan=False))
             return 0 if data.get("ok") else 1
         finally:
-            controller.close()
+            if controller is not None:
+                controller.close()
     try:
         asyncio.run(serve(controller))
     except (asyncio.CancelledError, KeyboardInterrupt):

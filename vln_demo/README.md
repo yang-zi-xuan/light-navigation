@@ -6,7 +6,9 @@
 
 ## 模型说明入口
 
-给新模型只需提供 [CODEX.md](CODEX.md)，它链接到打包的 `agent_harness/navigation_instructions.md`，是当前 MCP 导航规则、工具说明、设备安装和任务注意事项的唯一来源。原生 MCP 的说明和工具描述均从该文件读取。
+导航 MCP 从 [CODEX.md](CODEX.md) 指向的同一份打包文件生成模型说明和导航工具描述。使用因时手的任务还需连接独立的 `inspire_dfq` MCP，该服务提供手指参数、六轴顺序和状态回执。[RH56DFQ 操作说明](INSPIRE_DFQ.md)
+
+面板任务可选配键心三维定位与独立开关反馈。[相机标定](POINT_LOCALIZATION.md) · [按键验收](PRESS_VERIFICATION.md)
 
 说明里按配置区分的内容带行尾标签：`<!--pocket4-->`（Pocket 4 相机）、`<!--custom-->` / `<!--official-->`（操作员启动时选定的运控）、`<!--arm-->`（官方运控下的手臂工具）。连接时只把当前配置的内容发给模型，标签本身不发；`CODEX.md` 里是全部变体。运控的选择读自雷达启动入口写的 `lidar_navigation/runtime/controller.json`，`LONGAN_CONTROLLER=custom|official` 可覆盖，见[使用官方运控与手臂](../WORKSPACE_STARTUP.md#使用官方运控与手臂)。
 

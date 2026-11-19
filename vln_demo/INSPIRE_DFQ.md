@@ -1,6 +1,6 @@
 # RH56DFQ 灵巧手
 
-本机工程的 [MCP 配置](../.codex/config.toml) 已绑定集成板的两个串口。现场动作确认 `if01` 对应右手，第二路 `if02` 对应左手。两路设备地址均为 1。Codex 客户端重新连接本工程后会加载这项配置。
+现场动作确认集成板 `if01` 对应右手，`if02` 对应左手，两路设备地址均为 1。Codex 加载[项目配置](../.codex/config.toml)，支持项目级 JSON 的客户端加载[同机配置](../.mcp.json)。每次只用一个手部服务访问这两路串口。如果收到 `controller_in_use`，可继续用原客户端，也可断开原客户端的 `inspire_dfq`、重新连接新客户端的手部工具。用 `inspire_dfq_state` 核对 `actuate` 和所需手的 `available`、`positions`。
 
 | 工具 | 参数与结果 |
 |---|---|
@@ -10,7 +10,7 @@
 | `inspire_dfq_stop` | 指定 `side`、唯一 `request_id` 和 `reason`，尝试保持当前实测位置。对于一只手，可再指定 `finger` 保持该轴。回执的 `physical_hold_confirmed` 表示保持已确认。 |
 | `inspire_dfq_query` | 按 `request_id` 查看该次请求的写入结果。 |
 
-`angles` 依次为小指、无名指、中指、食指、拇指弯曲、拇指旋转，使用 0–1000 的协议原始值。增大角度设定通常是张开。只想移动一根手指时，直接用 `move_axis` 指定该指。
+`angles` 依次为小指、无名指、中指、食指、拇指弯曲、拇指旋转，使用 0–1000 的协议原始值。前五轴从 0 到 1000 表示从收拢端到伸展端。第六轴单独控制拇指侧摆。点按时可用 `inspire_dfq_move_axis` 的 `finger=index` 伸出食指，随后在 `inspire_dfq_state` 的 `positions[3]` 核对实测值。
 
 单轴名称依次为 `pinky`、`ring`、`middle`、`index`、`thumb_bend`、`thumb_rotation`。已有其他轴的电流保护时，可以请求移动一个健康轴。目标轴速度设定高于配置上限时，工具先调低该轴速度并核对寄存器，再写角度。用 `state` 中的 `speed_settings` 和 `configured_speed_limit` 可核对设备设定与程序上限。
 

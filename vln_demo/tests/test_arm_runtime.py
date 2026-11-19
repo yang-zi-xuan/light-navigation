@@ -70,9 +70,10 @@ class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
 
     def test_arm_tools_exist_only_under_the_official_controller(self):
         custom, official = catalogue('pocket4', 'custom')[1], catalogue('pocket4', 'official')[1]
-        arm_tools = {'robot_arm_move', 'robot_arm_step', 'robot_arm_release'}
+        arm_tools = {'robot_arm_move', 'robot_arm_step', 'robot_arm_release', 'robot_arm_preview', 'robot_check_press'}
         self.assertEqual(set(official) - set(custom), arm_tools)
         self.assertFalse(arm_tools & set(custom))
+        self.assertTrue(custom['robot_locate_point']['read_only'])
         schema = official['robot_arm_move']['inputSchema']
         self.assertEqual(schema['required'], ['request_id', 'reason', 'side', 'x', 'y', 'z'])
         self.assertEqual(schema['properties']['side']['enum'], ['left', 'right'])
@@ -84,7 +85,7 @@ class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
         # Claude Code drops a tool whose schema has a top-level anyOf / oneOf.
         for name in arm_tools:
             self.assertFalse({'anyOf', 'oneOf', 'allOf'} & set(official[name]['inputSchema']), name)
-            self.assertFalse(official[name]['read_only'])
+            self.assertEqual(official[name]['read_only'], name in ('robot_arm_preview', 'robot_check_press'))
 
     async def test_custom_controller_connection_has_no_arm_tools_and_reads_no_arm_state(self):
         backend = ArmBackend()

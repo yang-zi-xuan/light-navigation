@@ -147,7 +147,7 @@ bash lidar_navigation/scripts/fusion_control.sh arm-status
 
 ## 因时 DFQ 末端
 
-新增 `inspire_dfq` 选项，原有 `rubber_hand`、`dex3` 及默认值不变。操作员选择官方出口时，可以按实际硬件使用 `--end-effector inspire_dfq`；它只选择末端几何，手指仍由[独立因时工具](INSPIRE_HAND.md)控制。
+`--end-effector inspire_dfq` 选择本机因时手的末端模型。手指通过独立的 `inspire_dfq` MCP 控制。六轴顺序、单指指令和回读见 [RH56DFQ 操作说明](INSPIRE_DFQ.md)。
 
 DFQ 几何来自[宇树官方模型](https://github.com/unitreerobotics/unitree_ros/blob/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/g1_29dof_rev_1_0_with_inspire_hand_DFQ.urdf)和左右手全部 26 个碰撞网格。规划使用腕部坐标系中的 13 个手掌、指节局部胶囊，替换整只手统一半径 15 cm 的胶囊，减少空白区域造成的误判；仍覆盖官方关节限位、mimic 关系和连续采样补偿，保留原有 1 cm 净空余量。共享模型的 `collision_capsules` 同时供 Python 规划器和 C++ 轨迹准入使用，旧末端配置保留原胶囊。新旧几何互不保证包含关系，已有轨迹必须用当前几何重新规划、检查。
 

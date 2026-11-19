@@ -126,6 +126,7 @@ class RobotRuntime:
         self.task_id = (saved.get("task_id") or task_id or
                         os.getenv("LONGAN_NAVIGATION_TASK_ID") or self.owner)
         self.tokens = saved.get("tokens", {})
+        self.point_frames = {}
         self.records = saved.get("records", {})
         self.dispatched = saved.get("dispatched", False)
         self.lock = asyncio.Lock()
@@ -139,6 +140,8 @@ class RobotRuntime:
         self.arm_end_effector = None
         self.arm_engaged = saved.get("arm_engaged", False)
         self.camera_lock = asyncio.Lock()
+        self.press_attempts = {}
+        self.press_evidence_lock = asyncio.Lock()
         self.phone_view_lock = asyncio.Lock()
         self.depth = None
         self.route_map = None
@@ -173,7 +176,10 @@ class RobotRuntime:
         selected = self.controller if key == self.selection_key else selection["controller"]
         self.selection_key = key
         control = (state or {}).get("control") or {}
-        if control.get("available") and control.get("controller") in CONTROLLERS:
+        official = control.get("official") or {}
+        live_official = control.get("controller") == "official" and (
+            official.get("arm_sdk_available") is True or official.get("walking") is True)
+        if (control.get("available") or live_official) and control.get("controller") in CONTROLLERS:
             selected = control["controller"]
         if selected != self.controller:
             self.controller = selected
@@ -263,7 +269,102 @@ class RobotRuntime:
                 for name, record in sensors.get("sensors", {}).items() if isinstance(record, dict)}
             if not sensors.get("ok"):
                 result["sensor_error"] = sensors.get("error", "snapshot_unavailable")
+        check_frames = bool(sections and "readiness" in sections)
+        if check_frames or not result["ok"]:
+            result["readiness"] = await self.readiness(state, result.get("arm"), check_frames)
         return result
+
+    async def readiness(self, state, arm, check_frames):
+        """Report what is observable even before the official tools appear in the catalogue."""
+        control = state.get("control") or {}
+        mode = control.get("controller")
+        arm = arm or {}
+        outlet_sdk = (control.get("official") or {}).get("arm_sdk_available")
+        sdk_available = arm.get("arm_sdk_available", outlet_sdk)
+        if arm.get("state") == "unavailable":
+            sdk_available = None
+        tools_visible = arm_enabled(self.controller)
+        report = {
+            "tools_loaded_for": self.controller,
+            "reported_controller": mode,
+            "ordinary_velocity_available": control.get("available") is True,
+            "control_reason": control.get("reason") if control else state.get("error"),
+            "lidar_available": state.get("lidar_available") is True,
+            "lidar_reason": state.get("lidar_reason") or state.get("error"),
+            "arm_tools_listed": tools_visible,
+            "arm_state": arm.get("state"),
+            "arm_sdk_available": sdk_available,
+            "control_arm_sdk_available": outlet_sdk,
+            "dfq_check": "在独立工具 inspire_dfq_state 查询所选侧的 available、actuate、errors 和 positions。",
+            "next_steps": [],
+        }
+        steps = report["next_steps"]
+        if not mode:
+            steps.append("未收到可识别的运控反馈。请操作员核对融合服务及所选运控，然后重新获取状态与工具清单。")
+        elif mode != "official":
+            steps.append("本次按键需要操作员准备官方运控及 inspire_dfq 末端；就绪后重新获取工具清单。")
+        elif not tools_visible:
+            steps.append("已看到官方运控。核对手臂出口是否启用及 MCP 运控配置，刷新工具清单。")
+        if arm.get("state") == "unavailable":
+            report["arm_reason"] = arm.get("reason")
+            steps.append("手臂工具已列出，但出口尚无可用状态。请操作员核对手臂出口后复查。")
+        elif arm:
+            if arm.get("fault") or arm.get("hold"):
+                report["arm_reason"] = arm.get("fault") or arm["hold"]
+                steps.append("手臂出口报告保护或保持原因，请核对 arm.fault、arm.hold 和最新反馈。")
+            elif sdk_available is False:
+                steps.append("当前手臂 SDK 未获准接入，核对官方运控模式、自动切换状态及出口反馈。")
+            if arm.get("end_effector") != "inspire_dfq":
+                steps.append("本次食指任务需要 inspire_dfq 掌部模型；核对当前末端配置。")
+        if control.get("reason") in ("actuator_bridge_stale", "sdk_not_ready"):
+            steps.append("运控出口反馈过期或未就绪。请检查实时反馈并重新获取状态。")
+        if (state.get("operator_paused") or state.get("manual_latched") or state.get("remote_active")
+                or control.get("reason") == "manual_takeover"
+                or (control.get("reason") == "paused" and sdk_available is not True
+                    and not arm.get("arm_regular_reserved"))):
+            steps.append("运动被暂停或由手柄接管。等待操作员恢复后重读状态。")
+        if check_frames:
+            from .camera_timing import DEFAULT_CALIBRATION
+            calibration_file = os.getenv("LONGAN_POINT_CALIBRATION") or DEFAULT_CALIBRATION
+            report["camera_calibration"] = ("file_present_verify_at_localization"
+                                             if os.path.isfile(calibration_file) else "missing")
+            if report["camera_calibration"] == "missing":
+                steps.append("精确定位按键需要实测相机到骨盆标定，按 POINT_LOCALIZATION.md 完成安装后复查。")
+            sources = ["phone", "color", "depth"]
+            if ACTIVE_POCKET_CAMERA == "pocket4":
+                sources.append("pocket4")
+            results = await asyncio.gather(*(self.observation(source) for source in sources),
+                                           return_exceptions=True)
+            report["frames"] = {}
+            for source, item in zip(sources, results):
+                if isinstance(item, Exception):
+                    report["frames"][source] = {"available": False, "reason": type(item).__name__}
+                    continue
+                meta, images = item
+                sample = {"available": bool(meta.get("ok") and images),
+                          **{k: meta[k] for k in ("error", "age_ms", "fresh", "freshness_basis") if k in meta}}
+                if source != "depth" and sample["available"]:
+                    sample["freshness_basis"] = "receive_only"
+                    stamp = meta.get("stamp_ns")
+                    if type(stamp) is int:
+                        capture_ms = (time.time_ns() - stamp) / 1e6
+                        good = -50 <= capture_ms <= min(3000, meta.get("freshness_limit_ms", 2500))
+                        sample.update(available=good, fresh=good, capture_age_ms=round(capture_ms),
+                                      freshness_basis="receive_and_source")
+                        if not good:
+                            sample["error"] = "camera_capture_timestamp_stale"
+                report["frames"][source] = sample
+            if not any(f["available"] for key, f in report["frames"].items() if key in ("phone", "pocket4")):
+                steps.append("没有目标视角的实时画面，请操作员核对手机或云台采集，再用 robot_observe 取图。")
+            if tools_visible:
+                from .arm_plan import ArmPlanError
+                from .official_arm_ik import request_health
+                try:
+                    report["official_ik_available"] = await asyncio.to_thread(request_health)
+                except ArmPlanError as exc:
+                    report.update(official_ik_available=False, official_ik_reason=exc.code)
+                    steps.append("官方 IK 服务未就绪。请操作员核对融合服务的手臂规划进程后复查。")
+        return report
 
     def controller_changed(self, state):
         """The outlet now drives another controller than this connection was loaded for."""
@@ -332,7 +433,7 @@ class RobotRuntime:
         return {**data, "source": source}, ([{"data": encoded, "mime_type": mime, "source": source}]
                 if encoded and data.get("ok") and data.get("fresh", True) else [])
 
-    async def observe(self, sources, include_state=False):
+    async def observe(self, sources, include_state=False, press_target_label=None):
         has_map = "map_fused" in sources
         need_state = not has_map and (include_state or not any(
             token.get("owner") == self.owner for token in self.tokens.values()))
@@ -343,6 +444,11 @@ class RobotRuntime:
         observations, images = [], []
         for metadata, frames in results[:len(sources)]:
             metadata["image_indices"] = list(range(len(images), len(images) + len(frames)))
+            if frames and metadata.get("source") in ("phone", "phone_hd", "pocket4", "pocket4_hd"):
+                if press_target_label and type(metadata.get("stamp_ns")) is int:
+                    from .press_evidence import sample_switch
+                    metadata["panel_switch"] = await asyncio.to_thread(sample_switch, press_target_label, metadata)
+                self.remember_point_frame(metadata, frames[0])
             observations.append(metadata)
             images.extend(frames)
         data = {"ok": all(item.get("ok", False) for item in observations), "backend": self.backend,
@@ -357,6 +463,60 @@ class RobotRuntime:
                              "state": compact_state(observed_map),
                              "observation_token": observed_map.get("observation_token")}
         return data, images
+
+    def remember_point_frame(self, metadata, image):
+        """Bind pixel annotations to the exact JPEG this session displayed."""
+        from .camera_timing import bind_exposure
+        stamp = metadata.get("stamp_ns")
+        if type(stamp) is not int or not metadata.get("ok") or metadata.get("fresh") is False:
+            return
+        age_ms = (time.time_ns() - stamp) / 1e6
+        if not -50 <= age_ms <= min(3000, metadata.get("freshness_limit_ms", 2500)):
+            return
+        if not all(type(metadata.get(k)) is int and metadata[k] > 0 for k in ("jpeg_width", "jpeg_height")):
+            return
+        encoded = image.get("data")
+        if image.get("mime_type") != "image/jpeg" or not isinstance(encoded, str) or not encoded or len(encoded) > 16 * 1024**2:
+            return
+        frame_id = uuid.uuid4().hex
+        if "stamp_basis" not in metadata:
+            bind_exposure(metadata, metadata["source"])
+        if metadata.get("exposure_earliest_ns", stamp) < time.time_ns() - 5_000_000_000:
+            return
+        cached = copy.deepcopy(metadata)
+        cached.update(jpeg_base64=encoded, received_monotonic=self.clock(), stamp_valid_at_observation=True)
+        self.point_frames[frame_id] = cached
+        total = sum(len(frame["jpeg_base64"]) for frame in self.point_frames.values())
+        while len(self.point_frames) > 128 or total > 16 * 1024**2:
+            oldest = self.point_frames.pop(next(iter(self.point_frames)))
+            total -= len(oldest["jpeg_base64"])
+        metadata["image_id"] = frame_id
+
+    async def locate_point(self, args):
+        from .point_localization import PointError, localize
+        async def measured_waist():
+            start = time.time_ns()
+            arm = dict(await self.arm_state())
+            end = time.time_ns()
+            age = arm.get("joint_state_age_s")
+            if isinstance(age, (int, float)) and math.isfinite(age) and 0 <= age <= .15:
+                delay = int(age * 1e9)
+                arm["sample_wall_interval_ns"] = [start-delay, end-delay]
+            return arm
+        first = await measured_waist()
+        if "sample_wall_interval_ns" in first:
+            await asyncio.sleep(.18)
+        state, arm = await asyncio.gather(self.rpc({"op": "lidar_state", "include_point_pose": True}, 800),
+                                          measured_waist())
+        arm["previous_waist_feedback"] = first
+        try:
+            model = self.load_arm_model(arm.get("end_effector") or active_end_effector()) if "q" in arm else None
+            return localize(self.point_frames, args["views"], args["point_kind"], state, time.time_ns(), arm, model)
+        except PointError as exc:
+            return failure(exc.code, hint=str(exc))
+        except (OSError, TypeError, ValueError, KeyError, OverflowError) as exc:
+            return failure("invalid_point_calibration", detail=str(exc),
+                           hint="核对图源标定档和独立验证点，见 vln_demo/POINT_LOCALIZATION.md。")
 
     async def set_phone_navigation_target(self, args):
         from .phone_navigation_target import PhoneNavigationTargetWriter
@@ -843,7 +1003,7 @@ class RobotRuntime:
             return failure("arm_step_pending", dispatched=False)
         if len(self.records) >= 4096:
             return failure("session_receipt_limit: stop and start a new session")
-        record = {"signature": signature, "owner": owner, "wire_id": sequence,
+        record = {"signature": signature, "owner": owner, "wire_id": sequence, "issued_at_ns": time.time_ns(),
                   "backend": "arm_step", "reservation_id": reservation,
                   "receipt": {**failure("receipt_pending"), "request_id": rid,
                               "command_outcome_unknown": True, "requested": axes,
@@ -1013,10 +1173,21 @@ class RobotRuntime:
             result["gravity_valid"] = arm.get("gravity_valid") is True
         return result
 
+    async def arm_preview(self, args):
+        from .arm_preview import preview_index
+
+        arm = await self.arm_state()
+        if "unavailable" in arm:
+            return failure("arm_unavailable", reason=arm["unavailable"], preview_only=True, reachable=None)
+        end_effector = arm.get("end_effector")
+        if end_effector != "inspire_dfq":
+            return failure("inspire_dfq_required", end_effector=end_effector, preview_only=True, reachable=None)
+        return await asyncio.to_thread(preview_index, arm, self.load_arm_model(end_effector), args)
+
     async def arm_move(self, args):
         """Plan a hand move, send it to the arm outlet and wait for the arm to arrive."""
         import numpy as np
-        from .arm_plan import ArmPlanError
+        from .arm_plan import ArmPlanError, planning_configuration
         from .official_arm_ik import request_health, request_plan
         rid = args["request_id"]
         orientation = None
@@ -1116,17 +1287,11 @@ class RobotRuntime:
             self.arm_engaged = True
             try:
                 model = self.load_arm_model(arm.get("end_effector") or active_end_effector())
-                measured, commanded = arm.get("q"), arm.get("q_cmd")
-                age = arm.get("joint_state_age_s")
-                if (not isinstance(measured, list) or not isinstance(commanded, list)
-                        or len(measured) != 17 or len(commanded) != 17
-                        or not isinstance(age, (int, float))
-                        or not 0 <= age <= model.data["control"]["lowstate_hold_s"]):
-                    raise ArmPlanError("joint_state_unavailable", "planning requires fresh waist and arm feedback")
                 # The waist can follow the body while the arms hold a position.
                 # Use the measured waist with the continuous arm command as seed.
+                _, seed = planning_configuration(arm, model, use_command=True)
                 plan = await asyncio.to_thread(
-                    request_plan, model.end_effector, measured[:3] + commanded[3:], args["side"],
+                    request_plan, model.end_effector, seed, args["side"],
                     [args["x"], args["y"], args["z"]], relative=bool(args.get("relative", False)),
                     speed_m_s=args.get("speed_m_s"), orientation_rpy_rad=orientation)
             except ArmPlanError as exc:
@@ -1152,6 +1317,7 @@ class RobotRuntime:
             if "via" in plan:
                 summary["via"] = plan["via"]
             record = {"signature": signature, "wire_id": wire_id, "owner": self.owner, "backend": "arm",
+                      "issued_at_ns": time.time_ns(),
                       "plan": summary, "end_effector": model.end_effector,
                       "receipt": failure("receipt_pending", arm_outcome_unknown=True, request_id=rid)}
             if orientation is not None:
@@ -1201,6 +1367,8 @@ class RobotRuntime:
         """The model-facing receipt of one arm move from the outlet's own record."""
         plan = record["plan"]
         status = final.get("status")
+        if status == "finished":
+            record.setdefault("finished_at_ns", time.time_ns())
         receipt = {"ok": status == "finished", "accepted": True, "request_id": rid, "side": plan["side"],
                    "status": {"finished": "arrived"}.get(status, status), "arrived": status == "finished",
                    "trajectory_completed": status == "finished",
@@ -1375,6 +1543,7 @@ class RobotRuntime:
             if len(self.records) >= 4096:
                 return failure("session_receipt_limit: stop and start a new session")
             record = {"signature": signature, "owner": self.owner, "backend": "arm",
+                      "issued_at_ns": time.time_ns(),
                       "receipt": failure("receipt_pending", arm_outcome_unknown=True, request_id=rid)}
             self.records[rid] = record
             self.save()
@@ -1490,12 +1659,20 @@ class RobotRuntime:
                 data, images = await self.status(**args), []
             elif name == "robot_observe":
                 data, images = await self.observe(**args)
+            elif name == "robot_locate_point":
+                data, images = await self.locate_point(args), []
             elif name == "set_phone_navigation_target":
                 data, images = await self.set_phone_navigation_target(args), []
             elif name == "set_phone_navigation_view":
                 data, images = await self.set_phone_navigation_view(args)
             elif name == "set_pocket4_view":
                 data, images = await self.pocket4_view(args)
+            elif name == "robot_arm_preview":
+                data, images = await self.arm_preview(args), []
+            elif name == "robot_check_press":
+                from .press_evidence import check_press
+                async with self.press_evidence_lock:
+                    data, images = await asyncio.to_thread(check_press, self, args), []
             elif name == "robot_arm_move":
                 data, images = await self.arm_move(args), []
             elif name == "robot_arm_step":

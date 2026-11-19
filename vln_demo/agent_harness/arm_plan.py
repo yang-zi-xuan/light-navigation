@@ -58,6 +58,24 @@ class ArmPlanError(ValueError):
         self.facts = facts
 
 
+def planning_configuration(arm, model, *, use_command):
+    """Use fresh measured waist, and continuous arm commands only while held."""
+    def joints(key):
+        raw = arm.get(key)
+        if (not isinstance(raw, list) or len(raw) != JOINTS or
+                not all(isinstance(v, Real) and not isinstance(v, bool) and math.isfinite(v) for v in raw)):
+            raise ArmPlanError("joint_state_unavailable", "planning requires 17 finite joint angles")
+        return raw
+
+    age = arm.get("joint_state_age_s")
+    if (not isinstance(age, Real) or isinstance(age, bool) or
+            not 0 <= age <= model.data["control"]["lowstate_hold_s"]):
+        raise ArmPlanError("joint_state_unavailable", "planning requires fresh waist and arm feedback")
+    measured = joints("q")
+    seed = measured[:WAIST] + joints("q_cmd")[WAIST:] if use_command else measured
+    return measured, seed
+
+
 def _vector(value, name):
     try:
         out = np.array([float(item) for item in value], dtype=float)

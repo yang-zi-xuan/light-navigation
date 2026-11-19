@@ -242,7 +242,7 @@ PY
     ;;
   pause|stop)
     # Pause the actuator bridge (works without the lidar group) and the lidar queue.
-    # The arm outlet follows the bridge's pause: a moving arm stops and keeps holding.
+    # In regular mode the arm outlet interrupts motion and hands back on pause.
     status=1
     timeout 5 ros2 service call /g1/control/pause std_srvs/srv/Trigger '{}' && status=0
     timeout 5 ros2 service call /g1/navigation/pause std_srvs/srv/Trigger '{}' && status=0

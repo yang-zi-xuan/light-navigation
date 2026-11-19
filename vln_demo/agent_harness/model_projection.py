@@ -530,7 +530,7 @@ def strip_geolocation(value):
 # The runtime always returns the whole status, so archives, the host and the
 # motion bindings see everything. The model names the parts it wants; the same
 # selection is applied here, where the reply is written for the model.
-STATUS_SECTIONS = ("pose", "queue", "control", "sensors", "diagnostics")
+STATUS_SECTIONS = ("pose", "queue", "control", "sensors", "diagnostics", "readiness")
 ARM_STATUS_SECTIONS = ("arm", "arm_joints")
 DEFAULT_STATUS_SECTIONS = ("pose", "queue", "control")
 # Keys of ``state`` by part. A key listed nowhere is shown with every selection,

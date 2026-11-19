@@ -30,7 +30,7 @@ class LidarRosBridge:
         from .ros_service_group import ServiceClientGroup
         from std_msgs.msg import String
         from std_srvs.srv import Trigger
-        from nav_msgs.msg import OccupancyGrid
+        from nav_msgs.msg import OccupancyGrid, Odometry
         from sensor_msgs.msg import PointCloud2
         from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
         from plan_interfaces.srv import (SubmitNavigationGoal, QueryNavigationGoal,
@@ -61,6 +61,7 @@ class LidarRosBridge:
         self.archive_error = None
         # Pose trail for direct-move results and task overviews (about 5 Hz).
         self.pose_history = deque(maxlen=30000)
+        self.point_pose_history = deque(maxlen=256)
         self.motion_archive = None
         try:
             from .lidar_goal_archive import LidarGoalArchive
@@ -80,6 +81,7 @@ class LidarRosBridge:
                                   reliability=ReliabilityPolicy.BEST_EFFORT)
         self.subscriptions = [
             node.create_subscription(String, "/g1/navigation/state", lambda msg: self.update("state", msg), qos),
+            node.create_subscription(Odometry, "/Odometry_to_base_link", self.update_point_pose, obstacle_qos),
             node.create_subscription(OccupancyGrid, ESDF_TOPIC, self.update_esdf, qos),
             node.create_subscription(PointCloud2, OBSTACLES_TOPIC, self.update_obstacles, obstacle_qos),
             node.create_subscription(OccupancyGrid, LOCAL_GRID_TOPIC, self.update_local_grid, qos),
@@ -272,10 +274,11 @@ class LidarRosBridge:
         else:
             mode = "idle"
         stamp = value.get("pose_stamp_ns")
+        measured_stamp = isinstance(stamp, int) and not isinstance(stamp, bool) and stamp > 0
         history.append({"t": now, "session": value.get("map_session_id"), "x": float(x), "y": float(y),
                         "yaw": float(yaw), "mode": mode,
                         # When the pose was measured; state messages arrive in bursts.
-                        "stamp": stamp if isinstance(stamp, int) and not isinstance(stamp, bool) and stamp > 0 else now})
+                        "measured_stamp": measured_stamp, "stamp": stamp if measured_stamp else now})
 
     def localization_jumping(self, session, window_s=3.0, span_s=1.0, max_speed=2.0):
         """The pose of this session moved faster than the robot can walk.
@@ -302,7 +305,54 @@ class LidarRosBridge:
                     break
         return False
 
-    def pose_at(self, stamp_ns, max_offset_s=1.0):
+    def update_point_pose(self, msg):
+        """Keep the full measured rigid-body odometry used for optical triangulation."""
+        stamp = int(msg.header.stamp.sec) * 10**9 + int(msg.header.stamp.nanosec)
+        pos, q = msg.pose.pose.position, msg.pose.pose.orientation
+        xyz, quat = [pos.x, pos.y, pos.z], [q.w, q.x, q.y, q.z]
+        if (msg.header.frame_id != "map" or msg.child_frame_id != "g1_base_link" or stamp <= 0
+                or not all(math.isfinite(v) for v in xyz + quat) or abs(sum(v*v for v in quat) - 1) > .001):
+            return
+        with self.lock:
+            session = (self.state_cache or {}).get("map_session_id")
+            if not session or stamp < self.session_floor_ns:
+                return
+            # Bound memory independently of the IMU-rate publication settings
+            # and retain several seconds when an individual camera lags.
+            if self.point_pose_history:
+                last_session, last_stamp = self.point_pose_history[-1][:2]
+                if last_session == session and stamp - last_stamp < 25000000:
+                    return
+            self.point_pose_history.append((session, stamp, xyz, quat))
+
+    def point_pose_at(self, stamp, session, exposure_interval=None):
+        """Match to this session and distinguish true rest in XYZ and orientation."""
+        start, end = exposure_interval or (stamp, stamp)
+        with self.lock:
+            nearby = [s for s in getattr(self, "point_pose_history", ())
+                      if s[0] == session and start-400000000 <= s[1] <= end+400000000]
+        if not nearby:
+            return None
+        _, closest, xyz, quat = min(nearby, key=lambda s: abs(s[1] - stamp))
+        if (abs(closest - stamp) > 150000000
+                or min(abs(s[1]-start) for s in nearby) > 150000000
+                or min(abs(s[1]-end) for s in nearby) > 150000000):
+            return None
+        sample_stamps = sorted(s[1] for s in nearby)
+        stable = (sample_stamps[-1]-sample_stamps[0] >= 180000000
+                  and all(b-a <= 200000000 for a, b in zip(sample_stamps, sample_stamps[1:])))
+        norm = math.sqrt(sum(a*a for a in quat))
+        movement_m, rotation_rad = 0., 0.
+        for _, _, p, q in nearby:
+            dot = abs(sum(a*b for a, b in zip(q, quat))) / (math.sqrt(sum(a*a for a in q))*norm)
+            movement_m = max(movement_m, math.dist(xyz, p))
+            rotation_rad = max(rotation_rad, 2*math.acos(min(1., dot)))
+        stable = stable and movement_m <= .012 and rotation_rad <= math.radians(1)
+        return {"frame_id": "g1_base_link", "stamp_ns": closest, "xyz_m": xyz,
+                "quaternion_wxyz": quat, "stationary": stable,
+                "observed_displacement_m": movement_m, "observed_rotation_rad": rotation_rad}
+
+    def pose_at(self, stamp_ns, max_offset_s=1.0, exposure_interval=None):
         """Robot pose nearest to a sensor timestamp, for tagging pictures.
 
         Pictures give direction; distances come from the radar map, so the
@@ -317,7 +367,8 @@ class LidarRosBridge:
         latest = (state or {}).get("pose")
         if isinstance(latest, dict) and all(isinstance(latest.get(k), (int, float)) for k in ("x", "y", "yaw")):
             stamp = state.get("pose_stamp_ns")
-            samples.append({"stamp": stamp if isinstance(stamp, int) and stamp > 0 else time.time_ns(),
+            measured_stamp = type(stamp) is int and stamp > 0
+            samples.append({"stamp": stamp if measured_stamp else time.time_ns(), "measured_stamp": measured_stamp,
                             "session": state.get("map_session_id"), "x": latest["x"], "y": latest["y"],
                             "yaw": latest["yaw"]})
         if not samples:
@@ -326,9 +377,17 @@ class LidarRosBridge:
         offset_ms = (best.get("stamp", best.get("t", 0)) - stamp_ns) / 1e6
         if abs(offset_ms) > max_offset_s * 1000:
             return {"available": False, "reason": "no_pose_near_image_time", "nearest_offset_ms": round(offset_ms)}
+        nearby = [s for s in samples if s.get("session") == best.get("session") and s.get("measured_stamp")
+                  and abs(s["stamp"] - stamp_ns) <= 400000000]
+        stable = (len(nearby) >= 2 and max(s["stamp"] for s in nearby) - min(s["stamp"] for s in nearby) >= 180000000
+                  and all(math.hypot(s["x"] - best["x"], s["y"] - best["y"]) <= .012
+                          and abs(math.remainder(s["yaw"] - best["yaw"], 2*math.pi)) <= math.radians(1)
+                          for s in nearby))
         return {"available": True, "x": round(best["x"], 3), "y": round(best["y"], 3), "yaw": round(best["yaw"], 4),
                 "yaw_deg": round(math.degrees(best["yaw"]), 1), "map_session_id": best.get("session"),
-                "offset_from_image_ms": round(offset_ms)}
+                "offset_from_image_ms": round(offset_ms), "measured_stamp": best.get("measured_stamp", False),
+                "stationary_at_capture": stable,
+                "navigation_reference": self.point_pose_at(stamp_ns, best.get("session"), exposure_interval)}
 
     def history(self, session, since_ns, until_ns):
         with self.lock:
@@ -722,7 +781,10 @@ class LidarRosBridge:
     def request(self, payload):
         op = payload.get("op")
         if op == "lidar_state":
-            return self.observe()
+            result = self.observe()
+            if payload.get("include_point_pose") is True:
+                result["navigation_reference"] = self.point_pose_at(time.time_ns(), result.get("map_session_id"))
+            return result
         if op == "observe_lidar":
             return self.observe(payload.get("include_image", False), payload.get("view", "fused"))
         if op not in self.clients:

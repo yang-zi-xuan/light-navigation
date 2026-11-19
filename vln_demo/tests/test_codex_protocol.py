@@ -18,7 +18,7 @@ from mcp.client.stdio import stdio_client
 from mcp.types import Implementation
 from PIL import Image
 
-from agent_harness.codex_tools import TOOLS
+from agent_harness.codex_tools import TOOLS, catalogue
 from agent_harness.navigation_manual import read_manual
 from agent_harness.robot_controller import _process_start_time
 from test_codex_runtime import Backend
@@ -98,6 +98,45 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('robot_arm_move', {t.name for t in (await client.list_tools()).tools})
                     self.assertFalse(robot.backend.motions())
 
+    async def test_cold_mcp_discovers_stationary_official_arm_when_velocity_outlet_is_closed(self):
+        robot = FakeRobot()
+        self.addCleanup(robot.close)
+        robot.backend.state.update(
+            lidar_available=False,
+            control={'available': False, 'controller': 'official', 'reason': 'controller_not_ready',
+                     'official': {'arm_sdk_available': True, 'walking': False, 'scope': 'stationary'}})
+        fake_request = robot.backend.request
+
+        def service(message):
+            if message == {'op': 'arm_state'}:
+                robot.backend.calls.append(message)
+                return {'ok': True, 'arm': {'state': 'released', 'engaged': False,
+                    'controller': {'walking': False, 'state': 'arms_only', 'arm_sdk_available': True},
+                    'end_effector': 'inspire_dfq', 'joint_state_age_s': .01, 'q': [0.] * 17}}
+            return fake_request(message)
+
+        robot.backend.request = service
+        with tempfile.TemporaryDirectory() as directory:
+            env = {**robot.env(), 'LONGAN_CONTROLLER_FILE': str(Path(directory) / 'missing.json'),
+                   'LONGAN_POINT_CALIBRATION': str(Path(directory) / 'absent.json'),
+                   'D435_ZMQ_ADDR': 'ipc://' + str(Path(directory) / 'no-depth-source')}
+            parameters = StdioServerParameters(command=sys.executable,
+                args=['-m', 'agent_harness.codex_mcp'], env=env, cwd=str(ROOT))
+            async with stdio_client(parameters) as (read, write):
+                async with ClientSession(read, write) as client:
+                    initialized = await client.initialize()
+                    self.assertIn('## 手臂', initialized.instructions)
+                    names = {t.name for t in (await client.list_tools()).tools}
+                    self.assertTrue({'robot_arm_preview', 'robot_check_press', 'robot_locate_point'} <= names)
+                    result = payload(await client.call_tool('robot_status', {'sections': ['readiness']}))
+                    ready = result['readiness']
+                    self.assertTrue(ready['arm_tools_listed'])
+                    self.assertEqual(ready['tools_loaded_for'], 'official')
+                    self.assertEqual(ready['arm_state'], 'released')
+                    self.assertFalse(ready['ordinary_velocity_available'])
+        reads = [call.get('op') if isinstance(call, dict) else call for call in robot.backend.calls]
+        self.assertTrue(set(reads) <= {'lidar_state', 'arm_state', 'phone_image', 'pocket4_image', 'realsense_color'}, reads)
+
     async def test_stdio_reloads_catalogue_and_calibration_after_fusion_starts(self):
         robot = FakeRobot()
         self.addCleanup(robot.close)
@@ -122,7 +161,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                         'owner_pid': os.getpid(), 'owner_start_time': _process_start_time(os.getpid(), '/proc')}))
                     await asyncio.wait_for(changed.wait(), 5)
                     names = {t.name for t in (await client.list_tools()).tools}
-                    self.assertTrue({'robot_arm_move', 'robot_arm_release', 'robot_arm_step'} <= names)
+                    self.assertTrue({'robot_arm_move', 'robot_arm_release', 'robot_arm_step',
+                                     'robot_arm_preview', 'robot_check_press'} <= names)
                     args = {'request_id': 'after-start', 'reason': 'test profile',
                             'segments': [{'forward_m': .3}], 'observation_token': old_token}
                     refused = payload(await client.call_tool('robot_move', args))
@@ -167,7 +207,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                         'request_id': 'disabled', 'reason': 'reject obsolete tool',
                         'observation_token': 'old-map-token', 'u': 80, 'v': 70})
                     self.assertTrue(result.is_error, result)
-            self.assertEqual(robot.backend.calls, [])
+            self.assertEqual(robot.backend.calls, [{'op': 'lidar_state'}])  # Startup reads the live profile.
         finally:
             robot.close()
 
@@ -198,7 +238,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                                                 {'u': 1, 'v': 2}):
                                     reply = await client.call_tool(name, {**args, **invalid})
                                     self.assertTrue(reply.is_error, reply)
-            self.assertEqual(robot.backend.calls, [])
+            self.assertEqual(robot.backend.calls, [{'op': 'lidar_state'}] * 2)  # One startup read per client.
         finally:
             robot.close()
 
@@ -219,8 +259,11 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIn('楼梯和坡道没有验证过', initialized.instructions)
                             self.assertNotIn('<!--', initialized.instructions)
                             listed = {tool.name: tool for tool in (await client.list_tools()).tools}
-                            self.assertEqual(len(listed), 17)
-                            self.assertTrue({'robot_arm_move', 'robot_arm_step', 'robot_arm_release'} <= set(listed))
+                            self.assertEqual(set(listed) - set(catalogue("pocket4", "custom")[1]), {
+                                'robot_arm_move', 'robot_arm_step', 'robot_arm_release', 'robot_arm_preview',
+                                'robot_check_press'})
+                            self.assertEqual(listed['robot_arm_preview'].input_schema['required'],
+                                             ['side', 'index_angle'])
                             step = listed['robot_arm_step'].input_schema
                             self.assertEqual(step['required'], ['request_id', 'reason'])
                             for axis, limit in (('forward_m', .10), ('left_m', .10), ('turn_deg', 10)):
@@ -269,7 +312,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn('robot_arm_move', initialized.instructions)
                     self.assertNotIn('robot_arm_step', initialized.instructions)
                     names = {tool.name for tool in (await client.list_tools()).tools}
-                    self.assertFalse({'robot_arm_move', 'robot_arm_step', 'robot_arm_release'} & names)
+                    self.assertFalse({'robot_arm_move', 'robot_arm_step', 'robot_arm_release',
+                                      'robot_arm_preview', 'robot_check_press'} & names)
                     reply = await client.call_tool('robot_arm_move', {
                         'request_id': 'a1', 'reason': 'test', 'side': 'left', 'x': 0.3, 'y': 0.2, 'z': 0.2})
                     self.assertTrue(reply.is_error)
@@ -297,8 +341,9 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(reply['accepted'], reply)
                     replay = payload(await client.call_tool('robot_append_final', args))
                     self.assertTrue(replay['replayed'])
-                    self.assertEqual(len(robot.backend.calls), 1)
-                    sent = robot.backend.calls[0]
+                    self.assertEqual(len(robot.backend.calls), 2)
+                    initial, sent = robot.backend.calls
+                    self.assertEqual(initial, {'op': 'lidar_state'})
                     self.assertEqual((sent['op'], sent['operation']), ('manage_lidar_queue_v2', 5))
                     self.assertEqual((sent['x'], sent['y']), (100., 5.))
                     query = payload(await client.call_tool('robot_query', {'request_id': 'extend'}))
@@ -469,9 +514,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('手柄接管、急停和显式暂停优先', initialized.instructions)
                     self.assertEqual(initialized.instructions, read_manual())
                     listed = await client.list_tools()
-                    self.assertEqual(len(listed.tools), 14)
                     self.assertEqual({t.name for t in listed.tools}, {'robot_status', 'robot_observe', 'robot_move',
-                                                                    'robot_goal', 'robot_relative_goal', 'robot_query',
+                                                                    'robot_goal', 'robot_relative_goal', 'robot_query', 'robot_locate_point',
                                                                     'robot_stop', 'robot_set_final', 'robot_append_final',
                                                                     'robot_add_waypoint', 'robot_remove_waypoints',
                                                                     'set_phone_navigation_target', 'set_phone_navigation_view',

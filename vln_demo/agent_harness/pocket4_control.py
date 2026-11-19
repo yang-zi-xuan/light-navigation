@@ -130,7 +130,7 @@ class Pocket4Controller:
             return result
         age = (time.monotonic_ns() - record["receive_time_ns"]) / 1e6
         result.update(age_ms=round(age, 1), connected=record["connected"], fresh=age <= self.freshness_ms,
-                      zoom_source=record["zoom_source"])
+                      zoom_source=record["zoom_source"], stamp_ns=record.get("stamp_ns"))
         result["ok"] = bool(result["fresh"] and record["connected"] and record["valid"])
         if result["ok"]:
             result.update({name: None if record[name] is None else round(record[name], 2)

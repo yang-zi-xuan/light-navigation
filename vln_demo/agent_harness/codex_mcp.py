@@ -104,8 +104,7 @@ async def serve():
                            task_id=os.getenv("LONGAN_NAVIGATION_TASK_ID"))
     # The usual launcher can connect to an existing outlet before a valid
     # lifecycle record is visible. Discover its profile before initialize.
-    if (runtime.follow_controller and runtime.selection_key[0] == "default"
-            and os.getenv("LONGAN_CONTROLLER_FILE")):
+    if runtime.follow_controller and runtime.selection_key[0] == "default":
         runtime.refresh_controller(await runtime.state())
     server = create_server(runtime)
     # MCP's generic AsyncFile reader waits in a non-cancellable readline worker.
