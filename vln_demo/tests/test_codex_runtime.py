@@ -356,6 +356,118 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reply['accepted'])
         self.assertEqual(len(fake.motions()), 3)
 
+    async def test_body_relative_lidar_goal_rotates_current_pose_and_replays_original_target(self):
+        runtime, fake = self.runtime()
+        fake.state.update(lidar_available=True, pose={'x': 2.0, 'y': 3.0, 'yaw': math.pi / 2})
+        args = {'request_id': 'body-target', 'reason': 'test', 'method': 'lidar',
+                'forward_m': 1.25, 'left_m': 0.5}
+        first, _ = await runtime.call('robot_relative_goal', args)
+        self.assertTrue(first['accepted'], first)
+        self.assertEqual(first['relative_goal'], {'method': 'lidar', 'forward_m': 1.25, 'left_m': 0.5})
+        self.assertEqual([call['op'] for call in fake.calls], ['lidar_state', 'set_lidar_goal'])
+        sent = fake.motions()[0]
+        self.assertAlmostEqual(sent['x'], 1.5)
+        self.assertAlmostEqual(sent['y'], 4.25)
+        self.assertEqual((sent['map_session_id'], sent['control_epoch']), ('map-1', 3))
+        self.assertFalse(sent['has_yaw'])
+        self.assertEqual(sent['archive_context']['tool'], 'robot_relative_goal')
+        self.assertEqual(first['target'], {'x': sent['x'], 'y': sent['y']})
+
+        fake.state['pose'] = {'x': 50.0, 'y': 60.0, 'yaw': -1.0}
+        replay, _ = await runtime.call('robot_relative_goal', args)
+        self.assertTrue(replay['replayed'])
+        self.assertEqual(replay['target'], first['target'])
+        self.assertEqual(len(fake.calls), 2, 'replay neither reanchors nor dispatches')
+        conflict, _ = await runtime.call('robot_relative_goal', {**args, 'forward_m': 2.0})
+        self.assertEqual(conflict['error'], 'request_id_conflict')
+        queried, _ = await runtime.call('robot_query', {'request_id': 'body-target'})
+        self.assertTrue(queried['found'])
+        self.assertEqual(queried['relative_goal'], first['relative_goal'])
+        self.assertEqual(fake.calls[-1]['op'], 'query_lidar_goal')
+
+    async def test_body_relative_lidar_goal_with_token_uses_its_pose_and_heading(self):
+        runtime, fake = self.runtime()
+        fake.state.update(lidar_available=True, pose={'x': 2.0, 'y': 3.0, 'yaw': math.pi / 2})
+        token = (await runtime.status())['observation_token']
+        saved = RobotRuntime(request=fake.request, saved=runtime.export())
+        fake.state['pose'] = {'x': 4.0, 'y': 6.0, 'yaw': 0.0}
+        reply, _ = await saved.call('robot_relative_goal', {
+            'request_id': 'anchored', 'reason': 'test', 'method': 'lidar', 'left_m': 1.0,
+            'observation_token': token})
+        self.assertTrue(reply['accepted'], reply)
+        self.assertAlmostEqual(fake.motions()[0]['x'], 1.0)
+        self.assertAlmostEqual(fake.motions()[0]['y'], 3.0)
+        self.assertEqual(reply['relative_goal'], {'method': 'lidar', 'forward_m': 0.0, 'left_m': 1.0})
+
+    async def test_body_relative_lidar_goal_rejects_missing_invalid_or_stale_anchor(self):
+        for changes in ({'pose': None}, {'pose': {'x': 2.0, 'y': 3.0}},
+                        {'pose': {'x': 2.0, 'y': 3.0, 'yaw': True}},
+                        {'pose': {'x': 2.0, 'y': 3.0, 'yaw': math.nan}},
+                        {'fresh': False}, {'map_session_id': None}, {'control_epoch': None}):
+            with self.subTest(changes=changes):
+                runtime, fake = self.runtime()
+                fake.state.update(lidar_available=True, pose={'x': 2.0, 'y': 3.0, 'yaw': 0.5})
+                fake.state.update(changes)
+                refused, _ = await runtime.call('robot_relative_goal', {
+                    'request_id': 'no-anchor', 'reason': 'test', 'method': 'lidar', 'forward_m': 0.5})
+                self.assertFalse(refused['ok'], refused)
+                self.assertEqual(fake.motions(), [])
+        runtime, fake = self.runtime()
+        fake.state.update(lidar_available=True, pose={'x': 2.0, 'y': 3.0, 'yaw': 0.5})
+        for token in ('invented', (await runtime.status())['observation_token']):
+            with self.subTest(token=token):
+                if token != 'invented':
+                    # A token saved before this tool was installed carries x/y only.
+                    del runtime.tokens[token]['pose']['yaw']
+                refused, _ = await runtime.call('robot_relative_goal', {
+                    'request_id': 'bad-token', 'reason': 'test', 'method': 'lidar', 'forward_m': 0.5,
+                    'observation_token': token})
+                self.assertFalse(refused['ok'], refused)
+                self.assertEqual(fake.motions(), [])
+
+    async def test_body_relative_direct_goal_uses_single_segment_on_each_backend(self):
+        for backend, method, query_method in (('lidar', 'manual_step', 'query_manual_step'),
+                                              ('direct', 'direct_step', 'direct_query')):
+            with self.subTest(backend=backend):
+                runtime, fake = self.runtime(backend)
+                if backend == 'lidar':
+                    # No map poses are required for an open-loop relative displacement.
+                    fake.state = {'ok': False, 'lidar_available': False, 'control': {'available': True}}
+                token = (await runtime.status())['observation_token']
+                args = {'request_id': 'direct-target', 'reason': 'test', 'method': 'direct',
+                        'forward_m': 0.3, 'left_m': -0.4, 'speed_m_s': 0.25, 'observation_token': token}
+                result, _ = await runtime.call('robot_relative_goal', args)
+                self.assertTrue(result['accepted'], result)
+                self.assertEqual(result['relative_goal'],
+                                 {'method': 'direct', 'forward_m': 0.3, 'left_m': -0.4})
+                self.assertEqual(result['plan']['predicted_body_displacement'],
+                                 {'forward_m': 0.3, 'left_m': -0.4, 'turn_deg': 0.0})
+                sent = fake.motions()[0]
+                self.assertEqual(sent['op'], method)
+                if backend == 'lidar':
+                    self.assertEqual(len(sent['segments']), 1)
+                    sent = sent['segments'][0]
+                self.assertGreater(sent['lx'], 0.0)
+                self.assertGreater(sent['ly'], 0.0)
+                self.assertEqual(sent['rx'], 0.0)
+                queried, _ = await runtime.call('robot_query', {'request_id': 'direct-target'})
+                self.assertTrue(queried['found'])
+                self.assertEqual(queried['relative_goal'], result['relative_goal'])
+                self.assertEqual(fake.calls[-1]['op'], query_method)
+
+    async def test_body_relative_goal_rejects_empty_goal_invalid_method_or_observation(self):
+        runtime, fake = self.runtime()
+        args = {'request_id': 'invalid', 'reason': 'test'}
+        for extra in ({'method': 'lidar'}, {'method': 'lidar', 'forward_m': 0, 'left_m': 0.0},
+                      {'method': 'arc', 'forward_m': 1}, {'method': 'lidar', 'forward_m': math.inf},
+                      {'method': 'lidar', 'forward_m': 1, 'speed_m_s': 0.25},
+                      {'method': 'direct', 'forward_m': 1},
+                      {'method': 'direct', 'forward_m': 1, 'observation_token': 'invented'}):
+            with self.subTest(extra=extra):
+                refused, _ = await runtime.call('robot_relative_goal', {**args, **extra})
+                self.assertFalse(refused['ok'], refused)
+                self.assertEqual(fake.motions(), [])
+
     async def test_stop_keeps_metric_goals_available_and_direct_binding_stays_required(self):
         runtime, fake = self.runtime()
         goal = {'request_id': 'first', 'reason': 'test', 'x': 1, 'y': 2}

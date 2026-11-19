@@ -418,6 +418,7 @@ class MotionArchive:
             context = payload.get("archive_context") if isinstance(payload.get("archive_context"), dict) else {}
             task_id = str(context.get("task_id") or payload.get("owner_id") or "unclassified")
             request_id = str(context.get("request_id") or command_id)
+            tool = "robot_relative_goal" if context.get("tool") == "robot_relative_goal" else "robot_move"
             stamp = submitted_ns if isinstance(submitted_ns, int) and submitted_ns > 0 else time.time_ns()
             date = datetime.fromtimestamp(stamp // 1000000000, timezone.utc).strftime("%Y%m%dT%H%M%S")
             basename = "{}.{:09d}Z_move_{}_{}".format(date, stamp % 1000000000, _safe_name(request_id),
@@ -427,7 +428,7 @@ class MotionArchive:
                            "record_path": str(directory / (basename + ".json")),
                            "view_path": str(directory / (basename + "_view.png")),
                            "result_path": str(directory / (basename + "_result.png"))}
-            job = {"type": "move", "description": description, "task_id": task_id, "request_id": request_id,
+            job = {"type": "move", "description": description, "task_id": task_id, "request_id": request_id, "tool": tool,
                    "submitted_ns": stamp, "map_session_id": map_session_id, "payload": payload,
                    "receipt": dict(receipt), "snapshot_factory": snapshot_factory}
             with self._condition:
@@ -535,7 +536,7 @@ class MotionArchive:
         payload, receipt = job["payload"], job["receipt"]
         plan = payload.get("plan") or {}
         record = {"version": 1, "source": "direct", "command_id": description["command_id"],
-                  "task_id": job["task_id"], "request_id": job["request_id"], "tool": "robot_move",
+                  "task_id": job["task_id"], "request_id": job["request_id"], "tool": job["tool"],
                   "submitted_ns": job["submitted_ns"], "map_session_id": job["map_session_id"],
                   "reason": payload.get("reason"), "plan": plan, "segments": payload.get("segments"),
                   "receipt": receipt}

@@ -39,11 +39,8 @@
       poll_period_s: 0.5
       # 单次请求的等待上限，秒。
       rpc_timeout_s: 0.3
-      # 速度出口原有白名单；编号含义及本机执行能力仍须分别实测确认。
-      walking_fsm_ids: [500, 501, 801]
-      # 识别走跑运控 ai/802/0，速度 RPC 仍关闭。手臂统一在 ai/501/0 接入。
-      arm_only_fsm_ids: [802]
-      arm_only_fsm_modes: [0]
+      # 速度出口支持常规运控和走跑运控，802 仅接受 ai/802/0。手臂统一在 ai/501/0 接入。
+      walking_fsm_ids: [500, 501, 801, 802]
       # 允许手臂任务在走跑与常规运控间切换，实际切换仍由站稳和回交检查授权。
       auto_arm_mode: true
       # 进一步限定这些状态下允许的 fsm_mode 时，加一行 walking_fsm_modes: [0, 3]；不写表示不限定。

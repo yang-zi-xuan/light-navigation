@@ -118,10 +118,10 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         for option, key in (('--loco-forward', 'forward_speed_mps'), ('--loco-backward', 'backward_speed_mps'),
                             ('--loco-lateral', 'lateral_speed_mps'), ('--loco-yaw', 'yaw_speed_rad_s')):
             self.assertEqual(float(options[option]), encoder[key])
-        self.assertEqual(options['--loco-walking-fsm'], '500,501,801')
+        self.assertEqual(options['--loco-walking-fsm'], '500,501,801,802')
         self.assertNotIn('--loco-walking-modes', options)
-        self.assertEqual(options['--loco-arm-only-fsm'], '802')
-        self.assertEqual(options['--loco-arm-only-modes'], '0')
+        self.assertNotIn('--loco-arm-only-fsm', options)
+        self.assertNotIn('--loco-arm-only-modes', options)
         self.assertEqual(options['--loco-auto-arm-mode'], 'true')
         # A command must outlive the interval between two commands, or the robot stutters.
         self.assertGreater(float(options['--loco-duration']), 2.0 / float(options['--loco-send-rate']))
@@ -133,6 +133,7 @@ class NavigationLaunchConfigTests(unittest.TestCase):
 
     def test_upper_body_qualification_does_not_extend_velocity_states(self):
         values = self.bridge_values('navigation_bridge_official.yaml')
+        values['loco']['walking_fsm_ids'] = [500, 501, 801]
         values['loco']['arm_only_fsm_ids'] = [802]
         values['loco']['arm_only_fsm_modes'] = [0]
         command = self.bridge.sdk_command('/sdk', values, True, 'official')

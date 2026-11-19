@@ -322,7 +322,8 @@ class BridgeSimulation(unittest.TestCase):
                 (501, 0, permission, True), (501, 1, permission, True),
                 (501, 1, permission & ~reserved, False), (501, 1, permission & ~inhibited, False),
                 (501, 1, permission | 16, False), (501, 1, permission | 64, False),
-                (501, 2, permission, False), (802, 1, permission, False)):
+                (501, 2, permission, False), (802, 0, permission, False),
+                (802, 1, permission, False)):
             with self.subTest(fsm=fsm, mode=mode, flags=flags):
                 self.status_output = (2, 1, fsm, mode)
                 self.status_flags = flags
@@ -333,6 +334,33 @@ class BridgeSimulation(unittest.TestCase):
                            self.states[-1]['ready'] is bool(flags & 16) and
                            self.states[-1]['sdk_explicitly_paused'] is bool(flags & 64))
                 self.assertIs(self.states[-1]['outlet_arm_sdk_available'], available)
+
+    def test_official_walk_run_routes_tracker_and_direct_velocity(self):
+        self.stop_adapter()
+        self.status_output = (2, 1, 802, 0)
+        self.status_flags = 16 | 1
+        self.start_adapter('navigation_bridge_official.yaml')
+        self.until(lambda: self.states and self.states[-1].get('fsm_id') == 802
+                   and self.states[-1].get('ready') and self.command_pub.get_subscription_count() > 0)
+        self.spin(.3)
+
+        count = len(self.commands())
+        self.send_command(vx=.3)
+        self.until(lambda: len(self.commands()) > count)
+        self.assertAlmostEqual(self.commands()[-1]['ly'], .5)
+        self.assertFalse(self.states[-1]['outlet_arm_sdk_available'])
+
+        count = len(self.commands())
+        accepted, body = self.send_step('walk-run-direct', ly=.25, duration=2.)
+        self.assertTrue(accepted, body)
+        self.until(lambda: any(abs(command['ly'] - .25) < 1e-6 for command in self.commands()[count:]))
+
+        self.status_flags = 1 | 128 | 512
+        self.until(lambda: self.states[-1]['arm_velocity_inhibited'] and not self.manual_step().get('active'))
+        self.assertFalse(self.states[-1]['ready'])
+        self.assertEqual(self.manual_step()['status'], 'interrupted')
+        accepted, body = self.send_step('reserved-walk-run')
+        self.assertFalse(accepted, body)
 
     def test_manual_step_preempts_tracker_output_then_releases_and_reports(self):
         self.sdk_ready()

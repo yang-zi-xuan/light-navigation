@@ -32,7 +32,7 @@ def described(schema, text):
 
 REQUEST_ID = described(ID, "本会话唯一的请求 ID；重发同一 ID 只返回原回执，不会重复执行。")
 REASON = {"type": "string", "minLength": 1, "maxLength": 500, "description": "一句关键依据。"}
-TOKEN = described(ID, "robot_status 或 robot_observe 返回的 observation_token；robot_move 必填，米制点工具可省略。")
+TOKEN = described(ID, "robot_status 或 robot_observe 返回的 observation_token。直控必填。")
 BINDING = {"request_id": REQUEST_ID, "observation_token": TOKEN, "reason": REASON}
 WAYPOINT_ID = described(ID, "队列内唯一的点 ID，雷达重启后保持不变。")
 MAP_X = described(NUMBER, "map 绝对坐标 x，米。")
@@ -153,6 +153,14 @@ def catalogue(camera=None, controller=None):
                 "type": "array", "minItems": 1, "maxItems": 3, "items": move_segment(controller),
                 "description": "1–3 段，按顺序连续执行，段与段之间不停；最后一段结束才停下。"}},
             [*BINDING, "segments"]),
+        "robot_relative_goal": spec(
+            describe("robot_relative_goal"),
+            {**BINDING, "method": {"type": "string", "enum": ["lidar", "direct"]},
+             "forward_m": amount("机身前向位移，负值后退，省略为 0 米。"),
+             "left_m": amount("机身左向位移，负值向右，省略为 0 米。"),
+             "speed_m_s": described(move_segment(controller)["properties"]["speed_m_s"],
+                                    "仅直控可指定平移速度，单位为米每秒。")},
+            ["request_id", "reason", "method"]),
         "robot_goal": spec(
             describe("robot_goal"),
             {**BINDING, "x": MAP_X, "y": MAP_Y, "yaw_deg": YAW_DEG}, ["request_id", "reason", "x", "y"]),
@@ -234,6 +242,8 @@ def catalogue(camera=None, controller=None):
             ["request_id"])
         tools["set_pocket4_view"]["inputSchema"]["anyOf"] = [
             {"required": [axis]} for axis in ("pan_deg", "tilt_deg", "zoom")]
+    tools["robot_relative_goal"]["inputSchema"]["anyOf"] = [
+        {"required": ["forward_m"]}, {"required": ["left_m"]}]
     return sources, tools
 
 

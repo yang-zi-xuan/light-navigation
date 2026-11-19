@@ -185,10 +185,13 @@ class RobotRuntime:
         entry = {session_key: state.get(session_key), "control_epoch": state.get("control_epoch"),
                  "created": self.clock(), "owner": self.owner}
         pose = state.get("pose")
-        if isinstance(pose, dict) and all(isinstance(pose.get(k), (int, float)) and not isinstance(pose.get(k), bool)
-                                          for k in ("x", "y")):
+        if isinstance(pose, dict) and all(self.pose_number(pose.get(k)) for k in ("x", "y")):
             # Where the robot stood when this observation was taken.
             entry["pose"] = {"x": float(pose["x"]), "y": float(pose["y"])}
+            if (self.backend == "lidar" and state.get("ok") and state.get("fresh", True)
+                    and state.get("lidar_available", True) and entry[session_key]
+                    and state.get("frame_id", "map") == "map" and self.pose_number(pose.get("yaw"))):
+                entry["pose"]["yaw"] = float(pose["yaw"])
         if self.backend == "lidar":
             entry[session_key] = entry[session_key] or ""
             entry["control_epoch"] = entry["control_epoch"] or 0
@@ -380,6 +383,10 @@ class RobotRuntime:
         return binding
 
     @staticmethod
+    def pose_number(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+    @staticmethod
     def pixel(binding, u, v):
         g = binding.get("geometry")
         if not g or binding.get("view") != "fused" or not binding.get("snapshot_id"):
@@ -400,14 +407,16 @@ class RobotRuntime:
         return x, y
 
     async def motion(self, name, args):
+        relative = name == "robot_relative_goal"
+        direct = name == "robot_move" or (relative and args["method"] == "direct")
         # The direct backend only drives joystick steps; the lidar backend takes
         # every queue tool and, through its single actuator outlet, manual steps.
-        if self.backend == "direct" and name != "robot_move":
+        if self.backend == "direct" and not direct:
             return failure("backend_mismatch", required_backend="lidar", backend=self.backend)
         async with self.lock:
             rid = args["request_id"]
             signature_args = dict(args)
-            if self.backend == "lidar" and "u" not in args and name != "robot_move":
+            if self.backend == "lidar" and "u" not in args and not direct and not relative:
                 signature_args.pop("observation_token", None)
             signature = json.dumps([name, signature_args], sort_keys=True, allow_nan=False)
             if rid in self.records:
@@ -416,19 +425,48 @@ class RobotRuntime:
                 return {**self.records[rid]["receipt"], "replayed": True}
             if any(r["receipt"].get("command_outcome_unknown") for r in self.records.values() if r["owner"] == self.owner):
                 return failure("unresolved_motion: query or stop before a new command")
+            relative_goal = None
+            if relative:
+                forward = float(args.get("forward_m", 0))
+                left = float(args.get("left_m", 0))
+                if forward == 0 and left == 0:
+                    return failure("empty_relative_goal", dispatched=False)
+                if not direct and "speed_m_s" in args:
+                    return failure("relative_goal_speed_requires_direct", dispatched=False)
+                relative_goal = {"method": args["method"], "forward_m": forward, "left_m": left}
             move_plan = wire_segments = None
-            if name == "robot_move":
+            if direct:
                 # Amounts become timed joystick segments here; nothing is sent
                 # for a request the planner refuses.
                 try:
-                    move_plan, wire_segments = plan_move(args["segments"], self.controller)
+                    segments = args.get("segments")
+                    if relative:
+                        segment = {"forward_m": forward, "left_m": left}
+                        if "speed_m_s" in args:
+                            segment["speed_m_s"] = args["speed_m_s"]
+                        segments = [segment]
+                    move_plan, wire_segments = plan_move(segments, self.controller)
                 except MovePlanError as exc:
                     return failure(exc.code, detail=str(exc), dispatched=False)
                 if self.backend == "direct" and len(wire_segments) != 1:
                     return failure("direct_backend_single_segment", dispatched=False)
-            # A manual step is open-loop: it must follow an observation of this owner.
-            binding = await (self.check_binding(args.get("observation_token"), strict=True)
-                             if name == "robot_move" else self.check_binding(args.get("observation_token")))
+            token = args.get("observation_token")
+            if relative and not direct and token is None:
+                token = self.bind(await self.state())
+                if token is None:
+                    return failure("relative_goal_pose_unavailable", dispatched=False)
+            # A manual step requires an observation of this owner. A relative
+            # lidar target uses the pose recorded in the same map and epoch.
+            binding = await (self.check_binding(token, strict=True)
+                             if direct or relative else self.check_binding(token))
+            if relative and not direct:
+                pose = binding.get("pose") or {}
+                if ("yaw" not in pose or not binding.get("map_session_id")
+                        or binding.get("control_epoch", 0) <= 0):
+                    return failure("relative_goal_pose_unavailable", dispatched=False)
+                cosine, sine = math.cos(pose["yaw"]), math.sin(pose["yaw"])
+                target_xy = (pose["x"] + forward * cosine - left * sine,
+                             pose["y"] + forward * sine + left * cosine)
             # Preserve uniqueness if binding providers are overridden to yield.
             if rid in self.records:
                 return failure("request_id_conflict")
@@ -439,7 +477,7 @@ class RobotRuntime:
                 payload = {"op": "direct_step", "owner_id": self.owner, "request_id": wire_id,
                            "bridge_session_id": binding["bridge_session_id"], "control_epoch": binding["control_epoch"],
                            **{key: float(wire_segments[0][key]) for key in ("lx", "ly", "rx", "duration_s")}}
-            elif name == "robot_move":
+            elif direct:
                 payload = {"op": "manual_step", "owner_id": self.owner, "request_id": wire_id,
                            "map_session_id": binding.get("map_session_id", ""), "reason": args["reason"],
                            "segments": [{key: float(segment[key]) for key in ("lx", "ly", "rx", "duration_s")}
@@ -466,14 +504,18 @@ class RobotRuntime:
                 else:
                     payload["goal_id"] = wire_id
                 if name != "robot_remove_waypoints":
-                    x, y = (self.pixel(binding, args["u"], args["v"]) if "u" in args
-                            else (args["x"], args["y"]))
+                    if relative:
+                        x, y = target_xy
+                    elif "u" in args:
+                        x, y = self.pixel(binding, args["u"], args["v"])
+                    else:
+                        x, y = args["x"], args["y"]
                     payload.update(x=float(x), y=float(y), has_yaw="yaw_deg" in args,
                                    yaw=math.radians(args.get("yaw_deg", 0)))
                     # Bind decision evidence to a picture already returned to this
                     # owner. Metric goals still need no token or extra sensor read.
                     archive_binding = binding if binding.get("view") == "fused" else None
-                    if not args.get("observation_token"):
+                    if not relative and not token:
                         archive_binding = next((entry for entry in reversed(list(self.tokens.values()))
                             if entry.get("owner") == self.owner and entry.get("view") == "fused"
                             and entry.get("snapshot_id")), None)
@@ -486,7 +528,7 @@ class RobotRuntime:
             receipt = failure("receipt_pending", command_outcome_unknown=True, request_id=rid, command_id=wire_id)
             record = {"signature": signature, "wire_id": wire_id, "owner": self.owner,
                       "backend": self.backend, "receipt": receipt}
-            if name == "robot_move" and self.backend == "lidar":
+            if direct and self.backend == "lidar":
                 # Served by the actuator bridge, which outlives lidar restarts.
                 record["channel"] = "control"
             self.records[rid] = record
@@ -520,6 +562,8 @@ class RobotRuntime:
             # The model decided from a pose it read earlier; say how stale that
             # was and how far the robot moved meanwhile.
             record["receipt"]["observation_age_s"] = round(max(0.0, submitted_at - binding["created"]), 1)
+            if relative_goal is not None:
+                record["receipt"]["relative_goal"] = relative_goal
             seen, now_pose = binding.get("pose"), reply.get("dispatch_pose") or reply.get("start_pose")
             if (isinstance(seen, dict) and isinstance(now_pose, dict)
                     and all(isinstance(now_pose.get(k), (int, float)) for k in ("x", "y"))
@@ -566,8 +610,11 @@ class RobotRuntime:
         reply = await self.rpc(payload)
         if reply.get("found") is True:
             # Facts only the submission knew survive a progress refresh.
-            archive = {key: record["receipt"][key] for key in ("radar_archive", "plan", "predicted_end")
+            archive = {key: record["receipt"][key] for key in
+                       ("radar_archive", "plan", "predicted_end", "relative_goal")
                        if key in record["receipt"]}
+            if "relative_goal" in archive and "target" in record["receipt"]:
+                archive["target"] = record["receipt"]["target"]
             reply = {key: value for key, value in reply.items() if key != "segments"}
             record["receipt"] = {**archive, **reply, "request_id": request_id, "command_id": record["wire_id"],
                                  "command_outcome_unknown": bool(reply.get("command_outcome_unknown"))}
@@ -1432,7 +1479,7 @@ class RobotRuntime:
                 data, images = await self.arm_step(args), []
             elif name == "robot_arm_release":
                 data, images = await self.arm_release(args), []
-            elif name in ("robot_move", "robot_goal", "robot_set_final", "robot_append_final",
+            elif name in ("robot_move", "robot_relative_goal", "robot_goal", "robot_set_final", "robot_append_final",
                           "robot_add_waypoint", "robot_remove_waypoints"):
                 data, images = await self.motion(name, args), []
             elif name == "robot_query":

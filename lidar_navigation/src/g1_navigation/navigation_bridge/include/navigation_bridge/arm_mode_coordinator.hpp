@@ -25,7 +25,8 @@ public:
     const bool official = observation.fresh && observation.mode_name == "ai";
     regular_arm_mode_ = official && observation.walking &&
       isRegularArmOperatingMode(observation.fsm_id, observation.fsm_mode);
-    const bool walk_run = official && observation.fsm_id == kWalkRun && !observation.walking;
+    const bool walk_run = official && isWalkRunOperatingMode(observation.fsm_id, observation.fsm_mode) &&
+      (observation.walking || observation.state == ControllerState::ArmsOnly);
     // Reservations, mode writes and restoration confirmations require submode zero.
     observed_id_ = observation.fsm_mode == 0 && (regular_arm_mode_ || walk_run) ? observation.fsm_id : 0;
     if (ready() && !regular_arm_mode_)
@@ -112,7 +113,7 @@ public:
       if (!safe || !arm_idle) {failure_ = ArmModeFailure::Unsafe; return false;}
       if (!modeFresh(now)) {failure_ = ArmModeFailure::ReadbackTimeout; return false;}
       if (!observed_id_) {failure_ = ArmModeFailure::UnsupportedMode; return false;}
-      if (observed_id_ == kWalkRun && !automatic_) {failure_ = ArmModeFailure::Disabled; return false;}
+      if (observed_id_ == kWalkRunFsmId && !automatic_) {failure_ = ArmModeFailure::Disabled; return false;}
       owner_ = owner;
       finished_owner_ = 0;
       source_ = observed_id_;
@@ -218,7 +219,6 @@ public:
 
 private:
   static constexpr int kRegular = 501;
-  static constexpr int kWalkRun = 802;
   static constexpr std::int64_t kBodyFreshNs = 100000000;
   static constexpr std::int64_t kModeFreshNs = 1500000000;
   static constexpr std::int64_t kStillDwellNs = 1000000000;

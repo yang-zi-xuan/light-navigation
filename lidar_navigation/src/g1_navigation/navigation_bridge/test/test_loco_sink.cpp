@@ -39,8 +39,102 @@ OutletAxes axes(float lx, float ly, float rx)
 
 LocoObservation observed(int fsm_id, bool fresh = true, int fsm_mode = 0)
 {
-  const bool walking = fsm_id == 501;
+  const bool walking = fsm_id == 501 || (fsm_id == 802 && fsm_mode == 0);
   return {walking, fsm_id, fsm_mode, walking ? ControllerState::Walking : ControllerState::ArmsOnly, "ai", fresh};
+}
+
+void testWalkRunVelocity()
+{
+  constexpr std::int64_t now = 1000 * kMs;
+  LocoConfig config;
+  config.walking_fsm_ids.push_back(802);
+  FakeApi api;
+  api.fsm_id = 802;
+  LocoSink sink(config);
+  LocoDriver driver(config);
+  OutletCore outlet(300, true, sink, 0.2, SinkKind::Loco, true);
+  auto poll = [&](std::int64_t stamp) {
+    const auto seen = driver.step(stamp, api, sink);
+    check(seen.has_value(), "expected a fresh FSM poll");
+    outlet.observe(seen->walking, seen->fsm_id, seen->fsm_mode, seen->state);
+  };
+  IpcStatus reply;
+  IpcCommand movement;
+  movement.sequence = 1;
+  movement.ly = 0.5F;
+  poll(now);
+  reply = outlet.status(now);
+  check((reply.flags & Ready) && reply.fsm_id == 802 && reply.fsm_mode == 0 &&
+        reply.controller_state == static_cast<std::uint8_t>(ControllerState::Walking),
+        "explicitly enabled ai/802/0 reports the shared velocity outlet ready");
+  outlet.packet(movement, now, reply);
+  outlet.flush(now);
+  driver.step(now + kMs, api, sink);
+  check(api.sent.size() == 1 && near(api.sent.front().vx, 0.3),
+        "a fresh movement command reaches SetVelocity in official walk-run");
+
+  movement.sequence++;
+  outlet.packet(movement, now + 2 * kMs, reply);
+  outlet.inhibitArmVelocity(true);
+  outlet.flush(now + 2 * kMs);
+  driver.step(now + 2 * kMs, api, sink);
+  check(api.sent.size() == 2 && near(api.sent.back().vx, 0),
+        "arm reservation replaces queued and active walk-run velocity with neutral");
+  IpcCommand resume;
+  resume.kind = IpcKind::Resume;
+  outlet.packet(resume, now + 3 * kMs, reply);
+  check((reply.flags & ArmVelocityInhibited) && !(reply.flags & (Ready | OperationAccepted)),
+        "operator resume cannot bypass the arm velocity reservation in walk-run");
+  outlet.inhibitArmVelocity(false);
+  driver.step(now + 4 * kMs, api, sink);
+  check(api.sent.size() == 2, "a completed reservation leaves the old velocity discarded");
+
+  api.fsm_mode = 1;
+  poll(now + 510 * kMs);
+  check(!(outlet.status(now + 510 * kMs).flags & Ready),
+        "explicit walk-run enable grants no velocity in ai/802/1");
+  api.fsm_mode = 0;
+  api.name = "normal";
+  poll(now + 1020 * kMs);
+  outlet.packet(resume, now + 1021 * kMs, reply);
+  check(!(reply.flags & (Ready | OperationAccepted)) &&
+        reply.controller_state == static_cast<std::uint8_t>(ControllerState::NotWalking),
+        "802/0 without the ai mode name is not a qualified velocity outlet");
+  movement.sequence++;
+  outlet.packet(movement, now + 1022 * kMs, reply);
+  outlet.flush(now + 1022 * kMs);
+  driver.step(now + 1030 * kMs, api, sink);
+  check(api.sent.size() == 2, "unsupported walk-run state issues no further velocity");
+
+  api.name = "ai";
+  poll(now + 1530 * kMs);
+  outlet.packet(resume, now + 1531 * kMs, reply);
+  check((reply.flags & Ready) && api.sent.size() == 2,
+        "resuming a fresh ai/802/0 does not replay old motion");
+  movement.sequence++;
+  outlet.packet(movement, now + 1532 * kMs, reply);
+  outlet.flush(now + 1532 * kMs);
+  driver.step(now + 1533 * kMs, api, sink);
+  check(api.sent.size() == 3 && near(api.sent.back().vx, .3),
+        "fresh velocity can be sent after resuming");
+
+  api.fsm_code = 7301;
+  poll(now + 2040 * kMs);
+  reply = outlet.status(now + 2040 * kMs);
+  check(!(reply.flags & Ready) &&
+        reply.controller_state == static_cast<std::uint8_t>(ControllerState::Unreachable) &&
+        api.sent.size() == 3, "the first failed 802 readback revokes active velocity");
+  api.fsm_code = 0;
+  poll(now + 2550 * kMs);
+  movement.sequence++;
+  outlet.packet(movement, now + 2551 * kMs, reply);
+  outlet.flush(now + 2551 * kMs);
+  driver.step(now + 2552 * kMs, api, sink);
+  const bool replayed = std::any_of(api.sent.begin() + 3, api.sent.end(), [](const Sent &command) {
+    return command.vx != 0 || command.vy != 0 || command.omega != 0;
+  });
+  check(!(outlet.status(now + 2552 * kMs).flags & Ready) && !replayed,
+        "post-loss readback recovery alone does not return to autonomous motion");
 }
 
 void testArmStep()
@@ -531,6 +625,7 @@ int main()
     check((reply.flags & ArmVelocityInhibited) && !(reply.flags & (Ready | OperationAccepted)),
           "ordinary resume cannot reopen velocity during an arm reservation");
   }
+  testWalkRunVelocity();
   testArmMode();
   testArmStep();
   std::cout << "loco_sink checks=" << checks << "\n";

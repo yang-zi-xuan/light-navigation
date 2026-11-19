@@ -163,10 +163,11 @@ public:
 
 private:
   static std::int64_t ns(double seconds) {return static_cast<std::int64_t>(seconds * 1e9);}
-  bool walkingState(int fsm_id, int fsm_mode) const
+  bool walkingState(int fsm_id, int fsm_mode, const std::string &mode_name) const
   {
     const auto &ids = config_.walking_fsm_ids; const auto &modes = config_.walking_fsm_modes;
     return std::find(ids.begin(), ids.end(), fsm_id) != ids.end() &&
+           (fsm_id != kWalkRunFsmId || (mode_name == "ai" && isWalkRunOperatingMode(fsm_id, fsm_mode))) &&
            (modes.empty() || std::find(modes.begin(), modes.end(), fsm_mode) != modes.end());
   }
   bool armOnlyState(int fsm_id, int fsm_mode, const std::string &mode_name) const
@@ -186,9 +187,10 @@ private:
       // A released controller answers the mode query but has no state machine.
       if (mode_ok && out.mode_name.empty()) {
         poll_failures_ = 0; out.state = ControllerState::Released;
-      } else if (last_.state == ControllerState::ArmsOnly) {
-        // The stationary arm qualification must describe a successful current
-        // observation. Never refresh its IPC lifetime from a cached RPC result.
+      } else if (last_.state == ControllerState::ArmsOnly ||
+                 (last_.walking && isWalkRunOperatingMode(last_.fsm_id, last_.fsm_mode))) {
+        // Both walk-run velocity and stationary arm access require a current
+        // successful observation. A failed poll revokes the previous result.
         ++poll_failures_; out.state = ControllerState::Unreachable;
       } else if (++poll_failures_ < config_.failure_limit && last_.state != ControllerState::Unknown) {
         auto cached = last_;
@@ -203,7 +205,7 @@ private:
       out.fsm_id = fsm_id; out.fsm_mode = fsm_mode;
       if (out.mode_name.empty()) out.state = ControllerState::Released;
       else if (armOnlyState(fsm_id, fsm_mode, out.mode_name)) out.state = ControllerState::ArmsOnly;
-      else if (!walkingState(fsm_id, fsm_mode)) out.state = ControllerState::NotWalking;
+      else if (!walkingState(fsm_id, fsm_mode, out.mode_name)) out.state = ControllerState::NotWalking;
       else if (send_failures_ >= config_.failure_limit) out.state = ControllerState::Unreachable;
       else out.state = ControllerState::Walking;
     }

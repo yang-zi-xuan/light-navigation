@@ -163,7 +163,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIn('楼梯和坡道没有验证过', initialized.instructions)
                             self.assertNotIn('<!--', initialized.instructions)
                             listed = {tool.name: tool for tool in (await client.list_tools()).tools}
-                            self.assertEqual(len(listed), 16)
+                            self.assertEqual(len(listed), 17)
                             self.assertTrue({'robot_arm_move', 'robot_arm_step', 'robot_arm_release'} <= set(listed))
                             step = listed['robot_arm_step'].input_schema
                             self.assertEqual(step['required'], ['request_id', 'reason'])
@@ -413,13 +413,15 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('手柄接管、急停和显式暂停优先', initialized.instructions)
                     self.assertEqual(initialized.instructions, read_manual())
                     listed = await client.list_tools()
-                    self.assertEqual(len(listed.tools), 13)
+                    self.assertEqual(len(listed.tools), 14)
                     self.assertEqual({t.name for t in listed.tools}, {'robot_status', 'robot_observe', 'robot_move',
-                                                                    'robot_goal', 'robot_query',
+                                                                    'robot_goal', 'robot_relative_goal', 'robot_query',
                                                                     'robot_stop', 'robot_set_final', 'robot_append_final',
                                                                     'robot_add_waypoint', 'robot_remove_waypoints',
                                                                     'set_phone_navigation_target', 'set_phone_navigation_view',
                                                                     'set_pocket4_view'})
+                    relative_schema = next(t for t in listed.tools if t.name == 'robot_relative_goal').input_schema
+                    self.assertEqual(set(relative_schema['properties']['method']['enum']), {'lidar', 'direct'})
                     final_schema = next(tool for tool in listed.tools if tool.name == 'robot_set_final').model_dump(
                         by_alias=True)['inputSchema']
                     self.assertIn('clear_intermediates', final_schema['required'])

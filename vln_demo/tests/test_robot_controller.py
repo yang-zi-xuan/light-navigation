@@ -177,12 +177,16 @@ class ManualTagTests(unittest.TestCase):
         self.assertNotIn('Pocket', read_manual('none', 'official'))
         self.assertEqual(section('雷达图说明', 'pocket4', 'official'), section('雷达图说明', 'pocket4', 'custom'))
 
-    def test_only_the_robot_move_row_and_the_arm_parts_of_the_status_differ_between_controllers(self):
+    def test_motion_limits_and_arm_status_are_selected_per_controller(self):
         custom, official = catalogue('pocket4', 'custom')[1], catalogue('pocket4', 'official')[1]
         self.assertEqual(set(custom), {name for name in official if not name.startswith('robot_arm_')})
         for name in custom:
-            if name not in ('robot_move', 'robot_status'):
+            if name not in ('robot_move', 'robot_relative_goal', 'robot_status'):
                 self.assertEqual(custom[name], official[name], name)
+        for tools in (custom, official):
+            relative = tools['robot_relative_goal']['inputSchema']['properties']['speed_m_s']
+            direct = tools['robot_move']['inputSchema']['properties']['segments']['items']['properties']['speed_m_s']
+            self.assertEqual(relative['maximum'], direct['maximum'])
         # The status has the same row; only the official controller can be asked for the arm parts.
         self.assertEqual(custom['robot_status']['description'], official['robot_status']['description'])
         parts = lambda tools: tools['robot_status']['inputSchema']['properties']['sections']

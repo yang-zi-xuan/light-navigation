@@ -75,7 +75,7 @@ enum class SinkKind : std::uint8_t {None = 0, Stick = 1, Loco = 2};
 // that cannot see its consumer (the joystick topic of the custom policy).
 enum class ControllerState : std::uint8_t {
   Unknown = 0, Walking = 1, NotWalking = 2, Released = 3, Unreachable = 4, Unobserved = 5,
-  // Historical label for a recognized no-velocity mode such as walk-run 802.
+  // A controller mode configured to permit stationary arm access only.
   ArmsOnly = 6
 };
 struct IpcOutput
@@ -110,6 +110,13 @@ inline bool validArmStepTarget(const IpcCommand &p)
 constexpr bool isRegularArmOperatingMode(int fsm_id, int fsm_mode)
 {
   return fsm_id == 501 && (fsm_mode == 0 || fsm_mode == 1);
+}
+
+constexpr int kWalkRunFsmId = 802;
+
+constexpr bool isWalkRunOperatingMode(int fsm_id, int fsm_mode)
+{
+  return fsm_id == kWalkRunFsmId && fsm_mode == 0;
 }
 
 inline std::uint64_t armModeOwner(const IpcCommand &command)
