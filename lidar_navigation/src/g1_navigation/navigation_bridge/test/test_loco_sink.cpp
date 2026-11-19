@@ -245,7 +245,8 @@ void testArmMode()
   check(mode.command(IpcKind::ArmEnter, owner, now, true, true), "enter after queue acknowledgement");
   auto step = [&](int fsm, int submode = 0) {
     now += 50 * kMs;
-    mode.bodySample(true, now);
+    mode.bodySample(true, now, true);
+    mode.pelvisSample(true, now);
     mode.observe(observed(fsm, true, submode), now);
     return mode.advance(now, true, true);
   };
@@ -265,11 +266,11 @@ void testArmMode()
   check(!step(501, 1) && mode.ready() && mode.inhibited(),
         "501/1 keeps an existing arm lease and keeps walking inhibited");
   check(mode.permitsStep(owner,now,true), "an existing arm task may adjust the base in 501/1");
-  mode.bodySample(false,now);
+  mode.bodySample(false,now,false);
   check(mode.permitsStep(owner,now,true), "valid moving body feedback permits an ongoing adjustment");
-  mode.bodySample(std::nullopt,now);
+  mode.bodySample(std::nullopt,now,false);
   check(!mode.permitsStep(owner,now,true), "non-finite body feedback cannot refresh the step permit");
-  mode.bodySample(true,now);
+  mode.bodySample(true,now,true);
   check(!mode.permitsStep(owner,now+101*kMs,true), "expired outlet heartbeats cannot authorize movement");
   report.sequence=now; report.reserved2=static_cast<std::uint16_t>(ArmActivity::Inactive);
   mode.armActivity(report,now);
@@ -307,6 +308,8 @@ void testArmMode()
 
   check(mode.resume(now + 1, true, true) == false, "recovery cannot use a failed readback");
   mode.observe(observed(501), ++now);
+  check(!mode.resume(now, true, true), "one regular readback after failure cannot authorize recovery");
+  mode.observe(observed(501), ++now);
   check(mode.resume(now, true, true), "resume in the verified regular state after external handback");
   check(mode.command(IpcKind::ArmReserve, owner, now, true, true) &&
         mode.command(IpcKind::ArmEnter, owner, now, true, true), "reserve again after recovery");
@@ -314,6 +317,8 @@ void testArmMode()
   check(mode.ready(), "a new regular reservation reaches ready");
   for (int i = 0; i < 100; ++i) step(501);
   check(!mode.ready() && mode.inhibited(), "an unused reservation expires without reopening velocity");
+  mode.observe(observed(501), ++now);
+  mode.observe(observed(501), ++now);
   check(mode.resume(now, true, true), "the operator can recover an expired reservation");
 
   auto engage_regular = [&] {
@@ -327,7 +332,8 @@ void testArmMode()
         "an unknown regular submode immediately revokes the lease");
   mode.observe(observed(501, true, 1), now);
   check(!mode.resume(now, true, true), "501/1 cannot recover a fault or reopen walking");
-  mode.observe(observed(501), now);
+  mode.observe(observed(501), ++now);
+  mode.observe(observed(501), ++now);
   check(mode.resume(now, true, true), "501/0 allows operator recovery after handback");
 
   engage_regular();
@@ -343,13 +349,17 @@ void testArmMode()
     check(!step(501, 1) && mode.inhibited(), "persistent submode one keeps walking inhibited");
   check(mode.state() == ((4U << 8U) | 5U), "unconfirmed same-mode handback reaches its timeout");
 
-  mode.observe(observed(501),++now); mode.bodySample(true,now);
+  mode.observe(observed(501),++now);
+  mode.observe(observed(501),++now);
+  mode.bodySample(true,now,true);
+  mode.pelvisSample(true,now);
   check(mode.resume(now,true,true),"operator recovery before testing a new adjustment");
   engage_regular();
   check(mode.command(IpcKind::ArmFinish,owner,now,true,true),"handback may start while a step is interrupted");
   auto restore = [&](bool step_active) {
     now += 100*kMs;
-    mode.observe(observed(501),now); mode.bodySample(true,now);
+    mode.observe(observed(501),now); mode.bodySample(true,now,true);
+    mode.pelvisSample(true,now);
     return mode.advance(now,true,true,step_active);
   };
   for (int i=0;i<15;++i)
@@ -368,6 +378,89 @@ void testArmMode()
   restore(false);
   check(!mode.resume(now,true,true,true),"resume never races an in-flight pulse");
   check(mode.resume(now,true,true),"fresh stable body and completed step allow operator recovery");
+}
+
+void testRegularArmBalanceCorrection()
+{
+  const std::int64_t start = 1000 * kMs;
+  constexpr std::uint64_t owner = 9;
+  ArmModeCoordinator mode(true, 700 * kMs);
+  mode.observe(observed(501), start);
+  check(mode.command(IpcKind::ArmReserve, owner, start, true, true) &&
+        mode.command(IpcKind::ArmEnter, owner, start, true, true), "reserve regular arm in place");
+  auto advance = [&](std::int64_t offset_ms, bool imu_stable) {
+    const auto now = start + offset_ms * kMs;
+    mode.bodySample(false, now, imu_stable);  // A leg motor keeps correcting.
+    mode.observe(observed(501), now);
+    check(mode.advance(now, true, true) == 0, "same-mode handoff never writes the FSM");
+  };
+  mode.pelvisSample(true, start + 650 * kMs);
+  advance(650, true);
+  advance(680, true);
+  check(!mode.ready(), "even a stationary pelvis must wait out past navigation velocity");
+  advance(751, true);
+  check(!mode.ready(), "stale pelvis odometry cannot confirm the base is still");
+  mode.pelvisSample(false, start + 760 * kMs);
+  advance(760, true);
+  check(!mode.ready(), "a moving pelvis blocks stationary arm entry");
+  mode.pelvisSample(true, start + 770 * kMs);
+  advance(770, false);
+  check(!mode.ready(), "an unstable IMU blocks entry even with stationary odometry");
+  const auto now = start + 780 * kMs;
+  mode.bodySample(std::nullopt, now, true);
+  mode.observe(observed(501), now);
+  check(!mode.advance(now, true, true) && !mode.ready(), "invalid LowState cannot confirm entry");
+  advance(790, true);
+  check(mode.ready(), "fresh stationary pelvis and stable IMU permit an ankle correction");
+
+  // Loss of the arm outlet without a body step is the field recovery case.
+  mode.requireRecovery();
+  const auto t = start + 900 * kMs;
+  mode.observe(observed(501), t);
+  mode.observe(observed(501), t + 1);
+  mode.bodySample(false, t + 1, true);
+  check(!mode.resume(t + 1, true, true), "recovery also requires a fresh stationary pelvis");
+  mode.pelvisSample(true, t + 1);
+  check(!mode.resume(t + 1, false, true) && !mode.resume(t + 1, true, false) &&
+        !mode.resume(t + 1, true, true, true), "manual input, active arm or step still block recovery");
+  check(mode.resume(t + 1, true, true), "confirmed handback can recover during balance corrections");
+
+  check(mode.command(IpcKind::ArmReserve, owner, t + 1, true, true) &&
+        mode.command(IpcKind::ArmEnter, owner, t + 1, true, true), "reserve again in regular mode");
+  mode.pelvisSample(true, start + 1610 * kMs);
+  advance(1610, true);
+  advance(1620, true);
+  check(mode.ready(), "second regular reservation reaches ready");
+  check(mode.command(IpcKind::ArmFinish, owner, start + 1620 * kMs, true, true), "regular handback starts");
+  advance(1630, true);
+  check(mode.inhibited(), "regular handback still needs two fresh mode observations");
+  advance(1640, true);
+  check(!mode.inhibited(), "stationary base permits regular handback despite ankle corrections");
+
+  ArmModeCoordinator restarted(true, 700 * kMs);
+  restarted.requireRecovery();
+  restarted.observe(observed(501), t);
+  restarted.observe(observed(501), t + 1);
+  restarted.pelvisSample(true, t + 1);
+  restarted.bodySample(false, t + 1, true);
+  check(!restarted.resume(t + 1, true, true), "a fresh outlet cannot assume an unknown lease was arm-only");
+
+  for (const auto source : {501, 802}) {
+    ArmModeCoordinator blocked(true, 700 * kMs);
+    blocked.observe(observed(source), start);
+    check(blocked.command(IpcKind::ArmReserve, owner, start, true, true) &&
+          blocked.command(IpcKind::ArmEnter, owner, start, true, true), "reserve for timeout");
+    for (int elapsed = 50; elapsed <= 6100; elapsed += 50) {
+      const auto sample = start + elapsed * kMs;
+      blocked.observe(observed(source), sample);
+      // A stable pelvis cannot substitute for stopped legs during a mode switch;
+      // stationary legs cannot substitute for missing pelvis data in regular mode.
+      blocked.bodySample(source == 501, sample, true);
+      if (source == 802) blocked.pelvisSample(true, sample);
+      check(!blocked.advance(sample, true, true) && !blocked.ready(), "invalid evidence cannot open a lease");
+    }
+    check(blocked.state() == ((4U << 8U) | 5U), "entry with missing standing evidence times out");
+  }
 }
 }
 
@@ -627,6 +720,7 @@ int main()
   }
   testWalkRunVelocity();
   testArmMode();
+  testRegularArmBalanceCorrection();
   testArmStep();
   std::cout << "loco_sink checks=" << checks << "\n";
 }

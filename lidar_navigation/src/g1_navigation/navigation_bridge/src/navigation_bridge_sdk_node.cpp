@@ -3,6 +3,7 @@
 #include "navigation_bridge/arm_sdk_startup.hpp"
 #include "navigation_bridge/loco_sink.hpp"
 #include "navigation_bridge/outlet_core.hpp"
+#include "navigation_bridge/pelvis_motion.hpp"
 #include "navigation_bridge/unitree_crc.hpp"
 #include "navigation_bridge/unix_datagram_receiver.hpp"
 
@@ -30,6 +31,7 @@
 
 #include <unitree/idl/go2/WirelessController_.hpp>
 #include <unitree/idl/hg/LowState_.hpp>
+#include <unitree/idl/ros2/Odometry_.hpp>
 #include <unitree/robot/channel/channel_factory.hpp>
 #include <unitree/robot/channel/channel_publisher.hpp>
 #include <unitree/robot/channel/channel_subscriber.hpp>
@@ -41,6 +43,7 @@ using unitree::robot::ChannelPublisher;
 using unitree::robot::ChannelSubscriber;
 using unitree_go::msg::dds_::WirelessController_;
 using unitree_hg::msg::dds_::LowState_;
+using nav_msgs::msg::dds_::Odometry_;
 using namespace navigation_bridge;
 
 namespace
@@ -248,15 +251,17 @@ private:
   UnixDatagramReceiver socket_;
 };
 
-std::optional<bool> bodyStationary(const LowState_ &message)
+std::optional<bool> bodyStationary(const LowState_ &message, bool &imu_stable)
 {
   const auto &rpy = message.imu_state().rpy();
   const auto &gyro = message.imu_state().gyroscope();
+  imu_stable = false;
   if (!std::isfinite(rpy[0]) || !std::isfinite(rpy[1]) ||
       !std::isfinite(gyro[0]) || !std::isfinite(gyro[1]) || !std::isfinite(gyro[2]))
     return std::nullopt;
-  bool still = std::abs(rpy[0]) <= 0.3 && std::abs(rpy[1]) <= 0.3 &&
+  imu_stable = std::abs(rpy[0]) <= 0.3 && std::abs(rpy[1]) <= 0.3 &&
     std::hypot(gyro[0], gyro[1], gyro[2]) <= 0.35;
+  bool still = imu_stable;
   for (std::size_t i = 0; i < 12; ++i) {
     const auto &motor = message.motor_state()[i];
     if (!std::isfinite(motor.q()) || !std::isfinite(motor.dq())) return std::nullopt;
@@ -314,6 +319,7 @@ int main(int argc, char **argv)
     ArmModeCoordinator arm_mode(options.auto_arm_mode, command_expiry);
     ArmStep arm_step;
     arm::NativeBodyClock body_clock;
+    PelvisMotion pelvis_motion;
     if (loco && !armMarkerAbsent(arm_marker)) {
       arm_mode.requireRecovery();
       core.inhibitArmVelocity(true);
@@ -329,7 +335,30 @@ int main(int argc, char **argv)
     };
     std::unique_ptr<ChannelSubscriber<WirelessController_>> remote;
     std::unique_ptr<ChannelSubscriber<LowState_>> low_remote;
+    std::unique_ptr<ChannelSubscriber<Odometry_>> pelvis_odom;
     if (options.fusion) {
+      if (loco) {
+        pelvis_odom = std::make_unique<ChannelSubscriber<Odometry_>>("rt/state_estimator/odom_pelvis");
+        pelvis_odom->InitChannel([&](const void *data) {
+          const auto &odom = *static_cast<const Odometry_ *>(data);
+          const auto &stamp = odom.header().stamp();
+          std::lock_guard<std::mutex> guard(output_mutex);
+          const auto now = steadyNs();
+          if (odom.header().frame_id() != "odom" || odom.child_frame_id() != "pelvis" ||
+              stamp.sec() <= 0 || stamp.nanosec() >= 1000000000U) {
+            pelvis_motion.reset();
+            arm_mode.pelvisSample(false, now);
+            return;
+          }
+          const auto &p = odom.pose().pose().position();
+          const auto &v = odom.twist().twist().linear();
+          const auto source = static_cast<std::int64_t>(stamp.sec()) * 1000000000 + stamp.nanosec();
+          const auto wall = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+          arm_mode.pelvisSample(pelvis_motion.observe(source, wall, now,
+            {p.x(), p.y(), p.z()}, {v.x(), v.y(), v.z()}), now);
+        }, 1);
+      }
       remote = std::make_unique<ChannelSubscriber<WirelessController_>>(options.remote_topic);
       remote->InitChannel([&](const void *data) {
         const auto &message = *static_cast<const WirelessController_ *>(data);
@@ -350,7 +379,9 @@ int main(int argc, char **argv)
         const auto now = steadyNs();
         if (loco) {
           if (!body_clock.accept(message.tick(), now)) return;
-          arm_mode.bodySample(bodyStationary(message), now);
+          bool imu_stable = false;
+          const auto stationary = bodyStationary(message, imu_stable);
+          arm_mode.bodySample(stationary, now, imu_stable);
         }
         core.remote(input, RemoteSource::LowState, now);
         if (arm_mode.inhibited()) arm_mode.watch(now, safeForArmMode(core.status(now)));
@@ -514,6 +545,7 @@ int main(int argc, char **argv)
     running.store(false, std::memory_order_release);
     if (worker.joinable()) worker.join();
     // Subscribers own callbacks capturing the core and publisher: destroy them first.
+    pelvis_odom.reset();
     low_remote.reset();
     remote.reset();
     publisher.reset();

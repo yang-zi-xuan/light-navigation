@@ -159,6 +159,8 @@ bash /home/unitree/astra-navigation/vln_demo/run_codex.sh --bridge-service start
 
 `G1_ARM_OUTLET=false` 加在启动命令前，可以只用官方运控行走、不启动手臂出口。
 
+在 `ai/501/0` 原地接入手臂时，运控出口用骨盆里程计 `/state_estimator/odom_pelvis` 和机身 IMU 判断站稳。骨盆在连续 0.25 秒内的水平位移须在 1 厘米内，水平速度须在 0.04 米/秒内。站立时的踝关节微调可以正常发生。涉及走跑模式切换或手臂小步移动后的交还时，仍需通过原有的腿部静止检查。
+
 ### 手臂相关的命令
 
 在 `lidar_navigation` 目录执行：

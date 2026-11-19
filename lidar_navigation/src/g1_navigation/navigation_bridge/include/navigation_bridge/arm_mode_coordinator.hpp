@@ -21,6 +21,8 @@ public:
 
   void observe(const LocoObservation &observation, std::int64_t now)
   {
+    const auto previous_sample_ns = mode_sample_ns_;
+    if (!modeFresh(now)) regular_recovery_samples_ = 0;
     mode_sample_ns_ = observation.fresh ? now : 0;
     const bool official = observation.fresh && observation.mode_name == "ai";
     regular_arm_mode_ = official && observation.walking &&
@@ -31,6 +33,10 @@ public:
     observed_id_ = observation.fsm_mode == 0 && (regular_arm_mode_ || walk_run) ? observation.fsm_id : 0;
     if (ready() && !regular_arm_mode_)
       fail(observation.fresh ? ArmModeFailure::UnexpectedMode : ArmModeFailure::ReadbackTimeout);
+    if (phase_ == ArmModePhase::Failed) {
+      if (observed_id_ != kRegular) regular_recovery_samples_ = 0;
+      else if (now > previous_sample_ns && regular_recovery_samples_ < 2) ++regular_recovery_samples_;
+    }
     if (!target_ || observed_id_ != target_) {
       target_samples_ = 0;
     } else if (mode_sample_ns_ > confirm_after_ns_ && target_samples_ < 2) {
@@ -38,7 +44,7 @@ public:
     }
   }
 
-  void bodySample(std::optional<bool> stationary, std::int64_t now)
+  void bodySample(std::optional<bool> stationary, std::int64_t now, bool imu_stable)
   {
     if (!stationary.value_or(false)) {
       still_since_ns_ = 0;
@@ -46,7 +52,12 @@ public:
       still_since_ns_ = now;
     }
     body_sample_ns_ = stationary.has_value() ? now : 0;
+    imu_stable_ = imu_stable;
   }
+
+  // The pelvis observer validates the motion window before reporting stationary.
+  void pelvisSample(bool stationary, std::int64_t now)
+  {stationary_pelvis_ns_ = stationary ? now : 0;}
 
   bool ready() const {return phase_ == ArmModePhase::Ready;}
   bool owns(std::uint64_t owner) const {return owner && owner == owner_;}
@@ -81,8 +92,8 @@ public:
   bool resume(std::int64_t now, bool remote_neutral, bool arm_idle, bool step_active = false)
   {
     if (phase_ != ArmModePhase::Failed || !remote_neutral || !arm_idle || step_active ||
-        !modeFresh(now) || !observed_id_ || !bodyFresh(now) ||
-        !still_since_ns_ || now - std::max(step_expiry_ns_, still_since_ns_) < kStillDwellNs) return false;
+        !modeFresh(now) || !observed_id_ || !standingForHandoff(now, step_expiry_ns_)) return false;
+    if (regularArmOnly() && regular_recovery_samples_ < 2) return false;
     finish(false);
     failure_ = ArmModeFailure::None;
     return true;
@@ -176,8 +187,7 @@ public:
       return 0;
     }
     const auto still_after_ns = std::max({confirm_after_ns_, step_expiry_ns_, reserved_ns_ + velocity_duration_ns_});
-    if (!bodyFresh(now) || !still_since_ns_ ||
-        now - std::max(still_since_ns_, still_after_ns) < kStillDwellNs) return 0;
+    if (!standingForHandoff(now, still_after_ns)) return 0;
     if (observed_id_ == target_) {
       if (target_samples_ < 2) return 0;
       if (phase_ == ArmModePhase::Entering) {
@@ -233,6 +243,25 @@ private:
   bool modeFresh(std::int64_t now) const
   {return mode_sample_ns_ && now >= mode_sample_ns_ && now - mode_sample_ns_ <= kModeFreshNs;}
 
+  bool regularArmOnly() const
+  {
+    return owner_ && source_ == kRegular && observed_id_ == kRegular &&
+           !requested_ && step_expiry_ns_ < reserved_ns_;
+  }
+
+  bool standingForHandoff(std::int64_t now, std::int64_t dwell_after_ns) const
+  {
+    if (!bodyFresh(now)) return false;
+    if (regularArmOnly()) {
+      // Balance corrections can rotate an ankle while the base stays in place.
+      // Ordinary navigation commands issued before the reservation must have expired.
+      return imu_stable_ && stationary_pelvis_ns_ && now >= stationary_pelvis_ns_ &&
+             now - stationary_pelvis_ns_ <= kBodyFreshNs &&
+             now >= std::max(dwell_after_ns, reserved_ns_ + velocity_duration_ns_);
+    }
+    return still_since_ns_ && now - std::max(still_since_ns_, dwell_after_ns) >= kStillDwellNs;
+  }
+
   void begin(ArmModePhase phase, int target, std::int64_t now)
   {
     phase_ = phase;
@@ -246,6 +275,7 @@ private:
   {
     phase_ = ArmModePhase::Failed;
     failure_ = failure;
+    regular_recovery_samples_ = 0;
   }
   void finish(bool completed)
   {
@@ -262,6 +292,9 @@ private:
   std::uint64_t owner_{0}, finished_owner_{0};
   int source_{0}, target_{0}, observed_id_{0}, target_samples_{0};
   std::int64_t mode_sample_ns_{0}, body_sample_ns_{0}, still_since_ns_{0}, reserved_ns_{0};
+  std::int64_t stationary_pelvis_ns_{0};
+  int regular_recovery_samples_{0};
+  bool imu_stable_{false};
   std::int64_t deadline_ns_{0}, confirm_after_ns_{0};
   std::int64_t arm_activity_ns_{0}, step_expiry_ns_{0};
   std::uint64_t arm_report_ns_{0};
