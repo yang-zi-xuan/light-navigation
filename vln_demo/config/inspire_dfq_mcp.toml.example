@@ -12,7 +12,7 @@ tool_timeout_sec = 60
 # UART numbering and the official bridge's example mapping do not prove sides.
 # IDs default to 1; change --left-id/--right-id only for verified device IDs.
 # Without --actuate, state works but target/hold writes are refused.
-# Add --actuate only for authorized operation after inspecting read-only state.
+# Add --actuate to enable authorized hand motion.
 # Optional --state-dir must remain separate from the old inspire_hand server;
 # all clients for these hands share the same DFQ directory and serial configuration.
 # Action calls submit one command without waiting for motion. Use a unique request_id.

@@ -30,7 +30,7 @@ def described(schema, text):
     return {**schema, "description": text}
 
 
-REQUEST_ID = described(ID, "本会话唯一的请求 ID；重发同一 ID 只返回原回执，不会重复执行。")
+REQUEST_ID = described(ID, "本会话唯一的请求 ID，相同 ID 和参数会去重。")
 REASON = {"type": "string", "minLength": 1, "maxLength": 500, "description": "一句关键依据。"}
 TOKEN = described(ID, "robot_status 或 robot_observe 返回的 observation_token。直控必填。")
 BINDING = {"request_id": REQUEST_ID, "observation_token": TOKEN, "reason": REASON}
@@ -79,7 +79,7 @@ PHONE_POINT = {"type": "object", "properties": {
 
 
 STATUS_SECTION_TEXT = {
-    "readiness": "分别检查运控、雷达、手臂挂载和当前相机画面，给出缺项与下一步；灵巧手另查 inspire_dfq_state",
+    "readiness": "服务摘要",
     "pose": "位姿、定位和雷达是否可用",
     "queue": "目标、队列和进度",
     "control": "运控出口、直控和手柄接管",

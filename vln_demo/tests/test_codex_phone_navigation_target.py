@@ -43,7 +43,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                         data, images = await runtime.call('set_phone_navigation_target', args)
                     self.assertTrue(data['confirmed'], data)
                     self.assertEqual(data['navigation_started'], start)
-                    self.assertIn("robot_observe sources=['route']", data['message'])
                     self.assertNotIn('observe_phone_navigation', data['message'])
                     self.assertEqual(images, [])
                     self.assertFalse(runtime.dispatched)
@@ -73,7 +72,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data['outcome'], 'unknown')
         self.assertEqual(data['request_id'], arguments()['request_id'])
         self.assertEqual(runtime.records, {})
-        self.assertIn("robot_observe sources=['route']", data['message'])
         execute.assert_awaited_once()
         rpc.assert_not_awaited()
 
@@ -169,13 +167,12 @@ print(json.dumps(dict(request_id=p['request_id'], action=p['action'],
                     self.assertFalse(data['navigation_started'])
                     self.assertEqual(data['navigation_state'], 'waiting_location')
 
-    def test_prompt_explains_receipts_and_coordinate_boundaries(self):
+    def test_prompt_explains_coordinate_boundaries(self):
         validate('set_phone_navigation_target', arguments())
-        for text in ('GCJ02', 'WGS84', 'target_request_id', 'target_waypoints',
-                     'waiting_location', 'robot_query', 'start_navigation=true'):
+        for text in ('GCJ02', 'WGS84', 'start_navigation=true'):
             self.assertIn(text, INSTRUCTIONS)
         # Positions reach the model only as drifting long-distance context.
-        for text in ('经常会飘', '长距离导航里作参考', '不能作为运控依据'):
+        for text in ('经纬度常偏十几至几十米', '仅用于长距离导航', '不能用于运控'):
             self.assertIn(text, INSTRUCTIONS)
 
 

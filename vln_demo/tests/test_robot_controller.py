@@ -152,10 +152,10 @@ class ManualTagTests(unittest.TestCase):
         for text in ('用于楼梯、坡道、精确对正', '每秒约走 1 米', '一次走完到下一处能停的地方', '转向约 90°/s'):
             self.assertIn(text, custom)
             self.assertNotIn(text, official)
-        for text in ('楼梯和坡道没有验证过', '每秒约走 0.5 米', 'controller_not_ready', '上限见参数说明'):
+        for text in ('楼梯和坡道没有验证过', '每秒约走 0.5 米', '上限见参数说明'):
             self.assertIn(text, official)
             self.assertNotIn(text, custom)
-        for text in ('`control.controller`', '双臂只在官方运控下可用', '雷达负责规划、避障和跟踪'):
+        for text in ('双臂仅在官方运控下可用', '雷达负责规划、避障和跟踪'):
             self.assertIn(text, custom)
             self.assertIn(text, official)
 

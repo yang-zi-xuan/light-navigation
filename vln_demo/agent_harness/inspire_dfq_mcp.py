@@ -23,14 +23,14 @@ INSTRUCTIONS = """因时 RH56DFQ 独立手指接口。默认只读，启动参�
 多个进程可共享左右手。move 发送六轴目标，顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转，均为 0–1000。
 前五轴 0 为收拢端，1000 为伸展端。thumb_rotation 控制拇指侧摆。
 move_axis 发送单轴目标，食指张开时可自动移动拇指让路。duration_s 是每段让路的等待时间，默认 2 秒。
-stop 尝试保持当前实测位置，可指定手或单指。动作提交后立即返回空内容，实际位置可用 state 读取。
+stop 尝试保持当前实测位置，可指定手或单指。动作提交后立即返回空内容。
 每个新动作使用唯一 request_id。重发相同请求使用原 ID，以免重复执行。状态 255 表示该轴未报告。
 """
 
 _NAMES = {"inspire_dfq_" + operation: "inspire_hand_" + operation
           for operation in ("state", "move", "stop")}
 _DESCRIPTIONS = {
-    "state": "只读检查 RH56DFQ 实测角度、错误、温度及原始电流/力反馈。先核对 actuate、目标手的 available 和 positions。状态 255 表示该轴未报告。side 默认 both。",
+    "state": "RH56DFQ 实测角度、温度及原始电流/力数据。状态 255 表示该轴未报告。side 默认 both。",
     "move": "提交一只手的六轴目标，顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转。需启用 --actuate。",
     "stop": "提交保持当前位置的指令。side 默认 both；指定单手时可用 finger 只保持该指。需启用 --actuate。",
 }

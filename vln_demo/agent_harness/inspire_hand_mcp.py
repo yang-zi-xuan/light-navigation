@@ -18,14 +18,11 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool, ToolAn
 
 INSTRUCTIONS = """因时 RH56 灵巧手独立接口。只控制显式配置的手部串口，不接管机器人本体。
 启动默认只读；未配置端口时 inspire_hand_state 仅返回 USB/串口清单，不能据此猜左右。
-先用 inspire_hand_state 检查通信、配置和实际角度。角度顺序为小指、无名指、中指、食指、
-拇指弯曲、拇指旋转；angles 是 0–1000 的原始协议整数，不是弧度。
+角度顺序为小指、无名指、中指、食指、拇指弯曲、拇指旋转；angles 是 0–1000 的原始协议整数，不是弧度。
 move 只允许单手，每次每轴最多变化 200；force_limit/speed_limit 也是原始协议值，不能换算为 N。
-所有写操作使用唯一 request_id；超时或结果未知时查询原 ID，不用新 ID 重试。
+所有写操作使用唯一 request_id，相同 ID 和参数会去重。
 inspire_hand_stop 取消软件插值，并尝试保持当前实测位置；它不是卸力、硬件急停或本体停止。
-move 的 reached 和 stop 的 physical_hold_confirmed 仅在状态全为 2/3、连续两次位置差不超过
-5 raw 且距目标不超过 20 raw 时确认；确认窗口 0.75 秒，只补读，不重发角度。
-stop 初读发现故障、过温或保护态时拒绝保持写入，software_cancelled 不代表已物理停止。
+stop 反馈有故障、过温或保护态时拒绝保持写入。
 双手需分别配置不同的真实串口；首版不支持同一串口上的多 ID 总线。
 同串口的其他手部桥必须由操作员先停止；TIOCEXCL 不能排除已经打开端口的旧进程。
 有写请求历史的 state_dir 绑定端口与 ID，换映射须使用独立目录。关闭进程等待在途回执入库，
@@ -44,12 +41,12 @@ _REQUEST_ID = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$", "minLength"
 _REASON = {"type": "string", "minLength": 1, "maxLength": 500}
 TOOLS = {
     "inspire_hand_state": {
-        "description": "只读检查因时灵巧手反馈、配置和通信；未配置端口时仅返回 USB/串口清单。side 默认 both；不会自动确定左右手或读取固件版本。",
+        "description": "因时灵巧手角度和配置信息。未配置端口时仅返回 USB/串口清单。side 默认 both。",
         "read_only": True,
         "inputSchema": _schema({"side": _SIDE}),
     },
     "inspire_hand_move": {
-        "description": "让一只因时手缓慢移至六轴原始角度：小指、无名指、中指、食指、拇指弯曲、拇指旋转。angles 各为 0–1000 整数，每轴相对实测位置最多变化 200；duration_s 默认 2 秒。需显式配置端口并启用 actuate。等待执行结果后返回；reached 还要求六轴状态全为 2/3、连续两次位置差≤5 raw、距目标≤20 raw。超时或中断时用 query 查询原 ID。",
+        "description": "让一只因时手缓慢移至六轴原始角度：小指、无名指、中指、食指、拇指弯曲、拇指旋转。angles 各为 0–1000 整数，每轴相对实测位置最多变化 200；duration_s 默认 2 秒。需显式配置端口并启用 actuate。",
         "read_only": False,
         "inputSchema": _schema({
             "request_id": _REQUEST_ID, "reason": _REASON,
@@ -60,13 +57,13 @@ TOOLS = {
         }, ("request_id", "reason", "side", "angles")),
     },
     "inspire_hand_stop": {
-        "description": "先取消指定因时手的软件插值，再尝试保持当前实测位置；side 默认 both，需启用 actuate。故障、过温或保护态拒绝保持写入。检查 physical_hold_confirmed；software_cancelled 只说明软件插值取消，不证明手已停。确认要求六轴状态全为 2/3、连续两次位置差≤5 raw、距目标≤20 raw。不是卸力、硬件急停或本体停止。",
+        "description": "先取消指定因时手的软件插值，再尝试保持当前实测位置；side 默认 both，需启用 actuate。故障、过温或保护态拒绝保持写入。不是卸力、硬件急停或本体停止。",
         "read_only": False,
         "inputSchema": _schema({"request_id": _REQUEST_ID, "reason": _REASON, "side": _SIDE},
                                ("request_id", "reason")),
     },
     "inspire_hand_query": {
-        "description": "只读查询本独立手部接口中 request_id 对应的受理、执行或失败结果；写入结果未知时先查询原 ID。",
+        "description": "request_id 对应请求的执行进度。",
         "read_only": True,
         "inputSchema": _schema({"request_id": _REQUEST_ID}, ("request_id",)),
     },

@@ -138,10 +138,9 @@ bash lidar_navigation/scripts/fusion_control.sh arm-probe 12
 
 ```bash
 bash lidar_navigation/scripts/fusion_control.sh start --actuate --controller official --end-effector inspire_dfq
-bash lidar_navigation/scripts/fusion_control.sh arm-status
 ```
 
-操作员选择常规运控后，可直接请求 `robot_arm_move`，由融合入口完成清队和接入。状态中的 `arm_regular_reserved` 表示接入期间的官方模式许可。可用 `robot_status` 查看实测关节和手臂状态。运动效果仍由操作员验证。
+操作员选择常规运控后，可直接请求 `robot_arm_move`，由融合入口完成清队和接入。运动效果仍由操作员验证。
 
 `robot_arm_move.speed_m_s` 指定末端速度上限。对既有站姿的左手“前移 0.10 m、上移 0.20 m”，离线重算 `0.02 m/s` 约 14.14 秒，`0.08 m/s` 约 3.96 秒，仍使用原有 0.5 rad/s 关节限速和规划的 0.8 倍余量。此例不需要提高保护阈值；具体新姿态应重规划。`duration_s` 是轨迹时长，接管、规划及实际跟踪到位时间另计，不能承诺从发出请求到实体完成的绝对时限；过不了接管检查时也不能用提速绕过。
 

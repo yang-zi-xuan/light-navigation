@@ -59,7 +59,6 @@ class TaskReadinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ready['arm_sdk_available'])
         self.assertEqual(ready['arm_state'], 'released')
         self.assertTrue(ready['official_ik_available'])
-        self.assertIn('inspire_dfq_state', ready['dfq_check'])
         self.assertNotIn('camera_calibration', ready)
         self.assertTrue(all(ready['frames'][s]['available'] for s in ('phone', 'pocket4', 'color', 'depth')))
         self.assertFalse(ready['next_steps'])

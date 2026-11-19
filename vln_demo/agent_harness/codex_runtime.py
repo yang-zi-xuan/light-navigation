@@ -289,34 +289,33 @@ class RobotRuntime:
             "arm_state": arm.get("state"),
             "arm_sdk_available": sdk_available,
             "control_arm_sdk_available": outlet_sdk,
-            "dfq_check": "在独立工具 inspire_dfq_state 查询所选侧的 available、actuate、errors 和 positions。",
             "next_steps": [],
         }
         steps = report["next_steps"]
         if not mode:
-            steps.append("未收到可识别的运控反馈。请操作员核对融合服务及所选运控，然后重新获取状态与工具清单。")
+            steps.append("未收到可识别的运控反馈。")
         elif mode != "official":
             steps.append("需要调用手臂时，请操作员准备官方运控，随后重新获取工具清单。")
         elif not tools_visible:
-            steps.append("已看到官方运控。核对手臂出口是否启用及 MCP 运控配置，刷新工具清单。")
+            steps.append("当前工具清单未包含手臂工具。")
         if arm.get("state") == "unavailable":
             report["arm_reason"] = arm.get("reason")
-            steps.append("手臂工具已列出，但出口尚无可用状态。请操作员核对手臂出口后复查。")
+            steps.append("手臂出口尚无可用状态。")
         elif arm:
             if arm.get("fault") or arm.get("hold"):
                 report["arm_reason"] = arm.get("fault") or arm["hold"]
-                steps.append("手臂出口报告保护或保持原因，请核对 arm.fault、arm.hold 和最新反馈。")
+                steps.append("手臂出口报告保护或保持状态。")
             elif sdk_available is False:
-                steps.append("当前手臂 SDK 未获准接入，核对官方运控模式、自动切换状态及出口反馈。")
+                steps.append("当前手臂 SDK 未获准接入。")
             if arm.get("end_effector") != "inspire_dfq":
-                steps.append("使用因时灵巧手时，请核对手臂出口的末端配置为 inspire_dfq。")
+                steps.append("手臂末端配置未设为 inspire_dfq。")
         if control.get("reason") in ("actuator_bridge_stale", "sdk_not_ready"):
-            steps.append("运控出口反馈过期或未就绪。请检查实时反馈并重新获取状态。")
+            steps.append("运控出口反馈过期或未就绪。")
         if (state.get("operator_paused") or state.get("manual_latched") or state.get("remote_active")
                 or control.get("reason") == "manual_takeover"
                 or (control.get("reason") == "paused" and sdk_available is not True
                     and not arm.get("arm_regular_reserved"))):
-            steps.append("运动被暂停或由手柄接管。等待操作员恢复后重读状态。")
+            steps.append("运动被暂停或由手柄接管，等待操作员恢复。")
         if check_frames:
             sources = ["phone", "color", "depth"]
             if ACTIVE_POCKET_CAMERA == "pocket4":
@@ -343,7 +342,7 @@ class RobotRuntime:
                             sample["error"] = "camera_capture_timestamp_stale"
                 report["frames"][source] = sample
             if not any(f["available"] for key, f in report["frames"].items() if key in ("phone", "pocket4")):
-                steps.append("手机和云台均无可用画面，需要这些视角时请核对采集后再用 robot_observe 取图。")
+                steps.append("手机和云台均无可用画面。")
             if tools_visible:
                 from .arm_plan import ArmPlanError
                 from .official_arm_ik import request_health
@@ -351,7 +350,7 @@ class RobotRuntime:
                     report["official_ik_available"] = await asyncio.to_thread(request_health)
                 except ArmPlanError as exc:
                     report.update(official_ik_available=False, official_ik_reason=exc.code)
-                    steps.append("官方 IK 服务未就绪。请操作员核对融合服务的手臂规划进程后复查。")
+                    steps.append("官方 IK 服务未就绪。")
         return report
 
     def controller_changed(self, state):
@@ -458,13 +457,7 @@ class RobotRuntime:
                 not in {"0", "false", "no", "off"},
             phone_navigation_target_reader=os.getenv("VLN_PHONE_NAVIGATION_TARGET_READER", ""),
             phone_navigation_target_python=os.getenv("VLN_PHONE_NAVIGATION_TARGET_PYTHON", ""))
-        result = await self.phone_target.send(args, settings)
-        # Shared writer messages name the legacy observation tool. Codex uses
-        # the unified observation entry instead.
-        if "message" in result:
-            result["message"] = result["message"].replace(
-                "observe_phone_navigation", "robot_observe sources=['route']")
-        return result
+        return await self.phone_target.send(args, settings)
 
     async def set_phone_navigation_view(self, args):
         from .phone_navigation_map import PhoneNavigationMapReader

@@ -74,7 +74,7 @@ def failure(code, request_id=None, *, outcome="unknown"):
     result = {"ok": False, "accepted": None if outcome == "unknown" else False,
               "confirmed": False, "receipt_received": False, "current_target_matches": False,
               "status": code, "outcome": outcome, "navigation_started": False,
-              "message": ("Phone outcome is unknown. Read observe_phone_navigation before retrying; reuse the same request ID only for the identical request."
+              "message": ("Phone outcome is unknown. Reuse the same request ID only for the identical request."
                           if outcome == "unknown" else "Phone target request was not sent; check configuration and GCJ02 coordinates.")}
     if request_id:
         result["request_id"] = request_id
@@ -130,8 +130,8 @@ def sanitize_result(raw, payload):
     if state in STATES:
         result["navigation_state"] = state
     result["navigation_started"] = bool(result["confirmed"] and state == "navigating" and payload["start_navigation"])
-    result["message"] = ("Phone confirmed the target and ordered waypoints. Read observe_phone_navigation for planning/location readiness."
-                         if result["confirmed"] else "Phone target is not confirmed; inspect current navigation before retrying.")
+    result["message"] = ("Phone confirmed the target and ordered waypoints."
+                         if result["confirmed"] else "Phone target is not confirmed.")
     return result
 
 
