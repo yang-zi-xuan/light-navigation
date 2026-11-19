@@ -76,6 +76,112 @@ class ArmModeTests(unittest.TestCase):
         self.assertEqual(self.arm.request.call_count, 3)
         self.assertTrue(self.service.request(self.release)["mode_restore_confirmed"])
 
+    def test_delayed_release_cannot_release_the_next_lease_of_the_same_owner(self):
+        self.configure((501, 0))
+        self.assertTrue(self.service.request(self.engage)["accepted"])
+        old_release = {**self.release, "reservation_id": self.service.lease["id"]}
+        self.assertTrue(self.service.request(old_release)["released"])
+        self.assertFalse(self.service.request(old_release)["dispatched"])
+        self.configure((501, 0))
+        self.assertTrue(self.service.request(self.engage)["accepted"])
+        current = self.service.lease["id"]
+        calls = self.arm.request.call_count
+        for request in (old_release, {**self.release, "owner": "other", "reservation_id": current}):
+            result = self.service.request(request)
+            self.assertEqual(result["error"], "arm_reservation_owner_mismatch")
+            self.assertFalse(result["dispatched"])
+        self.assertEqual(self.arm.request.call_count, calls)
+        self.assertEqual(self.service.lease["id"], current)
+        self.assertTrue(self.service.request({**self.release, "reservation_id": current})["released"])
+
+    def test_owner_can_read_released_lease_id_without_receiving_step_authority(self):
+        self.configure((501, 0))
+        engaged = self.service.request(self.engage)
+        self.assertTrue(engaged["accepted"])
+        self.assertEqual(engaged["arm_lease_id"], self.service.lease["id"])
+        self.arm.request.side_effect = None
+        self.arm.request.return_value = {"ok": True, "arm": {"state": "released", "handback_confirmed": True}}
+        query = {"op": "arm_state", "owner": self.engage["owner"]}
+        state = self.service.request(query)
+        self.assertEqual(state["arm_lease_id"], self.service.lease["id"])
+        self.assertNotIn("arm_reservation_id", state)
+        self.assertNotIn("arm_step_sequence", state)
+        self.assertNotIn("arm_lease_id", self.service.request({**query, "owner": "other"}))
+
+    def test_new_owner_acquires_after_confirmed_external_handback(self):
+        for boot in (11, 12):
+            with self.subTest(boot=boot):
+                self.configure((501, 0))
+                self.assertTrue(self.service.request(self.engage)["accepted"])
+                old = self.service.lease
+                old["step_id"] = 42  # Receipt evicted or step vanished with its SDK process.
+                self.arm.request.side_effect = [
+                    {"ok": True, "arm": {"state": "released", "handback_confirmed": True,
+                                         "weight": 0, "engaged": False, "fault": "gravity_feedback_invalid"}},
+                    {"arm": {"controller": {"arm_regular_reserved": True, "arm_sdk_available": True}}},
+                    {"ok": True, "accepted": True},
+                    {"ok": True, "accepted": True, "arm": {"state": "released", "handback_confirmed": True}},
+                ]
+                self.events.clear()
+                self.mode.request.side_effect = self.record_modes([
+                    status(0, boot=boot), status(1, boot=boot), status(2, boot=boot), status(3, boot=boot),
+                    status(4, boot=boot), status(0, boot=boot),
+                ])
+                self.assertTrue(self.service.request({"op": "arm_engage", "owner": "next"})["accepted"])
+                self.assertNotEqual(self.service.lease["id"], old["id"])
+                self.assertEqual(self.service.lease["owner"], "next")
+                self.assertEqual(self.events, [2, 7, "clear", 8, 2])
+                self.assertTrue(self.service.request({"op": "arm_release", "owner": "next"})["released"])
+
+    def test_live_unknown_or_still_inhibited_lease_is_preserved(self):
+        self.configure((501, 0))
+        self.assertTrue(self.service.request(self.engage)["accepted"])
+        old = self.service.lease
+        old["step_id"] = 42
+        released = {"state": "released", "engaged": False, "weight": 0, "handback_confirmed": True}
+        for arm, mode, error in (
+            ({**released, "state": "moving"}, None, "arm_not_released"),
+            ({**released, "handback_confirmed": False}, None, "arm_handback_unconfirmed"),
+            (released, None, "arm_mode_feedback_lost"),
+            (released, status(5, error="arm_mode_aborted"), "arm_mode_aborted"),
+            (released, status(0, inhibited=True), "arm_mode_busy"),
+            (released, status(3), "arm_mode_busy"),
+            (released, status(3, boot=12), "arm_mode_busy"),
+        ):
+            with self.subTest(arm=arm, mode=mode):
+                self.arm.request.side_effect = [{"ok": True, "arm": arm}]
+                self.events.clear()
+                self.mode.request.side_effect = self.record_modes([mode])
+                self.assertEqual(self.service.request(self.engage)["error"], error)
+                self.assertIs(self.service.lease, old)
+                self.assertTrue(all(kind == 2 for kind in self.events))
+        self.arm.request.side_effect = [{"ok": True, "arm": released}]
+        self.events.clear()
+        self.mode.request.side_effect = self.record_modes([status(0), status(0, accepted=False, error="arm_mode_unsafe")])
+        self.assertEqual(self.service.request(self.engage)["error"], "arm_mode_unsafe")
+        self.assertIs(self.service.lease, old)
+        self.assertEqual(self.events, [2, 7])
+
+    def test_no_reacquire_while_previous_move_is_being_dispatched(self):
+        self.configure((501, 0))
+        self.assertTrue(self.service.request(self.engage)["accepted"])
+        entered, done = threading.Event(), threading.Event()
+
+        def pending(_):
+            entered.set()
+            self.assertTrue(done.wait(2))
+            return {"ok": True}
+
+        self.arm.request.side_effect = pending
+        with ThreadPoolExecutor() as pool:
+            move = pool.submit(self.service.request, {"op": "arm_move", "owner": self.engage["owner"]})
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertEqual(self.service.request(self.engage)["error"], "arm_mode_busy")
+            finally:
+                done.set()
+            self.assertTrue(move.result()["ok"])
+
     def test_unconfirmed_tracker_clear_cannot_enter(self):
         self.configure((802, 0))
         self.lidar.clear_for_arm.side_effect = None

@@ -58,8 +58,7 @@ class ArmPlanError(ValueError):
         self.facts = facts
 
 
-def planning_seed(arm, model):
-    """Build the held arm planner seed from fresh measured waist and commanded arm joints."""
+def _planning_feedback(arm, model):
     def joints(key):
         raw = arm.get(key)
         if (not isinstance(raw, list) or len(raw) != JOINTS or
@@ -71,7 +70,25 @@ def planning_seed(arm, model):
     if (not isinstance(age, Real) or isinstance(age, bool) or
             not 0 <= age <= model.data["control"]["lowstate_hold_s"]):
         raise ArmPlanError("joint_state_unavailable", "planning requires fresh waist and arm feedback")
-    return joints("q")[:WAIST] + joints("q_cmd")[WAIST:]
+    return joints("q"), joints("q_cmd")
+
+
+def planning_seed(arm, model):
+    """Build a continuous trajectory from the held arm command and measured waist."""
+    measured, commanded = _planning_feedback(arm, model)
+    return measured[:WAIST] + commanded[WAIST:]
+
+
+def measured_relative_target(arm, model, side, xyz, orientation):
+    """Resolve a replacement's body-frame offsets at the palm measured after cancellation."""
+    measured, _ = _planning_feedback(arm, model)
+    palm = model.arm(measured, side)
+    goal = palm["tool"] + _vector(xyz, "target")
+    angles = None
+    if orientation is not None:
+        rotation = rpy_matrix(_vector(orientation, "orientation_rpy_rad")) @ palm["rotation"]
+        angles = matrix_rpy(rotation).tolist()
+    return goal.tolist(), angles
 
 
 def _vector(value, name):

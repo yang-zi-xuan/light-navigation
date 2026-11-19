@@ -62,6 +62,7 @@ class ArmModeBridge:
         self.pending = None
         self.lease = None
         self.restoring = None
+        self.moves_in_flight = 0
 
     def request(self, payload):
         op = payload["op"]
@@ -79,11 +80,11 @@ class ArmModeBridge:
                            controller.get("fsm_id") == 501 and controller.get("fsm_mode") in (0, 1) and
                            (not trajectory.get("active") or trajectory.get("owner") == payload["owner"]))
             with self.lock:
-                if (controlling and lease and self.lease is lease and
-                        lease["owner"] == payload["owner"] and not self.restoring):
+                if arm and reply.get("ok") and lease and self.lease is lease and lease["owner"] == payload["owner"]:
+                    reply = {**reply, "arm_lease_id": lease["id"]}
                     # The SDK checks the start packet's age against this host's monotonic clock.
-                    return {**reply, "arm_reservation_id": lease["id"],
-                            "arm_step_sequence": time.monotonic_ns()}
+                    if controlling and not self.pending and not self.restoring:
+                        reply.update(arm_reservation_id=lease["id"], arm_step_sequence=time.monotonic_ns())
             return reply
         if op == "arm_engage":
             return self.engage(payload)
@@ -93,9 +94,15 @@ class ArmModeBridge:
             return self.cancel(payload)
         if op == "arm_move":
             with self.lock:
-                if self.restoring or not self.lease or self.lease["owner"] != payload.get("owner"):
+                if self.pending or self.restoring or not self.lease or self.lease["owner"] != payload.get("owner"):
                     return {"ok": False, "accepted": False, "error": "arm_reservation_owner_mismatch",
                             "dispatched": False}
+                self.moves_in_flight += 1
+            try:
+                return self.arm.request(payload)
+            finally:
+                with self.lock:
+                    self.moves_in_flight -= 1
         return self.arm.request(payload)
 
     def step(self, payload):
@@ -110,7 +117,8 @@ class ArmModeBridge:
         with self.lock:
             lease = self.lease
             if (not lease or lease["owner"] != payload.get("owner") or
-                    lease["id"] != payload.get("reservation_id") or (self.restoring and kind == _STEP_START)):
+                    lease["id"] != payload.get("reservation_id") or
+                    ((self.pending or self.restoring) and kind == _STEP_START)):
                 return {"ok": False, "accepted": False, "error": "arm_reservation_owner_mismatch",
                         "dispatched": False}
             if kind == _STEP_START:
@@ -183,14 +191,32 @@ class ArmModeBridge:
             cancelled.wait(0.03)
         return False
 
+    def previous_lease_problem(self, arm):
+        """A software lease can outlive a confirmed handback and operator recovery."""
+        if (arm.get("handback_confirmed") is not True or arm.get("engaged") is not False or
+                arm.get("weight") != 0 or (arm.get("trajectory") or {}).get("active")):
+            return "arm_handback_unconfirmed"
+        status = self.mode.request(_STATUS_REQUEST)
+        if not status or not status.get("boot"):
+            return "arm_mode_feedback_lost"
+        if status.get("phase") == _FAILED:
+            return status.get("error") or "arm_mode_transition_failed"
+        if status.get("phase") != _IDLE or status.get("inhibited") is not False or status.get("reserved") is not False:
+            return "arm_mode_busy"
+        # Native handback/recovery cannot return to idle with a step still active.
+        # A new outlet also enforces pulse expiry and a standing dwell before entry.
+        # A step receipt from the old lease may no longer exist on this boot.
+        return None
+
     def engage(self, payload):
         owner = payload.get("owner")
         if not isinstance(owner, str) or not owner:
             return {"ok": False, "accepted": False, "error": "arm_owner_invalid"}
         cancelled = threading.Event()
         with self.lock:
-            if self.pending or self.lease or self.restoring:
+            if self.pending or self.restoring or self.moves_in_flight:
                 return {"ok": False, "accepted": False, "error": "arm_mode_busy"}
+            previous = self.lease
             self.pending = owner, cancelled
         lease = {"owner": owner, "token": secrets.randbits(64) or 1, "id": secrets.token_hex(16),
                  "navigation_cleared": False}
@@ -203,8 +229,13 @@ class ArmModeBridge:
         source = None
         try:
             state = self.arm.request({"op": "arm_state"})
-            if (state.get("arm") or {}).get("state") != "released":
+            arm = state.get("arm") or {}
+            if state.get("ok") is False or arm.get("state") != "released":
                 return failed(state.get("error") or "arm_not_released")
+            if previous is not None:
+                problem = self.previous_lease_problem(arm)
+                if problem:
+                    return failed(problem)
             if self.lidar is None:
                 return failed("arm_navigation_backend_unavailable")
             if cancelled.is_set():
@@ -219,6 +250,8 @@ class ArmModeBridge:
             reserved = True
             if not status["inhibited"] or source not in (_REGULAR, _WALK_RUN):
                 return failed("arm_navigation_inhibit_unconfirmed")
+            with self.lock:
+                self.lease = None
             lease.update(boot=status["boot"], source=source)
             clear = self.lidar.clear_for_arm(cancelled)
             if not clear.get("ok"):
@@ -246,8 +279,8 @@ class ArmModeBridge:
                     return failed("arm_mode_aborted", arm_engage_dispatched=True, arm_engage_outcome_unknown=True)
                 self.lease = lease
                 engaged = True
-            return {**reply, "mode_transition": {"source": source, "target": _REGULAR,
-                                                 "navigation_cleared": True, "confirmed": True}}
+            return {**reply, "arm_lease_id": lease["id"], "mode_transition": {
+                "source": source, "target": _REGULAR, "navigation_cleared": True, "confirmed": True}}
         finally:
             if reserved and (not engaged or cancelled.is_set()):
                 self.abort(lease)
@@ -280,12 +313,13 @@ class ArmModeBridge:
         owner = payload.get("owner")
         cancelled = threading.Event()
         with self.lock:
-            if self.restoring or self.pending:
-                return {"ok": False, "accepted": False, "error": "arm_mode_busy"}
             lease = self.lease
-            if lease and lease["owner"] != owner:
+            if ((lease and lease["owner"] != owner) or
+                    ("reservation_id" in payload and (not lease or lease["id"] != payload["reservation_id"]))):
                 return {"ok": False, "accepted": False, "error": "arm_reservation_owner_mismatch",
                         "dispatched": False}
+            if self.restoring or self.pending:
+                return {"ok": False, "accepted": False, "error": "arm_mode_busy", "dispatched": False}
             self.restoring = owner, cancelled
         release_accepted = False
         try:

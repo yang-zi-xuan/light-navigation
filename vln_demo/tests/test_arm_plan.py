@@ -92,6 +92,23 @@ class ArmPlanTests(unittest.TestCase):
         self.assertEqual(len(plan['points'][0]), 2 * ARM)
         np.testing.assert_array_equal(plan['q_start'], self.hanging)
 
+    def test_relative_replacement_uses_measured_palm_without_a_command_jump(self):
+        measured = pose(self.dfq, waist_yaw=0.1, right_elbow=0.8)
+        commanded = pose(self.dfq, waist_yaw=0.2, right_elbow=1.1)
+        arm = {'q': measured.tolist(), 'q_cmd': commanded.tolist(), 'joint_state_age_s': 0.001}
+        offset, rpy = [0.04, 0.01, -0.02], [0.1, 0.0, -0.15]
+        palm = self.dfq.arm(measured, 'right')
+        xyz, angles = arm_plan.measured_relative_target(arm, self.dfq, 'right', offset, rpy)
+        np.testing.assert_allclose(xyz, palm['tool'] + offset)
+        np.testing.assert_allclose(rpy_matrix(angles), rpy_matrix(rpy) @ palm['rotation'], atol=1e-12)
+        seed = arm_plan.planning_seed(arm, self.dfq)
+        np.testing.assert_array_equal(seed[WAIST:], commanded[WAIST:])
+        np.testing.assert_array_equal(seed[:WAIST], measured[:WAIST])
+        self.assertIsNone(arm_plan.measured_relative_target(arm, self.dfq, 'right', offset, None)[1])
+        arm['joint_state_age_s'] = 10
+        with self.assertRaisesRegex(ArmPlanError, 'joint_state_unavailable'):
+            arm_plan.measured_relative_target(arm, self.dfq, 'right', offset, rpy)
+
     def test_relative_moves_offset_the_commanded_hand_position(self):
         start = self.model.tool_position(self.forward, 'right')
         plan = plan_arm_move(self.model, self.forward, 'right', [0.0, -0.05, 0.08], relative=True)
