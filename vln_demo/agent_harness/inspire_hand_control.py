@@ -242,7 +242,7 @@ class InspireHandController:
 
     def _unknown_requests(self, side):
         with self._mutex:
-            rows = self._db.execute("SELECT id, receipt FROM requests").fetchall()
+            rows = self._db.execute("SELECT id, receipt FROM requests ORDER BY rowid").fetchall()
         return [rid for rid, raw in rows if (lambda r: r.get("outcome_unknown") and
                 r.get("side") in (side, "both"))(json.loads(raw))]
 

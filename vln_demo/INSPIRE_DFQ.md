@@ -12,13 +12,15 @@
 
 `angles` 依次为小指、无名指、中指、食指、拇指弯曲、拇指旋转，使用 0–1000 的协议原始值。增大角度设定通常是张开，每次各轴最多改变 1000。先从 `positions` 取六轴起点，然后只修改需要运动的轴。
 
-单轴名称依次为 `pinky`、`ring`、`middle`、`index`、`thumb_bend`、`thumb_rotation`。已有其他轴的电流保护时，可以请求移动一个健康轴。目标轴须已设置允许的速度和力限，且自身未处于保护状态。
+单轴名称依次为 `pinky`、`ring`、`middle`、`index`、`thumb_bend`、`thumb_rotation`。已有其他轴的电流保护时，可以请求移动一个健康轴。目标轴速度设定高于配置上限时，工具先调低该轴速度并核对寄存器，再写角度。用 `state` 中的 `speed_settings` 和 `configured_speed_limit` 可核对设备设定与程序上限。
 
 若只想移动无名指，用 `move_axis` 将 `ring` 设为新目标即可。`move` 会更新整手六轴目标。
 
 同一只手还在等待到位时，新的有效移动请求可以替换旧动作。旧动作的回执记为 `status=superseded`。重复提交相同的请求和 `request_id` 只返回已有回执。
 
 到 `duration_s` 截止时仍未到位，工具保存 `status=expired`、`reached=false` 的回执并结束本次动作，不再补发保持指令或重试。此后可用新的 `request_id` 下发新目标。硬件可能继续执行上次写入的目标，直到相应轴收到下一条指令。需要停在当前位置时调用 `stop`，查看 `physical_hold_confirmed`。如果客户端丢失回复，先用原 `request_id` 查询执行结果。
+
+若 `state` 列出 `unresolved_request_ids`，可用 `query` 查看每条回执。对于已写入、但到期未能确认保持的单轴目标，下一条动作会先核对该轴最后的目标寄存器和连续反馈。目标吻合、位置稳定且接近目标、电流为零并通过设备状态检查后，才继续执行。旧回执保留 `physical_hold_confirmed=false`。串口写入结果仍未知时，新动作会报告 `unresolved_hand_motion`。
 
 ## 食指路径规划
 

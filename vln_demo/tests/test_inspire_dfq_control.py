@@ -24,6 +24,10 @@ class DFQHand(FakeHand):
     def read_speed_settings(self):
         return self.data["speed_settings"]
 
+    def write_axis_speed(self, axis, value):
+        self.events.append(("axis_speed", axis, value))
+        self.data["speed_settings"][axis] = value
+
     def write_axis_force(self, axis, value):
         self.events.append(("axis_force", axis, value))
         self.data["force_limits"][axis] = value
@@ -429,6 +433,77 @@ class DFQControllerTests(unittest.TestCase):
             self.assertFalse(blocked["dispatched"])
             self.assertEqual(1, len(hand.writes("angles")))
             self.assertFalse(any(event[0] == "axis_angle" for event in hand.events))
+
+    def test_reconcile_acknowledged_thumb_holds_before_independent_axis_motion(self):
+        hand = self.index_hand([891, 917, 920, 930, 796, 618])
+        hand.data.update(angle_targets=[891, 917, 920, 930, 796, 638], statuses=[255] * 6,
+                         speed_settings=[1000] * 6, force_limits=[500] * 5 + [259])
+        with tempfile.TemporaryDirectory() as directory, self.configured_controller(directory, left=hand) as controller:
+            for rid, target, observed in (("z-first", 672, 657), ("a-last", 638, 623)):
+                controller._begin(rid, rid, "left")
+                controller._save(rid, dict(ok=False, accepted=True, side="left", finger="thumb_rotation",
+                    status="outcome_unknown", dispatched=True, outcome_unknown=True, physical_hold_confirmed=False,
+                    error="target_not_reached", hold_target=target, positions=[891, 917, 920, 930, 796, observed]))
+            state = controller.state("left")["hands"]["left"]
+            self.assertEqual(["z-first", "a-last"], state["unresolved_request_ids"])
+            self.assertEqual(100, state["configured_speed_limit"])
+            hand.data["angle_targets"][5] = 672  # Older matching receipt is insufficient.
+            self.assertEqual("unresolved_hand_motion", controller.move_axis("old", "test", "left", "pinky", 150)["error"])
+            hand.data["angle_targets"][5] = 638
+            hand.data["current_ma"][5] = 3
+            self.assertEqual("unresolved_hand_motion", controller.move_axis("busy", "test", "left", "pinky", 150)["error"])
+            hand.data["current_ma"][5] = 0
+            moved = controller.move_axis("curl", "test", "left", "pinky", 150)
+            self.assertTrue(moved["reached"], moved)
+            self.assertEqual(moved, controller.move_axis("curl", "test", "left", "pinky", 150))
+            self.assertEqual([], controller.state("left")["hands"]["left"]["unresolved_request_ids"])
+            self.assertEqual([100, 1000, 1000, 1000, 1000, 1000], hand.data["speed_settings"])
+            self.assertEqual(638, hand.data["angle_targets"][5])
+            self.assertEqual(259, hand.data["force_limits"][5])
+            self.assertEqual([("axis_speed", 0, 100), ("axis_angle", 0, 150)],
+                             [e for e in hand.events if e[0].startswith("axis_")])
+            for rid in ("z-first", "a-last"):
+                old = controller.query(rid)
+                self.assertEqual("expired", old["status"])
+                self.assertFalse(old["physical_hold_confirmed"])
+                self.assertFalse(old["ok"])
+            denied = controller.move_axis("force", "test", "left", "thumb_rotation", 460)
+            self.assertEqual("stop_before_force_increase", denied["error"])
+            self.assertEqual(259, hand.data["force_limits"][5])
+
+    def test_axis_stop_applies_limits_only_on_its_finger(self):
+        hand = self.index_hand([100] * 6)
+        hand.data.update(speed_settings=[1000] * 6, force_limits=[150] * 6, statuses=[255] * 6)
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            result = controller.stop_axis("hold", "test", "right", "thumb_rotation")
+            self.assertTrue(result["physical_hold_confirmed"], result)
+            self.assertEqual([1000] * 5 + [100], hand.data["speed_settings"])
+            self.assertEqual([150] * 5 + [100], hand.data["force_limits"])
+            self.assertEqual([("axis_speed", 5, 100), ("axis_force", 5, 100), ("axis_angle", 5, 100)],
+                             [e for e in hand.events if e[0].startswith("axis_")])
+
+    def test_ff_thumb_status_requires_position_current_and_stability(self):
+        hand = self.index_hand([100] * 6)
+        def move_without_report(axis, value):
+            hand.data["angle_targets"][axis] = value
+            hand.data["positions"][axis] = value
+            hand.data["statuses"][axis] = 255
+        hand.write_axis_angle = move_without_report
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            hand.data["current_ma"][5] = 9
+            self.assertFalse(controller.move_axis("busy", "test", "right", "thumb_rotation", 125, .5)["reached"])
+            hand.data["current_ma"][5] = 0
+            accepted = controller.move_axis("still", "test", "right", "thumb_rotation", 100, .5)
+            self.assertTrue(accepted["reached"], accepted)
+
+    def test_unconfirmed_axis_speed_prevents_angle_write(self):
+        hand = self.index_hand([100] * 6)
+        hand.data["speed_settings"][5] = 1000
+        hand.write_axis_speed = lambda axis, value: hand.events.append(("axis_speed", axis, value))
+        with tempfile.TemporaryDirectory() as directory, self.controller(hand, directory) as controller:
+            result = controller.move_axis("bad-speed", "test", "right", "thumb_rotation", 150, .5)
+            self.assertEqual("hand_limit_readback_mismatch", result["error"])
+            self.assertFalse(any(e[0] in ("axis_angle", "angles") for e in hand.events))
 
     def test_single_axis_move_preserves_unrelated_protected_axis_target(self):
         hand = DFQHand()

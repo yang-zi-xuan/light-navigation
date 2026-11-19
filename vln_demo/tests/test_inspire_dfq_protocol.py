@@ -211,6 +211,13 @@ class DFQProtocolTests(unittest.TestCase):
             self.assertEqual(code, caught.exception.code)
         transport.exchange.assert_not_called()
 
+    def test_single_axis_speed_changes_only_the_selected_register(self):
+        device = VirtualDFQ()
+        self.addCleanup(device.close)
+        hand = device.run(lambda request: device.answer(frame(request[:6])))
+        hand.write_axis_speed(5, 100)
+        self.assertEqual([frame(struct.pack('>BBHHBH', 1, 0x10, 1532, 1, 2, 100))], device.requests)
+
     def test_bad_responses_taint_and_never_retry_a_write(self):
         good = frame(bytes.fromhex('01 10 05 ce 00 06'))
         cases = (

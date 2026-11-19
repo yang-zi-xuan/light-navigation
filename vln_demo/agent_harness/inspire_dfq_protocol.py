@@ -32,7 +32,7 @@ _READ_REGISTERS = frozenset((REG_ANGLE_SET, REG_FORCE_SET, REG_SPEED_SET,
 _WRITE_NAMES = {REG_ANGLE_SET: "angle_set", REG_FORCE_SET: "force_set",
                 REG_SPEED_SET: "speed_set"}
 _CHANNELS = 6
-_SINGLE_WRITE_REGISTERS = frozenset(base + 2 * axis for base in (REG_ANGLE_SET, REG_FORCE_SET)
+_SINGLE_WRITE_REGISTERS = frozenset(base + 2 * axis for base in (REG_ANGLE_SET, REG_FORCE_SET, REG_SPEED_SET)
                                     for axis in range(_CHANNELS))
 
 
@@ -274,6 +274,9 @@ class InspireDFQProtocol:
     def write_axis_force(self, axis, value):
         """Set the gripping force threshold of one axis."""
         self._write_axis(REG_FORCE_SET, axis, value)
+
+    def write_axis_speed(self, axis, value):
+        self._write_axis(REG_SPEED_SET, axis, value)
 
     def write_forces(self, values):
         return self._write(REG_FORCE_SET, values)
