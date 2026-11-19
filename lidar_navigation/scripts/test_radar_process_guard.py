@@ -258,6 +258,9 @@ class ServiceTests(unittest.TestCase):
         user_service = patch.object(guard, 'user_service_properties', return_value={'LoadState':'not-found'})
         user_service.start()
         self.addCleanup(user_service.stop)
+        fusion_service = patch.object(guard, 'fusion_service_properties', return_value={'LoadState':'not-found'})
+        fusion_service.start()
+        self.addCleanup(fusion_service.stop)
         self.addCleanup(self.uid.stop)
         self.addCleanup(self.account.stop)
 
@@ -283,6 +286,116 @@ class ServiceTests(unittest.TestCase):
                 patch.object(guard.subprocess, 'run') as run:
             guard.stop_managed_services({}, protected={50})
         run.assert_not_called()
+
+    def fusion_service(self, **changes):
+        return self.service(User='', ExecStart=(
+            '{ path=/bin/bash ; argv[]=/bin/bash '+str(guard.FUSION_ENTRY)+
+            ' start --actuate --controller official --end-effector inspire_dfq --pocket4 ; }'),
+            **changes)
+
+    def test_workspace_fusion_service_is_stopped_and_confirmed(self):
+        props = self.fusion_service()
+        item = lidar(service=guard.USER_FUSION_SERVICE)
+        with patch.object(guard, 'service_properties', return_value={'LoadState':'not-found'}), \
+                patch.object(guard, 'fusion_service_properties', side_effect=[props, dict(props, ActiveState='inactive')]), \
+                patch.object(guard.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as run:
+            guard.stop_managed_services({item.pid:item})
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0],
+                         ['systemctl', '--user', '--no-ask-password', 'stop', guard.USER_FUSION_SERVICE])
+
+    def test_fusion_plan_is_read_only(self):
+        with patch.object(guard, 'service_properties', return_value={'LoadState':'not-found'}), \
+                patch.object(guard, 'fusion_service_properties', return_value=self.fusion_service()), \
+                patch.object(guard.subprocess, 'run') as run:
+            plans = guard.plan_managed_services({})
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0][:2], (guard.USER_FUSION_SERVICE, True))
+        run.assert_not_called()
+
+    def test_fusion_service_cannot_match_foreign_or_nonlaunch_entry(self):
+        entry = str(guard.FUSION_ENTRY)
+        commands = ('/bin/bash /other/scripts/fusion_control.sh start',
+                    '/bin/echo '+entry+' start', '/bin/bash -c "'+entry+' start"',
+                    '/bin/bash '+entry+' shutdown', '/bin/bash '+entry+' status',
+                    '/bin/bash '+entry, '/bin/bash '+entry+'.backup start')
+        for command in commands:
+            props = self.fusion_service()
+            props['ExecStart'] = command
+            with self.subTest(command=command), \
+                    patch.object(guard, 'service_properties', return_value={'LoadState':'not-found'}), \
+                    patch.object(guard, 'fusion_service_properties', return_value=props), \
+                    patch.object(guard.subprocess, 'run') as run:
+                with self.assertRaises(RuntimeError):
+                    guard.stop_managed_services({})
+                run.assert_not_called()
+
+    def test_fusion_restart_entry_is_recognized(self):
+        props = self.fusion_service()
+        props['ExecStart'] = str(guard.FUSION_ENTRY)+' restart --actuate --controller official'
+        with patch.object(guard, 'service_properties', return_value={'LoadState':'not-found'}), \
+                patch.object(guard, 'fusion_service_properties', return_value=props), \
+                patch.object(guard.subprocess, 'run') as run:
+            plans = guard.plan_managed_services({})
+        self.assertEqual(plans[0][0], guard.USER_FUSION_SERVICE)
+        run.assert_not_called()
+
+    def test_new_fusion_service_does_not_stop_itself(self):
+        with patch.object(guard, 'service_properties', return_value={'LoadState':'not-found'}), \
+                patch.object(guard, 'fusion_service_properties', return_value=self.fusion_service(MainPID='50')), \
+                patch.object(guard.subprocess, 'run') as run:
+            guard.stop_managed_services({}, protected={50})
+        run.assert_not_called()
+
+    def test_fusion_other_domain_is_preserved(self):
+        props = self.fusion_service(Environment='ROS_DOMAIN_ID=185')
+        with patch.object(guard, 'service_properties', return_value={'LoadState':'not-found'}), \
+                patch.object(guard, 'fusion_service_properties', return_value=props), \
+                patch.object(guard.subprocess, 'run') as run:
+            guard.stop_managed_services({}, domain='0')
+        run.assert_not_called()
+
+    def test_fusion_running_domain_overrides_unit_environment(self):
+        item = lidar(domain='185', service=guard.USER_FUSION_SERVICE)
+        props = self.fusion_service(MainPID=str(item.pid))
+        with patch.object(guard, 'service_properties', return_value={'LoadState':'not-found'}), \
+                patch.object(guard, 'fusion_service_properties', return_value=props), \
+                patch.object(guard, 'read_process', return_value=item), \
+                patch.object(guard.subprocess, 'run') as run:
+            guard.stop_managed_services({}, domain='0')
+            with self.assertRaises(RuntimeError):
+                guard.stop_managed_services({item.pid:item}, domain='0')
+        run.assert_not_called()
+
+    def test_fusion_foreign_owner_is_rejected(self):
+        for owner, main_process in (('root', None), ('', lidar(uid=UID+1))):
+            props = self.fusion_service(MainPID='10')
+            props['User'] = owner
+            with self.subTest(owner=owner), \
+                    patch.object(guard, 'service_properties', return_value={'LoadState':'not-found'}), \
+                    patch.object(guard, 'fusion_service_properties', return_value=props), \
+                    patch.object(guard, 'read_process', return_value=main_process), \
+                    patch.object(guard.subprocess, 'run') as run:
+                with self.assertRaises(RuntimeError):
+                    guard.stop_managed_services({})
+                run.assert_not_called()
+
+    def test_fusion_validation_precedes_stopping_any_service(self):
+        props = self.fusion_service()
+        props['ExecStart'] = '/bin/bash /other/scripts/fusion_control.sh start'
+        with patch.object(guard, 'service_properties', return_value=self.service()), \
+                patch.object(guard, 'fusion_service_properties', return_value=props), \
+                patch.object(guard.subprocess, 'run') as run:
+            with self.assertRaises(RuntimeError):
+                guard.stop_managed_services({})
+        run.assert_not_called()
+
+    def test_fusion_service_must_reach_inactive(self):
+        with patch.object(guard, 'service_properties', return_value={'LoadState':'not-found'}), \
+                patch.object(guard, 'fusion_service_properties', return_value=self.fusion_service()), \
+                patch.object(guard.subprocess, 'run', return_value=SimpleNamespace(returncode=0)):
+            with self.assertRaises(RuntimeError):
+                guard.stop_managed_services({})
 
     def test_ssh_daemon_is_not_stopped_with_foreground_navigation(self):
         item = lidar(service='ssh.service')

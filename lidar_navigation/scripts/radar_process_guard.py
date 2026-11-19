@@ -25,6 +25,8 @@ RADAR_LAUNCHES = {
 }
 RADAR_SERVICE = 'g1-navigation-stack.service'
 USER_RADAR_SERVICE = 'astra-lidar-observe.service'
+USER_FUSION_SERVICE = 'astra-fusion.service'
+FUSION_ENTRY = Path(__file__).resolve().with_name('fusion_control.sh')
 # An SSH session may inherit the daemon cgroup; never stop the SSH service.
 SESSION_SERVICES = {'ssh.service', 'sshd.service'}
 
@@ -258,17 +260,21 @@ def account_name():
     return pwd.getpwuid(os.getuid()).pw_name
 
 
-def user_service_properties():
-    result = subprocess.run(['systemctl', '--user', 'show', USER_RADAR_SERVICE, '--no-pager',
+def user_service_properties(service=USER_RADAR_SERVICE):
+    result = subprocess.run(['systemctl', '--user', 'show', service, '--no-pager',
         '--property=LoadState,ActiveState,SubState,User,Environment,ExecStart,MainPID'],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, text=True)
     properties = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
     if result.returncode and properties.get('LoadState') != 'not-found':
-        raise RuntimeError('无法检查雷达观察服务，取消本次启动。')
+        raise RuntimeError('无法检查雷达服务 '+service+'，取消本次启动。')
     return properties
 
 
-def service_entry_matches(properties, entries):
+def fusion_service_properties():
+    return user_service_properties(USER_FUSION_SERVICE)
+
+
+def service_entry_matches(properties, entries, *, exact=False, modes=()):
     # Inspect the executable/script slot, never a shell command string or an
     # unrelated argument that happens to mention a navigation script.
     raw = properties.get('ExecStart', '')
@@ -283,12 +289,19 @@ def service_entry_matches(properties, entries):
     program = Path(argv[0]).name
     interpreted = program in {'python', 'python3', 'bash', 'sh'} or program.startswith('python3.')
     entry = argv[1] if interpreted and len(argv) > 1 else argv[0]
+    if modes:
+        offset = 2 if interpreted else 1
+        if len(argv) <= offset or argv[offset] not in modes:
+            return False
+    if exact:
+        return Path(entry).is_absolute() and any(Path(entry).resolve() == Path(path).resolve() for path in entries)
     return any(entry.endswith(suffix) for suffix in entries)
 
 
-def stop_managed_services(targets, domain='0', protected=()):
+def plan_managed_services(targets, domain='0', protected=()):
+    """Validate service ownership without stopping anything."""
     services = {p.service for p in targets.values() if p.service} - SESSION_SERVICES
-    unknown = services - {RADAR_SERVICE, USER_RADAR_SERVICE}
+    unknown = services - {RADAR_SERVICE, USER_RADAR_SERVICE, USER_FUSION_SERVICE}
     if unknown:
         raise RuntimeError('雷达属于未识别的服务 '+','.join(sorted(unknown))+'，取消启动以保留其他程序。')
     plans = []
@@ -296,7 +309,8 @@ def stop_managed_services(targets, domain='0', protected=()):
             (RADAR_SERVICE, False, service_properties,
              ('/scripts/run_g1_debug.sh', '/scripts/g1_stack_supervisor.py')),
             (USER_RADAR_SERVICE, True, user_service_properties,
-             ('/scripts/start_g1_15_observe.sh', '/scripts/fusion_control.sh', '/scripts/g1_process_lifecycle.py'))):
+             ('/scripts/start_g1_15_observe.sh', '/scripts/fusion_control.sh', '/scripts/g1_process_lifecycle.py')),
+            (USER_FUSION_SERVICE, True, fusion_service_properties, (FUSION_ENTRY,))):
         properties = read_properties()
         active = (properties.get('LoadState') == 'loaded' and properties.get('ActiveState') in
                   {'active', 'activating', 'reloading', 'deactivating'})
@@ -318,12 +332,18 @@ def stop_managed_services(targets, domain='0', protected=()):
         allowed_owners = {account_name(), str(os.getuid())} | ({''} if user else set())
         if owner not in allowed_owners or (main_process and main_process.uid != os.getuid()):
             raise RuntimeError('雷达自启服务属于其他账户，取消本次启动。')
-        if not service_entry_matches(properties, entries):
+        fusion = service == USER_FUSION_SERVICE
+        if not service_entry_matches(properties, entries, exact=fusion,
+                                     modes=('start', 'restart') if fusion else ()):
             raise RuntimeError('同名服务并非已识别的雷达服务，取消本次启动。')
         plans.append((service, user, read_properties))
+    return plans
+
+
+def stop_managed_services(targets, domain='0', protected=()):
     # Validate every service before stopping any of them. Stop the manager first
     # so a Restart=always policy cannot race the process cleanup below.
-    for service, user, read_properties in plans:
+    for service, user, read_properties in plan_managed_services(targets, domain, protected):
         command = ['systemctl', *(['--user'] if user else []), '--no-ask-password', 'stop', service]
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
         if result.returncode and not user:
@@ -349,6 +369,8 @@ def main():
     try:
         targets = select_targets(processes, os.getuid(), protected, domain)
         if args.check_only:
+            for service, _, _ in plan_managed_services(targets, domain, protected):
+                print('service=%s takeover=validated' % service)
             for process in targets.values():
                 print('PID=%d domain=%s role=%s' % (process.pid, process.domain, classify(process) or 'radar_child'))
             return
