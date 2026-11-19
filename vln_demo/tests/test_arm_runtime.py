@@ -138,6 +138,13 @@ class ArmToolCatalogueTests(unittest.IsolatedAsyncioTestCase):
             return runtime.arm_receipt('a', record, {'status': 'finished', 'arm': live, **fields}, model, np)
 
         self.assertTrue(finished(final_q=q.tolist())['arrived'])
+        rotated_waist = q.copy()
+        rotated_waist[0] += 0.20
+        offset = finished(final_q=rotated_waist.tolist())
+        self.assertTrue(offset['trajectory_completed'])
+        self.assertFalse(offset['arrived'])
+        self.assertEqual(offset['reason'], 'pose_tolerance_exceeded')
+        self.assertGreater(offset['error_m'], 0.02)
         for fields in ({'final_q': None}, {}):
             receipt = finished(**fields)
             self.assertEqual((receipt['arrived'], receipt['reason']), (False, 'pose_feedback_unavailable'))

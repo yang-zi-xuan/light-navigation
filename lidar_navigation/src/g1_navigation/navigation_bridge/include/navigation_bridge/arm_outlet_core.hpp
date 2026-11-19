@@ -35,11 +35,8 @@ constexpr double kNativeAnchorLimit=0.05;
 constexpr double kNativeTrackingLimit=0.05;
 constexpr double kRegularStatusFreshS=0.25;
 constexpr double kHandbackTimeoutS=2.0;
-constexpr double kCorrectionDeadlineS=2.0;
-constexpr double kWaistPositionToleranceM=0.010;
-constexpr double kWaistOrientationToleranceRad=0.0523598776;
-constexpr double kFinalPositionToleranceM=0.020;
-constexpr double kFinalOrientationToleranceRad=0.104719755;
+constexpr double kPlanPositionToleranceM=0.010;
+constexpr double kPlanOrientationToleranceRad=0.0523598776;
 enum class ArmAdmissionMode {Qualified,Integration};
 enum class ArmControllerPolicy {Legacy,RegularReserved};
 
@@ -73,15 +70,6 @@ struct Conditions {
 struct Output {
   bool publish{false};double weight{0};Config q{};
   bool native_pd{false};Config kp{},kd{},tau{};
-};
-
-struct CorrectionJob {
-  std::string id,owner,side;
-  std::uint64_t revision;
-  Config q;
-  std::array<double,3> target;
-  std::optional<std::array<double,3>> orientation;
-  double speed;
 };
 
 inline std::string compactJson(const Json::Value &value) {
@@ -150,11 +138,9 @@ public:
   Json::Value release(const std::string &owner,const std::string &reason,bool force,std::int64_t wall_ns) {
     Json::Value result(Json::objectValue);
     if(state_==State::Released||state_==State::Releasing){result["ok"]=true;result["accepted"]=true;return result;}
-    const std::string active_owner=!active_.empty()?records_.at(active_).owner:
-      pose_?pose_->owner:"";
-    if(state_==State::Moving&&!active_owner.empty()&&active_owner!=owner&&!force) {
+    if(!active_.empty()&&records_.at(active_).owner!=owner&&!force) {
       result["ok"]=false;result["accepted"]=false;result["error"]="arm_move_active";
-      result["active_owner"]=active_owner;return result;
+      result["active_owner"]=records_.at(active_).owner;return result;
     }
     finishActive("cancelled",reason.empty()?"released":reason,wall_ns);
     beginRelease(model_.control().release_s,"");
@@ -190,7 +176,8 @@ public:
     else if(native_pd_&&!(error=stationaryProblem(feedback,conditions,now)).empty()) {}
     else if(!native_pd_&&conditions.controller_state==static_cast<std::uint8_t>(ControllerState::ArmsOnly))error="controller_scope_changed";
     else if(!(error=parsePelvisTarget(request["pelvis_target"],id,owner,pose)).empty()) {}
-    else error=admit(request,points,times,detail,pose?&*pose:nullptr);
+    else if(pose&&!sane(feedback.q))error="joint_state_invalid";
+    else error=admit(request,points,times,detail,pose?&*pose:nullptr,feedback.q);
     if(!error.empty()) {
       record.result["ok"]=false;record.result["accepted"]=false;record.result["status"]="rejected";
       record.result["error"]=error;
@@ -205,18 +192,8 @@ public:
     store(id,std::move(record));
     points_=std::move(points);times_=std::move(times);
     tau_=0;rate_=0;stopping_=false;settle_since_=-1;active_=id;state_=State::Moving;
-    clearPose();
     pose_=std::move(pose);
-    if(pose_) {
-      pose_move_deadline_=now+ns(model_.limits().max_duration_s+model_.control().arrival_wait_s);
-      auto observed=*pose_;
-      std::copy_n(feedback.q.begin(),kWaist,observed.waist.begin());
-      std::vector<Config> observed_points;
-      std::vector<double> observed_times;
-      if(waistDrift(*pose_,feedback,q_cmd_)||waistDrift(*pose_,feedback,points_.back())||
-         (observed.waist!=pose_->waist&&!admit(request,observed_points,observed_times,detail,&observed).empty()))
-        requestCorrection(feedback,now);
-    }
+    move_deadline_=pose_?now+ns(model_.limits().max_duration_s+model_.control().arrival_wait_s):0;
     return records_.at(id).result;
   }
 
@@ -238,8 +215,7 @@ public:
       stopping_=true;result["cancelled"]=true;
     }
     if(pose_&&pose_->owner==owner&&(id.empty()||id==pose_->id)) {
-      if(state_==State::Moving)stopping_=true;
-      clearPose();
+      pose_.reset();
     }
     return result;
   }
@@ -253,70 +229,6 @@ public:
     Json::Value result=found->second.result;result["found"]=true;
     if(id==active_)result["remaining_s"]=std::max(0.0,times_.back()-tau_);
     return result;
-  }
-
-  std::optional<CorrectionJob> takeCorrectionJob() {
-    auto job=std::move(correction_job_);
-    correction_job_.reset();
-    return job;
-  }
-
-  bool submitCorrection(const CorrectionJob &job,const Json::Value &plan,const Feedback &feedback,
-                        const Conditions &conditions,std::int64_t now,std::int64_t wall_ns) {
-    if(!pose_||!correction_deadline_||job.revision!=correction_revision_||
-       job.id!=pose_->id||job.owner!=pose_->owner||stopping_||
-       (state_!=State::Moving&&state_!=State::Holding))return false;
-    if(now>=correction_deadline_)return false;
-    if(!feedbackFresh(feedback,now)||!sane(feedback.q)||
-       !controllerArmReady(conditions,now)||!blocked(conditions,now).empty()) {
-      correction_result_=std::make_pair(job,plan);
-      correction_status_="waiting_for_fresh_feedback";
-      return false;
-    }
-    PelvisTarget replacement=*pose_;
-    if(!plan.isObject()||!readTriple(plan["waist_reference"],replacement.waist)) {
-      correction_status_=plan.isObject()&&plan["error"].isString()?
-        plan["error"].asString():"invalid_ik_result";
-      correctionFailed("waist_correction_no_path",wall_ns);
-      return false;
-    }
-    for(int i=0;i<kWaist;++i) {
-      if(std::abs(replacement.waist[i]-job.q[i])>1e-6) {
-        correctionFailed("waist_correction_invalid",wall_ns);
-        return false;
-      }
-    }
-    std::vector<Config> points;
-    std::vector<double> times;
-    Json::Value detail(Json::objectValue);
-    const auto error=admit(plan,points,times,detail,&replacement);
-    if(!error.empty()) {
-      correctionFailed("waist_correction_"+error,wall_ns);
-      return false;
-    }
-    auto observed=replacement;
-    std::copy_n(feedback.q.begin(),kWaist,observed.waist.begin());
-    const auto recheck=observed.waist==replacement.waist?std::string{}:
-      admit(plan,points,times,detail,&observed);
-    if(!recheck.empty()) {
-      requestCorrection(feedback,now);
-      correction_status_=recheck=="pose_target_mismatch"?"waist_changed_during_solve":recheck;
-      return false;
-    }
-    pose_=std::move(observed);
-    correction_deadline_=0;
-    correction_job_.reset();
-    correction_result_.reset();
-    correction_status_="accepted";
-    points_=std::move(points);
-    times_=std::move(times);
-    tau_=0;
-    rate_=0;
-    settle_since_=-1;
-    state_=State::Moving;
-    ++correction_count_;
-    if(!active_.empty())records_.at(active_).result["waist_corrections"]=correction_count_;
-    return true;
   }
 
   // Process exit: hand the arms back within the configured ramp.
@@ -431,36 +343,15 @@ public:
       const auto reason=statusFresh(conditions,now)?blocked(conditions,now):"controller_status_lost";
       if(!reason.empty())faultRelease(reason,wall_ns);
     }
-    if(pose_&&!stopping_&&(state_==State::Moving||state_==State::Holding)) {
-      const bool fresh=feedbackFresh(feedback,now);
-      const bool valid=sane(feedback.q);
-      if(correction_deadline_&&state_==State::Holding&&fresh&&valid) {
-        Config commanded=q_cmd_;
-        std::copy_n(feedback.q.begin(),kWaist,commanded.begin());
-        if(!waistDrift(*pose_,feedback,q_cmd_)&&
-           poseWithin(*pose_,commanded,kWaistPositionToleranceM,kWaistOrientationToleranceRad)) {
-          invalidateCorrection();
-          correction_status_="waist_returned_within_tolerance";
-        }
-      }
-      if(fresh&&!valid)
-        correctionFailed("joint_state_invalid",wall_ns);
-      else if((correction_deadline_&&now>=correction_deadline_)||
-         (!active_.empty()&&now>=pose_move_deadline_))
-        correctionFailed("waist_correction_timeout",wall_ns);
-      else if(correction_result_&&fresh) {
-        auto result=std::move(*correction_result_);
-        correction_result_.reset();
-        submitCorrection(result.first,result.second,feedback,conditions,now,wall_ns);
-      } else if(!correction_deadline_&&fresh&&valid&&
-              (waistDrift(*pose_,feedback,q_cmd_)||
-               (state_==State::Moving&&waistDrift(*pose_,feedback,points_.back()))))
-        requestCorrection(feedback,now);
-    }
+    if(pose_&&!stopping_&&(state_==State::Moving||state_==State::Holding)&&
+       feedbackFresh(feedback,now)&&!sane(feedback.q))
+      faultRelease("joint_state_invalid",wall_ns);
+    if(state_==State::Moving&&!stopping_&&move_deadline_&&now>=move_deadline_)
+      faultRelease("arm_move_timeout",wall_ns);
     if(state_==State::Engaging) {
       weight_=std::min(1.0,weight_+dt/model_.control().engage_s);
       if(weight_>=1.0)state_=State::Holding;
-    } else if(state_==State::Moving&&!correction_deadline_) {
+    } else if(state_==State::Moving) {
       const Config before=q_cmd_;
       advance(feedback,conditions,now,wall_ns,dt);
       if(native_pd_) {
@@ -567,21 +458,18 @@ public:
     }
     out["joint_state_age_s"]=feedback.seen?round6((now-feedback.stamp_ns)*1e-9):-1.0;
     out["pelvis_target_supported"]=true;
+    out["arm_motion_policy"]="joint_trajectory";
     if(feedback.seen)out["q"]=array(feedback.q);
     out["gravity_required"]=feedback.gravity_required;
     out["gravity_valid"]=gravityFresh(feedback,now);
     out["tau_ff"]=array(state_==State::Released?Config{}:last_feedforward_);
-    if(!correction_status_.empty())out["waist_correction_status"]=correction_status_;
     if(feedbackFresh(feedback,now)&&finite(feedback.tau_est))out["tau_est"]=array(feedback.tau_est);
     if(pose_) {
       auto &target=out["pelvis_target"];
       target["side"]=pose_->side==0?"left":"right";
       target["xyz"]=triple(pose_->xyz);
       if(pose_->rpy)target["rpy"]=triple(*pose_->rpy);
-      target["speed_m_s"]=pose_->speed;
       out["waist_reference_rad"]=triple(pose_->waist);
-      out["waist_correction_pending"]=correction_deadline_!=0;
-      out["waist_corrections"]=correction_count_;
     }
     if(state_!=State::Released) {
       out["q_cmd"]=array(q_cmd_);
@@ -591,7 +479,7 @@ public:
     const std::string id=!active_.empty()?active_:last_;
     if(!id.empty()) {
       Json::Value report(Json::objectValue);const auto &result=records_.at(id).result;
-      for(const char *key:{"id","owner","status","reason","duration_s","points","max_tracking_error_rad","waist_corrections",
+      for(const char *key:{"id","owner","status","reason","duration_s","points","max_tracking_error_rad",
                            "started_wall_ns","ended_wall_ns"})
         if(result.isMember(key))report[key]=result[key];
       report["active"]=!active_.empty();
@@ -628,7 +516,6 @@ private:
     int side{0};
     std::array<double,3> xyz{},waist{};
     std::optional<std::array<double,3>> rpy;
-    double speed{0.15};
   };
   static std::int64_t ns(double seconds){return static_cast<std::int64_t>(seconds*1e9);}
   static constexpr double kThresholdStopDurationS=0.5;
@@ -1059,15 +946,14 @@ private:
   std::string parsePelvisTarget(const Json::Value &raw,const std::string &id,const std::string &owner,
                                 std::optional<PelvisTarget> &target) const {
     if(raw.isNull())return "";
-    if(!raw.isObject()||!raw["side"].isString()||!raw["speed_m_s"].isNumeric())
+    if(!raw.isObject()||!raw["side"].isString())
       return "invalid_pelvis_target";
     PelvisTarget out;
     out.id=id;out.owner=owner;
     const std::string side=raw["side"].asString();
     if(side!="left"&&side!="right")return "invalid_pelvis_target";
     out.side=side=="left"?0:1;
-    out.speed=raw["speed_m_s"].asDouble();
-    if(!(out.speed>0&&out.speed<=0.3)||!readTriple(raw["xyz"],out.xyz)||
+    if(!readTriple(raw["xyz"],out.xyz)||
        !readTriple(raw["waist_reference"],out.waist))return "invalid_pelvis_target";
     for(int i=0;i<kWaist;++i)
       if(out.waist[i]<model_.lower(i)||out.waist[i]>model_.upper(i))return "invalid_pelvis_target";
@@ -1097,47 +983,10 @@ private:
     return orientationError(arm.wrist_rotation,desired)<=angle;
   }
 
-  bool waistDrift(const PelvisTarget &target,const Feedback &feedback,Config planned) const {
-    std::copy(target.waist.begin(),target.waist.end(),planned.begin());
-    const auto reference=model_.arm(planned,target.side);
-    std::copy_n(feedback.q.begin(),kWaist,planned.begin());
-    const auto actual=model_.arm(planned,target.side);
-    return (reference.tool-actual.tool).norm()>kWaistPositionToleranceM||
-      (target.rpy&&orientationError(reference.wrist_rotation,actual.wrist_rotation)>kWaistOrientationToleranceRad);
-  }
-
-  void requestCorrection(const Feedback &feedback,std::int64_t now) {
-    if(!correction_deadline_)correction_deadline_=now+ns(kCorrectionDeadlineS);
-    rate_=0;
-    Config start=q_cmd_;
-    std::copy_n(feedback.q.begin(),kWaist,start.begin());
-    correction_job_=CorrectionJob{pose_->id,pose_->owner,pose_->side==0?"left":"right",
-                                  ++correction_revision_,start,pose_->xyz,pose_->rpy,pose_->speed};
-    correction_status_="solving";
-  }
-
-  void invalidateCorrection() {
-    correction_job_.reset();
-    correction_result_.reset();
-    correction_deadline_=0;
-  }
-
-  void clearPose() {
-    pose_.reset();
-    invalidateCorrection();
-    pose_move_deadline_=0;
-    correction_count_=0;
-  }
-
-  void correctionFailed(const std::string &error,std::int64_t wall_ns) {
-    finishActive("interrupted",error,wall_ns);
-    beginRelease(model_.control().fast_release_s,error);
-  }
-
   // Checks every trajectory must pass; fills the waypoints (the first is the
   // commanded pose) and their cumulative times.
   std::string admit(const Json::Value &request,std::vector<Config> &points,std::vector<double> &times,
-                    Json::Value &detail,const PelvisTarget *target=nullptr) const {
+                    Json::Value &detail,const PelvisTarget *target,const Config &measured) const {
     const auto &limits=model_.limits();
     const Json::Value &raw=request["points"],&dt=request["dt"],&start=request["start"];
     if(!raw.isArray()||raw.empty()||static_cast<int>(raw.size())>limits.max_points||
@@ -1148,9 +997,11 @@ private:
     }
     Config start_config=q_cmd_;
     if(target) {
+      // At dispatch, use the current waist to check the swept geometry. The
+      // trajectory only drives the arm axes.
       for(int i=0;i<kWaist;++i)
-        if(target->waist[i]<model_.lower(i)||target->waist[i]>model_.upper(i))return "joint_limit";
-      std::copy(target->waist.begin(),target->waist.end(),start_config.begin());
+        if(measured[i]<model_.lower(i)||measured[i]>model_.upper(i))return "joint_limit";
+      std::copy_n(measured.begin(),kWaist,start_config.begin());
     }
     points.assign(1,start_config);times.assign(1,0.0);
     for(Json::ArrayIndex index=0;index<raw.size();++index) {
@@ -1172,8 +1023,14 @@ private:
       points.push_back(q);times.push_back(times.back()+seconds);
     }
     if(times.back()>limits.max_duration_s)return "arm_move_too_long";
-    if(target&&!poseWithin(*target,points.back(),kWaistPositionToleranceM,kWaistOrientationToleranceRad))
-      return "pose_target_mismatch";
+    if(target) {
+      auto endpoint=points.back();
+      // Validate the client's endpoint against the waist snapshot it planned
+      // with. A later waist angle can change the measured Cartesian result.
+      std::copy(target->waist.begin(),target->waist.end(),endpoint.begin());
+      if(!poseWithin(*target,endpoint,kPlanPositionToleranceM,kPlanOrientationToleranceRad))
+        return "pose_target_mismatch";
+    }
     // Clearance from the body along the whole path, sampled joint-linear like the planner.
     PathClearance clearance(model_.clearances(points.front()));
     for(std::size_t index=1;index<points.size();++index) {
@@ -1228,22 +1085,19 @@ private:
       // The command is at the last waypoint. The move is finished when the arm is.
       if(settle_since_<0)settle_since_=now;
       const double arrival_tolerance=native_pd_?std::min(0.01,model_.control().arrival_error_rad):model_.control().arrival_error_rad;
-      const bool pose_reached=!pose_||(feedbackFresh(feedback,now)&&sane(feedback.q)&&
-        poseWithin(*pose_,feedback.q,kFinalPositionToleranceM,kFinalOrientationToleranceRad));
-      if(pose_reached&&(!model_.control().runtime_threshold_protection_enabled||
-         (feedbackFresh(feedback,now)&&trackingError(feedback)<=arrival_tolerance))) {
+      if(!model_.control().runtime_threshold_protection_enabled||
+         (feedbackFresh(feedback,now)&&trackingError(feedback)<=arrival_tolerance)) {
         // A query for this move can arrive after another move has changed the arm.
+        // Include the measured waist so the client can report the actual palm pose.
         if(!active_.empty())records_.at(active_).result["final_q"]=
           feedbackFresh(feedback,now)&&sane(feedback.q)?array(feedback.q):Json::Value(Json::nullValue);
         finishActive("finished","arrived",wall_ns);state_=State::Holding;clearTrajectory();
         if(fault_=="tracking_error")fault_.clear();
       } else if(now-settle_since_>ns(model_.control().arrival_wait_s)) {
         // It never got there: stop commanding the target and hold where the arm is.
-        const std::string reason=pose_reached||trackingError(feedback)>arrival_tolerance?
-          "tracking_error":"pose_tolerance_exceeded";
-        finishActive("interrupted",reason,wall_ns);
+        finishActive("interrupted","tracking_error",wall_ns);
         for(int i=kWaist;i<kJoints;++i)q_cmd_[i]=feedback.q[i];
-        state_=State::Holding;clearTrajectory();clearPose();over_since_=-1;fault_=reason;
+        state_=State::Holding;clearTrajectory();pose_.reset();over_since_=-1;fault_="tracking_error";
         if(++resets_>=kTrackingResetLimit)beginRelease(model_.control().release_s,"arm_not_following");
       }
     }
@@ -1269,7 +1123,7 @@ private:
     finishActive("interrupted","tracking_error",wall_ns);
     for(int i=kWaist;i<kJoints;++i)q_cmd_[i]=feedback.q[i];
     state_=State::Holding;clearTrajectory();over_since_=-1;
-    clearPose();
+    pose_.reset();
     fault_="tracking_error";
     if(++resets_>=kTrackingResetLimit)beginRelease(model_.control().release_s,"arm_not_following");
   }
@@ -1280,10 +1134,13 @@ private:
       std::max(kReleaseTailTicks,static_cast<int>(std::ceil(0.22*model_.control().rate_hz))+1):kReleaseTailTicks;
     handback_zero_ns_=0;
     clearTrajectory();
-    clearPose();
+    pose_.reset();
     if(!fault.empty())fault_=fault;
   }
-  void clearTrajectory(){points_.clear();times_.clear();tau_=0;rate_=0;stopping_=false;settle_since_=-1;active_.clear();}
+  void clearTrajectory() {
+    points_.clear();times_.clear();tau_=0;rate_=0;stopping_=false;settle_since_=-1;active_.clear();
+    move_deadline_=0;
+  }
   // Close the running move's receipt; the motion itself is handled by the caller.
   void finishActive(const std::string &status,const std::string &reason,std::int64_t wall_ns) {
     if(active_.empty()||records_.at(active_).result["status"]!="executing")return;
@@ -1338,13 +1195,7 @@ private:
   Config q_cmd_{};
   Config last_feedforward_{};
   std::optional<PelvisTarget> pose_;
-  std::optional<CorrectionJob> correction_job_;
-  std::optional<std::pair<CorrectionJob,Json::Value>> correction_result_;
-  std::string correction_status_;
-  std::uint64_t correction_revision_{0};
-  std::int64_t correction_deadline_{0};
-  std::int64_t pose_move_deadline_{0};
-  int correction_count_{0};
+  std::int64_t move_deadline_{0};
   std::int64_t last_tick_{0},over_since_{-1},clean_since_{-1},settle_since_{-1};
   std::vector<Config> points_;std::vector<double> times_;
   std::map<std::string,Record> records_;std::deque<std::string> order_;

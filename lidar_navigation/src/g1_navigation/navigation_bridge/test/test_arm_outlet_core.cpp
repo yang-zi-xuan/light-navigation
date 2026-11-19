@@ -105,100 +105,84 @@ void stationary(Rig &rig) {
 }
 
 void testPelvisAndGravity(const Model &model) {
-  {  // Waist corrections keep the original receipt and hold the current arm command until accepted.
-    Rig rig(model);
-    check(rig.engage(),"engaged for a six-dimensional move");
-    auto move=rig.request("pelvis",0.0,1.0,1);
-    move["points"][0][3]=0.45;
-    Config desired=rig.core.command();
-    desired[6]=0.45;
-    const auto hand=model.arm(desired,0);
-    Json::Value target(Json::objectValue);
-    target["side"]="left";target["speed_m_s"]=0.15;
-    target["xyz"].append(hand.tool.x);target["xyz"].append(hand.tool.y);target["xyz"].append(hand.tool.z);
-    target["rpy"].append(0.000065018);target["rpy"].append(0.450054948);target["rpy"].append(-0.000163309);
-    for(int i=0;i<3;++i)target["waist_reference"].append(0.0);
-    move["pelvis_target"]=target;
-    rig.feedback.q[0]=0.08;  // Starts diverging between planning and outlet admission.
-    check(rig.move(move)["accepted"].asBool(),"accept pelvis request pending first waist correction");
-    auto job=rig.core.takeCorrectionJob();
-    check(job&&job->id=="pelvis"&&job->owner=="alice"&&job->revision>0&&job->q[0]==0.08,
-          "initial correction starts from current waist feedback");
-    rig.tick(3);
-    check(rig.last.q[6]==0.3&&rig.core.query("pelvis")["status"]=="executing",
-          "no stale waist path command can run before the replacement");
-    auto corrected=move;
-    corrected["waist_reference"].append(0.08);
-    corrected["waist_reference"].append(0.0);
-    corrected["waist_reference"].append(0.0);
-    const std::array<double,7> solved{-0.05903113,-0.01518702,-0.04284879,0.51249946,
-                                      0.02269665,-0.00555384,-0.01218579};
-    for(int i=0;i<7;++i)corrected["points"][0][i]=solved[i];
-    auto stale=rig.feedback;
-    stale.stamp_ns=rig.now-kS;
-    check(!rig.core.submitCorrection(*job,corrected,stale,rig.conditions,rig.now,rig.wall)&&
-          rig.core.status(rig.feedback,rig.conditions,rig.now)["waist_correction_status"]==
-            "waiting_for_fresh_feedback",
-          "hold the result without applying it against stale feedback");
-    rig.tick();
-    check(rig.core.status(rig.feedback,rig.conditions,rig.now)["waist_correction_status"]=="accepted",
-          "recheck the same correction against fresh feedback");
-    rig.seconds(1.5);
-    const auto finished=rig.core.query("pelvis");
-    check(finished["status"]=="finished"&&finished["waist_corrections"]==1&&
-          finished["final_q"][0].asDouble()==0.08&&rig.last.q[0]==0.0,
-          "arrive from measured pose while keeping the original waist motor command");
-    rig.feedback.q[0]=0;  // Absolute pelvis target remains held after the move returns.
-    rig.tick();
-    auto held=rig.core.takeCorrectionJob();
-    check(held&&held->id=="pelvis"&&held->revision>job->revision&&held->q[0]==0,
-          "held target follows later waist drift");
-    check(!rig.core.submitCorrection(*job,corrected,rig.feedback,rig.conditions,rig.now,rig.wall),
-          "an old job result cannot resume a new held correction");
-    auto nominal=move;
-    nominal["start"].clear();
-    for(int i=kWaist;i<kJoints;++i)nominal["start"].append(held->q[i]);
-    nominal["waist_reference"]=target["waist_reference"];
-    check(rig.core.submitCorrection(*held,nominal,rig.feedback,rig.conditions,rig.now,rig.wall),
-          "accept held correction after the first receipt has closed");
-    rig.seconds(1.5);
-    check(rig.core.state()==ArmOutletCore::State::Holding&&rig.core.query("pelvis")==finished,
-          "held correction leaves terminal receipt immutable");
-    rig.feedback.q[0]=0.08;
-    rig.tick();
-    auto transient=rig.core.takeCorrectionJob();
-    check(transient.has_value(),"temporary waist drift starts a correction");
-    rig.feedback.q[0]=0;
-    rig.seconds(2.2);
-    check(rig.core.state()==ArmOutletCore::State::Holding&&
-          rig.core.status(rig.feedback,rig.conditions,rig.now)["waist_correction_status"]==
-            "waist_returned_within_tolerance",
-          "transient drift returning within tolerance retains the held pose");
-    check(!rig.core.submitCorrection(*transient,nominal,rig.feedback,rig.conditions,rig.now,rig.wall),
-          "a discarded transient correction cannot restart motion");
-    rig.feedback.q[0]=0.08;
-    rig.tick();
-    auto overdue=rig.core.takeCorrectionJob();
-    check(overdue.has_value(),"timer starts for a new held correction");
-    rig.seconds(2.1);
-    check(rig.core.status(rig.feedback,rig.conditions,rig.now)["fault"]=="waist_correction_timeout"&&
-          rig.core.query("pelvis")==finished,
-          "correction outage hands back without changing the old arrival");
+  {  // Run the admitted arm path independently of changes in waist position.
+    auto pelvisMove = [&model](const Rig &rig, const std::string &id, double elbow = 0.45) {
+      auto move = rig.request(id, 0.0, 1.0, 1);
+      move["points"][0][3] = elbow;
+      Config desired = rig.core.command();
+      desired[6] = elbow;
+      const auto hand = model.arm(desired, 0);
+      const auto &rotation = hand.wrist_rotation.m;
+      auto &target = move["pelvis_target"];
+      target["side"] = "left";
+      target["speed_m_s"] = 0.15;
+      for (double coordinate : {hand.tool.x, hand.tool.y, hand.tool.z}) target["xyz"].append(coordinate);
+      target["rpy"].append(std::atan2(rotation[2][1], rotation[2][2]));
+      target["rpy"].append(std::atan2(-rotation[2][0], std::hypot(rotation[2][1], rotation[2][2])));
+      target["rpy"].append(std::atan2(rotation[1][0], rotation[0][0]));
+      for (int axis = 0; axis < kWaist; ++axis) target["waist_reference"].append(desired[axis]);
+      return move;
+    };
+    Rig rig(model, ArmAdmissionMode::Integration, ArmControllerPolicy::RegularReserved);
+    rig.conditions.fsm_id = 501;
+    rig.conditions.flags = Fusion | Holding | ArmRegularReserved | ArmVelocityInhibited;
+    check(rig.engage(), "engage in official regular mode for a six-dimensional goal");
 
-    Rig cancelled(model);
-    check(cancelled.engage(),"engaged for cancellation");
-    cancelled.feedback.q[0]=0.08;
-    check(cancelled.move(move)["accepted"].asBool(),"pending correction can be cancelled");
-    auto pending=cancelled.core.takeCorrectionJob();
-    check(pending.has_value(),"queued job before cancellation");
-    check(cancelled.core.cancel("alice","pelvis","test",cancelled.wall)["cancelled"].asBool(),
-          "cancel closes the original request while its correction is still pending");
-    check(!cancelled.core.submitCorrection(*pending,corrected,cancelled.feedback,cancelled.conditions,
-                                           cancelled.now,cancelled.wall),
-          "completed worker reply cannot restart a cancelled trajectory");
-    cancelled.tick();
-    check(cancelled.core.state()==ArmOutletCore::State::Holding&&cancelled.last.q[6]==0.3,
-          "cancelled stale path does not send a waypoint");
+    auto stale = pelvisMove(rig, "stale");
+    rig.feedback.stamp_ns = rig.now - kS;
+    check(rig.move(stale)["error"] == "joint_state_unavailable",
+          "waist-independent execution still requires fresh admission feedback");
+    rig.tick();
+
+    auto inconsistent = pelvisMove(rig, "inconsistent");
+    inconsistent["pelvis_target"]["xyz"][0] = 0.90;
+    check(rig.move(inconsistent)["error"] == "pose_target_mismatch",
+          "trajectory endpoint still must match the planned pose");
+
+    const auto move = pelvisMove(rig, "pelvis");
+    rig.feedback.q[0] = 0.08;
+    check(rig.move(move)["accepted"].asBool(),
+          "a change from the planned waist angles permits a valid arm trajectory");
+    rig.feedback.q[0] = 0.25;
+    rig.seconds(0.25);
+    check(rig.last.q[6] > 0.3 && rig.core.query("pelvis")["status"] == "executing" &&
+          rig.last.q[0] == 0.0,
+          "waist drift continues the planned arm joints and does not change the waist command");
+    rig.seconds(1.5);
+    const auto finished = rig.core.query("pelvis");
+    const auto measured = model.arm(rig.feedback.q, 0);
+    auto commanded = rig.feedback.q;
+    commanded[0] = 0.0;
+    const auto planned = model.arm(commanded, 0);
+    check((measured.tool - planned.tool).norm() > 0.02 &&
+          finished["status"] == "finished" && finished["final_q"][0].asDouble() == 0.25 &&
+          std::abs(finished["final_q"][6].asDouble() - 0.45) < 0.005 &&
+          std::abs(rig.last.q[6] - 0.45) < 1e-9,
+          "the joint path finishes and records the full measured pose after more than 2 cm waist-induced error");
+    const auto held = rig.core.command();
+    rig.feedback.q[0] = -0.16;
+    rig.seconds(2.2);
+    check(rig.core.state() == ArmOutletCore::State::Holding && rig.core.command() == held &&
+          rig.core.fault().empty() && rig.core.query("pelvis") == finished,
+          "waist drift during hold neither restarts motion nor changes the final receipt");
+
+    check(rig.move(pelvisMove(rig, "cancel", 0.34))["accepted"].asBool(),
+          "accept another arm move after a waist change");
+    rig.tick();
+    check(rig.core.cancel("alice", "cancel", "test", rig.wall)["cancelled"].asBool(),
+          "operator can still cancel the original trajectory");
+    rig.seconds(0.5);
+    check(rig.core.state() == ArmOutletCore::State::Holding &&
+          rig.core.query("cancel")["status"] == "cancelled",
+          "cancelled trajectory remains closed despite a persistent waist offset");
+
+    check(rig.move(pelvisMove(rig, "takeover"))["accepted"].asBool(),
+          "engage a trajectory for the operator-priority check");
+    rig.conditions.takeover = true;
+    rig.tick();
+    check(rig.core.query("takeover")["reason"] == "manual_takeover" &&
+          rig.core.state() == ArmOutletCore::State::Releasing,
+          "operator takeover retains priority in the new arm path");
   }
   {  // Required gravity support blends through the existing regular mode command.
     Rig rig(model);

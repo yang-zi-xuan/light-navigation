@@ -167,7 +167,6 @@ def _start_processes(context):
         workspace = Path(os.environ.get("G1_WORKSPACE_ROOT") or prefix.parent.parent.parent)
         ik_root = workspace / ".runtime" / "unitree-arm-ik"
         ik_socket = os.environ.get("G1_ARM_IK_SOCKET") or ARM_IK_SOCKET
-        arm[0] += ["--ik-socket", ik_socket]
         if end_effector == "inspire_dfq":
             arm[0] += ["--gravity-urdf", str(ik_root / "models" / DFQ_URDF)]
         ik_python = ik_root / "env" / "bin" / "python"

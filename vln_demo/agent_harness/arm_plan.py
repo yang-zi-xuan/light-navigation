@@ -429,11 +429,11 @@ def _line(model, q_from, side, start_tool, goal, speed, clearance, budget, goal_
     return points, durations
 
 
-def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None, orientation_rpy_rad=None,
-                  correction=False):
+def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None, orientation_rpy_rad=None):
     """Joint path that takes one hand's tool point and optional orientation to a goal.
 
-    ``q_command`` is the 17-joint configuration the outlet is commanding now;
+    ``q_command`` is the 17-joint configuration using the measured waist
+    at planning time and the outlet's commanded arm joints;
     ``target`` is in the body frame, or an offset from the commanded hand
     position when ``relative``. RPY is fixed-axis XYZ radians; a relative rotation
     is applied in the body frame to the commanded orientation. Straight/ready Cartesian paths are preferred;
@@ -472,8 +472,7 @@ def plan_arm_move(model, q_command, side, target, relative=False, speed_m_s=None
     if float(np.linalg.norm(goal)) > MAX_TARGET_M:
         raise ArmPlanError("invalid_arm_target", "target is more than %.0f m from the body" % MAX_TARGET_M)
     distance = float(np.linalg.norm(goal - start_tool))
-    minimum_move = POSITION_TOLERANCE_M if correction else MIN_MOVE_M
-    if distance < minimum_move and angle < ORIENTATION_TOLERANCE_RAD:
+    if distance < MIN_MOVE_M and angle < ORIENTATION_TOLERANCE_RAD:
         raise ArmPlanError("empty_arm_move", "the commanded hand is already at the requested target",
                            target=_round(goal), hand=_round(start_tool))
     limits = model.data["limits"]

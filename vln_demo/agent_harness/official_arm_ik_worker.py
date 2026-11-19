@@ -120,12 +120,11 @@ def _plan(message):
     profile = message.get("end_effector")
     if profile not in {"rubber_hand", "dex3", "inspire_dfq"}:
         raise ArmPlanError("invalid_end_effector")
-    if not isinstance(message.get("relative", False), bool) or not isinstance(message.get("correction", False), bool):
+    if not isinstance(message.get("relative", False), bool):
         raise ArmPlanError("invalid_arm_target")
     plan = plan_arm_move(ArmModel.load(profile), message["q_command"], message["side"], message["target"],
                          relative=message.get("relative", False), speed_m_s=message.get("speed_m_s"),
-                         orientation_rpy_rad=message.get("orientation_rpy_rad"),
-                         correction=message.get("correction", False))
+                         orientation_rpy_rad=message.get("orientation_rpy_rad"))
     return {"ok": True, "plan": plan}
 
 
@@ -142,7 +141,7 @@ class _Handler(socketserver.StreamRequestHandler):
             if message.get("op") == "health":
                 result = {"ok": True, "backend": BACKEND}
             elif message.get("op") == "plan":
-                seconds = 1.65 if message.get("correction") is True else 27.0
+                seconds = 27.0
                 token = planning_deadline.set(time.monotonic() + seconds)
                 try:
                     if not self.server.planning.acquire(timeout=seconds):

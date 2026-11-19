@@ -219,7 +219,7 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         self.assertTrue(arm['cmd'][arm['cmd'].index('--model') + 1].endswith('config/g1_arm_model.json'))
         self.assertTrue(Path(arm['cmd'][arm['cmd'].index('--model') + 1]).is_file())
 
-    def test_official_launch_shares_the_ik_socket_and_installs_dfq_gravity_model_path(self):
+    def test_official_launch_starts_the_ik_planner_and_configures_dfq_gravity(self):
         from tempfile import TemporaryDirectory
         with TemporaryDirectory() as folder:
             base = Path(folder) / '.runtime/unitree-arm-ik'
@@ -233,7 +233,7 @@ class NavigationLaunchConfigTests(unittest.TestCase):
             self.assertEqual(worker['cmd'], [str(python), '-m', 'agent_harness.official_arm_ik_worker',
                                              '--socket', '/tmp/test-g1-ik.sock'])
             self.assertTrue(worker['respawn'])
-            self.assertEqual(arm['cmd'][arm['cmd'].index('--ik-socket') + 1], '/tmp/test-g1-ik.sock')
+            self.assertNotIn('--ik-socket', arm['cmd'])
             self.assertEqual(arm['cmd'][arm['cmd'].index('--gravity-urdf') + 1],
                              str(base / 'models' / self.bridge.DFQ_URDF))
 

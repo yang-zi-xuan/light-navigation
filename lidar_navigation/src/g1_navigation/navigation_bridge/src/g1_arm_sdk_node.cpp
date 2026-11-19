@@ -5,7 +5,6 @@
 #include "navigation_bridge/arm_sdk_startup.hpp"
 #include "navigation_bridge/arm_gravity.hpp"
 #include "navigation_bridge/manual_gate.hpp"
-#include "navigation_bridge/official_arm_ik_client.hpp"
 #include "navigation_bridge/unitree_crc.hpp"
 
 #include <algorithm>
@@ -54,7 +53,7 @@ struct Options
 {
   std::string socket_path{"/tmp/g1_arm_outlet.sock"}, status_socket{"/tmp/g1_navigation_bridge.sock"};
   std::string model_path, end_effector{"rubber_hand"}, network_interface{"eth0"};
-  std::string gravity_urdf, ik_socket{"/tmp/g1_arm_ik.sock"};
+  std::string gravity_urdf;
   std::string topic{"rt/arm_sdk"}, state_topic{"rt/lowstate"}, remote_topic{"rt/wirelesscontroller"};
   std::string marker_path;
   int domain_id{0};
@@ -73,7 +72,6 @@ Options parseOptions(int argc, char **argv)
     else if (key == "--status-socket") out.status_socket = value;
     else if (key == "--model") out.model_path = value;
     else if (key == "--gravity-urdf") out.gravity_urdf = value;
-    else if (key == "--ik-socket") out.ik_socket = value;
     else if (key == "--end-effector") out.end_effector = value;
     else if (key == "--interface") out.network_interface = value;
     else if (key == "--topic") out.topic = value;
@@ -475,7 +473,6 @@ int main(int argc, char **argv)
       ChannelFactory::Instance()->Release();
       return handback.done() ? 0 : 1;
     }
-    OfficialArmIkClient corrections(options.ik_socket, options.end_effector);
     std::string reported;
     auto next = std::chrono::steady_clock::now();
     bool stopping = false;
@@ -509,10 +506,7 @@ int main(int argc, char **argv)
             gravity->compute(feedback.q, pelvis_attitude, feedback.gravity_tau);
           if (!feedback.gravity_valid) feedback.gravity_tau = Config{};
         }
-        if (auto done = corrections.takeResult())
-          core.submitCorrection(done->job, done->plan, feedback, conditions, now, wallNs());
         output = core.tick(feedback, conditions, now, wallNs());
-        if (auto job = core.takeCorrectionJob()) corrections.submit(std::move(*job));
         if (core.handbackUnconfirmed())
           throw std::runtime_error("arm handback publication unconfirmed; operator handback required; marker retained");
         marker.set(core.holdsArms());

@@ -41,8 +41,8 @@ def request_health():
 
 
 def request_plan(end_effector, q_command, side, target, relative=False, speed_m_s=None,
-                 orientation_rpy_rad=None, correction=False):
+                 orientation_rpy_rad=None):
     reply = _request({"op": "plan", "end_effector": end_effector, "q_command": q_command,
                       "side": side, "target": target, "relative": relative, "speed_m_s": speed_m_s,
-                      "orientation_rpy_rad": orientation_rpy_rad, "correction": correction}, timeout=30.0)
+                      "orientation_rpy_rad": orientation_rpy_rad}, timeout=30.0)
     return reply["plan"]

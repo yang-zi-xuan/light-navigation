@@ -8,7 +8,7 @@ from agent_harness.official_arm_ik_worker import _plan
 
 
 class OfficialArmWaistReplayTests(unittest.TestCase):
-    def test_dfq_pelvis_pose_after_waist_twist(self):
+    def test_dfq_initial_plan_uses_measured_waist(self):
         model = ArmModel.load("inspire_dfq")
         # Rounded joint snapshot from the panel approach just before the
         # tracking stop. Keep the opposite arm held, as the outlet does.
@@ -30,7 +30,6 @@ class OfficialArmWaistReplayTests(unittest.TestCase):
             "target": goal.tolist(),
             "orientation_rpy_rad": orientation.tolist(),
             "speed_m_s": 0.15,
-            "correction": True,
         })
         planned = np.array(result["plan"]["q_end"])
         hand = model.arm(planned, "left")

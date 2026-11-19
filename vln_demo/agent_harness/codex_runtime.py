@@ -986,15 +986,12 @@ class RobotRuntime:
         if torque and arm.get("gravity_required"):
             result["torque_nm"] = torque
             result["gravity_valid"] = arm.get("gravity_valid") is True
-        for key in ("waist_correction_pending", "waist_corrections"):
-            if key in arm:
-                result[key] = arm[key]
         return result
 
     async def arm_move(self, args):
         """Plan a hand move, send it to the arm outlet and wait for the arm to arrive."""
         import numpy as np
-        from .arm_plan import ArmPlanError, DEFAULT_SPEED_M_S, MAX_SPEED_M_S
+        from .arm_plan import ArmPlanError
         from .official_arm_ik import request_health, request_plan
         rid = args["request_id"]
         orientation = None
@@ -1031,7 +1028,7 @@ class RobotRuntime:
             arm = await self.arm_state()
             if "unavailable" in arm:
                 return failure("arm_unavailable", reason=arm["unavailable"], dispatched=False)
-            if arm.get("pelvis_target_supported") is not True:
+            if arm.get("arm_motion_policy") != "joint_trajectory":
                 return failure("arm_outlet_update_required", dispatched=False)
             if stop_generation != self.arm_stop_generation:
                 return cancelled_before_dispatch()
@@ -1136,8 +1133,7 @@ class RobotRuntime:
                 summary["target_rpy_deg"] = _degrees(plan["target_rpy_rad"])
             record["pose_target"] = {"xyz_m": plan["target_xyz_m"], "rpy_rad": plan.get("target_rpy_rad")}
             pelvis_target = {"side": args["side"], "xyz": plan["target_xyz_m"],
-                             "rpy": plan.get("target_rpy_rad"), "waist_reference": plan["q_start"][:3],
-                             "speed_m_s": min(args.get("speed_m_s", DEFAULT_SPEED_M_S), MAX_SPEED_M_S)}
+                             "rpy": plan.get("target_rpy_rad"), "waist_reference": plan["q_start"][:3]}
             self.records[rid] = record
             self.save()  # write-ahead: a killed client must never blindly resubmit
             reply = await self.rpc({"op": "arm_move", "owner": self.arm_owner(), "id": wire_id,
@@ -1182,6 +1178,7 @@ class RobotRuntime:
         status = final.get("status")
         receipt = {"ok": status == "finished", "accepted": True, "request_id": rid, "side": plan["side"],
                    "status": {"finished": "arrived"}.get(status, status), "arrived": status == "finished",
+                   "trajectory_completed": status == "finished",
                    "reason": final.get("reason"), "target": plan["target"], "end_effector": record["end_effector"],
                    "duration_s": plan["duration_s"], "arm_outcome_unknown": False}
         if "via" in plan:
