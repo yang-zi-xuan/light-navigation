@@ -9,8 +9,12 @@ namespace navigation_bridge
 class ArmStep
 {
 public:
-  static constexpr double kMaxPulseSeconds = 0.12;
-  struct Pulse {LocoVelocity velocity; float duration_s; bool stop;};
+  static constexpr double kLinearSpeedMps = 0.2;
+  static constexpr double kTurnSpeedDegS = 20.0;
+  // The IPC bounds are 0.10 m and 10 degrees. One finite SDK command covers
+  // the complete adjustment, including the hardware timeout if this process dies.
+  static constexpr double kMaxCommandSeconds = 0.5;
+  struct Command {LocoVelocity velocity; float duration_s; bool stop;};
 
   std::uint64_t owner() const {return owner_;}
   bool active() const {return phase_ == Phase::Moving || phase_ == Phase::Stopping;}
@@ -37,12 +41,12 @@ public:
     if (active() || static_cast<std::uint64_t>(now) - p.sequence > kStartFreshNs) return 0;
     high_water_ = id_ = p.sequence; owner_ = owner;
     forward_ = p.lx; left_ = p.ly; turn_deg_ = p.rx;
-    const double seconds = std::max(std::hypot(double(forward_), double(left_)) / 0.06,
-                                    std::abs(double(turn_deg_)) / 10.0);
+    const double seconds = std::max(std::hypot(double(forward_), double(left_)) / kLinearSpeedMps,
+                                    std::abs(double(turn_deg_)) / kTurnSpeedDegS);
     velocity_ = {static_cast<float>(forward_ / seconds), static_cast<float>(left_ / seconds),
                  static_cast<float>(turn_deg_ * 0.017453292519943295 / seconds)};
-    remaining_ns_ = std::max<std::int64_t>(1, std::llround(seconds * 1e9));
-    heartbeat_ns_ = next_pulse_ns_ = now;
+    duration_ns_ = std::max<std::int64_t>(1, std::llround(seconds * 1e9));
+    heartbeat_ns_ = now; finish_ns_ = 0;
     deadline_ns_ = now + kMaxStepNs; dispatched_ = false; interrupted_ = false; stop_unconfirmed_ = false;
     phase_ = Phase::Moving;
     return receipt();
@@ -60,34 +64,32 @@ public:
     phase_ = dispatched_ ? Phase::Stopping : Phase::Interrupted;
   }
 
-  std::optional<Pulse> next(std::int64_t now)
+  std::optional<Command> next(std::int64_t now)
   {
     if (!active()) return std::nullopt;
     if (phase_ == Phase::Moving) {
-      if (now < next_pulse_ns_) return std::nullopt;
-      if (remaining_ns_) {
-        // Non-overlapping finite SDK pulses. A blocked worker or a dead outlet
-        // cannot refresh the last one, and RPC latency cannot extend its distance.
-        const auto pulse_ns = std::min(remaining_ns_, kPulseNs);
-        remaining_ns_ -= pulse_ns;
+      if (!dispatched_) {
+        // Send once and let the official controller hold the velocity continuously.
+        // Start the local timer at dispatch; an RPC reply or a repeated request
+        // must never restart or extend the adjustment.
         dispatched_ = true;
-        return Pulse{velocity_, static_cast<float>(pulse_ns * 1e-9), false};
+        finish_ns_ = now + duration_ns_;
+        return Command{velocity_, static_cast<float>(duration_ns_ * 1e-9), false};
       }
+      if (now < finish_ns_) return std::nullopt;
       phase_ = Phase::Stopping;
     }
-    return Pulse{{}, static_cast<float>(kMaxPulseSeconds), true};
+    return Command{{}, 0.2F, true};
   }
 
   // The single worker calls this after each RPC, including a refused one.
-  void complete(const Pulse &pulse, int code, std::int64_t now)
+  void complete(const Command &command, int code, std::int64_t /*now*/)
   {
-    if (pulse.stop) {
+    if (command.stop) {
       stop_unconfirmed_ = code != 0;
       phase_ = (code == 0 && !interrupted_) ? Phase::Finished : Phase::Interrupted;
     } else if (code) {
       interrupt();
-    } else {
-      next_pulse_ns_ = now + std::llround(pulse.duration_s * 1e9);
     }
   }
 
@@ -100,12 +102,11 @@ private:
     return phase_ == Phase::Finished ? ArmStepFinished : ArmStepInterrupted;
   }
 
-  static constexpr std::int64_t kPulseNs = static_cast<std::int64_t>(kMaxPulseSeconds * 1e9);
   static constexpr std::int64_t kHeartbeatNs = 500000000, kMaxStepNs = 6000000000;
   static constexpr std::uint64_t kStartFreshNs = 1000000000;
   Phase phase_{Phase::Idle};
   std::uint64_t owner_{0}, id_{0}, high_water_{0}, cancelled_id_{0}, cancelled_owner_{0};
-  std::int64_t remaining_ns_{0}, next_pulse_ns_{0}, heartbeat_ns_{0}, deadline_ns_{0};
+  std::int64_t duration_ns_{0}, finish_ns_{0}, heartbeat_ns_{0}, deadline_ns_{0};
   float forward_{0}, left_{0}, turn_deg_{0};
   LocoVelocity velocity_;
   bool dispatched_{false}, interrupted_{false}, stop_unconfirmed_{false};

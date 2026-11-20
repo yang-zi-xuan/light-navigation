@@ -212,7 +212,7 @@ class ArmModeBridge:
         if status.get("phase") != _IDLE or status.get("inhibited") is not False or status.get("reserved") is not False:
             return "arm_mode_busy"
         # Native handback/recovery cannot return to idle with a step still active.
-        # A new outlet also enforces pulse expiry and a standing dwell before entry.
+        # A new outlet also enforces command expiry and a standing dwell before entry.
         # A step receipt from the old lease may no longer exist on this boot.
         return None
 

@@ -162,27 +162,31 @@ void testArmStep()
   p.ly = 0;
   check(!step.request(p, now, true), "same id with a different plan is refused");
   p = original_start;
-  double forward=0, left=0, turn=0;
-  int zeros=0, pulses=0;
-  for (int i=0; i<40 && step.active(); ++i) {
-    step.watch(now, true);
-    check(step.request(query, now, true) == ArmStepActive, "queries heartbeat the owner's step");
-    const auto pulse = step.next(now);
-    if (pulse) {
-      if (pulse->stop) ++zeros;
-      else {
-        ++pulses;
-        check(pulse->duration_s <= 0.12F &&
-              std::hypot(pulse->velocity.vx,pulse->velocity.vy) <= 0.060001, "short bounded hardware watchdog");
-        forward+=pulse->velocity.vx*pulse->duration_s; left+=pulse->velocity.vy*pulse->duration_s;
-        turn+=pulse->velocity.omega*pulse->duration_s;
-      }
-      step.complete(*pulse, 0, now);
-    }
-    now += 130*kMs;
+  auto first = step.next(now);
+  check(first && !first->stop && near(first->duration_s, 0.5) &&
+        near(first->velocity.vx, 0.12) && near(first->velocity.vy, -0.16) &&
+        near(first->velocity.omega, 20 * 0.01745329252),
+        "combined adjustment is one continuous finite command at the increased speed");
+  check(near(first->velocity.vx * first->duration_s, 0.06) &&
+        near(first->velocity.vy * first->duration_s, -0.08) &&
+        near(first->velocity.omega * first->duration_s, 10 * 0.01745329252),
+        "one command encodes the requested open-loop displacement on every axis");
+  step.complete(*first, 0, now + 20 * kMs);
+  for (int elapsed = 100; elapsed <= 400; elapsed += 100) {
+    check(step.request(query, now + elapsed * kMs, true) == ArmStepActive,
+          "owner queries maintain the movement heartbeat");
+    step.watch(now + elapsed * kMs, true);
+    check(!step.next(now + elapsed * kMs), "no short pulse or zero interrupts the continuous movement");
   }
-  check(!step.active() && near(forward,0.06) && near(left,-0.08) && near(turn,10*0.01745329252) &&
-        pulses>1 && zeros==1, "SDK pulses total the requested open-loop adjustment and terminate at zero");
+  check(step.request(p, now + 490 * kMs, true) == ArmStepActive &&
+        step.request(query, now + 490 * kMs, true) == ArmStepActive,
+        "duplicate starts and late queries are accepted without restarting the plan");
+  auto zero = step.next(now + 501 * kMs);
+  check(zero && zero->stop && near(zero->duration_s, 0.2) &&
+        near(zero->velocity.vx, 0) && near(zero->velocity.vy, 0) && near(zero->velocity.omega, 0),
+        "zero is due at the dispatch deadline, not a new duration after RPC completion or a retry");
+  step.complete(*zero, 0, now + 521 * kMs);
+  now += 600 * kMs;
   check(step.request(query, now, false) == ArmStepFinished && step.request(p, now, true) == ArmStepFinished &&
         !step.next(now), "terminal receipts do not replay");
   cancel.sequence = now; p.sequence = now; query.sequence = now;
@@ -190,13 +194,13 @@ void testArmStep()
         !step.next(now), "early cancellation fences delayed dispatch");
   now += kMs; p.sequence = now; query.sequence = now;
   check(step.request(p,now,true)==ArmStepActive, "next adjustment is accepted");
-  auto first = step.next(now);
-  check(first && !first->stop,"first pulse");
+  first = step.next(now);
+  check(first && !first->stop,"movement command is issued");
   IpcCommand foreign = query; foreign.reserved3 += 1;
   check(!step.request(foreign,now+499*kMs,false), "foreign session cannot renew the heartbeat");
-  step.watch(now+500*kMs, true); // loss during an in-flight SDK call
+  step.watch(now+500*kMs, true); // Loss during an in-flight SDK call.
   step.complete(*first,0,now+510*kMs);
-  const auto zero = step.next(now+510*kMs);
+  zero = step.next(now+510*kMs);
   check(zero && zero->stop,"expired heartbeat schedules only a zero");
   step.complete(*zero,0,now+520*kMs);
   check(step.request(query,now+520*kMs,true)==ArmStepInterrupted, "watchdog interrupts permanently");
@@ -217,7 +221,80 @@ void testArmStep()
   check(step.request(p,now,true)==ArmStepActive, "fresh request may begin");
   step.watch(now,false);
   check(!step.next(now) && step.request(p,now,false)==ArmStepInterrupted,
-        "loss of control before the first pulse sends no motion");
+        "loss of control before dispatch sends no motion");
+
+  for (const bool cancel_requested : {false, true}) {
+    now += 1000 * kMs; p.sequence = query.sequence = cancel.sequence = now;
+    check(step.request(p, now, true) == ArmStepActive, "new plan starts for interruption test");
+    first = step.next(now); step.complete(*first, 0, now + 10 * kMs);
+    if (cancel_requested)
+      check(step.request(cancel, now + 100 * kMs, true) == ArmStepActive,
+            "cancellation awaits a confirmed zero");
+    else
+      step.watch(now + 100 * kMs, false);
+    zero = step.next(now + 100 * kMs);
+    check(zero && zero->stop, "cancellation and permission loss stop before the planned deadline");
+    step.complete(*zero, 0, now + 110 * kMs);
+    check(step.request(query, now + 110 * kMs, true) == ArmStepInterrupted &&
+          !step.next(now + 120 * kMs), "interrupted movement cannot resume after the zero");
+  }
+
+  struct Target {float forward, left, turn;};
+  for (const auto target : {Target{0.1F, 0, 0}, Target{-0.1F, 0, 0},
+                            Target{0, 0.1F, 0}, Target{0, -0.1F, 0},
+                            Target{0, 0, 10}, Target{0, 0, -10}}) {
+    ArmStep axis_step;
+    now += 2000 * kMs;
+    p.sequence = query.sequence = now;
+    p.lx = target.forward; p.ly = target.left; p.rx = target.turn;
+    check(axis_step.request(p, now, true) == ArmStepActive, "axis adjustment is admitted");
+    const auto dispatch = now + 200 * kMs;
+    first = axis_step.next(dispatch);
+    check(first && !first->stop && near(first->duration_s, 0.5) &&
+          first->duration_s <= ArmStep::kMaxCommandSeconds + 1e-6,
+          "waiting before dispatch does not consume the finite movement duration");
+    check(near(first->velocity.vx, target.forward ? std::copysign(0.2, target.forward) : 0) &&
+          near(first->velocity.vy, target.left ? std::copysign(0.2, target.left) : 0) &&
+          near(first->velocity.omega, target.turn ? std::copysign(20 * 0.01745329252, target.turn) : 0),
+          "forward, reverse, lateral and turn commands use the requested signs and increased limits");
+    axis_step.complete(*first, 0, dispatch + 20 * kMs);
+    axis_step.request(query, dispatch + 250 * kMs, true);
+    axis_step.watch(dispatch + 250 * kMs, true);
+    check(!axis_step.next(dispatch + 250 * kMs), "axis movement is not broken into short pulses");
+    zero = axis_step.next(dispatch + 501 * kMs);
+    check(zero && zero->stop, "axis movement ends at its dispatch-relative deadline");
+    axis_step.complete(*zero, 0, dispatch + 510 * kMs);
+    check(axis_step.request(query, dispatch + 510 * kMs, true) == ArmStepFinished,
+          "axis movement reports finished only after its final zero succeeds");
+  }
+
+  ArmStep delayed_rpc;
+  now += 2000 * kMs; p.sequence = query.sequence = now;
+  p.lx = 0.1F; p.ly = p.rx = 0;
+  check(delayed_rpc.request(p, now, true) == ArmStepActive, "delayed RPC scenario starts");
+  first = delayed_rpc.next(now);
+  for (int elapsed : {200, 400, 600})
+    check(delayed_rpc.request(query, now + elapsed * kMs, true) == ArmStepActive,
+          "independent status requests keep ownership alive during an SDK call");
+  delayed_rpc.watch(now + 700 * kMs, true);
+  delayed_rpc.complete(*first, 0, now + 700 * kMs);
+  zero = delayed_rpc.next(now + 700 * kMs);
+  check(zero && zero->stop, "an SDK reply after the movement deadline is followed immediately by zero");
+  delayed_rpc.complete(*zero, 0, now + 710 * kMs);
+  check(delayed_rpc.request(query, now + 710 * kMs, true) == ArmStepFinished &&
+        !delayed_rpc.next(now + 800 * kMs), "late acknowledgement never starts another movement duration");
+
+  ArmStep failed_stop;
+  now += 2000 * kMs; p.sequence = query.sequence = now;
+  check(failed_stop.request(p, now, true) == ArmStepActive, "final-zero failure scenario starts");
+  first = failed_stop.next(now); failed_stop.complete(*first, 0, now + 10 * kMs);
+  failed_stop.request(query, now + 400 * kMs, true);
+  zero = failed_stop.next(now + 501 * kMs);
+  check(zero && zero->stop, "successful movement still needs a final zero");
+  failed_stop.complete(*zero, 1, now + 510 * kMs);
+  check(failed_stop.request(query, now + 510 * kMs, true) ==
+        (ArmStepInterrupted | ArmStepStopUnconfirmed),
+        "a refused final zero cannot turn a normal timed movement into a finished receipt");
 }
 
 void testArmMode()

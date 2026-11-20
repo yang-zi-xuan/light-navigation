@@ -315,7 +315,7 @@ int main(int argc, char **argv)
       loco ? SinkKind::Loco : SinkKind::Stick, loco);
     const auto arm_marker = "/tmp/g1_arm_outlet_" + std::to_string(::getuid()) + ".engaged";
     const auto command_expiry = static_cast<std::int64_t>(
-      (std::max(options.loco.command_duration_s, ArmStep::kMaxPulseSeconds) + options.rpc_timeout_s) * 1e9);
+      (std::max(options.loco.command_duration_s, ArmStep::kMaxCommandSeconds) + options.rpc_timeout_s) * 1e9);
     ArmModeCoordinator arm_mode(options.auto_arm_mode, command_expiry);
     ArmStep arm_step;
     arm::NativeBodyClock body_clock;
@@ -399,7 +399,7 @@ int main(int argc, char **argv)
         while (running.load(std::memory_order_acquire)) {
           const auto seen = driver.step(steadyNs(), api, *loco_sink);
           int requested = 0;
-          std::optional<ArmStep::Pulse> pulse;
+          std::optional<ArmStep::Command> step_command;
           {
             std::lock_guard<std::mutex> guard(output_mutex);
             const auto now = steadyNs();
@@ -414,21 +414,21 @@ int main(int argc, char **argv)
             }
             watch_step(now);
             if (!running.load(std::memory_order_acquire)) arm_step.interrupt();
-            pulse = arm_step.next(now);
+            step_command = arm_step.next(now);
           }
-          if (pulse) {
-            const auto &v = pulse->velocity;
+          if (step_command) {
+            const auto &v = step_command->velocity;
             int code = -1;
             try {
-              code = api.setVelocity(v.vx, v.vy, v.omega, pulse->duration_s);
+              code = api.setVelocity(v.vx, v.vy, v.omega, step_command->duration_s);
             } catch (const std::exception &error) {
               std::fprintf(stderr, "navigation_bridge_sdk: arm step RPC failed: %s\n", error.what());
             }
             std::lock_guard<std::mutex> guard(output_mutex);
             const auto now = steadyNs();
             watch_step(now);
-            arm_step.complete(*pulse, code, now);
-            arm_mode.stepRpcComplete(now, pulse->stop, code == 0);
+            arm_step.complete(*step_command, code, now);
+            arm_mode.stepRpcComplete(now, step_command->stop, code == 0);
           }
           if (requested) {
             std::lock_guard<std::mutex> guard(output_mutex);
