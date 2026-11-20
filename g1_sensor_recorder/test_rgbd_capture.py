@@ -24,7 +24,9 @@ class RgbdCaptureTests(unittest.TestCase):
         self.camera = SimpleNamespace(ROOT=root, acquire=Mock(side_effect=self.acquire),
                                       release=Mock(side_effect=self.owners.discard))
         self.display = SimpleNamespace(preview=Mock(), wait_ready=Mock(), require_display=Mock())
-        modules = patch.dict(sys.modules, {'camera_control': self.camera, 'rgbd_preview': self.display})
+        self.guard = SimpleNamespace(stop_previous=Mock())
+        modules = patch.dict(sys.modules, {'camera_control': self.camera, 'rgbd_preview': self.display,
+                                          'rgbd_process_guard': self.guard})
         modules.start()
         self.addCleanup(modules.stop)
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -79,6 +81,35 @@ class RgbdCaptureTests(unittest.TestCase):
         self.assertEqual(self.run_capture(preview=True), 1)
         self.camera.acquire.assert_not_called()
         self.camera.release.assert_not_called()
+        self.guard.stop_previous.assert_not_called()
+
+    def test_replacement_finishes_before_acquiring_and_unlocks_before_preview(self):
+        events = []
+        lock = SimpleNamespace(close=lambda: events.append('unlock'))
+        self.guard.stop_previous.side_effect = lambda: events.append('stop')
+        self.camera.acquire.side_effect = lambda *_: events.append('acquire') or {'pid': 1234}
+        self.display.preview.side_effect = lambda *_: events.append('preview')
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(self.cli.run(True, lock), 0)
+        self.assertEqual(events, ['stop', 'acquire', 'unlock', 'preview'])
+
+    def test_replacement_failure_never_changes_shared_ownership_and_unlocks(self):
+        self.guard.stop_previous.side_effect = RuntimeError('old capture still running')
+        lock = Mock()
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(self.cli.run(False, lock), 1)
+        self.camera.acquire.assert_not_called()
+        self.camera.release.assert_not_called()
+        lock.close.assert_called_once_with()
+
+    def test_interruption_during_replacement_does_not_release_an_owner(self):
+        self.guard.stop_previous.side_effect = KeyboardInterrupt
+        lock = Mock()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(self.cli.run(False, lock), 0)
+        self.camera.acquire.assert_not_called()
+        self.camera.release.assert_not_called()
+        lock.close.assert_called_once_with()
 
 
 if __name__ == '__main__':

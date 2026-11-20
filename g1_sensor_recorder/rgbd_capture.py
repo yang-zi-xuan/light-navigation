@@ -8,9 +8,10 @@ import threading
 import yaml
 
 import camera_control
+from rgbd_process_guard import stop_previous
 
 
-def run(show_preview):
+def run(show_preview, startup_lock=None):
     from rgbd_preview import preview, require_display, wait_ready
 
     if show_preview:
@@ -28,6 +29,7 @@ def run(show_preview):
     owner = 'rgbd:{}'.format(pid)
     stopped = threading.Event()
     acquiring = True
+    acquisition_attempted = False
 
     def stop(signum, frame):
         stopped.set()
@@ -38,8 +40,14 @@ def run(show_preview):
     signal.signal(signal.SIGTERM, stop)
     result = 0
     try:
-        print('正在连接共享 RealSense 相机…', flush=True)
-        capture = camera_control.acquire(owner, pid, config)
+        try:
+            stop_previous()
+            print('正在连接共享 RealSense 相机…', flush=True)
+            acquisition_attempted = True
+            capture = camera_control.acquire(owner, pid, config)
+        finally:
+            if startup_lock is not None:
+                startup_lock.close()
         acquiring = False
         if show_preview:
             preview(color, depth, stopped)
@@ -57,15 +65,23 @@ def run(show_preview):
         result = 1
     finally:
         acquiring = False
-        try:
-            camera_control.release(owner)
-        except Exception as exc:
-            print('释放共享相机失败：{}'.format(exc), file=sys.stderr)
-            result = 1
+        if acquisition_attempted:
+            try:
+                camera_control.release(owner)
+            except Exception as exc:
+                print('释放共享相机失败：{}'.format(exc), file=sys.stderr)
+                result = 1
     return result
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='单独启动 G1 的共享 RealSense RGB-D 采集')
     parser.add_argument('--preview', action='store_true', help='在本机图形桌面同时显示彩色图和深度图')
-    sys.exit(run(parser.parse_args().preview))
+    args = parser.parse_args()
+    inherited_fd = os.environ.pop('ASTRA_RGBD_START_LOCK_FD', None)
+    startup_lock = os.fdopen(int(inherited_fd), 'a') if inherited_fd is not None else None
+    try:
+        sys.exit(run(args.preview, startup_lock))
+    finally:
+        if startup_lock is not None:
+            startup_lock.close()

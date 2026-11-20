@@ -20,6 +20,7 @@ PHONE_NODES = frozenset({'phone_camera_node', 'phone_gps_node', 'phone_navigatio
 POCKETS = frozenset({'pocket3', 'pocket4'})
 SERVICES = ('astra-sensors.service', 'astra-phone-sensors.service')
 ACTIVE = {'active', 'activating', 'reloading', 'deactivating'}
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class Process:
     user_service: str = None
     fusion_pocket_root: str = ''
     cwd: str = ''
+    phone_capture_root: str = ''
 
 
 def normalized_domain(value):
@@ -52,6 +54,42 @@ def entrypoint(argv):
     return argv[0], argv[1:]
 
 
+def phone_capture_source(environment):
+    """Existing launcher/reader tags survive even after the ROS parent exits."""
+    root = str(REPO_ROOT)
+    server = str(REPO_ROOT / 'phone_camera/bin/scrcpy-server')
+    if (environment.get(b'SENSOR_HUB_REPO_ROOT') == root.encode() and
+            environment.get(b'SCRCPY_SERVER_PATH') == server.encode()):
+        return root
+    return ''
+
+
+def is_owned_phone_capture(process):
+    if process.phone_capture_root != str(REPO_ROOT):
+        return False
+    entry, args = entrypoint(process.argv)
+    name = Path(entry).name
+
+    def camera_fifo(value):
+        path = Path(value)
+        return (path.is_absolute() and path.name == 'camera.mkv' and
+                path.parent.name.startswith('scrcpy-camera-') and
+                len(path.parent.name) > len('scrcpy-camera-'))
+
+    if entry == str(REPO_ROOT / 'phone_camera/bin/scrcpy'):
+        return '--video-source=camera' in args and any(
+            camera_fifo(value[len('--record='):]) for value in args if value.startswith('--record='))
+    if name == 'gst-launch-1.0':
+        return all(value in args for value in ('filesrc', 'fdsink', 'fd=1')) and any(
+            camera_fifo(value[len('location='):]) for value in args if value.startswith('location='))
+    if name == 'adb' and 'shell' in args:
+        shell = args.index('shell')
+        return (args[shell + 1:shell + 5] == (
+            'CLASSPATH=/data/local/tmp/scrcpy-server.jar', 'app_process', '/',
+            'com.genymobile.scrcpy.Server') and 'video_source=camera' in args[shell + 5:])
+    return False
+
+
 def classify(process):
     if process.state in {'Z', 'X'}:
         return None
@@ -66,6 +104,10 @@ def classify(process):
         name = args[0].split('.', 1)[1]
         if name in NODES:
             return 'phone' if name in PHONE_NODES else 'node'
+    # A crashed node can leave scrcpy, its adb shell, or the FIFO decoder orphaned.
+    # Require both this checkout's inherited tags and the exact camera command.
+    if is_owned_phone_capture(process):
+        return 'phone_driver'
     # Do not select waiting startup shells, independent recorders, or cameras.
     return None
 
@@ -181,9 +223,11 @@ def read_process(pid):
             token = environment.get(b'G1_PROCESS_OWNER', b'')
             fusion_pocket_root = (environment.get(b'G1_FUSION_POCKET_ROOT', b'').decode()
                                   if re.fullmatch(b'[0-9a-f]{32}', token) else '')
+            phone_capture_root = phone_capture_source(environment)
         except (PermissionError, ValueError, UnicodeError):
             domain = None
             fusion_pocket_root = ''
+            phone_capture_root = ''
         try:
             cwd = os.readlink(directory / 'cwd')
         except OSError:
@@ -191,7 +235,7 @@ def read_process(pid):
         return Process(int(pid), int(fields[1]), int(fields[19]), directory.stat().st_uid,
                        argv, fields[0], domain,
                        user_service_from_cgroup((directory / 'cgroup').read_text()),
-                       fusion_pocket_root, cwd)
+                       fusion_pocket_root, cwd, phone_capture_root)
     except (OSError, ValueError, IndexError):
         return None
 
@@ -356,6 +400,7 @@ def stop_services(processes, protected, domain):
     for name in names:
         if not validate_service(name, service_properties(name), scan_processes(), protected, domain):
             continue
+        print('正在关闭后台采集服务：' + name, flush=True)
         subprocess.run(['systemctl', '--user', '--no-ask-password', 'stop', name],
                        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=35)
         if service_properties(name).get('ActiveState') not in {'inactive', 'failed'}:

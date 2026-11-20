@@ -38,6 +38,20 @@ def fusion(pid=30, root='/fusion', domain='0'):
                          'pocket4_config:=/profiles/p4.yaml'], domain=domain)
 
 
+def camera_driver(pid, kind='scrcpy', **kwargs):
+    fifo = '/tmp/scrcpy-camera-test123/camera.mkv'
+    argv = {
+        'scrcpy': [str(guard.REPO_ROOT / 'phone_camera/bin/scrcpy'),
+                   '-s', 'test-phone', '--video-source=camera', '--record=' + fifo],
+        'gst': ['gst-launch-1.0', '-q', 'filesrc', 'location=' + fifo,
+                '!', 'matroskademux', '!', 'fdsink', 'fd=1'],
+        'adb': ['adb', '-s', 'test-phone', 'shell',
+                'CLASSPATH=/data/local/tmp/scrcpy-server.jar', 'app_process', '/',
+                'com.genymobile.scrcpy.Server', '3.3.4', 'video_source=camera'],
+    }[kind]
+    return replace(process(pid, argv, **kwargs), phone_capture_root=str(guard.REPO_ROOT))
+
+
 class SelectionTests(unittest.TestCase):
     def selected(self, *items, domain='0', protected=()):
         return guard.select_targets({item.pid: item for item in items}, UID, set(protected), domain)
@@ -69,6 +83,62 @@ class SelectionTests(unittest.TestCase):
                  process(18, ['/other/g1_four_policies'], ppid=1),
                  process(19, ['python3', '-m', 'agent_harness.ros_sensor_bridge'], ppid=1)]
         self.assertEqual(set(self.selected(*items)), {10, 11, 12, 13, 14, 15})
+
+    def test_orphaned_capture_drivers_are_selected_without_the_old_node(self):
+        items = [camera_driver(20, 'scrcpy'), camera_driver(21, 'gst'), camera_driver(22, 'adb')]
+        self.assertEqual(set(self.selected(*items)), {20, 21, 22})
+        self.assertTrue(all(guard.classify(item) == 'phone_driver' for item in items))
+
+    def test_capture_source_requires_both_current_checkout_markers(self):
+        root = str(guard.REPO_ROOT).encode()
+        server = str(guard.REPO_ROOT / 'phone_camera/bin/scrcpy-server').encode()
+        valid = {b'SENSOR_HUB_REPO_ROOT': root, b'SCRCPY_SERVER_PATH': server}
+        self.assertEqual(guard.phone_capture_source(valid), str(guard.REPO_ROOT))
+        for environment in ({}, {b'SENSOR_HUB_REPO_ROOT': root}, {b'SCRCPY_SERVER_PATH': server},
+                            {**valid, b'SENSOR_HUB_REPO_ROOT': b'/other-checkout'},
+                            {**valid, b'SCRCPY_SERVER_PATH': b'/other-checkout/phone_camera/bin/scrcpy-server'},
+                            {**valid, b'SCRCPY_SERVER_PATH': b'phone_camera/bin/scrcpy-server'}):
+            with self.subTest(environment=environment):
+                self.assertEqual(guard.phone_capture_source(environment), '')
+
+    def test_unmarked_and_external_capture_drivers_are_preserved(self):
+        for kind in ('scrcpy', 'gst', 'adb'):
+            for root in ('', '/other-checkout'):
+                with self.subTest(kind=kind, root=root):
+                    self.assertFalse(self.selected(replace(camera_driver(20, kind), phone_capture_root=root)))
+
+    def test_driver_markers_do_not_match_unrelated_commands(self):
+        scrcpy = str(guard.REPO_ROOT / 'phone_camera/bin/scrcpy')
+        fifo = '/tmp/scrcpy-camera-test123/camera.mkv'
+        cases = (
+            ['/other-checkout/phone_camera/bin/scrcpy', '--video-source=camera', '--record=' + fifo],
+            [scrcpy, '--video-source=display', '--record=' + fifo],
+            [scrcpy, '--video-source=camera', '--record=/tmp/recording.mkv'],
+            [scrcpy, '--video-source=camera', '--record=scrcpy-camera-test123/camera.mkv'],
+            ['gst-launch-1.0', 'filesrc', 'location=/tmp/movie.mkv', '!', 'fdsink', 'fd=1'],
+            ['gst-launch-1.0', 'filesrc', 'location=' + fifo, '!', 'autovideosink'],
+            ['gst-launch-1.0', 'filesrc', 'location=' + fifo, '!', 'fdsink', 'fd=2'],
+            ['adb', '-L', 'tcp:5037', 'fork-server', 'server'],
+            ['adb', 'shell', 'echo', 'com.genymobile.scrcpy.Server', 'video_source=camera'],
+            ['adb', 'shell', 'CLASSPATH=/data/local/tmp/scrcpy-server.jar', 'app_process', '/',
+             'com.genymobile.scrcpy.Server', '3.3.4', 'video_source=display'],
+            ['adb', 'shell', 'CLASSPATH=/other.jar', 'app_process', '/',
+             'com.genymobile.scrcpy.Server', '3.3.4', 'video_source=camera'],
+        )
+        for argv in cases:
+            with self.subTest(argv=argv):
+                item = replace(process(20, argv), phone_capture_root=str(guard.REPO_ROOT))
+                self.assertFalse(self.selected(item))
+
+    def test_orphaned_drivers_keep_domain_uid_service_and_ancestor_protections(self):
+        for kind in ('scrcpy', 'gst', 'adb'):
+            with self.subTest(kind=kind):
+                self.assertFalse(self.selected(camera_driver(20, kind, domain='185')))
+                self.assertFalse(self.selected(camera_driver(20, kind), protected={20}))
+                self.assertFalse(self.selected(camera_driver(20, kind, state='Z')))
+                for kwargs in ({'domain': None}, {'uid': UID + 1}, {'service': 'custom-collector.service'}):
+                    with self.subTest(kwargs=kwargs), self.assertRaises(RuntimeError):
+                        self.selected(camera_driver(20, kind, **kwargs))
 
     def test_other_domains_protected_ancestors_and_dead_nodes_survive(self):
         self.assertEqual(set(self.selected(launch(), node(domain='185'), node(12, state='Z'),
@@ -162,6 +232,23 @@ class World:
 
 
 class ShutdownTests(unittest.TestCase):
+    def test_orphaned_capture_drivers_exit_before_shutdown_completes(self):
+        world = World(*(camera_driver(pid, kind) for pid, kind in
+                        ((20, 'scrcpy'), (21, 'gst'), (22, 'adb'))))
+        world.after_send = lambda item, number: world.items.pop(item.pid, None) if number == signal.SIGTERM else None
+        world.stop()
+        self.assertFalse(world.items)
+        self.assertEqual(world.signals,
+                         [(pid, pid * 100, number) for number in (signal.SIGINT, signal.SIGTERM)
+                          for pid in (20, 21, 22)])
+        self.assertGreaterEqual(world.now, .4)  # Includes the quiet interval after the drivers exit.
+
+    def test_orphaned_capture_driver_reused_pid_is_not_stopped(self):
+        old = camera_driver(20)
+        world = World(process(20, ['/unrelated/process'], start=999))
+        world.stop(initial_targets=[old])
+        self.assertFalse(world.signals)
+
     def test_launch_gets_first_interrupt_and_shared_camera_survives(self):
         camera = process(13, ['python3', '/other/stream_depth_history.py'], ppid=10)
         world = World(launch(), node(ppid=10), camera)

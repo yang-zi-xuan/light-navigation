@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Collect phone images/GPS/navigation, optionally with a Pocket camera; no motor startup.
+# Replace old same-domain collectors and their leftover phone capture processes before launch.
 # Usage: bash run_phone_sensors.sh [--pocket4|--pocket3] [ROS launch arguments...]
 set -eo pipefail
 ASTRA_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
