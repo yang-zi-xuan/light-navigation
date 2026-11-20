@@ -329,6 +329,38 @@ class DFQControllerTests(unittest.TestCase):
             self.assertFalse(result["dispatched"])
             self.assertFalse(any(e[0] == "axis_angle" for e in hand.events))
 
+    def test_index_closes_from_recorded_left_hand_without_moving_thumb(self):
+        hand = self.index_hand([0, 1, 0, 930, 1000, 986])
+        with tempfile.TemporaryDirectory() as directory, self.configured_controller(directory, left=hand) as controller:
+            result = controller.move_axis("close-left-index", "test", "left", "index", 0, .5)
+            self.assert_sent(result)
+            self.assertEqual([("axis_angle", 3, 0)], [e for e in hand.events if e[0] == "axis_angle"])
+            self.assertEqual([0, 1, 0, 0, 1000, 986], hand.data["positions"])
+            self.assertFalse(hand.writes("angles"))
+
+    def test_index_palm_mesh_table_bounds_the_entire_continuous_range(self):
+        # Independent original-STL/FCL endpoint distances from the pinned URDF.
+        endpoint_m = {"left": .002119902994874, "right": .001706911345630}
+        for side in ("left", "right"):
+            with self.subTest(side=side):
+                geometry = index_plan._geometry(side)
+                self.assertEqual((1001,), geometry.index_palm.shape)
+                # Any raw value is within 0.5 of an integer sample. Together
+                # with the clear fully-open anchor, this also rules out an
+                # unobserved crossing into the palm between surface queries.
+                continuous_lower = geometry.index_palm.min() - geometry.index_palm_motion / 2
+                self.assertGreater(continuous_lower, index_plan._CLEARANCE_M)
+                raw = np.array([0., .5, 69.5, 930., 1000.])
+                positions = np.tile([0., 1., 0., 930., 1000., 986.], (len(raw), 1))
+                positions[:, index_plan.INDEX] = raw
+                margins = geometry.margins(positions, index_plan.INDEX)
+                palm_index = geometry.pairs[index_plan.INDEX][3].index((0, 6))
+                self.assertLessEqual(margins[0, palm_index], endpoint_m[side])
+                self.assertLess(endpoint_m[side] - margins[0, palm_index], 2e-6)
+                self.assertTrue(np.all(margins[:, palm_index] >= continuous_lower))
+                anchor = geometry.link_poses(positions[-1:])
+                self.assertGreater(geometry.link_face_gaps(anchor, 0, 6)[0], 0)
+
     def test_thumb_escape_rejects_deeper_overlap_uncleared_endpoint_or_reentry(self):
         # Six samples along a thumb extension. The small boxes report a dip
         # in penetration before separating. Distances below are in millimetres.

@@ -6,7 +6,12 @@ import math
 
 import numpy as np
 
-from .inspire_dfq_geometry import GEOMETRY, THUMB_PALM_CLEARANCE_UM
+from .inspire_dfq_geometry import (
+    GEOMETRY,
+    INDEX_PALM_CLEARANCE_UM,
+    INDEX_PALM_MAX_MOTION_UM_PER_RAW,
+    THUMB_PALM_CLEARANCE_UM,
+)
 
 INDEX, THUMB_BEND, THUMB_ROTATION = 3, 4, 5
 _SAMPLE_STEP = 10
@@ -32,6 +37,8 @@ class _Geometry:
         self.link_boxes = []
         box_links, offsets, bases, half_lengths = [], [], [], []
         self.thumb_palm = np.array(THUMB_PALM_CLEARANCE_UM[side]) * 1e-6
+        self.index_palm = np.array(INDEX_PALM_CLEARANCE_UM[side]) * 1e-6
+        self.index_palm_motion = INDEX_PALM_MAX_MOTION_UM_PER_RAW[side] * 1e-6
         for i, (joint, basis, boxes) in enumerate(links):
             if joint is not None:
                 parent, actuator, scale, bias, limits, xyz, rpy, axis = joint
@@ -127,6 +134,16 @@ class _Geometry:
             nearby = np.stack([self.thumb_palm[a, b]
                                for a in (lo[:, 0], hi[:, 0]) for b in (lo[:, 1], hi[:, 1])])
             gaps[:, links.index((0, 2))] = nearby.min(axis=0)
+        if (0, 6) in links:
+            # Fitted palm boxes fill empty space next to the curled fingertip.
+            # Use original mesh distances for this one-DOF pair. Each sample
+            # gives a lower bound after subtracting the maximum surface travel;
+            # taking the stronger bound remains conservative between samples.
+            raw = positions[:, INDEX]
+            lo, hi = np.floor(raw).astype(int), np.ceil(raw).astype(int)
+            gaps[:, links.index((0, 6))] = np.maximum(
+                self.index_palm[lo] - self.index_palm_motion * (raw - lo),
+                self.index_palm[hi] - self.index_palm_motion * (hi - raw))
         return gaps
 
 
