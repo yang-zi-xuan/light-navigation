@@ -318,8 +318,8 @@ class RobotRuntime:
             steps.append("运动被暂停或由手柄接管，等待操作员恢复。")
         if check_frames:
             sources = ["phone", "color", "depth"]
-            if ACTIVE_POCKET_CAMERA == "pocket4":
-                sources.append("pocket4")
+            if ACTIVE_POCKET_CAMERA in {"pocket3", "pocket4"}:
+                sources.append(ACTIVE_POCKET_CAMERA)
             results = await asyncio.gather(*(self.observation(source) for source in sources),
                                            return_exceptions=True)
             report["frames"] = {}
@@ -341,7 +341,7 @@ class RobotRuntime:
                         if not good:
                             sample["error"] = "camera_capture_timestamp_stale"
                 report["frames"][source] = sample
-            if not any(f["available"] for key, f in report["frames"].items() if key in ("phone", "pocket4")):
+            if not any(f["available"] for key, f in report["frames"].items() if key in ("phone", "pocket3", "pocket4")):
                 steps.append("手机和云台均无可用画面。")
             if tools_visible:
                 from .arm_plan import ArmPlanError
@@ -405,7 +405,7 @@ class RobotRuntime:
                    "pocket3_hd": "pocket3_image_hd", "pocket4": "pocket4_image", "pocket4_hd": "pocket4_image_hd",
                    "color": "realsense_color",
                    "route": "phone_navigation",
-                   "camera_state": "pocket4_state"}[source]
+                   "camera_state": ACTIVE_POCKET_CAMERA + "_state"}[source]
         if source.startswith("pocket") or source == "camera_state":
             async with self.camera_lock:
                 data = await self.rpc(command, 1500)

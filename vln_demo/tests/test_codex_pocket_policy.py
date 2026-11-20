@@ -13,7 +13,7 @@ class PocketPolicyTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.sources, self.tools = catalogue('pocket4')
 
-    def runtime(self):
+    def runtime(self, camera=None):
         backend = Backend()
         request = backend.request
 
@@ -23,7 +23,10 @@ class PocketPolicyTests(unittest.IsolatedAsyncioTestCase):
                 return {'ok': True, 'success': True, 'accepted': True, 'outcome': 'accepted'}
             return request(payload, timeout_ms)
 
-        return RobotRuntime(request=rpc), backend
+        runtime = RobotRuntime(request=rpc, **({'controller': 'custom'} if camera else {}))
+        if camera:
+            runtime.tools = catalogue(camera, 'custom')[1]
+        return runtime, backend
 
     def test_catalogue_offers_pocket4_hides_pocket3_and_keeps_metric_goals(self):
         self.assertTrue({'pocket4', 'pocket4_hd', 'camera_state'} <= set(self.sources))
@@ -70,6 +73,66 @@ class PocketPolicyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(images, [])
         self.assertEqual(backend.calls, [])
         self.assertEqual(runtime.records, {})
+
+    async def test_selected_pocket3_public_observation_reads_its_own_state_and_images(self):
+        runtime, backend = self.runtime('pocket3')
+        with patch('agent_harness.codex_runtime.ACTIVE_POCKET_CAMERA', 'pocket3'):
+            result, images = await runtime.call('robot_observe', {
+                'sources': ['pocket3', 'pocket3_hd', 'camera_state']})
+        self.assertTrue(result['ok'], result)
+        self.assertEqual([frame['source'] for frame in images], ['pocket3', 'pocket3_hd'])
+        self.assertEqual([call for call in backend.calls if isinstance(call, str)],
+                         ['pocket3_image', 'pocket3_image_hd', 'pocket3_state'])
+        self.assertEqual([item['source'] for item in result['observations']],
+                         ['pocket3', 'pocket3_hd', 'camera_state'])
+        self.assertEqual(backend.motions(), [])
+
+    async def test_selected_pocket3_public_control_dispatches_once_and_keeps_pocket4_hidden(self):
+        runtime, backend = self.runtime('pocket3')
+        args = {'request_id': 'zoom', 'control': 'zoom_ratio', 'value': 2}
+        first, images = await runtime.call('set_pocket3_control', args)
+        replay, _ = await runtime.call('set_pocket3_control', args)
+        self.assertTrue(first['ok'], first)
+        self.assertEqual(images, [])
+        self.assertTrue(replay['replayed'], replay)
+        self.assertEqual(backend.calls, [{'op': 'pocket3_control', **args}])
+        for name, arguments in (
+                ('set_pocket4_view', {'request_id': 'other-camera', 'pan_deg': 0}),
+                ('robot_observe', {'sources': ['pocket4']})):
+            result, _ = await runtime.call(name, arguments)
+            self.assertFalse(result['ok'], result)
+        self.assertEqual(backend.calls, [{'op': 'pocket3_control', **args}])
+        await runtime.close()
+        self.assertEqual(backend.calls, [{'op': 'pocket3_control', **args}])
+
+    async def test_selected_pocket3_public_aim_returns_both_images_without_robot_motion(self):
+        runtime, backend = self.runtime('pocket3')
+        frames = {stream: {'jpeg_base64': backend.image} for stream in ('low', 'hd')}
+        observer = AsyncMock(return_value=({'ok': True, 'resolution': 'both'}, frames))
+        args = {'request_id': 'look', 'pan_deg': 30, 'tilt_deg': -10, 'resolution': 'both'}
+        with patch('agent_harness.pocket3_observation.Pocket3Observer.observe', observer):
+            result, images = await runtime.call('robot_camera', args)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual([frame['source'] for frame in images], ['pocket3', 'pocket3_hd'])
+        observer.assert_awaited_once()
+        self.assertEqual(observer.call_args.args[0], {key: value for key, value in args.items()
+                                                    if key != 'request_id'})
+        self.assertEqual(backend.motions(), [])
+
+    async def test_readiness_accepts_selected_pocket3_when_phone_has_no_frame(self):
+        runtime, _ = self.runtime('pocket3')
+
+        async def observation(source):
+            available = source == 'pocket3'
+            return {'ok': available}, ([{'source': source}] if available else [])
+
+        with patch.object(runtime, 'observation', AsyncMock(side_effect=observation)) as observe, \
+                patch('agent_harness.codex_runtime.ACTIVE_POCKET_CAMERA', 'pocket3'):
+            result = await runtime.readiness({'control': {'controller': 'custom'}}, None, True)
+        self.assertEqual([call.args[0] for call in observe.await_args_list],
+                         ['phone', 'color', 'depth', 'pocket3'])
+        self.assertTrue(result['frames']['pocket3']['available'])
+        self.assertNotIn('手机和云台均无可用画面。', result['next_steps'])
 
     async def test_disabled_camera_profile_rejects_pocket4_before_bridge(self):
         runtime, backend = self.runtime()

@@ -9,7 +9,10 @@
         "lidar",
         "--attach",
         "ipc:///tmp/longan_codex_bridge.sock"
-      ]
+      ],
+      "env": {
+        "LONGAN_POCKET_CAMERA": "pocket3"
+      }
     },
     "inspire_dfq": {
       "type": "stdio",

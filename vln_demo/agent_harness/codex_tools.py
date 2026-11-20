@@ -21,7 +21,8 @@ from .robot_controller import CONTROLLERS, active_controller, arm_enabled
 ARM_DEFAULT_SPEED_M_S, ARM_MAX_SPEED_M_S = 0.15, 0.3
 BASE_SOURCES = ["map_fused", "phone", "phone_hd", "depth", "color", "route", "route_map", "route_screen"]
 # Only the active Pocket camera's sources and tools are offered (see pocket_camera).
-POCKET_SOURCES = {"pocket4": ["pocket4", "pocket4_hd", "camera_state"], "none": []}
+POCKET_SOURCES = {"pocket3": ["pocket3", "pocket3_hd", "camera_state"],
+                  "pocket4": ["pocket4", "pocket4_hd", "camera_state"], "none": []}
 ID = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}
 NUMBER = {"type": "number"}
 
@@ -226,6 +227,24 @@ def catalogue(camera=None, controller=None):
         tools["robot_arm_release"] = spec(
             describe("robot_arm_release"),
             {"request_id": ID, "reason": REASON}, ["request_id", "reason"])
+    if camera == "pocket3":
+        tools.update({
+            "robot_camera": spec(
+                describe("robot_camera"),
+                {"request_id": REQUEST_ID,
+                 "pan_deg": described(NUMBER, "Pocket 3 云台水平角，度，绝对值：正值向右、负值向左，0 为机身正前方；范围见 camera_state。"),
+                 "tilt_deg": described(NUMBER, "Pocket 3 云台俯仰角，度，绝对值：正值抬头、负值低头，0 为水平。"),
+                 "resolution": {"type": "string", "enum": ["low", "hd", "both"],
+                                "description": "到位后返回的画面：low 为 640×360，hd 为 1280×720，both 同方向各一张。"}},
+                ["request_id", "pan_deg", "tilt_deg", "resolution"]),
+            "set_pocket3_control": spec(
+                describe("set_pocket3_control"),
+                {"request_id": REQUEST_ID,
+                 "control": {"type": "string", "enum": ["pan_deg", "tilt_deg", "zoom_ratio", "zoom_raw"],
+                             "description": "一次只设一项：水平角、俯仰角、变焦倍数或变焦原始值。"},
+                 "value": described(NUMBER, "目标值：角度用度，zoom_ratio 为 1–4 倍，zoom_raw 为整数（倍数×100）；须在 camera_state 给出的范围内，超出直接拒绝。")},
+                ["request_id", "control", "value"]),
+        })
     if camera == "pocket4":
         tools["set_pocket4_view"] = spec(
             describe("set_pocket4_view"),

@@ -4,7 +4,7 @@ Tool schemas and live task data remain code-owned. Static descriptions are
 selected from this document so native MCP and handoffs agree.
 
 Text that only holds for one configuration carries a trailing tag comment:
-``<!--pocket4-->`` for the Pocket 4 camera, ``<!--custom-->`` or
+``<!--pocket3-->`` or ``<!--pocket4-->`` for the selected camera, ``<!--custom-->`` or
 ``<!--official-->`` for the locomotion controller the operator started, and
 ``<!--arm-->`` for the arm tools of the official controller. A tagged table row
 or line is dropped, and a tagged section is hidden up to the next section,
@@ -31,8 +31,8 @@ import sys
 MANUAL_PATH = Path(__file__).with_name("navigation_instructions.md")
 _TOOL_SECTIONS = {"原生工具"}
 _TAG = re.compile(r"\s*<!--\s*([a-z0-9_]+)\s*-->\s*$")
-CAMERAS = ("pocket4", "none")
-KNOWN_TAGS = frozenset({"pocket4", "custom", "official", "arm"})
+CAMERAS = ("pocket3", "pocket4", "none")
+KNOWN_TAGS = frozenset({"pocket3", "pocket4", "custom", "official", "arm"})
 
 
 def _sibling(name: str):

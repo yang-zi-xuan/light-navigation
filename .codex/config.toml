@@ -9,6 +9,9 @@ startup_timeout_sec = 20
 # Arm completion can take 185 s plus planning and bridge overhead.
 tool_timeout_sec = 240
 
+[mcp_servers.longan_robot.env]
+LONGAN_POCKET_CAMERA = "pocket3"
+
 # The integrated FTDI board uses if01 for the right hand and if02 for the left.
 # The operator confirmed the right side during a one-finger movement test.
 [mcp_servers.inspire_dfq]

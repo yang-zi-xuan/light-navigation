@@ -1,4 +1,4 @@
-"""The active driver selects Pocket 4 or no model-facing camera."""
+"""The active driver selects Pocket 3, Pocket 4 or no model-facing camera."""
 import os
 from pathlib import Path
 import tempfile
@@ -22,7 +22,7 @@ class PocketCameraTests(unittest.TestCase):
 
     def test_driver_selection_prefers_enabled_pocket4(self):
         for pocket3, pocket4, expected in (
-            ('true', 'false', 'none'),
+            ('true', 'false', 'pocket3'),
             ('true', 'true', 'pocket4'),
             ('false', 'true', 'pocket4'),
             ('false', 'false', 'none'),
@@ -74,13 +74,13 @@ class PocketCameraTests(unittest.TestCase):
         with patch.dict(os.environ, {'LONGAN_POCKET_CAMERA': 'none'}, clear=True):
             self.assertEqual(active_pocket_camera(), 'none')
 
-    def test_pocket3_only_profile_disables_model_camera(self):
+    def test_pocket3_only_profile_selects_model_camera(self):
         path = self.write_config('drivers:\n  pocket3:\n    enabled: true\n')
         with patch.dict(os.environ, {'G1_SENSOR_CONFIG': str(path)}, clear=True):
-            self.assertEqual(active_pocket_camera(), 'none')
+            self.assertEqual(active_pocket_camera(), 'pocket3')
 
     def test_invalid_overrides_are_rejected(self):
-        for override in ('pocket3', 'POCKET3', 'other', 'pocket5'):
+        for override in ('other', 'pocket5'):
             with self.subTest(override=override), patch.dict(
                     os.environ, {'LONGAN_POCKET_CAMERA': override}, clear=True):
                 with self.assertRaises(ValueError):
@@ -112,11 +112,25 @@ class PocketCameraTests(unittest.TestCase):
         self.assertNotIn('Pocket 3', manual)
         self.assertNotIn('pocket3', manual)
 
-    def test_pocket3_catalogue_and_manual_are_unavailable(self):
-        with self.assertRaises(ValueError):
-            catalogue('pocket3')
-        with self.assertRaises(ValueError):
-            read_manual('pocket3')
+    def test_pocket3_catalogue_and_manual_have_only_selected_camera(self):
+        sources, tools = catalogue('pocket3')
+        self.assertTrue({'pocket3', 'pocket3_hd', 'camera_state'} <= set(sources))
+        self.assertFalse({'pocket4', 'pocket4_hd'} & set(sources))
+        self.assertTrue({'robot_camera', 'set_pocket3_control'} <= set(tools))
+        self.assertNotIn('set_pocket4_view', tools)
+        self.assertEqual(tools['robot_observe']['inputSchema']['properties']['sources']['items']['enum'], sources)
+        manual = read_manual('pocket3')
+        self.assertIn('Pocket 3', manual)
+        self.assertIn('正值向右', manual)
+        self.assertNotIn('Pocket 4', manual)
+        self.assertNotIn('pocket4', manual)
+
+    def test_pocket3_override_wins_over_pocket4_profile(self):
+        path = self.write_config('drivers:\n  pocket4:\n    enabled: true\n')
+        for value in ('pocket3', 'POCKET3'):
+            with self.subTest(value=value), patch.dict(os.environ, {
+                    'LONGAN_POCKET_CAMERA': value, 'G1_SENSOR_CONFIG': str(path)}, clear=True):
+                self.assertEqual(active_pocket_camera(), 'pocket3')
 
     def test_pocket4_override_selects_camera(self):
         with patch.dict(os.environ, {'LONGAN_POCKET_CAMERA': 'POCKET4'}, clear=True):

@@ -23,6 +23,8 @@
 | 来源 | 位置与用法 |
 |---|---|
 | `phone` / `phone_hd` | 胸前手机距地约 1.05 米，近水平朝前，彩色图为 640×360 / 1280×720。适合看道路、入口、台阶和远处目标，脚下是盲区。看细节时用高清。 |
+| `pocket3` / `pocket3_hd` | Pocket 3 彩色图为 640×360 / 1280×720。可转向观察侧后方，变焦查看门牌或远处细节。 | <!--pocket3-->
+| `camera_state` | Pocket 3 水平角、俯仰角、变焦倍数、视场及可设范围。 | <!--pocket3-->
 | `pocket4` / `pocket4_hd` | Pocket 4 彩色图为 640×360 / 1920×1080。可转向观察侧后方，变焦查看门牌或远处细节。 | <!--pocket4-->
 | `camera_state` | Pocket 4 水平角、俯仰角、变焦倍数、视场及可设范围。 | <!--pocket4-->
 | `map_fused` | 融合 ESDF 与障碍物的雷达图。图例和选点规则见“雷达图说明”。 |
@@ -30,6 +32,12 @@
 | `route` / `route_map` / `route_screen` | 手机导航的文字指引、地图截图、完整界面。`route` 含手机经纬度，用法见“手机导航”。 |
 
 估距、选点用取图时的 `robot_pose`（机器人位姿）和 `view_heading`（画面中心在机身和地图中的方向）。若图片未附这些字段，结合同一时刻的机身位姿和相机状态判断，并考虑遮挡、安装误差和机身姿态。
+
+## Pocket 3 云台 <!--pocket3-->
+
+`pan_deg` 正值向右、负值向左，`tilt_deg` 正值抬头、负值低头。两轴归零时水平朝前，画面中心相对机身的方位约为 −`pan_deg`，随机器人转身。范围以 `camera_state` 为准。按目标偏离画面中心的比例和当前视场调整，目标出画时先缩小变焦，观察脚下时低头或用 RealSense。
+
+`robot_camera` 设置水平和俯仰的绝对角度，两轴读数均在目标 10° 内并稳定后返回新图。`set_pocket3_control` 每次只设一个角度或变焦值，不取图。
 
 ## Pocket 4 云台 <!--pocket4-->
 
@@ -102,6 +110,8 @@ y_goal = pose.y + dx*sin(pose.yaw) + dy*cos(pose.yaw)
 | `robot_arm_step` | 官方常规运控接入手臂后，可开环小幅走位。`forward_m`、`left_m`、`turn_deg` 分别以前移、左移、左转为正，可组合，至少一项非零。单次合成平移最多 0.10 米，转向最多 10°；合成线速度上限 0.2 m/s、转向上限 20°/s，一段连续执行后停止。先看清机身和手臂沿途净空，走完用新图核对位置。 | <!--arm-->
 | `robot_arm_release` | 等待已受理的放手动作结束，确认双臂实测已放下并停稳后，将双臂和腰交还官方运控并返回结果；未放下时拒绝交还。 | <!--arm-->
 | `set_pocket4_view` | 只动相机。每次传 `pan_deg`、`tilt_deg`、`zoom` 之一，左转和抬头为正。默认绝对值，`relative=true` 时角度相加、变焦相乘。`image` 可选普通图、高清图或不取图。 | <!--pocket4-->
+| `robot_camera` | 将 Pocket 3 转到绝对 `pan_deg`、`tilt_deg`，右转和抬头为正。两轴读数到位并稳定后返回新图，`resolution` 可选普通、高清或各一张；未到位会返回失败。只动相机。 | <!--pocket3-->
+| `set_pocket3_control` | 单独设置 Pocket 3 的水平角、俯仰角、变焦倍数或变焦原始值，不取图；范围见 `camera_state`。转向并取图可用 `robot_camera`。 | <!--pocket3-->
 | `set_phone_navigation_target` | 用 gcj02 坐标设置手机导航目的地及可选的有序途经点。`start_navigation=true` 时发起步行导航。 |
 | `set_phone_navigation_view` | 缩放、平移手机地图并返回截图。平移以当前位置为基准，偏移不累计，不改变导航目标或机器人状态。 |
 

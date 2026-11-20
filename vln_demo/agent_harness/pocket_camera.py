@@ -1,4 +1,4 @@
-"""Select the model-facing Pocket camera: pocket4 or none.
+"""Select the model-facing Pocket camera: pocket3, pocket4 or none.
 
 One switch: the navigation sensor profile's ``drivers`` block decides which camera
 node runs, and the same block selects that camera's sources, tools and manual
@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import re
 
-CAMERAS = ("pocket4", "none")
+CAMERAS = ("pocket3", "pocket4", "none")
 DEFAULT_CAMERA = "pocket4"
 DEFAULT_SENSOR_CONFIG = (Path(__file__).resolve().parents[2]
                          / "zixuan.yang-dev/sensor_hub/config/sensors_g1_15_navigation.yaml")
@@ -45,6 +45,8 @@ def camera_from_sensor_config(path) -> str | None:
         return None
     if flags.get("pocket4"):
         return "pocket4"
+    if flags.get("pocket3"):
+        return "pocket3"
     if "pocket3" in flags or "pocket4" in flags:
         return "none"
     return None

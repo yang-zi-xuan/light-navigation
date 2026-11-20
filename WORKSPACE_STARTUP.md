@@ -229,10 +229,10 @@ cd /home/unitree/astra-navigation
 codex
 ```
 
-Codex 使用[工作区配置](.codex/config.toml)，支持项目 `.mcp.json` 的客户端可加载[同机服务配置](.mcp.json)。导航使用 `longan_robot`，因时手使用 `inspire_dfq`。多个客户端可以同时连接并调用灵巧手和官方手臂。单独接入导航时，STDIO 入口如下。
+Codex 使用[工作区配置](.codex/config.toml)，支持项目 `.mcp.json` 的客户端可加载[同机服务配置](.mcp.json)。导航使用 `longan_robot`，因时手使用 `inspire_dfq`。这两份客户端配置通过 `LONGAN_POCKET_CAMERA=pocket3` 挂载 Pocket 3 的取图、状态和云台控制；可改为 `pocket4` 或 `none` 后重新连接 MCP。此选项只选择模型接口，实际采集仍由融合入口的 `--pocket3` / `--pocket4` 决定。多个客户端可以同时连接并调用灵巧手和官方手臂。单独接入导航时，STDIO 入口如下。
 
 ```bash
-bash /home/unitree/astra-navigation/vln_demo/run_codex.sh \
+LONGAN_POCKET_CAMERA=pocket3 bash /home/unitree/astra-navigation/vln_demo/run_codex.sh \
   --backend lidar --attach ipc:///tmp/longan_codex_bridge.sock
 ```
 
