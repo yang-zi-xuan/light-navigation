@@ -53,7 +53,8 @@ def _claim_bridge_socket(path):
     return lease
 
 
-CONTROLLER_PARAMETERS = {"custom": "navigation_bridge.yaml", "official": "navigation_bridge_official.yaml"}
+CONTROLLER_PARAMETERS = {"custom": "navigation_bridge.yaml", "official": "navigation_bridge_official.yaml",
+                         "sonic": "navigation_bridge.yaml"}
 CONTROLLER_SINKS = {"custom": "stick", "official": "loco"}
 
 
@@ -61,7 +62,7 @@ def selected_controller(environment=None):
     """Locomotion controller chosen by the operator's start entry; custom when unset."""
     controller = (os.environ if environment is None else environment).get("G1_CONTROLLER", "") or "custom"
     if controller not in CONTROLLER_PARAMETERS:
-        raise RuntimeError("G1_CONTROLLER must be custom or official: " + controller)
+        raise RuntimeError("G1_CONTROLLER must be custom, official or sonic: " + controller)
     return controller
 
 
@@ -142,6 +143,29 @@ def arm_command(executable, model, values, end_effector):
     ]
 
 
+def _start_sonic(parameters, values, fusion):
+    workspace = Path(os.environ["G1_WORKSPACE_ROOT"])
+    binary = os.environ.get("G1_SONIC_BIN") or str(workspace / "sonic_g1/build/sonic_planner")
+    config = os.environ.get("G1_SONIC_CONFIG") or str(workspace / "sonic_g1/config")
+    socket_path = os.environ.get("G1_SONIC_SOCKET") or "/tmp/g1_sonic_outlet.sock"
+    backend = os.environ.get("G1_SONIC_BACKEND") or "onnx"
+    command = [binary, "--config-dir", config, "--backend", backend, "--control-socket", socket_path]
+    if os.environ.get("G1_SONIC_ACTUATE") == "true":
+        dds = values["dds"]
+        command += ["--run", "--interface", str(dds["network_interface"]),
+                    "--domain", str(dds["domain_id"]), "--release-motion"]
+    else:
+        command += ["--shadow"]
+    sonic = ExecuteProcess(cmd=command, output="screen")
+    ros = Node(
+        package="navigation_bridge", executable="navigation_bridge_node", name="navigation_bridge_ros",
+        output="screen", parameters=[str(parameters), {"fusion_mode": fusion, "sonic.enabled": True,
+                                                       "sonic.socket_path": socket_path}],
+    )
+    return [RegisterEventHandler(OnProcessExit(target_action=sonic, on_exit=_sdk_exited)),
+            RegisterEventHandler(OnProcessExit(target_action=ros, on_exit=_sdk_exited)), sonic, ros]
+
+
 def _start_processes(context):
     controller = selected_controller()
     explicit = LaunchConfiguration("parameters").perform(context)
@@ -151,6 +175,8 @@ def _start_processes(context):
         values = yaml.safe_load(stream)["/**"]["ros__parameters"]
     ipc = values["ipc"]
     fusion = LaunchConfiguration("fusion_mode").perform(context).lower() == "true"
+    if controller == "sonic":
+        return _start_sonic(parameters, values, fusion)
     sdk_executable = os.path.join(
         get_package_prefix("navigation_bridge"), "lib", "navigation_bridge", "navigation_bridge_sdk_node")
     command = sdk_command(sdk_executable, values, fusion, controller)

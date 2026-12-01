@@ -10,7 +10,7 @@ end_effector=rubber_hand
 pockets=()
 pocket_usage="[--pocket3] [--pocket4]"
 if [[ "$action" == start || "$action" == restart ]]; then
-  usage="用法：$0 $action [--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3|inspire_dfq] $pocket_usage"
+  usage="用法：$0 $action [--actuate|--no-actuate] [--controller custom|official|sonic] [--end-effector rubber_hand|dex3|inspire_dfq] $pocket_usage"
   mode_given=false
   shift
   while (( $# > 0 )); do
@@ -21,7 +21,7 @@ if [[ "$action" == start || "$action" == restart ]]; then
         [[ "$1" != --no-actuate ]] || actuate=false
         shift ;;
       --controller)
-        [[ "${2:-}" == custom || "${2:-}" == official ]] || { echo "$usage" >&2; exit 2; }
+        [[ "${2:-}" == custom || "${2:-}" == official || "${2:-}" == sonic ]] || { echo "$usage" >&2; exit 2; }
         controller="$2"; shift 2 ;;
       --end-effector)
         [[ "${2:-}" == rubber_hand || "${2:-}" == dex3 || "${2:-}" == inspire_dfq ]] || { echo "$usage" >&2; exit 2; }
@@ -34,7 +34,7 @@ if [[ "$action" == start || "$action" == restart ]]; then
       *) echo "$usage" >&2; exit 2 ;;
     esac
   done
-  if [[ "$actuate" == false && "$controller" != custom ]]; then
+  if [[ "$actuate" == false && "$controller" == official ]]; then
     echo "观察模式不启动运控出口，不能选择运控。$usage" >&2; exit 2
   fi
   # Validate before restart stops a healthy instance. Canonical decimal domain
@@ -100,6 +100,20 @@ case "$action" in
   start)
     # Fail incomplete installations once, before an owner can enter its restart loop.
     /usr/bin/python3 "$ROOT/scripts/check_navigation_install.py" --actuate "$actuate" --controller "$controller"
+    if [[ "$controller" == sonic ]]; then
+      export G1_SONIC_BIN="${G1_SONIC_BIN:-$ROOT/../sonic_g1/build/sonic_planner}"
+      export G1_SONIC_CONFIG="${G1_SONIC_CONFIG:-$ROOT/../sonic_g1/config}"
+      export G1_SONIC_SOCKET="${G1_SONIC_SOCKET:-/tmp/g1_sonic_outlet.sock}"
+      export G1_SONIC_BACKEND="${G1_SONIC_BACKEND:-onnx}"
+      export G1_SONIC_ACTUATE="$actuate"
+      if [[ ! -x "$G1_SONIC_BIN" || ! -r "$G1_SONIC_CONFIG/sonic.json" ]]; then
+        echo "SONIC binary or configuration is unavailable: $G1_SONIC_BIN / $G1_SONIC_CONFIG" >&2
+        exit 1
+      fi
+      if [[ "$actuate" == true ]]; then
+        "$G1_SONIC_BIN" --check-hardware-gate
+      fi
+    fi
     pocket_arguments=()
     if (( ${#pockets[@]} )); then
       export G1_FUSION_POCKET_ROOT="$ROOT"
@@ -201,7 +215,7 @@ PY
     exec 16>"$shared_locks/web.lock"
     flock -n 16 || { echo "已有 console 入口运行，请先在所属工作区关闭。" >&2; exit 1; }
     bash "$G1_CONSOLE_LAUNCHER" --check-only
-    if [[ "$actuate" == true ]]; then
+    if [[ "$actuate" == true || "$controller" == sonic ]]; then
       exec 17>"$shared_locks/bridge.lock"
       flock -n 17 || { echo "已有 SDK 桥入口运行，请先退出原入口。" >&2; exit 1; }
     fi
@@ -218,6 +232,10 @@ PY
     mkdir -p "$ROOT/runtime"
     rm -f "$ROOT/runtime/goal_queue.json" "$ROOT/runtime/goal_queue.json.tmp"
     export G1_QUEUE_STORE="$ROOT/runtime/goal_queue.json"
+    if [[ "$controller" == sonic ]]; then
+      # An automatic fusion restart must not replay the previous controller session.
+      export G1_QUEUE_STORE=""
+    fi
     # Both process trees read the selection from the environment; the tool layer
     # reads the file. An automatic relaunch inherits the same selection.
     export G1_CONTROLLER="$controller" G1_END_EFFECTOR="$end_effector"
@@ -228,7 +246,7 @@ PY
     # and is not restarted when localization/planning restart, so direct moves
     # keep working while the lidar group comes back.
     companion=()
-    if [[ "$actuate" == true ]]; then
+    if [[ "$actuate" == true || "$controller" == sonic ]]; then
       companion=(--companion "ros2 launch navigation_bridge navigation_bridge.launch.py fusion_mode:=true")
     fi
     launch=(/usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --startup-lock-fd 7 "${companion[@]}" --run-owned "$ROOT"
@@ -299,5 +317,5 @@ print(dds["network_interface"], dds["domain_id"])' "$share/config/navigation_bri
     exec "$node" --model "$share/config/g1_arm_model.json" --interface "$interface" --domain "$domain" \
       --release-and-exit true
     ;;
-  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status|controller-probe [次数]|arm-status|arm-probe [10..100]|arm-release [--direct]}；选项：[--actuate|--no-actuate] [--controller custom|official] [--end-effector rubber_hand|dex3|inspire_dfq] $pocket_usage" >&2; exit 2 ;;
+  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status|controller-probe [次数]|arm-status|arm-probe [10..100]|arm-release [--direct]}；选项：[--actuate|--no-actuate] [--controller custom|official|sonic] [--end-effector rubber_hand|dex3|inspire_dfq] $pocket_usage" >&2; exit 2 ;;
 esac

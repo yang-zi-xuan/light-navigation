@@ -1,0 +1,80 @@
+cmake_minimum_required(VERSION 3.16)
+project(sonic_planner_g1 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+set(ONNXRUNTIME_ROOT "" CACHE PATH "ONNX Runtime C++ distribution")
+find_path(ORT_INCLUDE onnxruntime_cxx_api.h HINTS "${ONNXRUNTIME_ROOT}/include" REQUIRED)
+find_library(ORT_LIBRARY onnxruntime HINTS "${ONNXRUNTIME_ROOT}/lib" REQUIRED)
+set(MUJOCO_ROOT "" CACHE PATH "MuJoCo package directory")
+find_path(MUJOCO_INCLUDE mujoco/mujoco.h HINTS "${MUJOCO_ROOT}/include" REQUIRED)
+find_library(MUJOCO_LIBRARY mujoco HINTS "${MUJOCO_ROOT}" "${MUJOCO_ROOT}/lib")
+if(NOT MUJOCO_LIBRARY AND MUJOCO_ROOT)
+  file(GLOB MUJOCO_LIBS "${MUJOCO_ROOT}/libmujoco.so.*")
+  if(MUJOCO_LIBS)
+    list(GET MUJOCO_LIBS 0 MUJOCO_LIBRARY)
+  endif()
+endif()
+if(NOT MUJOCO_LIBRARY)
+  message(FATAL_ERROR "Set MUJOCO_ROOT to the installed MuJoCo package")
+endif()
+find_path(JSON_INCLUDE nlohmann/json.hpp REQUIRED)
+
+find_package(Eigen3 REQUIRED)
+find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
+# SDK2 on older JetPack images may be installed as headers/libraries without a
+# CMake package. Keep that layout compatible with the G1 navigation bridge.
+set(UNITREE_SDK2_ROOT "" CACHE PATH "Existing Unitree SDK2 installation")
+find_package(unitree_sdk2 QUIET CONFIG)
+if(NOT TARGET unitree_sdk2)
+  find_path(SONIC_UNITREE_INCLUDE unitree/robot/channel/channel_publisher.hpp
+    HINTS "${UNITREE_SDK2_ROOT}/include" REQUIRED)
+  find_library(SONIC_UNITREE_LIBRARY unitree_sdk2
+    HINTS "${UNITREE_SDK2_ROOT}/lib/${CMAKE_SYSTEM_PROCESSOR}" "${UNITREE_SDK2_ROOT}/lib" REQUIRED)
+  find_path(SONIC_DDS_INCLUDE dds/dds.h REQUIRED)
+  find_path(SONIC_DDSCXX_INCLUDE dds/dds.hpp PATH_SUFFIXES ddscxx REQUIRED)
+  find_library(SONIC_DDS_LIBRARY ddsc REQUIRED)
+  find_library(SONIC_DDSCXX_LIBRARY ddscxx REQUIRED)
+  add_library(unitree_sdk2 INTERFACE)
+  target_include_directories(unitree_sdk2 INTERFACE
+    "${SONIC_UNITREE_INCLUDE}" "${SONIC_DDS_INCLUDE}" "${SONIC_DDSCXX_INCLUDE}")
+  target_link_libraries(unitree_sdk2 INTERFACE
+    "${SONIC_UNITREE_LIBRARY}" "${SONIC_DDSCXX_LIBRARY}" "${SONIC_DDS_LIBRARY}")
+endif()
+add_library(sonic_runtime
+  src/robomimic/inference.cpp src/robomimic/sonic.cpp
+  src/robomimic/planner.cpp src/robomimic/tensorrt.cpp src/robomimic/control_socket.cpp)
+target_include_directories(sonic_runtime PUBLIC include "${JSON_INCLUDE}" "${MUJOCO_INCLUDE}" PRIVATE "${ORT_INCLUDE}")
+target_link_libraries(sonic_runtime PUBLIC Eigen3::Eigen Threads::Threads "${MUJOCO_LIBRARY}"
+  PRIVATE OpenSSL::Crypto "${ORT_LIBRARY}")
+target_compile_options(sonic_runtime PRIVATE -Wall -Wextra -Wno-deprecated-declarations)
+
+option(RM_TENSORRT "Compile the optional TensorRT 8 backend" OFF)
+if(RM_TENSORRT)
+  find_path(TRT_INCLUDE NvInfer.h HINTS /usr/include/aarch64-linux-gnu /usr/include/x86_64-linux-gnu REQUIRED)
+  find_path(CUDA_INCLUDE cuda_runtime_api.h HINTS /usr/local/cuda/include REQUIRED)
+  find_library(TRT_LIBRARY nvinfer REQUIRED)
+  find_library(CUDART_LIBRARY cudart HINTS /usr/local/cuda/lib64 REQUIRED)
+  target_compile_definitions(sonic_runtime PRIVATE RM_TENSORRT)
+  target_include_directories(sonic_runtime PRIVATE "${TRT_INCLUDE}" "${CUDA_INCLUDE}")
+  target_link_libraries(sonic_runtime PRIVATE "${TRT_LIBRARY}" "${CUDART_LIBRARY}")
+  add_executable(planner_engine_check src/robomimic/planner_engine_check.cpp)
+  target_link_libraries(planner_engine_check PRIVATE sonic_runtime)
+endif()
+
+add_executable(sonic_planner src/main.cpp src/interface/IOSDK.cpp)
+target_link_libraries(sonic_planner PRIVATE sonic_runtime unitree_sdk2)
+enable_testing()
+add_test(NAME offline_startup COMMAND sonic_planner --check-only --config-dir "${CMAKE_CURRENT_SOURCE_DIR}/config")
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME shadow_control_socket
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shadow_control.py"
+            "$<TARGET_FILE:sonic_planner>" "${CMAKE_CURRENT_SOURCE_DIR}/config")
+  set_tests_properties(shadow_control_socket PROPERTIES TIMEOUT 60)
+endif()

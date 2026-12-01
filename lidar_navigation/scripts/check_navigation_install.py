@@ -22,10 +22,11 @@ def requirements(actuate, controller='custom'):
         'navigation_bridge': (('waypoint_queue', 'relative_goal_bridge'), ()),
         'lidar_fusion': (('navigation_manager',), ()),
     }
-    if actuate:
+    if actuate or controller == 'sonic':
         executables, _ = packages['navigation_bridge']
         packages['navigation_bridge'] = (
-            executables + ('navigation_bridge_node', 'navigation_bridge_sdk_node') +
+            executables + ('navigation_bridge_node',) +
+            (('navigation_bridge_sdk_node',) if controller != 'sonic' else ()) +
             (('g1_arm_sdk_node',) if controller == 'official' else ()),
             ('navigation_bridge.launch.py',))
     return packages
@@ -33,6 +34,8 @@ def requirements(actuate, controller='custom'):
 
 def configuration(actuate, controller='custom'):
     """Parameter files the selected controller needs, per package."""
+    if controller == 'sonic':
+        return {'mpc_tracking': ('forward_tracking_sonic.yaml',)}
     if actuate and controller == 'official':
         return {'navigation_bridge': ('navigation_bridge_official.yaml', 'g1_arm_model.json'),
                 'mpc_tracking': ('forward_tracking_official.yaml',)}
@@ -73,7 +76,7 @@ def check_install(actuate, get_prefix, expected_install=None, controller='custom
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--actuate', choices=('true', 'false'), required=True)
-    parser.add_argument('--controller', choices=('custom', 'official'), default='custom')
+    parser.add_argument('--controller', choices=('custom', 'official', 'sonic'), default='custom')
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
     try:

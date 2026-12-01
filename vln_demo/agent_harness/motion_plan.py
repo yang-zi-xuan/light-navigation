@@ -47,7 +47,15 @@ OFFICIAL_CALIBRATION = {
                 "turn_deg_s": math.degrees(0.8)},
     "startup_lag_s": {"forward": 0.0, "lateral": 0.0, "turn": 0.0},
 }
-CALIBRATIONS = {"custom": CALIBRATION, "official": OFFICIAL_CALIBRATION}
+# Read by the tool schema. These bounds are a provisional command envelope,
+# not a measured SONIC walking calibration.
+SONIC_LIMITS = {
+    "policy": "sonic",
+    "measured": None,
+    "max": {"forward_m_s": 0.4, "backward_m_s": 0.4, "lateral_m_s": 0.4,
+            "turn_deg_s": math.degrees(0.8)},
+}
+CALIBRATIONS = {"custom": CALIBRATION, "official": OFFICIAL_CALIBRATION, "sonic": SONIC_LIMITS}
 UNMEASURED_WARNING = "open_loop_amounts_not_calibrated_for_this_controller"
 MAX_SEGMENTS = 3
 MAX_TOTAL_S = 3600.0
@@ -90,6 +98,53 @@ def _starts(previous, current):
     return previous * current <= 0 or abs(previous) < 0.5 * abs(current)
 
 
+def plan_sonic_move(segments):
+    """Preserve the requested relative goals as SI segments for the ROS outlet."""
+    if not isinstance(segments, list) or not 1 <= len(segments) <= MAX_SEGMENTS:
+        raise MovePlanError("invalid_move_segments", "give 1 to %d segments" % MAX_SEGMENTS)
+    planned, wire = [], []
+    total = 0.0
+    for index, segment in enumerate(segments, 1):
+        if not isinstance(segment, dict):
+            raise MovePlanError("invalid_move_segments", "segment %d is not an object" % index)
+        forward = _number(segment.get("forward_m"), "forward_m")
+        left = _number(segment.get("left_m"), "left_m")
+        turn_deg = _number(segment.get("turn_deg"), "turn_deg")
+        distance = math.hypot(forward, left)
+        turn_rad = math.radians(turn_deg)
+        if distance <= 0.04 and abs(turn_rad) <= 0.07:
+            raise MovePlanError("direct_segment_below_odometry_tolerance")
+        if distance > 2 or abs(turn_rad) > math.pi:
+            raise MovePlanError("direct_segment_outside_sonic_envelope")
+        speed = _number(segment.get("speed_m_s", 0.25), "speed_m_s")
+        turn_speed = math.radians(_number(segment.get("turn_speed_deg_s", 25.0), "turn_speed_deg_s"))
+        if speed <= 0 or turn_speed <= 0:
+            raise MovePlanError("invalid_move_speed", "speed limits must be positive")
+        speed = min(speed, SONIC_LIMITS["max"]["forward_m_s"])
+        turn_speed = min(turn_speed, 0.8)
+        seconds = max(distance / speed, abs(turn_rad) / turn_speed)
+        total += seconds
+        w = {"forward_m": forward, "left_m": left, "turn_rad": turn_rad,
+             "speed_m_s": speed, "turn_speed_rad_s": turn_speed}
+        wire.append(w)
+        planned.append({"index": index, **w, "turn_deg": turn_deg, "nominal_duration_s": seconds,
+                        "duration_s": seconds,
+                        "speed": {"forward_m_s": forward / seconds, "left_m_s": left / seconds,
+                                  "turn_deg_s": turn_deg / seconds}})
+    if total > 120.0:
+        raise MovePlanError("direct_duration_limit")
+    x, y, yaw = 0.0, 0.0, 0.0
+    for segment in wire:
+        c, s = math.cos(yaw), math.sin(yaw)
+        x += c * segment["forward_m"] - s * segment["left_m"]
+        y += s * segment["forward_m"] + c * segment["left_m"]
+        yaw = math.atan2(math.sin(yaw + segment["turn_rad"]), math.cos(yaw + segment["turn_rad"]))
+    return {"controller": "sonic", "tracking": "odometry_pose", "segments": planned,
+            "total_duration_s": total,
+            "predicted_body_displacement": {"forward_m": x, "left_m": y, "turn_deg": math.degrees(yaw)},
+            "warnings": ["duration_is_nominal_until_odometry_confirms_arrival"]}, wire
+
+
 def plan_move(segments, controller="custom"):
     """Return ``(plan, wire_segments)`` or raise MovePlanError.
 
@@ -98,6 +153,8 @@ def plan_move(segments, controller="custom"):
     and finish together, so forward plus turn is an arc. ``controller`` names
     the calibration: the joystick values only mean these speeds on that controller.
     """
+    if controller == "sonic":
+        return plan_sonic_move(segments)
     if not isinstance(segments, list) or not 1 <= len(segments) <= MAX_SEGMENTS:
         raise MovePlanError("invalid_move_segments", "give 1 to %d segments" % MAX_SEGMENTS)
     cal = calibration(controller)
@@ -203,6 +260,15 @@ def predict_path(pose, planned, samples_per_segment=24):
     for segment in planned:
         forward, left, turn = segment["forward_m"], segment["left_m"], math.radians(segment["turn_deg"])
         steps = max(1, samples_per_segment)
+        if "turn_rad" in segment:
+            # SONIC tracks a relative pose endpoint in the segment's start frame.
+            c, s = math.cos(yaw), math.sin(yaw)
+            dx, dy = forward * c - left * s, forward * s + left * c
+            for i in range(1, steps + 1):
+                points.append((x + dx * i / steps, y + dy * i / steps, yaw + turn * i / steps))
+            x, y, yaw = points[-1]
+            ends.append({"index": segment["index"], "x": x, "y": y, "yaw": yaw})
+            continue
         for _ in range(steps):
             # Midpoint heading keeps arcs accurate with few samples.
             heading = yaw + turn / steps / 2

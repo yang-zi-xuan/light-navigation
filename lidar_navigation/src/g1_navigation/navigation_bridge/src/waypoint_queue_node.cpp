@@ -176,8 +176,8 @@ private:
   void changed(const std::string &reason) {
     reason_=reason;cache_.clear();preview_index_=0;
     if(published_generation_!=queue_.generation()) {
-      Goal g;g.header.stamp=now();g.header.frame_id=frame_;g.session_id=session_;
-      g.generation=queue_.generation();g.active=queue_.active()!=nullptr;g.intermediate=queue_.intermediate();
+      Goal g;g.header.stamp=now();g.header.frame_id=frame_;g.session_id=session_;g.map_session_id=session_;
+      g.generation=queue_.generation();g.control_epoch=g.generation;g.active=queue_.active()!=nullptr;g.intermediate=queue_.intermediate();
       if(g.active){g.waypoint_id=queue_.active()->id;g.pose=encode(*queue_.active()).pose.pose;
         g.queue_has_yaw=queue_.active()->has_yaw;}
       goal_pub_->publish(g);published_generation_=g.generation;

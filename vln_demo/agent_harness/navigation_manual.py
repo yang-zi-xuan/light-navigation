@@ -5,8 +5,8 @@ selected from this document so native MCP and handoffs agree.
 
 Text that only holds for one configuration carries a trailing tag comment:
 ``<!--pocket3-->`` or ``<!--pocket4-->`` for the selected camera, ``<!--custom-->`` or
-``<!--official-->`` for the locomotion controller the operator started, and
-``<!--arm-->`` for the arm tools of the official controller. A tagged table row
+``<!--official-->`` or ``<!--sonic-->`` for the active locomotion controller, and
+``<!--arm-->`` or ``<!--sonic_arm-->`` for the selected arm-tool profile. A tagged table row
 or line is dropped, and a tagged section is hidden up to the next section,
 unless its tag is active. The tags themselves never reach the model. CODEX.md
 links to the shared source, which holds every variant.
@@ -32,7 +32,7 @@ MANUAL_PATH = Path(__file__).with_name("navigation_instructions.md")
 _TOOL_SECTIONS = {"原生工具"}
 _TAG = re.compile(r"\s*<!--\s*([a-z0-9_]+)\s*-->\s*$")
 CAMERAS = ("pocket3", "pocket4", "none")
-KNOWN_TAGS = frozenset({"pocket3", "pocket4", "custom", "official", "arm"})
+KNOWN_TAGS = frozenset({"pocket3", "pocket4", "custom", "official", "arm", "sonic", "sonic_arm"})
 
 
 def _sibling(name: str):

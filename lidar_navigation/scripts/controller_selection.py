@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 import time
 
-CONTROLLERS = ('custom', 'official')
+CONTROLLERS = ('custom', 'official', 'sonic')
 END_EFFECTORS = ('rubber_hand', 'dex3', 'inspire_dfq')
 # The custom policy controller: releases the official mode and writes every motor.
 CUSTOM_CONTROLLER_PROGRAMS = {'g1_four_policies'}
@@ -46,11 +46,13 @@ def custom_controller_pids(proc=Path('/proc'), self_pid=None):
 
 def check(controller, proc=Path('/proc')):
     """Problems that must stop a start; empty when the selection can run."""
-    if controller != 'official':
+    if controller not in {'official', 'sonic'}:
         return []
     pids = custom_controller_pids(proc)
     if not pids:
         return []
+    if controller == 'sonic':
+        return ['Custom whole-body controller still has real output: PID ' + ','.join(map(str, pids))]
     return ['自研运控仍在运行（PID ' + ','.join(map(str, pids)) + '），它会释放官方运控并占用全部电机。'
             '请先按原终端的停机流程退出自研运控，再用遥控器让官方运控站立进入行走状态。']
 

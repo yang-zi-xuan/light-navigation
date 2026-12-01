@@ -1,0 +1,10 @@
+# Limits match the SONIC outlet in this profile. These are validation setpoints.
+# The available real-robot envelope is determined by the qualified deployment.
+/**:
+  ros__parameters:
+    forward:
+      cruise_speed_m_s: 0.35
+      turn_speed_m_s: 0.20
+      max_yaw_command_rad_s: 0.50
+      max_yaw_command_rate_rad_s2: 1.2
+      min_rotation_command_rad_s: 0.20

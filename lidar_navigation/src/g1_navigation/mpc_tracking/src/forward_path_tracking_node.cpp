@@ -143,6 +143,7 @@ private:
     // passed and the queue moved on to its next point in the same session.
     const bool carry=passing_&&msg.active&&have_path_&&msg.session_id==navigation_session_;
     navigation_session_=msg.session_id;navigation_generation_=msg.generation;completion_sent_=false;
+    navigation_goal_id_=msg.waypoint_id;navigation_epoch_=msg.control_epoch;
     requested_has_yaw_=msg.queue_has_yaw;goal_intermediate_=msg.intermediate;trajectory_stamp_=0;
     if(!carry){passing_=false;tracker_->clear();have_path_=false;have_goal_=false;clearPathDisplay();}
     if(!msg.active){passing_=false;tracker_->clear();have_path_=false;have_goal_=false;clearPathDisplay();
@@ -266,6 +267,10 @@ private:
   void publish(const g1_forward::Output &result,double elapsed_ms){
     plan_interfaces::msg::CmdVelOri command;command.header.stamp=now();command.header.frame_id=body_;
     command.v_x=result.vx;command.v_y=0;command.v_yaw=result.yaw;command.ori_yaw=result.heading_error;
+    command.map_session_id=navigation_session_;command.goal_id=navigation_goal_id_;
+    command.generation=navigation_generation_;command.control_epoch=navigation_epoch_;
+    command.fusion_valid=odom_valid_&&fresh(rclcpp::Time(odom_stamp_,RCL_ROS_TIME),odom_timeout_)&&
+      steadyNow()-odom_received_<=odom_timeout_;
     cmd_pub_->publish(command);last_vx_=result.vx;
     if(queue_enabled_&&have_goal_&&!completion_sent_&&result.reason=="goal_reached")publishProgress(result.reason);
     const double instant=steadyNow();
@@ -320,7 +325,7 @@ private:
   std::int64_t odom_stamp_{0},goal_stamp_{0},last_clock_{0},trajectory_stamp_{0};
   bool odom_valid_{false},have_path_{false},have_goal_{false},requested_has_yaw_{true};
   plan_interfaces::NavigationIdentityGate queue_identity_gate_;
-  bool queue_enabled_{false},completion_sent_{false};std::string navigation_session_;std::uint64_t navigation_generation_{};
+  bool queue_enabled_{false},completion_sent_{false};std::string navigation_session_,navigation_goal_id_;std::uint64_t navigation_generation_{},navigation_epoch_{};
   bool pass_enabled_{true},passing_{false},goal_intermediate_{false},queue_state_intermediate_{false};
   double pass_radius_{0.4},pass_hold_s_{1.0},pass_started_{0},stop_radius_{0.4},last_vx_{0};
   std::uint64_t pass_generation_{},queue_state_generation_{};std::string queue_state_session_;

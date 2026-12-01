@@ -1,0 +1,376 @@
+#include "common/robomimic_buttons.h"
+#include "interface/IOSDK.h"
+#include "robomimic/planner.h"
+#include "robomimic/control_socket.h"
+#include <algorithm>
+#include <csignal>
+#include <iostream>
+#include <thread>
+#include <unitree/robot/b2/motion_switcher/motion_switcher_client.hpp>
+
+namespace {
+using namespace rm;
+
+volatile std::sig_atomic_t running = 1;
+void stop(int) { running = 0; }
+
+struct Settings {
+    bool run = false, shadow = false, graph = false, graphSet = false, release = false, udp = true;
+    int domain = 0, threads = 4;
+    std::string interface, backend = "onnx", config = "config", controlSocket;
+};
+
+Settings arguments(int argc, char** argv) {
+    Settings settings;
+    for (int i = 1; i < argc; ++i) {
+        const std::string name = argv[i];
+        auto value = [&] {
+            require(i+1 < argc, "Missing value for " + name);
+            return std::string(argv[++i]);
+        };
+        if (name == "--run") settings.run = true;
+        else if (name == "--shadow") settings.shadow = true;
+        else if (name == "--control-socket") settings.controlSocket = value();
+        else if (name == "--check-only") settings.run = false;
+        else if (name == "--interface") settings.interface = value();
+        else if (name == "--domain") settings.domain = std::stoi(value());
+        else if (name == "--backend") settings.backend = value();
+        else if (name == "--threads") settings.threads = std::stoi(value());
+        else if (name == "--config-dir") settings.config = value();
+        else if (name == "--release-motion") settings.release = true;
+        else if (name == "--no-target-udp") settings.udp = false;
+        else if (name == "--cuda-graph") { settings.graph = true; settings.graphSet = true; }
+        else if (name == "--no-cuda-graph") { settings.graph = false; settings.graphSet = true; }
+        else throw std::runtime_error("Unknown option: " + name);
+    }
+    require(settings.backend == "onnx" || settings.backend == "tensorrt", "Unknown backend");
+    if (!settings.graphSet) settings.graph = settings.backend == "tensorrt";
+    require(!settings.graph || settings.backend == "tensorrt", "CUDA Graph requires TensorRT");
+    require(settings.threads >= 1 && settings.threads <= 32 && settings.domain >= 0, "Invalid domain or thread count");
+    require(!settings.run || !settings.interface.empty(), "--run requires --interface");
+    require(!settings.release || (settings.run && settings.domain == 0), "--release-motion requires --run and domain 0");
+    require(!settings.run || !settings.shadow, "--run and --shadow are mutually exclusive");
+    if (settings.shadow && settings.controlSocket.empty()) settings.controlSocket = "/tmp/g1_sonic_outlet.sock";
+    require(settings.controlSocket.empty() || settings.run || settings.shadow,
+            "--control-socket requires --shadow or --run");
+    if (!settings.controlSocket.empty()) settings.udp = false;
+    return settings;
+}
+
+// Lead operator and hardware validation must establish independent publisher
+// exclusion and collision clearance over the combined walking/reaching sweep.
+// The software limit check alone cannot establish either condition.
+const char* hardwareQualificationProblem() {
+    return "SONIC hardware qualification unavailable: swept clearance and exclusive ownership unverified";
+}
+
+class Controller {
+    Policy sonic_;
+    SonicPlanner planner_;
+    PlannerDriver driver_;
+    TargetPacket button_;
+    std::unique_ptr<TargetServer> targets_;
+    const bool enableUdp_;
+    std::uint64_t targetSequence_ = 0;
+    Json fixed_;
+    Joints damping_{}, initial_{};
+    int fixedSteps_ = 0;
+    bool buttonActive_ = false, buttonHeld_ = false, plannerChordHeld_ = false, manualLatched_ = false;
+    ControlSocket* control_ = nullptr;
+    std::uint64_t outputEpoch_ = 0;
+    double lastStickMotion_ = 0.;
+
+    void tickPlanner(const State& state, bool pressed, double time) {
+        Eigen::Vector3d stick(state.velocity[0], state.velocity[1], state.velocity[2]);
+        TargetPacket packet;
+        std::uint64_t sequence = 0;
+        if (targets_) packet = targets_->latest(sequence);
+        const bool fresh = sequence > targetSequence_;
+        if (fresh && packet.hasMove && time - packet.moveStamp < .5) stick = packet.move;
+        const double dead = planner_.config().value("dead_zone", .1);
+        const bool moving = std::abs(stick.x()) >= dead || std::abs(stick.y()) >= dead || std::abs(stick.z()) > dead;
+        if (moving) { lastStickMotion_ = time; buttonActive_ = false; }
+        if (pressed) {
+            if (buttonActive_) buttonActive_ = false;
+            else if (!moving && time-lastStickMotion_ >= .5 && planner_.ready()) {
+                buttonActive_ = true;
+                fault.clear();
+            } else fault = "Center the sticks for 0.5 s before extending";
+        }
+        if (buttonActive_) {
+            if (!fresh) packet = {};
+            packet.release = false;
+            packet.has[0] = packet.hasRot[0] = true;
+            packet.target.p[0] = button_.target.p[0];
+            packet.target.q[0] = button_.target.q[0];
+        }
+        driver_.tick(state, stick, (fresh || buttonActive_) ? &packet : nullptr, output);
+    }
+
+    void tickIntegrated(const State& state, bool rearm, double time) {
+        const Eigen::Vector3d stick(state.velocity[0], state.velocity[1], state.velocity[2]);
+        const double dead = planner_.config().value("dead_zone", .1);
+        const bool manual = stick.cwiseAbs().maxCoeff() >= dead;
+        if (manual) {
+            manualLatched_ = true;
+            lastStickMotion_ = time;
+        } else if (rearm && time-lastStickMotion_ >= .5) {
+            manualLatched_ = false;
+        }
+        const bool planned = planner_.ready();
+        const auto input = control_->sample(planned && !manualLatched_, stateName,
+            manualLatched_ ? "manual_takeover" : planned ? "" : "first_plan_pending", time);
+        outputEpoch_ = input.epoch;
+        if (manualLatched_) driver_.tick(state, stick, nullptr, output);
+        else driver_.tickVelocity(state, input.velocity, time, &input.targets, output);
+        require(planner_.withinJointLimits(output.q), "SONIC predicted command exceeds G1 joint limits");
+
+        Frame feedback;
+        feedback.q = state.q;
+        const auto measured = planner_.threePoint(feedback);
+        control_->feedback(&measured, &state.q, &driver_.applied(), !driver_.teleop(), time);
+    }
+
+    void notifyUnready(const std::string& reason, double time) {
+        outputEpoch_ = 0;
+        if (!control_) return;
+        control_->sample(false, stateName, reason, time);
+        control_->feedback(nullptr, nullptr, nullptr, false, time);
+    }
+
+public:
+    Output output;
+    std::string stateName = "passive";
+    std::string fault;
+
+    explicit Controller(const Settings& settings)
+        : sonic_(settings.config+"/sonic.json", settings.backend, settings.threads, settings.graph),
+          planner_(settings.config+"/planner.json", settings.threads, settings.backend),
+          driver_(planner_, sonic_),
+          button_(TargetServer::parse(Json{{"left", planner_.config().at("button_target")}}.dump(), {})),
+          enableUdp_(settings.udp), fixed_(readJson(settings.config+"/fixedpose.json")) {
+        damping_ = readJson(settings.config+"/passive.json").at("kds").get<Joints>();
+        for (float value : damping_) require(std::isfinite(value) && value >= 0, "Invalid passive gain");
+        const auto order = fixed_.at("joint2motor_idx").get<std::array<int,29>>();
+        for (int i = 0; i < 29; ++i) require(order[i] == i, "Fixed pose must use motor order");
+        for (const char* field : {"default_angles", "kps", "kds"})
+            for (float value : fixed_.at(field).get<Joints>()) require(std::isfinite(value), "Invalid fixed pose");
+        for (const char* field : {"kps", "kds"})
+            for (float value : fixed_.at(field).get<Joints>()) require(value >= 0, "Invalid fixed gains");
+        require(button_.has[0] && button_.hasRot[0], "Button preset requires position and orientation");
+        passive();
+    }
+
+    void attach(ControlSocket& control) { control_ = &control; }
+    bool outputIsCurrent() const { return !control_ || control_->allowsOutput(outputEpoch_); }
+
+    State startShadow() {
+        require(control_, "Missing shadow control socket");
+        State state;
+        output = sonic_.defaultOutput();
+        state.q = output.q;
+        driver_.start(state, output);
+        stateName = "sonic_planner";
+        return state;
+    }
+
+    void check() {
+        auto reference = sonic_.defaultOutput();
+        State state;
+        state.q = reference.q;
+        driver_.start(state, reference);
+        const auto deadline = now() + 10;
+        while (!planner_.ready() && now() < deadline) {
+            const auto error = planner_.error();
+            require(error.empty(), error);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        require(planner_.ready(), "First planner inference timed out");
+        driver_.tick(state, Eigen::Vector3d::Zero(), nullptr, reference);
+        for (int i = 0; i < 3; ++i) driver_.tick(state, Eigen::Vector3d::Zero(), &button_, reference);
+        require(driver_.teleop(), "Three-point mode failed");
+        TargetPacket release;
+        release.release = true;
+        for (int i = 0; i < 100 && driver_.teleop(); ++i)
+            driver_.tick(state, Eigen::Vector3d::Zero(), &release, reference);
+        require(!driver_.teleop(), "Three-point release failed");
+        planner_.stop();
+        sonic_.reset(sonic_.defaultOutput());
+        std::cout << "SONIC, first planner inference, three-point target and release passed." << std::endl;
+    }
+
+    void passive() {
+        planner_.halt();
+        buttonActive_ = false;
+        stateName = "passive";
+        output = {};
+        output.kd = damping_;
+    }
+
+    void tick(const State& state, UserCommand command, std::uint16_t keys, double time) {
+        const bool held = (keys & kSonicButtonChord) == kSonicButtonChord;
+        const bool pressed = held && !buttonHeld_ && command == UserCommand::SONIC_BUTTON;
+        buttonHeld_ = held;
+        const bool plannerHeld = (keys & kSonicPlannerChord) == kSonicPlannerChord;
+        const bool rearm = plannerHeld && !plannerChordHeld_ && command == UserCommand::SONIC_PLANNER;
+        plannerChordHeld_ = plannerHeld;
+        if (command == UserCommand::PASSIVE) {
+            passive();
+            notifyUnready("passive_or_low_state_fault", time);
+            return;
+        }
+        try {
+            validate(state);
+            if (command == UserCommand::START && stateName != "fixed") {
+                planner_.halt();
+                fault.clear();
+                buttonActive_ = false;
+                stateName = "fixed";
+                initial_ = state.q;
+                fixedSteps_ = 0;
+            }
+            if (command == UserCommand::SONIC_PLANNER && stateName == "fixed" && fixedSteps_ >= 100) {
+                if (enableUdp_ && !targets_)
+                    targets_ = std::make_unique<TargetServer>(planner_.config().at("target_port").get<int>());
+                if (targets_) targets_->latest(targetSequence_);
+                driver_.start(state, output);
+                lastStickMotion_ = time;
+                manualLatched_ = false;
+                stateName = "sonic_planner";
+            }
+            if (stateName == "fixed") {
+                fixedSteps_ = std::min(fixedSteps_+1, 100);
+                const float mix = fixedSteps_/100.f;
+                for (int i = 0; i < 29; ++i)
+                    output.q[i] = (1-mix)*initial_[i] + mix*fixed_["default_angles"][i].get<float>();
+                output.kp = fixed_.at("kps").get<Joints>();
+                output.kd = fixed_.at("kds").get<Joints>();
+            } else if (stateName == "sonic_planner") {
+                if (control_) tickIntegrated(state, rearm, time);
+                else tickPlanner(state, pressed, time);
+                return;
+            }
+            notifyUnready("operator_not_in_planner", time);
+        } catch (const std::exception& error) {
+            fault = error.what();
+            passive();
+            notifyUnready(fault, time);
+        }
+    }
+
+    void report() const {
+        if (stateName == "sonic_planner") {
+            std::cout << "[sonic_planner] observation_ms=" << sonic_.observationMs
+                      << " inference_ms=" << sonic_.inferenceMs << " planner_ms=" << planner_.lastInferenceMs.load()
+                      << " upper=" << (driver_.teleop() ? "targets" : "planner")
+                      << " left_button=" << (buttonActive_ ? "active" : "idle") << std::endl;
+        }
+    }
+};
+
+void runOnRobot(Controller& controller, const Settings& settings) {
+    std::signal(SIGINT, stop);
+    std::signal(SIGTERM, stop);
+    // The motion switcher uses the same initialized DDS channel as low-level I/O.
+    unitree::robot::ChannelFactory::Instance()->Init(settings.domain, settings.interface);
+    if (settings.release) {
+        unitree::robot::b2::MotionSwitcherClient client;
+        client.SetTimeout(5.0f);
+        client.Init();
+        std::string form, name;
+        require(client.CheckMode(form, name) == 0, "Cannot query robot motion service");
+        if (!name.empty()) require(client.ReleaseMode() == 0, "Cannot release robot motion service");
+        require(client.CheckMode(form, name) == 0 && name.empty(), "Robot motion service is still active");
+    }
+
+    IOSDK io;
+    LowlevelState low;
+    LowlevelCmd command;
+    std::string stateName, fault;
+    auto next = std::chrono::steady_clock::now();
+    unsigned ticks = 0;
+    while (running) {
+        const double time = now();
+        io.recvState(&low);
+        State state;
+        for (int i = 0; i < 29; ++i) {
+            state.q[i] = low.motorState[i].q;
+            state.dq[i] = low.motorState[i].dq;
+        }
+        std::copy_n(low.imu.quaternion, 4, state.quat.begin());
+        std::copy_n(low.imu.gyroscope, 3, state.omega.begin());
+        state.velocity = {low.userValue.ly, low.userValue.lx, low.userValue.rx};
+        const bool stale = low.receivedTime <= 0 || time - low.receivedTime > .1;
+        controller.tick(state, stale ? UserCommand::PASSIVE : low.userCmd, low.remoteKeys, time);
+        for (int i = 0; i < 29; ++i) {
+            auto& motor = command.motorCmd[i];
+            motor.mode = 1;
+            motor.q = controller.output.q[i];
+            motor.dq = motor.tau = 0;
+            motor.Kp = controller.output.kp[i];
+            motor.Kd = controller.output.kd[i];
+        }
+        if (controller.outputIsCurrent()) io.sendCmd(&command);
+        if (stateName != controller.stateName) {
+            stateName = controller.stateName;
+            std::cout << "State: " << stateName << std::endl;
+        }
+        if (fault != controller.fault) {
+            fault = controller.fault;
+            if (!fault.empty()) std::cerr << fault << std::endl;
+        }
+        if (++ticks % 50 == 0) controller.report();
+        next = std::max(next + std::chrono::milliseconds(20), std::chrono::steady_clock::now());
+        std::this_thread::sleep_until(next);
+    }
+}
+
+void runShadow(Controller& controller) {
+    std::signal(SIGINT, stop);
+    std::signal(SIGTERM, stop);
+    const auto state = controller.startShadow();
+    auto next = std::chrono::steady_clock::now();
+    unsigned ticks = 0;
+    std::cout << "SONIC shadow mode: model inference with synthetic joint feedback, DDS closed." << std::endl;
+    while (running) {
+        controller.tick(state, UserCommand::NONE, 0, now());
+        if (++ticks % 50 == 0) controller.report();
+        next = std::max(next + std::chrono::milliseconds(20), std::chrono::steady_clock::now());
+        std::this_thread::sleep_until(next);
+    }
+}
+}
+
+int main(int argc, char** argv) {
+    try {
+        if (argc == 2 && std::string(argv[1]) == "--help") {
+            std::cout << "sonic_planner [--check-only | --run --interface NAME]\n"
+                         "  --backend onnx|tensorrt --config-dir PATH --threads N --domain N\n"
+                         "  --release-motion --no-target-udp --no-cuda-graph\n"
+                         "  --shadow [--control-socket PATH] | --check-hardware-gate\n"
+                         "Controls: Start=fixed, L1+Right=planner, L1+Y=left palm, F1=damping\n";
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--check-hardware-gate") {
+            std::cerr << hardwareQualificationProblem() << std::endl;
+            return 1;
+        }
+        const auto settings = arguments(argc, argv);
+        if (settings.run && !settings.controlSocket.empty())
+            throw std::runtime_error(hardwareQualificationProblem());
+        Controller controller(settings);
+        controller.check();
+        std::unique_ptr<ControlSocket> control;
+        if (!settings.controlSocket.empty()) {
+            control = std::make_unique<ControlSocket>(settings.controlSocket, settings.shadow);
+            controller.attach(*control);
+        }
+        if (settings.shadow) runShadow(controller);
+        else if (settings.run) runOnRobot(controller, settings);
+        else std::cout << "Offline only. DDS and command sockets stayed closed." << std::endl;
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "Error: " << error.what() << std::endl;
+        return 1;
+    }
+}

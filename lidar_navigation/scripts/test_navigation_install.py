@@ -107,6 +107,16 @@ class NavigationInstallTests(unittest.TestCase):
         # Observation mode starts no outlet and needs none of them.
         self.assertEqual(check.configuration(False, 'official'), {})
 
+    def test_sonic_only_needs_the_ros_adapter_in_either_output_mode(self):
+        for actuate in (False, True):
+            executables, launches = check.requirements(actuate, 'sonic')['navigation_bridge']
+            self.assertIn('navigation_bridge_node', executables)
+            self.assertIn('navigation_bridge.launch.py', launches)
+            self.assertNotIn('navigation_bridge_sdk_node', executables)
+            self.assertNotIn('g1_arm_sdk_node', executables)
+            self.assertEqual(check.configuration(actuate, 'sonic'),
+                             {'mpc_tracking': ('forward_tracking_sonic.yaml',)})
+
     def test_passive_install_does_not_require_sdk_but_requires_native_queue(self):
         self.install(False)
         self.assertEqual(check.check_install(False, self.get_prefix), [])

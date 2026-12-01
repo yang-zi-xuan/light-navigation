@@ -1,7 +1,7 @@
 """Locomotion controller selected for this run (Python 3.8 compatible).
 
 The operator picks the controller when starting the lidar motion mode
-(``fusion_control.sh start --controller custom|official``); it does not change
+(``fusion_control.sh start --controller custom|official|sonic``); it does not change
 during a task. That one choice selects the model-facing tool set, the open-loop
 walking calibration and the controller-specific lines of the manual, the same
 static way ``pocket_camera`` selects the camera.
@@ -18,7 +18,7 @@ import json
 import os
 from pathlib import Path
 
-CONTROLLERS = ("custom", "official")
+CONTROLLERS = ("custom", "official", "sonic")
 END_EFFECTORS = ("rubber_hand", "dex3", "inspire_dfq")
 DEFAULT_CONTROLLER = "custom"
 DEFAULT_END_EFFECTOR = "rubber_hand"
@@ -88,10 +88,10 @@ def active_end_effector(environ=None):
 
 
 def arm_enabled(controller=None, environ=None):
-    """Arm tools exist only under the official controller, which listens on rt/arm_sdk."""
+    """Expose the selected controller’s supported arm tools."""
     environ = os.environ if environ is None else environ
     controller = controller or active_controller(environ)
-    return controller == "official" and (environ.get("LONGAN_ARM") or "").strip().lower() not in _OFF
+    return controller in {"official", "sonic"} and (environ.get("LONGAN_ARM") or "").strip().lower() not in _OFF
 
 
 def features(controller=None, environ=None):
@@ -99,4 +99,5 @@ def features(controller=None, environ=None):
     controller = controller or active_controller(environ)
     if controller not in CONTROLLERS:
         raise ValueError("unknown controller: " + str(controller))
-    return (controller, "arm") if arm_enabled(controller, environ) else (controller,)
+    arm_tag = "sonic_arm" if controller == "sonic" else "arm"
+    return (controller, arm_tag) if arm_enabled(controller, environ) else (controller,)

@@ -55,7 +55,7 @@ def move_segment(controller):
     limit = calibration(controller)["max"]
     top_speed = max(limit["forward_m_s"], limit["backward_m_s"], limit["lateral_m_s"])
     top_turn = math.ceil(limit["turn_deg_s"] - 1e-9)
-    return {
+    segment = {
         "type": "object", "additionalProperties": False,
         "properties": {
             "forward_m": amount("前进米数，负值后退。"),
@@ -70,6 +70,21 @@ def move_segment(controller):
                                  "description": "可选，转向速度 °/s；省略时按上限约 %d°/s。" % round(limit["turn_deg_s"])}},
         "anyOf": [{"required": ["forward_m"]}, {"required": ["left_m"]}, {"required": ["turn_deg"]}],
         "description": "一段动作。同一段里给的几项同时进行、同时结束：只给一项就是直走、横移或原地转，前进加转向是一段弧线。"}
+
+    if controller == "sonic":
+        fields = segment["properties"]
+        for axis in ("forward_m", "left_m"):
+            fields[axis].update(minimum=-2, maximum=2)
+        fields["turn_deg"].update(minimum=-180, maximum=180)
+        fields["speed_m_s"].update(
+            description="平移速度上限，单位 m/s。缺省 0.25，暂定上限 0.4。")
+        fields["turn_speed_deg_s"].update(
+            maximum=limit["turn_deg_s"],
+            description="转向速度上限，单位 °/s。缺省 25，暂定上限约 46。")
+        segment["description"] = (
+            "相对该段实测起点的闭环位姿。平移合长不超过 2 米，转角不超过 180°。"
+            "至少满足平移超过 4 厘米或转角超过 0.07 弧度。需要新鲜定位和沿途净空。")
+    return segment
 
 
 PHONE_POINT = {"type": "object", "properties": {
@@ -153,7 +168,9 @@ def catalogue(camera=None, controller=None):
             describe("robot_move"),
             {**BINDING, "segments": {
                 "type": "array", "minItems": 1, "maxItems": 3, "items": move_segment(controller),
-                "description": "1–3 段，按顺序连续执行，段与段之间不停；最后一段结束才停下。"}},
+                "description": ("1–3 段，按顺序闭环执行，段间连续，末段到位后停步。"
+                                if controller == "sonic" else
+                                "1–3 段，按顺序连续执行，段与段之间不停；最后一段结束才停下。")}},
             [*BINDING, "segments"]),
         "robot_relative_goal": spec(
             describe("robot_relative_goal"),
@@ -185,7 +202,8 @@ def catalogue(camera=None, controller=None):
             ["request_id", "reason", "ids"]),
         "robot_query": spec(
             describe("robot_query"),
-            {"request_id": described(ID, "原运动、队列或直控请求的 ID。")}, ["request_id"], True),
+            {"request_id": described(ID, "原运动、队列、直控或 SONIC 手部请求的 ID。" if controller == "sonic"
+                                     else "原运动、队列或直控请求的 ID。")}, ["request_id"], True),
         "robot_stop": spec(
             describe("robot_stop"),
             {"reason": REASON}, ["reason"]),
@@ -211,19 +229,27 @@ def catalogue(camera=None, controller=None):
         angles = ("roll_deg", "pitch_deg", "yaw_deg")
         tools["robot_arm_move"]["inputSchema"]["dependentRequired"] = {
             angle: [other for other in angles if other != angle] for angle in angles}
-        tools["robot_arm_step"] = spec(
-            describe("robot_arm_step"),
-            {"request_id": ID, "reason": REASON,
-             "forward_m": {"type": "number", "minimum": -ARM_STEP_MAX_TRANSLATION_M,
-                           "maximum": ARM_STEP_MAX_TRANSLATION_M, "default": 0,
-                           "description": "机身前向位移，单位米，负值后退。"},
-             "left_m": {"type": "number", "minimum": -ARM_STEP_MAX_TRANSLATION_M,
-                        "maximum": ARM_STEP_MAX_TRANSLATION_M, "default": 0,
-                        "description": "机身左向位移，单位米，负值向右。"},
-             "turn_deg": {"type": "number", "minimum": -ARM_STEP_MAX_TURN_DEG,
-                          "maximum": ARM_STEP_MAX_TURN_DEG, "default": 0,
-                          "description": "相对机身的转角，单位度，正值左转，负值右转。"}},
-            ["request_id", "reason"])
+        if controller == "sonic":
+            arm_input = tools["robot_arm_move"]["inputSchema"]
+            arm_input["required"].append("reference_point")
+            arm_input["properties"]["reference_point"] = {
+                "type": "string", "enum": ["sonic_palm"], "description": "SONIC 在腕部定义的虚拟参考点。"}
+            arm_input["properties"]["relative"]["description"] = (
+                "false 为骨盆系绝对目标。true 以该手的最新反馈为起点，沿骨盆轴平移及旋转。")
+        else:
+            tools["robot_arm_step"] = spec(
+                describe("robot_arm_step"),
+                {"request_id": ID, "reason": REASON,
+                 "forward_m": {"type": "number", "minimum": -ARM_STEP_MAX_TRANSLATION_M,
+                               "maximum": ARM_STEP_MAX_TRANSLATION_M, "default": 0,
+                               "description": "机身前向位移，单位米，负值后退。"},
+                 "left_m": {"type": "number", "minimum": -ARM_STEP_MAX_TRANSLATION_M,
+                            "maximum": ARM_STEP_MAX_TRANSLATION_M, "default": 0,
+                            "description": "机身左向位移，单位米，负值向右。"},
+                 "turn_deg": {"type": "number", "minimum": -ARM_STEP_MAX_TURN_DEG,
+                              "maximum": ARM_STEP_MAX_TURN_DEG, "default": 0,
+                              "description": "相对机身的转角，单位度，正值左转，负值右转。"}},
+                ["request_id", "reason"])
         tools["robot_arm_release"] = spec(
             describe("robot_arm_release"),
             {"request_id": ID, "reason": REASON}, ["request_id", "reason"])

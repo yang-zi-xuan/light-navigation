@@ -22,7 +22,7 @@ POINT_OPS = frozenset({"set_lidar_goal", "manage_lidar_queue", "manage_lidar_que
 
 def outlet_controller(value):
     """Controller the actuator outlet drives: custom policy, official, or unknown."""
-    return {"stick": "custom", "loco": "official"}.get(value.get("sink"), "unknown")
+    return {"stick": "custom", "loco": "official", "sonic": "sonic"}.get(value.get("sink"), "unknown")
 
 
 class LidarRosBridge:
@@ -187,6 +187,9 @@ class LidarRosBridge:
                          and not value.get("sdk_paused") and value.get("control_enabled", True))
         result = {"available": available, "age_s": round(age, 2), "manual_step": value.get("manual_step"),
                   "controller": outlet_controller(value)}
+        if result["controller"] == "sonic":
+            result.update(boot_id=value.get("boot_id"), motion_epoch=value.get("control_epoch"),
+                          shadow=bool(value.get("shadow")))
         if result["controller"] == "official":
             state = value.get("controller_state")
             walking = bool(fresh and state == "walking")
@@ -825,10 +828,10 @@ class LidarRosBridge:
         output (built before it could) is not second-guessed.
         """
         planned = payload.get("controller")
-        if planned not in ("custom", "official") or not hasattr(self, "lock"):
+        if planned not in ("custom", "official", "sonic") or not hasattr(self, "lock"):
             return None
         running = self.control_status().get("controller")
-        if running not in ("custom", "official") or running == planned:
+        if running == planned or (planned != "sonic" and running not in ("custom", "official", "sonic")):
             return None
         return {"ok": False, "accepted": False, "dispatched": False, "error": "controller_mismatch",
                 "planned_for": planned, "running": running}
@@ -908,7 +911,11 @@ class LidarRosBridge:
         segments = []
         for value in values:
             segment = segment_type()
-            for key in ("lx", "ly", "rx", "duration_s"):
+            keys = (("forward_m", "left_m", "turn_rad", "speed_m_s", "turn_speed_rad_s")
+                    if "turn_rad" in value else ("lx", "ly", "rx", "duration_s"))
+            if any(not hasattr(segment, key) for key in keys):
+                raise TypeError("SONIC ManualSegment interface unavailable; rebuild plan_interfaces")
+            for key in keys:
                 setattr(segment, key, float(value[key]))
             segments.append(segment)
         return segments

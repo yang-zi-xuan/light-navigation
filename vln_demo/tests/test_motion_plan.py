@@ -83,6 +83,22 @@ class MovePlanTests(unittest.TestCase):
         self.assertAlmostEqual(path["end"]["yaw"], math.pi, places=6)
         self.assertEqual([end["index"] for end in path["segment_ends"]], [1, 2])
 
+    def test_sonic_preserves_si_amounts_and_composes_segment_endpoints(self):
+        plan, wire = plan_move([{"forward_m": .4, "turn_deg": 90}, {"left_m": .2}], "sonic")
+        self.assertNotIn("ly", wire[0])
+        self.assertAlmostEqual(wire[0]["turn_rad"], math.pi / 2)
+        self.assertAlmostEqual(wire[0]["speed_m_s"], .25)
+        self.assertAlmostEqual(plan["predicted_body_displacement"]["forward_m"], .2)
+        path = predict_path({"x": 0.0, "y": 0.0, "yaw": 0.0}, plan["segments"])
+        self.assertAlmostEqual(path["end"]["x"], .2)
+        self.assertAlmostEqual(path["end"]["y"], 0)
+        self.assertEqual(plan["tracking"], "odometry_pose")
+
+    def test_sonic_rejects_amount_below_measurable_tolerance(self):
+        with self.assertRaises(MovePlanError) as error:
+            plan_move([{"forward_m": .015}], "sonic")
+        self.assertEqual(error.exception.code, "direct_segment_below_odometry_tolerance")
+
 
 if __name__ == "__main__":
     unittest.main()

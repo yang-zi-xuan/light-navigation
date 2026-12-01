@@ -18,10 +18,11 @@ from types import SimpleNamespace
 
 from .arm_control import valid_arm_step
 from .arm_submission import ARM_ACTIONS, COMPLETION_TIMEOUT_S
-from .codex_tools import ACTIVE_CONTROLLER, ACTIVE_POCKET_CAMERA, catalogue, validate
+from .codex_tools import ACTIVE_CONTROLLER, ACTIVE_POCKET_CAMERA, ARM_DEFAULT_SPEED_M_S, catalogue, validate
 from .motion_plan import MovePlanError, plan_move
 from .robot_controller import CONTROLLERS, active_end_effector, active_selection, arm_enabled
 from .decision_journal import DecisionJournal, safe_emit
+from .sonic_outlet import hand_target, request as sonic_transport
 
 
 # robot_arm_move waits for the arm this long at most, well inside the client's tool
@@ -104,10 +105,11 @@ def compact_map_geometry(geometry):
 
 class RobotRuntime:
     def __init__(self, backend="lidar", request=None, saved=None, checkpoint=None, clock=time.monotonic,
-                 task_id=None, journal=None, controller=None):
+                 task_id=None, journal=None, controller=None, sonic_request=None):
         if backend not in ("lidar", "direct"):
             raise ValueError("backend must be lidar or direct")
         self.backend, self.request, self.clock = backend, request or transport, clock
+        self.sonic_request = sonic_request or sonic_transport
         selection = active_selection()
         self.follow_controller = controller is None and selection["source"] != "environment"
         self.selection_key = (selection["source"], selection["controller"])
@@ -185,6 +187,15 @@ class RobotRuntime:
         except Exception as exc:
             return failure("bridge_exception", detail=str(exc), transport_unknown=True)
 
+    async def sonic_rpc(self, payload, timeout_ms=800):
+        try:
+            reply = await asyncio.to_thread(self.sonic_request, payload, timeout_ms)
+            if isinstance(reply, dict):
+                return reply
+        except Exception:
+            pass
+        return failure("sonic_reply_unavailable", transport_unknown=True)
+
     async def state(self):
         return await self.rpc({"op": "lidar_state" if self.backend == "lidar" else "status"}, 800)
 
@@ -235,7 +246,8 @@ class RobotRuntime:
         reads = [self.state()]
         if want_sensors:
             reads.append(self.rpc("snapshot", 800))
-        requested_arm = arm_enabled(self.controller)
+        arm_profile = self.controller
+        requested_arm = arm_enabled(arm_profile)
         if requested_arm:
             reads.append(self.arm_state(include_owner=False))
         replies = await asyncio.gather(*reads)
@@ -244,7 +256,8 @@ class RobotRuntime:
         token = self.bind(state)
         arm = None
         if arm_enabled(self.controller):
-            arm = replies[-1] if requested_arm else await self.arm_state(include_owner=False)
+            arm = (replies[-1] if requested_arm and arm_profile == self.controller
+                   else await self.arm_state(include_owner=False))
         result = {"ok": bool(state.get("ok")), "backend": self.backend,
                   "state": compact_state(state), "observation_token": token}
         if sections:
@@ -292,9 +305,14 @@ class RobotRuntime:
             "next_steps": [],
         }
         steps = report["next_steps"]
+        if self.controller == "sonic":
+            report["sonic_ready"] = arm.get("ready") is True
+            report["sonic_shadow"] = arm.get("shadow")
+            if mode and mode != "sonic":
+                steps.append("当前运动出口未选择 SONIC。")
         if not mode:
             steps.append("未收到可识别的运控反馈。")
-        elif mode != "official":
+        elif mode not in ("official", "sonic"):
             steps.append("需要调用手臂时，请操作员准备官方运控，随后重新获取工具清单。")
         elif not tools_visible:
             steps.append("当前工具清单未包含手臂工具。")
@@ -307,7 +325,7 @@ class RobotRuntime:
                 steps.append("手臂出口报告保护或保持状态。")
             elif sdk_available is False:
                 steps.append("当前手臂 SDK 未获准接入。")
-            if arm.get("end_effector") != "inspire_dfq":
+            if mode != "sonic" and arm.get("end_effector") != "inspire_dfq":
                 steps.append("手臂末端配置未设为 inspire_dfq。")
         if control.get("reason") in ("actuator_bridge_stale", "sdk_not_ready"):
             steps.append("运控出口反馈过期或未就绪。")
@@ -343,7 +361,7 @@ class RobotRuntime:
                 report["frames"][source] = sample
             if not any(f["available"] for key, f in report["frames"].items() if key in ("phone", "pocket3", "pocket4")):
                 steps.append("手机和云台均无可用画面。")
-            if tools_visible:
+            if tools_visible and self.controller == "official":
                 from .arm_plan import ArmPlanError
                 from .official_arm_ik import request_health
                 try:
@@ -550,6 +568,8 @@ class RobotRuntime:
                     move_plan, wire_segments = plan_move(segments, planned_for)
                 except MovePlanError as exc:
                     return failure(exc.code, detail=str(exc), dispatched=False)
+                if self.backend == "direct" and planned_for == "sonic":
+                    return failure("sonic_requires_odometry_bridge", dispatched=False)
                 if self.backend == "direct" and len(wire_segments) != 1:
                     return failure("direct_backend_single_segment", dispatched=False)
             token = args.get("observation_token")
@@ -587,8 +607,7 @@ class RobotRuntime:
             elif direct:
                 payload = {"op": "manual_step", "owner_id": self.owner, "request_id": wire_id,
                            "map_session_id": binding.get("map_session_id", ""), "reason": args["reason"],
-                           "segments": [{key: float(segment[key]) for key in ("lx", "ly", "rx", "duration_s")}
-                                        for segment in wire_segments],
+                           "segments": wire_segments,
                            "plan": move_plan,
                            # The joystick values only mean these amounts on this controller;
                            # the bridge refuses them when the outlet drives the other one.
@@ -700,6 +719,8 @@ class RobotRuntime:
         record = self.records.get(request_id)
         if not record:
             return failure("request_id_unknown")
+        if record["backend"] in ("sonic_arm", "sonic_arm_release"):
+            return await self.sonic_arm_query(record)
         if record["backend"] in ("arm", "arm_step"):
             return failure("request_id_unknown")
         if record.get("closed"):
@@ -770,7 +791,7 @@ class RobotRuntime:
             if reply.get("ok"):
                 # Owner labels identify this cancellation scope, not permission.
                 for record in self.records.values():
-                    if record["owner"] == self.owner and record["backend"] not in ("camera", "arm", "arm_step"):
+                    if record["owner"] == self.owner and record["backend"] not in ("camera", "arm", "arm_step", "sonic_arm", "sonic_arm_release"):
                         record["closed"] = True
                         record["receipt"].update(ok=True, status="cancelled", command_outcome_unknown=False, reason=reason)
                 self.owner = "codex_" + uuid.uuid4().hex
@@ -975,6 +996,10 @@ class RobotRuntime:
         return self.arm_model
 
     async def arm_state(self, *, include_owner=True):
+        if self.controller == "sonic":
+            reply = await self.sonic_rpc({"op": "status"})
+            return {**reply, "sonic": True} if reply.get("ok") else {
+                "unavailable": reply.get("error", "sonic_unavailable")}
         payload = {"op": "arm_state"}
         if include_owner:
             payload["owner"] = self.arm_owner()
@@ -989,6 +1014,11 @@ class RobotRuntime:
         """What the model needs about the arms: who holds them and where the hands are."""
         if "unavailable" in arm:
             return {"engaged": False, "state": "unavailable", "reason": arm["unavailable"]}
+        if arm.get("sonic"):
+            return {"state": arm.get("mode"), "ready": arm.get("ready") is True,
+                    "reason": arm.get("reason"), "shadow": arm.get("shadow"),
+                    "qualification": arm.get("qualification"), "frame": "pelvis",
+                    "reference_point": "sonic_palm", "hands": arm.get("hands", {})}
         result = {"engaged": bool(arm.get("engaged")), "state": arm.get("state"),
                   "end_effector": arm.get("end_effector"), "frame": "body"}
         if arm.get("fault"):
@@ -1037,6 +1067,14 @@ class RobotRuntime:
         """Joint angles of the waist and both arms, measured and (while the arms are held) commanded."""
         if "unavailable" in arm:
             return {"state": "unavailable", "reason": arm["unavailable"]}
+        if arm.get("sonic"):
+            joints = arm.get("q_rad")
+            if (not isinstance(joints, list) or len(joints) != 29 or
+                    not all(self.pose_number(value) for value in joints)):
+                return {"state": "unavailable", "reason": "sonic_joint_feedback_unavailable"}
+            source = "synthetic" if arm.get("shadow") is True else "measured"
+            return {"unit": "rad", "feedback_source": source,
+                    source: {"waist": joints[12:15], "left": joints[15:22], "right": joints[22:29]}}
         result = {"unit": "rad"}
 
         def split(values):
@@ -1642,7 +1680,8 @@ class RobotRuntime:
                 if name == "robot_arm_step" and not valid_arm_step(
                         *(args.get(axis, 0) for axis in ("forward_m", "left_m", "turn_deg"))):
                     return failure("invalid_arm_step"), []
-                data = await self.submit_arm(name, args)
+                data = await (self.submit_sonic_arm(name, args) if self.controller == "sonic"
+                              else self.submit_arm(name, args))
                 images = []
             elif name == "robot_status":
                 data, images = await self.status(**args), []
@@ -1661,12 +1700,15 @@ class RobotRuntime:
                 async with self.lock:
                     data, images = await self.query(**args), []
             elif name == "robot_stop":
-                arm_submission = None
-                if arm_enabled(self.controller):
-                    arm_submission = await self.submit_arm(name, args)
-                data, images = await self._stop_walking(**args), []
-                if arm_submission and not arm_submission.get("ok"):
-                    data.update(ok=False, arm_stop_error=arm_submission["error"])
+                if self.controller == "sonic":
+                    data, images = await self.stop_sonic(args["reason"]), []
+                else:
+                    arm_submission = None
+                    if arm_enabled(self.controller):
+                        arm_submission = await self.submit_arm(name, args)
+                    data, images = await self._stop_walking(**args), []
+                    if arm_submission and not arm_submission.get("ok"):
+                        data.update(ok=False, arm_stop_error=arm_submission["error"])
             else:
                 data, images = await self.camera(args, name)
         except Exception as exc:
@@ -1680,6 +1722,138 @@ class RobotRuntime:
                 data = {**data, "information_archive": archive}
         data = {**data, "elapsed_ms": round((self.clock() - start) * 1000, 2)}
         return data, images
+
+    async def submit_sonic_arm(self, tool, args):
+        release = tool == "robot_arm_release"
+        request_id = args["request_id"]
+        signature = json.dumps([tool, args], sort_keys=True, allow_nan=False)
+        fence = self.arm_stop_generation
+        async with self.arm_lock:
+            previous = self.records.get(request_id)
+            if previous is not None:
+                if previous["signature"] != signature:
+                    return failure("request_id_conflict")
+                return {**await self.sonic_arm_query(previous), "replayed": True}
+            if len(self.records) >= 4096:
+                return failure("session_receipt_limit")
+            if not release and any(
+                    record["backend"] in ("sonic_arm", "sonic_arm_release") and record["owner"] == self.owner
+                    and record["receipt"].get("command_outcome_unknown") for record in self.records.values()):
+                return failure("unresolved_sonic_arm_motion: query or stop before a new command", dispatched=False)
+            if release:
+                outlet = await self.sonic_rpc({"op": "status"})
+            else:
+                state, outlet = await asyncio.gather(self.state(), self.sonic_rpc({"op": "status"}))
+            if fence != self.arm_stop_generation:
+                return failure("sonic_arm_cancelled_before_dispatch", dispatched=False)
+            if not outlet.get("ok"):
+                return failure(outlet.get("error", "sonic_unavailable"), dispatched=False)
+            if not release:
+                control = state.get("control") or {}
+                if (control.get("controller") != "sonic" or control.get("available") is not True or
+                        any(state.get(key) for key in ("manual_latched", "remote_active", "operator_paused")) or
+                        outlet.get("ready") is not True or
+                        control.get("boot_id", outlet.get("boot_id")) != outlet.get("boot_id") or
+                        control.get("motion_epoch", outlet.get("motion_epoch")) != outlet.get("motion_epoch") or
+                        control.get("shadow", outlet.get("shadow")) != outlet.get("shadow")):
+                    return failure("sonic_not_ready", dispatched=False,
+                                   detail=outlet.get("reason") or control.get("reason"))
+            boot_id = outlet.get("boot_id")
+            if type(outlet.get("motion_epoch")) is not int or not isinstance(boot_id, str) or not boot_id:
+                return failure("sonic_motion_epoch_unavailable", dispatched=False)
+            wire_id = hashlib.sha256((self.owner + ":" + request_id).encode()).hexdigest()[:32]
+            data = {} if release else hand_target(args, outlet)
+            if not release:
+                data.setdefault("speed_m_s", ARM_DEFAULT_SPEED_M_S)
+            payload = {"op": "arm_release" if release else "arm_move", "request_id": wire_id,
+                       "boot_id": boot_id, "motion_epoch": outlet["motion_epoch"], **data}
+            metadata = {"request_id": request_id, "command_id": wire_id, "completed": False,
+                        "controller": "sonic", "frame": "pelvis", "reference_point": "sonic_palm",
+                        "shadow": outlet.get("shadow") is True}
+            if not release:
+                metadata.update(side=args["side"], target={key: value for key, value in data.items() if key != "side"})
+            # Persist a pending receipt so retrying with the same logical request
+            # cannot send another target after a client or transport failure.
+            record = {"signature": signature, "wire_id": wire_id, "owner": self.owner,
+                      "boot_id": boot_id, "motion_epoch": outlet["motion_epoch"],
+                      "backend": "sonic_arm_release" if release else "sonic_arm",
+                      "receipt": {**metadata, **failure("receipt_pending", command_outcome_unknown=True)}}
+            self.records[request_id] = record
+            self.save()
+            reply = await self.sonic_rpc(payload)
+            accepted = reply.get("ok") is True and reply.get("accepted") is True
+            status = ("accepted" if accepted else
+                      "outcome_unknown" if reply.get("transport_unknown") else "rejected")
+            record["receipt"] = {**reply, **metadata, "accepted": accepted, "status": status,
+                                 "dispatched": accepted, "command_outcome_unknown": status == "outcome_unknown"}
+            if status == "rejected":
+                record["closed"] = True
+            self.save()
+            return record["receipt"]
+
+    async def sonic_arm_query(self, record):
+        receipt = record["receipt"]
+        if record.get("closed"):
+            return receipt
+        reply = await self.sonic_rpc({"op": "status"})
+        if not reply.get("ok"):
+            return {**receipt, "query_error": reply.get("error"), "current_status_unknown": True}
+        remotely_tracked = (reply.get("requests") or {}).get(record["wire_id"])
+        hands = reply.get("hands") or {}
+        if reply.get("boot_id") != record.get("boot_id"):
+            remotely_tracked = {"status": "aborted", "reason": "sonic_restarted"}
+        if remotely_tracked is None:
+            if reply.get("motion_epoch") != record["motion_epoch"]:
+                remotely_tracked = {"status": "aborted", "reason": "motion_epoch_changed"}
+            elif record["backend"] == "sonic_arm_release" and receipt.get("accepted"):
+                states = [(hands.get(side) or {}).get("status") for side in ("left", "right")]
+                if all(state == "released" for state in states):
+                    remotely_tracked = {"status": "released"}
+                elif all(state in ("releasing", "released") for state in states):
+                    remotely_tracked = {"status": "releasing"}
+        if remotely_tracked is None:
+            return {**receipt, "current_status_unknown": True}
+        status = remotely_tracked.get("status")
+        side = receipt.get("side")
+        measured = hands.get(side) if side else None
+        physical_feedback = reply.get("shadow") is False and receipt["shadow"] is False
+        completed = (status == "reached" and physical_feedback and
+                     remotely_tracked.get("reason") == "measured_joint_fk" and
+                     (measured or {}).get("request_id") == record["wire_id"] and
+                     (measured or {}).get("feedback_source") == "joint_fk")
+        if record["backend"] == "sonic_arm_release":
+            completed = status == "released" and physical_feedback
+        if status == "reached" and not completed:
+            status = "tracking"
+        record["receipt"] = {**receipt, "ok": status not in {"aborted", "rejected", "cancelled", "superseded"},
+                             "accepted": True, "status": status, "completed": completed,
+                             "command_outcome_unknown": False, "reason": remotely_tracked.get("reason")}
+        record["receipt"].pop("feedback", None)
+        if measured is not None and measured.get("request_id") == record["wire_id"]:
+            record["receipt"]["feedback"] = measured
+        if status in {"aborted", "rejected", "cancelled", "superseded", "released"}:
+            record["closed"] = True
+        self.save()
+        return record["receipt"]
+
+    async def stop_sonic(self, reason):
+        self.arm_stop_generation += 1
+        owner = self.owner
+        walking, sonic = await asyncio.gather(self._stop_walking(reason),
+                                               self.sonic_rpc({"op": "stop", "reason": reason}))
+        accepted = sonic.get("ok") is True and sonic.get("accepted") is True
+        if accepted:
+            for record in self.records.values():
+                if record.get("owner") == owner and record["backend"] in ("sonic_arm", "sonic_arm_release"):
+                    if record.get("closed"):
+                        continue
+                    record["closed"] = True
+                    record["receipt"].update(status="cancelled", completed=False,
+                                             command_outcome_unknown=False, reason=reason)
+            self.save()
+        return {**walking, "ok": bool(walking.get("ok")) and accepted,
+                "status": "stop_requested" if accepted else "stop_unconfirmed",
+                "sonic_stop": sonic}
 
     async def submit_arm(self, tool, args):
         reply = await self.rpc({"op": "arm_submit", "tool": tool, "args": args, "client": self.task_id}, 2000)
@@ -1718,7 +1892,16 @@ class RobotRuntime:
                   owner_id=self.owner, cancel=cancel)
         try:
             if cancel:
-                receipt = await self._stop_walking("codex_connection_closed")
+                self.arm_stop_generation += 1
+                pending = [record for record in self.records.values() if record["backend"] == "sonic_arm"
+                           and record["owner"] == self.owner and not record.get("closed")]
+                receipt, *hand_cancellations = await asyncio.gather(
+                    self._stop_walking("codex_connection_closed"),
+                    *(self.sonic_rpc({"op": "arm_cancel", "request_id": record["wire_id"],
+                                      "boot_id": record["boot_id"], "motion_epoch": record["motion_epoch"]})
+                      for record in pending))
+                if hand_cancellations:
+                    receipt["sonic_arm_cancel"] = hand_cancellations
                 safe_emit(self.journal, "runtime.shutdown_stop", task_id=self.task_id,
                           result=receipt)
             if self.depth is not None:

@@ -1,6 +1,7 @@
 #include "navigation_bridge/command_converter.hpp"
 #include "navigation_bridge/ipc_protocol.hpp"
 #include "navigation_bridge/manual_step_core.hpp"
+#include "navigation_bridge/sonic_motion.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -24,11 +25,13 @@
 
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
 #include "diagnostic_msgs/msg/diagnostic_status.hpp"
+#include "nav_msgs/msg/odometry.hpp"
 #include "diagnostic_msgs/msg/key_value.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "plan_interfaces/msg/navigation_control.hpp"
+#include "plan_interfaces/msg/navigation_goal.hpp"
 #include "plan_interfaces/srv/cancel_navigation_goal.hpp"
 #include "plan_interfaces/srv/manual_step.hpp"
 #include "plan_interfaces/srv/query_navigation_goal.hpp"
@@ -129,7 +132,38 @@ public:
       throw std::invalid_argument("Invalid navigation_bridge timing or encoder parameter");
     }
 
-    sender_ = std::make_unique<UnixDatagramSender>(socket_path);
+    const bool sonic_enabled = declare_parameter<bool>("sonic.enabled", false);
+    const auto sonic_socket = declare_parameter<std::string>("sonic.socket_path", "/tmp/g1_sonic_outlet.sock");
+    if (sonic_enabled) {
+      sonic_ = std::make_unique<sonic::Client>(sonic_socket);
+      sonic_started_ros_ns_ = get_clock()->now().nanoseconds();
+      sonic_goal_sub_ = create_subscription<plan_interfaces::msg::NavigationGoal>(
+        "/g1/navigation/active_goal", rclcpp::QoS(1).reliable().transient_local(),
+        [this](const plan_interfaces::msg::NavigationGoal::ConstSharedPtr goal) {
+          if (sonic_goal_ && stampNanoseconds(goal->header.stamp) <= stampNanoseconds(sonic_goal_->header.stamp))
+            return;
+          const bool map_changed = sonic_goal_ && goal->session_id != sonic_goal_->session_id;
+          const bool changed = !sonic_goal_ || map_changed ||
+            goal->generation != sonic_goal_->generation || goal->waypoint_id != sonic_goal_->waypoint_id;
+          sonic_goal_ = goal;
+          if (changed || !goal->active) sonic_route_at_ = 0;
+          if (changed) {
+            const auto emitted = stampNanoseconds(goal->header.stamp);
+            sonic_goal_fenced_ = !sonicStatusReady() || emitted < sonic_started_ros_ns_;
+          }
+          if (map_changed) {
+            if (sonic_step_.active()) sendSonicVelocity({}, "direct");
+            sonic_step_.interrupt("odometry_session_changed", wallNs());
+            sonic_odom_ = {};
+            sonic_odom_stamp_ = 0;
+          }
+        });
+      sonic_odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
+        "/Odometry_to_base_link", rclcpp::SensorDataQoS(),
+        [this](const nav_msgs::msg::Odometry::ConstSharedPtr odom) {onSonicOdom(*odom);});
+    } else {
+      sender_ = std::make_unique<UnixDatagramSender>(socket_path);
+    }
     const auto input_qos = rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().durability_volatile();
     subscription_ = create_subscription<plan_interfaces::msg::CmdVelOri>(
       input_topic, input_qos,
@@ -145,6 +179,10 @@ public:
           // This is an explicit pause/enable state, without a heartbeat lease.
           // Missing control messages and diagnostic SDK state do not deny output.
           control_enabled_ = value->enabled;
+          if (sonic_) {
+            if (!control_enabled_) stopSonic("navigation_paused");
+            return;
+          }
           IpcCommand control;
           control.kind = control_enabled_ ? IpcKind::Enable : IpcKind::Pause;
           sender_->send(control);
@@ -163,6 +201,15 @@ public:
     resume_ = create_service<std_srvs::srv::Trigger>("/g1/navigation/bridge_resume",
       [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
              std::shared_ptr<std_srvs::srv::Trigger::Response> reply) {
+        if (sonic_) {
+          pollSonic();
+          reply->success = sonicStatusReady();
+          if (reply->success) control_enabled_ = true;
+          reply->message = reply->success ? "SONIC bridge resumed; submit a new motion request" :
+            "SONIC requires fresh feedback and a neutral handheld before the physical rearm";
+          publishBridgeState();
+          return;
+        }
         pollStatus();
         IpcCommand request; request.kind = IpcKind::Resume;
         if (!sender_->send(request)) {reply->message = "SDK socket unavailable"; return;}
@@ -188,14 +235,41 @@ public:
     manual_service_ = create_service<plan_interfaces::srv::ManualStep>("/g1/control/manual_step",
       [this](const std::shared_ptr<plan_interfaces::srv::ManualStep::Request> request,
              std::shared_ptr<plan_interfaces::srv::ManualStep::Response> reply) {
-        pollStatus();
+        if (!sonic_) pollStatus();
         Json::Value body(Json::objectValue);
         body["owner_id"] = request->owner_id; body["request_id"] = request->request_id;
         body["reason"] = request->reason; body["segments"] = Json::Value(Json::arrayValue);
         for (const auto &segment : request->segments) {
           Json::Value item(Json::objectValue);
-          item["lx"] = segment.lx; item["ly"] = segment.ly; item["rx"] = segment.rx;
-          item["duration_s"] = segment.duration_s; body["segments"].append(item);
+          if (sonic_) {
+            item["forward_m"] = segment.forward_m;
+            item["left_m"] = segment.left_m;
+            item["turn_rad"] = segment.turn_rad;
+            item["speed_m_s"] = segment.speed_m_s;
+            item["turn_speed_rad_s"] = segment.turn_speed_rad_s;
+          } else {
+            item["lx"] = segment.lx; item["ly"] = segment.ly; item["rx"] = segment.rx;
+            item["duration_s"] = segment.duration_s;
+          }
+          body["segments"].append(item);
+        }
+        if (sonic_) {
+          auto result = sonic_step_.submit(body, sonic_odom_, sonicOutlet(), steadyNs(), wallNs(), [this] {
+            // The daemon will refuse a new velocity source until the current
+            // source sends zero. Only attempt a handoff for an admissible step.
+            if (!sonic_route_moving_) return true;
+            if (!sendSonicVelocity({}, "navigation")) return false;
+            sonic_route_moving_ = false;
+            return true;
+          });
+          if (result["accepted"].asBool() && !result["replayed"].asBool()) {
+            sonic_barrier_ = wallNs();
+            sonic_route_at_ = 0;
+          }
+          reply->accepted = result["accepted"].asBool();
+          reply->result_json = manual::compactJson(result);
+          publishBridgeState();
+          return;
         }
         const bool was_active = manual_.active();
         auto result = manual_.submit(body, outlet(), steadyNs(), wallNs());
@@ -207,11 +281,24 @@ public:
     manual_query_ = create_service<plan_interfaces::srv::QueryNavigationGoal>("/g1/control/query",
       [this](const std::shared_ptr<plan_interfaces::srv::QueryNavigationGoal::Request> request,
              std::shared_ptr<plan_interfaces::srv::QueryNavigationGoal::Response> reply) {
-        reply->result_json = manual::compactJson(manual_.query(request->goal_id));
+        reply->result_json = manual::compactJson(sonic_ ? sonic_step_.query(request->goal_id) : manual_.query(request->goal_id));
       });
     manual_cancel_ = create_service<plan_interfaces::srv::CancelNavigationGoal>("/g1/control/cancel",
       [this](const std::shared_ptr<plan_interfaces::srv::CancelNavigationGoal::Request> request,
              std::shared_ptr<plan_interfaces::srv::CancelNavigationGoal::Response> reply) {
+        if (sonic_) {
+          sonic_barrier_ = wallNs();
+          auto result = sonic_step_.cancel(request->owner_id, request->goal_id, request->reason, sonic_barrier_);
+          if (result["manual_step_cancelled"].asBool()) {
+            const auto stop = sendSonicVelocity({}, "direct");
+            result["zero_requested"] = stop;
+            if (!stop) result["command_outcome_unknown"] = true;
+          }
+          reply->cancelled = result["cancelled"].asBool();
+          reply->result_json = manual::compactJson(result);
+          publishBridgeState();
+          return;
+        }
         const bool was_active = manual_.active();
         auto result = manual_.cancel(request->owner_id, request->goal_id, request->reason, wallNs());
         if (was_active && !manual_.active()) sendNeutral();
@@ -225,6 +312,13 @@ public:
       [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
              std::shared_ptr<std_srvs::srv::Trigger::Response> reply) {
         control_enabled_ = false;
+        if (sonic_) {
+          reply->success = stopSonic("operator_pause");
+          reply->message = reply->success ? "SONIC pause and stop requested" :
+            "SONIC stop not acknowledged; lease expiry applies";
+          publishBridgeState();
+          return;
+        }
         IpcCommand pause; pause.kind = IpcKind::Pause;
         reply->success = sender_->send(pause);
         manualTick();
@@ -234,13 +328,16 @@ public:
         publishBridgeState();
       });
     timer_ = create_wall_timer(std::chrono::milliseconds(50), [this]() {
-      pollStatus();
-      manualTick();
+      if (sonic_) sonicTick();
+      else {
+        pollStatus();
+        manualTick();
+      }
       publishBridgeState();
     });
     RCLCPP_INFO(
       get_logger(), "ROS %s -> Unix socket %s, velocity frame g1_base_link",
-      input_topic.c_str(), socket_path.c_str());
+      input_topic.c_str(), (sonic_ ? sonic_socket : socket_path).c_str());
   }
 
 private:
@@ -275,6 +372,10 @@ private:
       return;
     }
     if (!control_enabled_) return;  // Explicit pause/stop only; initially enabled.
+    if (sonic_) {
+      onSonicRoute(*message);
+      return;
+    }
     if (manual_.active()) {++preempted_; return;}  // A manual step owns the outlet until it ends.
     const auto converted = convert(*message, config_);
     if (!converted) {
@@ -297,6 +398,200 @@ private:
       last_stamp_ns_ = stampNanoseconds(message->header.stamp);
     }
     ++accepted_;
+  }
+
+  void onSonicOdom(const nav_msgs::msg::Odometry &message)
+  {
+    const auto stamp = stampNanoseconds(message.header.stamp);
+    const auto now = steadyNs();
+    const auto age = (get_clock()->now().nanoseconds() - stamp) * 1e-9;
+    if (stamp <= sonic_odom_stamp_ || message.header.frame_id != "map" ||
+        message.child_frame_id != "g1_base_link" || age < -0.05 || age > 0.25) return;
+    const auto &p = message.pose.pose.position;
+    const auto &q = message.pose.pose.orientation;
+    const auto &v = message.twist.twist.linear;
+    const auto &w = message.twist.twist.angular;
+    const double norm = q.w*q.w + q.x*q.x + q.y*q.y + q.z*q.z;
+    const double yaw = std::atan2(2 * (q.w*q.z + q.x*q.y), norm - 2 * (q.y*q.y + q.z*q.z));
+    const double speed = std::hypot(v.x, v.y);
+    if (norm < 0.5 || norm > 1.5 || !std::isfinite(p.x) || !std::isfinite(p.y) ||
+        !std::isfinite(yaw) || !std::isfinite(speed) || !std::isfinite(w.z)) return;
+    if (sonic::fresh(sonic_odom_, now) &&
+        (std::hypot(p.x-sonic_odom_.x, p.y-sonic_odom_.y) > .20 ||
+         std::abs(sonic::wrap(yaw-sonic_odom_.yaw)) > .35)) {
+      sonic_step_.interrupt("odometry_discontinuity", wallNs());
+      sonic_route_at_ = 0;
+      sonic_goal_fenced_ = true;
+      sonic_barrier_ = wallNs();
+      sendSonicVelocity({}, "direct");
+    }
+    sonic_odom_stamp_ = stamp;
+    sonic_odom_ = {p.x, p.y, yaw, speed, std::abs(w.z), now};
+  }
+
+  void onSonicRoute(const plan_interfaces::msg::CmdVelOri &message)
+  {
+    const auto stamp = stampNanoseconds(message.header.stamp);
+    const bool belongs = sonic_goal_ && sonic_goal_->active &&
+      message.map_session_id == sonic_goal_->session_id && message.goal_id == sonic_goal_->waypoint_id &&
+      message.generation == sonic_goal_->generation && message.control_epoch == sonic_goal_->control_epoch;
+    if (!belongs || !sonicStatusReady() || sonic_goal_fenced_ || !stamp) {
+      ++rejected_invalid_;
+      return;
+    }
+    if (!message.fusion_valid || message.header.frame_id != "g1_base_link" ||
+        !std::isfinite(message.v_x) || !std::isfinite(message.v_y) || !std::isfinite(message.v_yaw)) {
+      ++rejected_invalid_;
+      if (sonic_route_at_) {
+        sonic_goal_fenced_ = true;
+        sonic_barrier_ = wallNs();
+      }
+      sonic_route_at_ = 0;
+      return;
+    }
+    if (sonic_step_.active()) {++preempted_; return;}
+    last_stamp_ns_ = stamp;
+    sonic_route_at_ = steadyNs();
+    const auto magnitude = std::hypot(message.v_x, message.v_y);
+    const auto scale = magnitude > .4 ? .4 / magnitude : 1.0;
+    sonic_route_ = {message.v_x * scale, message.v_y * scale, std::clamp(message.v_yaw, -.8, .8)};
+    ++accepted_;
+  }
+
+  bool sonicStatusReady() const
+  {
+    return sonic_status_["ok"].asBool() && sonic_status_["ready"].asBool() &&
+      sonic_status_["boot_id"].isString() && !sonic_status_["boot_id"].asString().empty() &&
+      sonic_status_["motion_epoch"].isUInt64();
+  }
+
+  manual::Outlet sonicOutlet() const
+  {
+    manual::Outlet state;
+    state.seen = sonic_status_at_ != 0;
+    state.fresh = state.seen && steadyNs() - sonic_status_at_ <= 250000000;
+    state.ready = sonicStatusReady();
+    state.takeover = sonic_status_["manual_latched"].asBool() || sonic_status_["remote_active"].asBool();
+    state.paused = !control_enabled_;
+    state.holding = !state.ready;
+    return state;
+  }
+
+  void pollSonic()
+  {
+    const auto prior_ready = sonicStatusReady();
+    const auto old_epoch = sonic_status_["motion_epoch"];
+    const auto old_boot = sonic_status_["boot_id"];
+    Json::Value request(Json::objectValue);
+    request["op"] = "heartbeat";
+    auto reply = sonic_->request(request);
+    if (reply["ok"].asBool() && !reply.isMember("ready")) {
+      request["op"] = "status";
+      reply = sonic_->request(request);
+    }
+    if (reply["ok"].asBool()) sonic_status_at_ = steadyNs();
+    sonic_status_ = std::move(reply);
+    if (prior_ready && (!sonicStatusReady() || old_epoch != sonic_status_["motion_epoch"] ||
+        old_boot != sonic_status_["boot_id"])) {
+      sonic_goal_fenced_ = true;
+      sonic_route_at_ = 0;
+      sonic_step_.interrupt("sonic_control_epoch_changed", wallNs());
+      sonic_barrier_ = wallNs();
+    }
+  }
+
+  bool sendSonicVelocity(const sonic::Velocity &velocity, const char *source)
+  {
+    if (!sonicStatusReady()) return false;
+    Json::Value request(Json::objectValue);
+    request["op"] = "velocity";
+    request["source"] = source;
+    request["vx"] = velocity.x;
+    request["vy"] = velocity.y;
+    request["wz"] = velocity.yaw;
+    request["lease_ms"] = 170;
+    request["boot_id"] = sonic_status_["boot_id"];
+    request["motion_epoch"] = sonic_status_["motion_epoch"];
+    return sonic_->request(request)["ok"].asBool();
+  }
+
+  bool stopSonic(const char *reason)
+  {
+    sonic_barrier_ = wallNs();
+    sonic_goal_fenced_ = true;
+    sonic_route_at_ = 0;
+    sonic_step_.interrupt(reason, sonic_barrier_);
+    Json::Value request(Json::objectValue);
+    request["op"] = "stop";
+    return sonic_->request(request)["ok"].asBool();
+  }
+
+  void sonicTick()
+  {
+    const auto now = steadyNs();
+    if (!sonic_last_poll_ || now - sonic_last_poll_ >= 90000000) {
+      sonic_last_poll_ = now;
+      pollSonic();
+    }
+    const bool direct = sonic_step_.active();
+    if (direct) {
+      sonic_barrier_ = wallNs();
+      const auto command = sonic_step_.tick(sonic_odom_, sonicOutlet(), now, sonic_barrier_);
+      if (command && !sendSonicVelocity(*command, "direct")) {
+        ++send_failures_;
+        sonic_step_.interrupt("sonic_velocity_unconfirmed", sonic_barrier_);
+      }
+      return;
+    }
+    if (sonic_route_at_ && now - sonic_route_at_ > 170000000) {
+      sonic_route_at_ = 0;
+      sonic_goal_fenced_ = true;
+      sonic_barrier_ = wallNs();
+    }
+    if (control_enabled_ && sonic_route_at_) {
+      sonic_route_moving_ = std::hypot(sonic_route_.x, sonic_route_.y) > 0 || sonic_route_.yaw != 0;
+      if (!sendSonicVelocity(sonic_route_, "navigation")) {
+        ++send_failures_;
+        sonic_route_at_ = 0;
+        sonic_goal_fenced_ = true;
+        sonic_barrier_ = wallNs();
+      }
+    } else if (sonic_route_moving_) {
+      sonic_route_moving_ = false;
+      if (!sendSonicVelocity({}, "navigation")) ++send_failures_;
+    }
+  }
+
+  void publishSonicState()
+  {
+    const auto outlet = sonicOutlet();
+    Json::Value report(Json::objectValue);
+    report["sink"] = "sonic";
+    report["boot_id"] = sonic_status_.get("boot_id", "");
+    report["control_epoch"] = sonic_status_.get("motion_epoch", 0);
+    report["ready"] = outlet.ready && outlet.fresh && control_enabled_;
+    report["ready_is_diagnostic"] = false;
+    report["sdk_status_fresh"] = outlet.fresh;
+    report["sdk_status_seen"] = outlet.seen;
+    report["sdk_status_age_s"] = outlet.seen ? (steadyNs() - sonic_status_at_) * 1e-9 : -1.;
+    report["manual_latched"] = sonic_status_["manual_latched"].asBool();
+    report["remote_active"] = sonic_status_["remote_active"].asBool();
+    report["remote_fresh"] = outlet.fresh && sonic_status_["remote_fresh"].asBool();
+    report["sdk_paused"] = outlet.paused || outlet.holding;
+    report["sdk_explicitly_paused"] = outlet.paused;
+    report["controller_holding"] = outlet.holding;
+    report["controller_state"] = outlet.ready ? "walking" : "unknown";
+    report["outlet_arm_sdk_available"] = false;
+    report["control_enabled"] = control_enabled_;
+    report["fusion_mode"] = fusion_mode_;
+    report["manual_step"] = sonic_step_.report();
+    report["queue_barrier_wall_ns"] = Json::Int64(sonic_barrier_);
+    report["preempted_commands"] = Json::UInt64(preempted_);
+    report["reason"] = sonic_status_.get("reason", "sonic_outlet_unavailable");
+    report["shadow"] = sonic_status_.get("shadow", false);
+    std_msgs::msg::String output;
+    output.data = manual::compactJson(report);
+    bridge_state_->publish(output);
   }
 
   // ---- direct moves: the control group's open-loop joystick sequences ----
@@ -363,6 +658,7 @@ private:
   }
   void publishBridgeState()
   {
+    if (sonic_) {publishSonicState(); return;}
     std_msgs::msg::String output;
     const bool seen = status_received_ns_ != 0;
     const double age = seen ? std::max(0.0, (steadyNs() - status_received_ns_) * 1e-9) : -1.0;
@@ -434,6 +730,17 @@ private:
     return item;
   }
 
+  std::unique_ptr<sonic::Client> sonic_;
+  sonic::RelativeStep sonic_step_;
+  sonic::Pose sonic_odom_;
+  sonic::Velocity sonic_route_;
+  Json::Value sonic_status_;
+  plan_interfaces::msg::NavigationGoal::ConstSharedPtr sonic_goal_;
+  rclcpp::Subscription<plan_interfaces::msg::NavigationGoal>::SharedPtr sonic_goal_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sonic_odom_sub_;
+  std::int64_t sonic_status_at_{}, sonic_last_poll_{}, sonic_route_at_{}, sonic_odom_stamp_{};
+  std::int64_t sonic_started_ros_ns_{}, sonic_barrier_{wallNs()};
+  bool sonic_goal_fenced_{true}, sonic_route_moving_{false};
   EncoderConfig config_;
   double input_header_max_age_s_{0.25};
   double header_future_tolerance_s_{0.05};

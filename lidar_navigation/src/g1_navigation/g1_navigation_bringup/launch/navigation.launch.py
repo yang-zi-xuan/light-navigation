@@ -50,9 +50,13 @@ def _navigation_nodes(context):
     # The operator's start entry names the locomotion controller; its speed
     # limits bound what the tracker may request.
     controller = os.environ.get("G1_CONTROLLER", "") or "custom"
-    if controller not in ("custom", "official"):
-        raise ValueError("G1_CONTROLLER must be custom or official")
+    if controller not in ("custom", "official", "sonic"):
+        raise ValueError("G1_CONTROLLER must be custom, official or sonic")
     official = controller == "official"
+    tracking_override = {
+        "official": "forward_tracking_official.yaml",
+        "sonic": "forward_tracking_sonic.yaml",
+    }.get(controller)
     bridge_share = get_package_share_directory("navigation_bridge")
     parameters = [
         os.path.join(share, "config", "gcopter_param.yaml"),
@@ -61,7 +65,7 @@ def _navigation_nodes(context):
         os.path.join(bridge_share, "config",
                      "navigation_bridge_official.yaml" if official else "navigation_bridge.yaml"),
         os.path.join(mpc_share, "config", "forward_tracking.yaml"),
-    ] + ([os.path.join(mpc_share, "config", "forward_tracking_official.yaml")] if official else []) + [
+    ] + ([os.path.join(mpc_share, "config", tracking_override)] if tracking_override else []) + [
         {"queue.enabled": queue_enabled},
     ]
     return [relative] + ([

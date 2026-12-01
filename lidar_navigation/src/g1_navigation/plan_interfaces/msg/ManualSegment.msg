@@ -7,3 +7,10 @@ float64 ly
 float64 rx
 # Seconds this segment is held before the next one starts, at least 0.05.
 float64 duration_s
+
+# SI relative pose plus speed caps, used only by the SONIC outlet.
+float64 forward_m
+float64 left_m
+float64 turn_rad
+float64 speed_m_s
+float64 turn_speed_rad_s

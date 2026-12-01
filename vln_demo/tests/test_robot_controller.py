@@ -202,7 +202,7 @@ class ManualTagTests(unittest.TestCase):
         self.assertIn('官方运控离开行走状态', official['robot_move']['description'])
 
     def test_an_unknown_tag_is_an_error_not_silently_shown_or_hidden(self):
-        self.assertEqual(KNOWN_TAGS, {'pocket4', 'custom', 'official', 'arm'})
+        self.assertEqual(KNOWN_TAGS, {'pocket3', 'pocket4', 'custom', 'official', 'arm', 'sonic', 'sonic_arm'})
         with self.assertRaises(ValueError):
             filter_manual('## 标题\n一行 <!--offical-->\n', 'pocket4', 'custom')
         text = '## A\nkept\nonly official <!--official-->\n## B <!--arm-->\nhidden\n## C\nlast <!--custom-->\n'

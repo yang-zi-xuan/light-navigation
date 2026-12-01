@@ -102,6 +102,23 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         with path.open(encoding='utf-8') as stream:
             return yaml.safe_load(stream)['/**']['ros__parameters']
 
+    def test_sonic_shadow_starts_only_the_daemon_and_ros_adapter(self):
+        values = self.bridge_values('navigation_bridge.yaml')
+        with patch.dict(os.environ, {'G1_WORKSPACE_ROOT': '/repo', 'G1_SONIC_ACTUATE': 'false',
+                                     'G1_SONIC_SOCKET': '/tmp/isolated-sonic.sock'}, clear=True), \
+                patch.object(self.bridge, 'ExecuteProcess', side_effect=lambda **kw: SimpleNamespace(**kw)), \
+                patch.object(self.bridge, 'Node', side_effect=lambda **kw: SimpleNamespace(**kw)), \
+                patch.object(self.bridge, 'OnProcessExit', return_value=None), \
+                patch.object(self.bridge, 'RegisterEventHandler', return_value=None):
+            actions = self.bridge._start_sonic('/config.yaml', values, True)
+        daemon, node = actions[-2:]
+        self.assertEqual(daemon.cmd[0], '/repo/sonic_g1/build/sonic_planner')
+        self.assertIn('--shadow', daemon.cmd)
+        self.assertNotIn('--run', daemon.cmd)
+        self.assertEqual(node.executable, 'navigation_bridge_node')
+        self.assertTrue(node.parameters[-1]['sonic.enabled'])
+        self.assertEqual(node.parameters[-1]['sonic.socket_path'], '/tmp/isolated-sonic.sock')
+
     def test_custom_controller_outlet_command_is_unchanged_and_names_no_sink(self):
         command = self.bridge.sdk_command('/sdk', self.bridge_values('navigation_bridge.yaml'), True, 'custom')
         self.assertEqual(command, ['/sdk', '--socket', '/tmp/g1_navigation_bridge.sock', '--domain', '0',
