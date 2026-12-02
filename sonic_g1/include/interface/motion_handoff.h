@@ -9,8 +9,7 @@
 #include <thread>
 
 namespace rm {
-// MotionSwitcher controls the official service only. IOSDK checks the DDS
-// motor writers independently after the service reports that it is idle.
+// Confirm that the official motion service is idle before opening motor I/O.
 template<class Client>
 void handoffMotionService(Client& client, bool release, const volatile std::sig_atomic_t& running) {
     const auto checkMode = [&] {

@@ -327,7 +327,6 @@ void runOnRobot(Controller& controller, const Settings& settings) {
     auto next = std::chrono::steady_clock::now();
     unsigned ticks = 0;
     while (running) {
-        require(!io.writerConflict(), "SONIC motor writer conflict: output stopped");
         const double time = now();
         io.recvState(&low);
         State state;

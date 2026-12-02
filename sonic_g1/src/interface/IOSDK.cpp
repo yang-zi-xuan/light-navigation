@@ -25,9 +25,6 @@ bool passive(const LowlevelCmd& cmd) {
 IOSDK::IOSDK() {
     using namespace unitree::robot;
     publisher_=ChannelFactory::Instance()->CreateSendChannel<unitree_hg::msg::dds_::LowCmd_>("rt/lowcmd");
-    auto writer = publisher_->GetWriter()->GetNative().delegate()->get_ddsc_entity();
-    publications_ = std::make_unique<PublicationGuard>(writer, "rt/lowcmd");
-    publications_->waitForDiscovery();
     subscriber_=std::make_shared<ChannelSubscriber<unitree_hg::msg::dds_::LowState_>>("rt/lowstate");
     subscriber_->InitChannel([this](const void* p){receive(p);},1);
     writer_=std::thread([this]{write();});
@@ -90,7 +87,7 @@ void IOSDK::write() {
         }
         if (valid) {
             msg.crc()=crc(&msg,(sizeof(msg)/4)-1);
-            if (publications_->allowWrite()) publisher_->Write(msg, 0);
+            publisher_->Write(msg, 0);
         }
         next+=std::chrono::milliseconds(2);
         if(next<std::chrono::steady_clock::now())next=std::chrono::steady_clock::now();

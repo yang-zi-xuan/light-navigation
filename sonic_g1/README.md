@@ -93,9 +93,9 @@ files and selected inference backend. The record has the following fields.
 | `position_tolerance_m`, `orientation_tolerance_rad`, `control_cycle_p99_ms` | Demonstrated tracking tolerances and measured 99th-percentile cycle duration under concurrent load. The control period is 20 ms. |
 | `simultaneous_hands` | Defaults to false. Enable only after qualifying both arms moving together. |
 
-The integrated path watches publication discovery on `rt/lowcmd` and stops
-sending on a detected competing writer. DDS discovery is asynchronous. Physical
-control ownership and workspace clearance still require onsite confirmation.
+After the official motion service hands over control, SONIC continues to publish
+on `rt/lowcmd` even if another process sends commands on the same topic.
+Run only one active joint controller at a time.
 The stationary profile rejects walking velocities, requires fresh standing
 odometry for hand commands, and checks waist and arm samples between feedback
 and proposed commands against the installed joint and body geometry. `F1`
