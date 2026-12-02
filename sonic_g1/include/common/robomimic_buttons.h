@@ -14,3 +14,15 @@ inline UserCommand roboMimicButtons(uint16_t keys) {
     if ((keys & kSonicButtonChord) == kSonicButtonChord) return UserCommand::SONIC_BUTTON;
     return UserCommand::NONE;
 }
+
+namespace rm {
+class ReadyPlannerButton {
+    bool held_ = false;
+public:
+    bool update(bool ready, bool chordHeld) {
+        const bool pressed = chordHeld && !held_;
+        held_ = chordHeld;
+        return ready && pressed;
+    }
+};
+}

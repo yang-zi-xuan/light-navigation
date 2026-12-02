@@ -54,13 +54,18 @@ void recordAndGeometry(const std::string& root, const std::string& config, const
     auto names = readJson(config + "/planner.json").at("motor_names");
     StandingClearance guard(model, "inspire_dfq", names);
     auto fixed = readJson(config + "/fixedpose.json").at("default_angles").get<Joints>();
-    auto other = fixed;
-    // Both endpoints are clear. The left arm passes through the body between them.
+    guard.check(fixed, fixed);
+    // These two clear poses have an obstructed sweep between them.
+    Joints start{};
+    start[15] = start[22] = .35f;
+    start[16] = .18f;
+    start[23] = -.18f;
+    auto other = start;
     std::array<float, 7> alternate{-2.6f, .9f, -2.5f, .4f, 1.7f, .5f, -.9f};
     std::copy(alternate.begin(), alternate.end(), other.begin() + 15);
-    guard.check(fixed, fixed);
+    guard.check(start, start);
     guard.check(other, other);
-    mustThrow([&] { guard.check(fixed, other); }, "swept arm clearance");
+    mustThrow([&] { guard.check(start, other); }, "swept arm clearance");
     other[18] = 6;
     mustThrow([&] { guard.check(fixed, other); }, "limit");
     std::swap(names[15], names[16]);

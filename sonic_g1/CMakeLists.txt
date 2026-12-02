@@ -68,6 +68,8 @@ if(RM_TENSORRT)
 endif()
 
 add_executable(sonic_planner src/main.cpp src/interface/IOSDK.cpp)
+set(G1_POSE_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../hiking_deploy_g1/instinct_onboard/cpp")
+target_include_directories(sonic_planner PRIVATE "${G1_POSE_INCLUDE}")
 target_sources(sonic_planner PRIVATE src/robomimic/shadow_physics.cpp)
 target_link_libraries(sonic_planner PRIVATE sonic_runtime unitree_sdk2)
 find_path(G1_ARM_INCLUDE navigation_bridge/arm_kinematics.hpp
@@ -101,11 +103,9 @@ target_link_libraries(test_standing_arm PRIVATE sonic_runtime "${ARM_JSON_LIBRAR
 add_test(NAME standing_arm_limits COMMAND test_standing_arm "${CMAKE_CURRENT_SOURCE_DIR}/config"
   "${G1_ARM_INCLUDE}/../config/g1_arm_model.json")
 set_tests_properties(standing_arm_limits PROPERTIES TIMEOUT 15)
-add_executable(test_startup_pose tests/test_startup_pose.cpp src/robomimic/standing_arm.cpp)
-target_include_directories(test_startup_pose PRIVATE "${G1_ARM_INCLUDE}" "${ARM_JSON_INCLUDE}")
-target_link_libraries(test_startup_pose PRIVATE sonic_runtime "${ARM_JSON_LIBRARY}")
-add_test(NAME startup_pose_transition COMMAND test_startup_pose "${CMAKE_CURRENT_SOURCE_DIR}/config"
-  "${G1_ARM_INCLUDE}/../config/g1_arm_model.json")
+add_executable(test_startup_pose tests/test_startup_pose.cpp)
+target_include_directories(test_startup_pose PRIVATE include "${G1_POSE_INCLUDE}")
+add_test(NAME startup_pose_transition COMMAND test_startup_pose)
 set_tests_properties(startup_pose_transition PROPERTIES TIMEOUT 15)
 add_test(NAME standing_arm_preflight COMMAND sonic_planner --check-hardware-gate
   --config-dir "${CMAKE_CURRENT_SOURCE_DIR}/config"

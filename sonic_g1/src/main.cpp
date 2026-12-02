@@ -4,12 +4,14 @@
 #include "robomimic/planner.h"
 #include "robomimic/control_socket.h"
 #include "robomimic/standing_arm.h"
-#include "robomimic/startup_pose.h"
+#include "default_pose_return.hpp"
 #include "robomimic/shadow_physics.h"
 #include <algorithm>
+#include <cmath>
 #include <csignal>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <thread>
 #include <unitree/robot/b2/motion_switcher/motion_switcher_client.hpp>
 
@@ -86,16 +88,16 @@ class Controller {
     std::unique_ptr<TargetServer> targets_;
     const bool enableUdp_;
     std::uint64_t targetSequence_ = 0;
-    Output fixedPose_{}, preparationHold_{};
+    Output fixedPose_{};
+    std::optional<Joints> fixedTorqueLimits_;
     Joints damping_{};
     bool buttonActive_ = false, buttonHeld_ = false, rearmHeld_ = false, manualLatched_ = false;
     ControlSocket* control_ = nullptr;
     std::unique_ptr<StandingClearance> clearance_;
     std::future<void> previousPlanner_;
-    StartupPoseTransition startup_;
+    g1::DefaultPoseReturn startup_;
     ReadyPlannerButton plannerButton_;
-    double motionStarted_ = 0;
-    bool startReleased_ = false, plannerNeedsJoin_ = false;
+    bool startReleased_ = false, plannerNeedsJoin_ = false, plannerStartRequested_ = false;
     std::uint64_t outputEpoch_ = 0;
     double lastStickMotion_ = 0.;
 
@@ -149,7 +151,7 @@ class Controller {
         feedback.q = state.q;
         const auto measured = planner_.threePoint(feedback);
         if (clearance_) {
-            checkClearance(state);
+            clearance_->check(state.q, output.q);
             Frame prediction;
             prediction.q = output.q;
             control_->checkStandingPalms(measured, planner_.threePoint(prediction));
@@ -165,17 +167,6 @@ class Controller {
     }
 
     void prepare(const State& state, double time) {
-        require(planner_.withinJointLimits(state.q) && planner_.withinJointLimits(fixedPose_.q),
-                "SONIC startup joint position outside G1 limits");
-        if (stateName == "sonic_planner") {
-            preparationHold_ = output;
-            if (!outputIsCurrent()) preparationHold_.q = state.q;
-            require(planner_.withinJointLimits(preparationHold_.q), "SONIC startup hold outside G1 limits");
-        } else {
-            preparationHold_ = {};
-            preparationHold_.q = state.q;
-            preparationHold_.kd = damping_;
-        }
         if (plannerNeedsJoin_) {
             planner_.halt();
             // A previous inference can outlive halt(), including after an F1 stop.
@@ -184,30 +175,8 @@ class Controller {
         }
         fault.clear();
         buttonActive_ = false;
-        output = preparationHold_;
-        startup_.begin(preparationHold_.q, fixedPose_.q, time);
-        motionStarted_ = time;
+        startup_.begin(state.q, fixedPose_.q, time);
         stateName = "preparing";
-    }
-
-    void tickPreparation(const State& state, double time) {
-        const auto next = startup_.advance(state, time);
-        require(planner_.withinJointLimits(state.q) && planner_.withinJointLimits(next),
-                "SONIC startup joint position outside G1 limits");
-        output.q = next;
-        const float gain = static_cast<float>(std::clamp((time - motionStarted_) / .5, 0., 1.));
-        for (std::size_t j = 0; j < next.size(); ++j) {
-            output.kp[j] = (1 - gain) * preparationHold_.kp[j] + gain * fixedPose_.kp[j];
-            output.kd[j] = (1 - gain) * preparationHold_.kd[j] + gain * fixedPose_.kd[j];
-        }
-        if (gain == 1.f && startup_.settled()) {
-            if (clearance_) clearance_->check(state.q, fixedPose_.q);
-            if (previousPlanner_.valid()) {
-                if (previousPlanner_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-                previousPlanner_.get();
-            }
-            stateName = "ready";
-        }
     }
 
 public:
@@ -220,7 +189,7 @@ public:
           planner_(settings.config+"/planner.json", settings.threads, settings.backend),
           driver_(planner_, sonic_),
           button_(TargetServer::parse(Json{{"left", planner_.config().at("button_target")}}.dump(), {})),
-          enableUdp_(settings.udp), startup_(planner_.config().at("motor_names")) {
+          enableUdp_(settings.udp) {
         const Json fixed = readJson(settings.config+"/fixedpose.json");
         damping_ = readJson(settings.config+"/passive.json").at("kds").get<Joints>();
         for (float value : damping_) require(std::isfinite(value) && value >= 0, "Invalid passive gain");
@@ -233,6 +202,11 @@ public:
         fixedPose_.q = fixed.at("default_angles").get<Joints>();
         fixedPose_.kp = fixed.at("kps").get<Joints>();
         fixedPose_.kd = fixed.at("kds").get<Joints>();
+        if (fixed.contains("torque_limits")) {
+            fixedTorqueLimits_ = fixed.at("torque_limits").get<Joints>();
+            for (float limit : *fixedTorqueLimits_)
+                require(std::isfinite(limit) && limit >= 0, "Invalid fixed-pose torque limit");
+        }
         require(button_.has[0] && button_.hasRot[0], "Button preset requires position and orientation");
         passive();
     }
@@ -240,11 +214,6 @@ public:
     void attach(ControlSocket& control, std::unique_ptr<StandingClearance> clearance) {
         control_ = &control;
         clearance_ = std::move(clearance);
-    }
-    void checkClearance(const State& state) const {
-        if (!clearance_ || stateName == "passive") return;
-        require(planner_.withinJointLimits(output.q), "SONIC command exceeds G1 joint limits");
-        clearance_->check(state.q, output.q);
     }
     bool outputIsCurrent() const { return !control_ || control_->allowsOutput(outputEpoch_); }
 
@@ -286,6 +255,7 @@ public:
     void passive() {
         planner_.halt();
         buttonActive_ = false;
+        plannerStartRequested_ = false;
         stateName = "passive";
         output = {};
         output.kd = damping_;
@@ -314,14 +284,23 @@ public:
                 startReleased_ = false;
                 prepare(state, time);
             }
-            if (stateName == "preparing") {
-                tickPreparation(state, time);
-            } else if (stateName == "ready") {
-                require(planner_.withinJointLimits(state.q), "SONIC ready feedback outside G1 limits");
-                require(StartupPoseTransition::atRestAt(state, fixedPose_.q),
-                        "SONIC startup pose is no longer settled; release and press Start again");
-                checkClearance(state);
-                if (startPlanner) {
+            if (stateName == "preparing" || stateName == "ready") {
+                output = fixedPose_;
+                if (stateName == "preparing" && startup_.sample(time, output.q))
+                    stateName = "ready";
+                if (fixedTorqueLimits_) {
+                    for (std::size_t j = 0; j < output.q.size(); ++j)
+                        output.q[j] = g1::servoPosition(state.q[j], state.dq[j], output.q[j],
+                                                       output.kp[j], output.kd[j], (*fixedTorqueLimits_)[j]);
+                }
+            }
+            if (stateName == "ready") {
+                if (startPlanner) plannerStartRequested_ = true;
+                // Hold the target while a previously stopped inference finishes.
+                if (previousPlanner_.valid() && previousPlanner_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                    previousPlanner_.get();
+                if (plannerStartRequested_ && !previousPlanner_.valid()) {
+                    plannerStartRequested_ = false;
                     if (enableUdp_ && !targets_)
                         targets_ = std::make_unique<TargetServer>(planner_.config().at("target_port").get<int>());
                     if (targets_) targets_->latest(targetSequence_);
@@ -344,31 +323,6 @@ public:
             passive();
             notifyUnready(fault, time);
         }
-    }
-
-    void reportStartupHardware(std::ostream& out, const LowlevelState& low, const State& state,
-                               const LowlevelCmd& submitted, std::optional<double> submittedAt,
-                               double time) const {
-        const auto limiter = startup_.stepLimiter();
-        const auto farthest = startup_.farthestJoint(state.q);
-        if (low.receivedTime > 0) out << " lowstate_age_s=" << time - low.receivedTime;
-        else out << " lowstate=unavailable";
-        if (submittedAt) out << " local_prepare_submit_age_s=" << time - *submittedAt;
-        else out << " local_prepare_submit=unavailable";
-        const auto append = [&](const char* label, std::size_t j) {
-            const auto& measured = low.motorState[j];
-            out << ' ' << label << "(motor_id=" << j;
-            if (low.receivedTime > 0)
-                out << " tau_est_Nm=" << measured.tauEst << " voltage_V=" << measured.voltage;
-            if (submittedAt) {
-                const auto& m = submitted.motorCmd[j];
-                out << " local_submit_q_rad=" << m.q << " kp=" << m.Kp << " kd=" << m.Kd;
-            }
-            out << ')';
-        };
-        if (limiter) append("limiter_sample", *limiter);
-        if (limiter && *limiter == farthest) out << " max_error_sample=same_as_limiter";
-        else append("max_error_sample", farthest);
     }
 
     void report() const {
@@ -401,8 +355,6 @@ void runOnRobot(Controller& controller, const Settings& settings) {
     IOSDK io;
     LowlevelState low;
     LowlevelCmd command;
-    LowlevelCmd lastPreparationCommand;
-    std::optional<double> preparationSubmittedAt;
     std::string stateName, fault;
     auto next = std::chrono::steady_clock::now();
     unsigned ticks = 0;
@@ -427,30 +379,15 @@ void runOnRobot(Controller& controller, const Settings& settings) {
             motor.Kp = controller.output.kp[i];
             motor.Kd = controller.output.kd[i];
         }
-        if (controller.outputIsCurrent()) {
-            io.sendCmd(&command);
-            if (controller.stateName == "preparing") {
-                lastPreparationCommand = command;
-                preparationSubmittedAt = now();
-            }
-        }
-        const bool preparationFailed = stateName == "preparing" && controller.stateName == "passive";
+        if (controller.outputIsCurrent()) io.sendCmd(&command);
         if (stateName != controller.stateName) {
             stateName = controller.stateName;
             std::cout << "State: " << stateName << std::endl;
         }
         if (fault != controller.fault) {
             fault = controller.fault;
-            if (!fault.empty()) {
-                std::ostringstream line;
-                line << fault;
-                if (preparationFailed)
-                    controller.reportStartupHardware(line, low, state, lastPreparationCommand,
-                                                     preparationSubmittedAt, now());
-                std::cerr << line.str() << std::endl;
-            }
+            if (!fault.empty()) std::cerr << fault << std::endl;
         }
-        if (controller.stateName != "preparing") preparationSubmittedAt.reset();
         if (++ticks % 50 == 0) controller.report();
         next = std::max(next + std::chrono::milliseconds(20), std::chrono::steady_clock::now());
         std::this_thread::sleep_until(next);

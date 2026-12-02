@@ -1,4 +1,5 @@
 #pragma once
+#include "default_pose_return.hpp"
 #include "engine.hpp"
 #include "crouch.hpp"
 #include <yaml-cpp/yaml.h>
@@ -104,7 +105,7 @@ struct Robot {
         for(size_t i=0;i<29;++i) {
             require(std::isfinite(t.q[i]) && std::isfinite(t.dq[i]) && std::isfinite(t.tau[i]) && std::isfinite(t.kp[i]) && std::isfinite(t.kd[i]), "Non-finite command");
             float kp=std::clamp(t.kp[i],0.f,500.f), kd=std::clamp(t.kd[i],0.f,20.f), q=t.q[i];
-            if(clip && kp>0) q=std::clamp(q,s.q[i]+(-torque[i]+kd*s.dq[i])/kp,s.q[i]+(torque[i]+kd*s.dq[i])/kp);
+            if(clip) q=g1::servoPosition(s.q[i],s.dq[i],q,kp,kd,torque[i]);
             int m=motor[i];
             r.q[m]=q*sign[i]; r.dq[m]=t.dq[i]*sign[i]; r.tau[m]=t.tau[i]*sign[i]; r.kp[m]=kp; r.kd[m]=kd;
         }

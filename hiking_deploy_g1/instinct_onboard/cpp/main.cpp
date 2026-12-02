@@ -410,8 +410,7 @@ static void run(Runtime& rt,bool real,const std::string& interface,double second
     StartupPhase startup_phase=StartupPhase::Waiting;
     Target default_pose=rt.policies[active]->target(Joints{});
     default_pose.dq.fill(0);
-    Joints startup_from{};
-    double startup_began=0,startup_duration=3;
+    ::g1::DefaultPoseReturn startup_return;
     const int start_mask=button("start");
     if(!sequence)std::cout<<"Waiting for START with damping; START returns slowly to the default pose and holds it."<<std::endl;
     const int perception_index=rt.index("d435_student"),lsio_index=rt.index("lsio");
@@ -519,8 +518,7 @@ static void run(Runtime& rt,bool real,const std::string& interface,double second
             }
             if(cold && startup_phase==StartupPhase::Waiting && (s.keys&start_mask) && !(previous&start_mask)
                     && !buttonHeld(s.keys,fsq_buttons) && !(s.keys&estop_mask)) {
-                startup_from=s.q;startup_began=began;startup_duration=3;
-                for(int i=0;i<29;++i)startup_duration=std::max(startup_duration,1.5*std::abs(default_pose.q[i]-startup_from[i])/.3);
+                const double startup_duration=startup_return.begin(s.q,default_pose.q,began);
                 startup_phase=StartupPhase::Returning;
                 std::cout<<"Returning to default pose over "<<startup_duration<<" seconds; then holding until a policy button."<<std::endl;
             }
@@ -577,10 +575,7 @@ static void run(Runtime& rt,bool real,const std::string& interface,double second
                 Target t=default_pose;
                 if(startup_phase==StartupPhase::Waiting) {t.q=s.q;t.kp.fill(0);t.kd.fill(2);}
                 else if(startup_phase==StartupPhase::Returning) {
-                    double phase=std::clamp((began-startup_began)/startup_duration,0.,1.);
-                    double weight=phase*phase*(3-2*phase);
-                    for(int i=0;i<29;++i)t.q[i]=startup_from[i]+weight*(default_pose.q[i]-startup_from[i]);
-                    if(phase>=1) {
+                    if(startup_return.sample(began,t.q)) {
                         startup_phase=StartupPhase::Holding;
                         std::cout<<"Default-pose position/damping hold; select R1/X/Y/B/A/down to run a policy."<<std::endl;
                     }
