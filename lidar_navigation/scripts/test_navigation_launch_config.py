@@ -119,21 +119,25 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         self.assertTrue(node.parameters[-1]['sonic.enabled'])
         self.assertEqual(node.parameters[-1]['sonic.socket_path'], '/tmp/isolated-sonic.sock')
 
-    def test_sonic_standing_launch_passes_acceptance_without_releasing_another_controller(self):
+    def test_sonic_standing_launch_uses_optional_acceptance_and_never_releases_another_controller(self):
         env = {'G1_WORKSPACE_ROOT': '/repo', 'G1_SONIC_ACTUATE': 'true',
-               'G1_SONIC_QUALIFICATION': '/site/acceptance.json', 'G1_SONIC_ARM_MODEL': '/site/hand.json',
-               'G1_END_EFFECTOR': 'inspire_dfq'}
-        with patch.dict(os.environ, env, clear=True), \
-                patch.object(self.bridge, 'ExecuteProcess', side_effect=lambda **kw: SimpleNamespace(**kw)), \
+               'G1_SONIC_ARM_MODEL': '/site/hand.json'}
+        with patch.object(self.bridge, 'ExecuteProcess', side_effect=lambda **kw: SimpleNamespace(**kw)), \
                 patch.object(self.bridge, 'Node', side_effect=lambda **kw: SimpleNamespace(**kw)), \
                 patch.object(self.bridge, 'OnProcessExit', return_value=None), \
                 patch.object(self.bridge, 'RegisterEventHandler', return_value=None):
-            daemon = self.bridge._start_sonic('/config.yaml', self.bridge_values('navigation_bridge.yaml'), True)[-2]
-        self.assertIn('--run', daemon.cmd)
-        self.assertNotIn('--release-motion', daemon.cmd)
-        for option, value in (('--standing-qualification', '/site/acceptance.json'),
-                              ('--arm-geometry', '/site/hand.json'), ('--end-effector', 'inspire_dfq')):
-            self.assertEqual(daemon.cmd[daemon.cmd.index(option)+1], value)
+            for extra in ({}, {'G1_SONIC_QUALIFICATION': '/site/acceptance.json', 'G1_END_EFFECTOR': 'dex3'}):
+                with self.subTest(extra=extra), patch.dict(os.environ, {**env, **extra}, clear=True):
+                    daemon = self.bridge._start_sonic('/config.yaml', self.bridge_values('navigation_bridge.yaml'), True)[-2]
+                    self.assertIn('--run', daemon.cmd)
+                    self.assertNotIn('--release-motion', daemon.cmd)
+                    self.assertEqual(daemon.cmd[daemon.cmd.index('--arm-geometry')+1], '/site/hand.json')
+                    self.assertEqual(daemon.cmd[daemon.cmd.index('--end-effector')+1],
+                                     extra.get('G1_END_EFFECTOR', 'inspire_dfq'))
+                    if 'G1_SONIC_QUALIFICATION' in extra:
+                        self.assertEqual(daemon.cmd[daemon.cmd.index('--standing-qualification')+1], '/site/acceptance.json')
+                    else:
+                        self.assertNotIn('--standing-qualification', daemon.cmd)
 
     def test_custom_controller_outlet_command_is_unchanged_and_names_no_sink(self):
         command = self.bridge.sdk_command('/sdk', self.bridge_values('navigation_bridge.yaml'), True, 'custom')

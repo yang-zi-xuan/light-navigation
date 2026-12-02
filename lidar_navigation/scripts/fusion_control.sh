@@ -6,7 +6,7 @@ actuate=true
 # Locomotion controller the actuator outlet drives, chosen by the operator for
 # the whole run: the custom policy (default) or Unitree's official controller.
 controller=custom
-end_effector=rubber_hand
+end_effector=
 pockets=()
 pocket_usage="[--pocket3] [--pocket4]"
 if [[ "$action" == start || "$action" == restart ]]; then
@@ -39,6 +39,11 @@ if [[ "$action" == start || "$action" == restart ]]; then
   fi
   # Always require an explicit motor-output selection for the SONIC profile.
   if [[ "$controller" == sonic && "$mode_given" == false ]]; then actuate=false; fi
+  if [[ "$controller" == sonic && "$actuate" == true ]]; then
+    end_effector=${end_effector:-inspire_dfq}
+  else
+    end_effector=${end_effector:-rubber_hand}
+  fi
   # Validate before restart stops a healthy instance. Canonical decimal domain
   # also gives the owner and every launch child the same /proc identity.
   ros_domain=${G1_ROS_DOMAIN_ID:-${ROS_DOMAIN_ID:-0}}
@@ -108,14 +113,21 @@ case "$action" in
       export G1_SONIC_SOCKET="${G1_SONIC_SOCKET:-/tmp/g1_sonic_outlet.sock}"
       export G1_SONIC_BACKEND="${G1_SONIC_BACKEND:-onnx}"
       export G1_SONIC_ACTUATE="$actuate"
-      export G1_SONIC_QUALIFICATION="${G1_SONIC_QUALIFICATION:-$ROOT/../.runtime/sonic/standing-arm-acceptance.json}"
       export G1_SONIC_ARM_MODEL="$ROOT/src/g1_navigation/navigation_bridge/config/g1_arm_model.json"
       if [[ ! -x "$G1_SONIC_BIN" || ! -r "$G1_SONIC_CONFIG/sonic.json" ]]; then
         echo "SONIC binary or configuration is unavailable: $G1_SONIC_BIN / $G1_SONIC_CONFIG" >&2
         exit 1
       fi
       if [[ "$actuate" == true ]]; then
-        "$G1_SONIC_BIN" --check-hardware-gate --standing-qualification "$G1_SONIC_QUALIFICATION" \
+        qualification=()
+        if [[ -n "${G1_SONIC_QUALIFICATION:-}" ]]; then
+          # ROS launch children may start in a different working directory.
+          if [[ "$G1_SONIC_QUALIFICATION" != /* ]]; then
+            export G1_SONIC_QUALIFICATION="$PWD/$G1_SONIC_QUALIFICATION"
+          fi
+          qualification=(--standing-qualification "$G1_SONIC_QUALIFICATION")
+        fi
+        "$G1_SONIC_BIN" --check-hardware-gate "${qualification[@]}" \
           --arm-geometry "$G1_SONIC_ARM_MODEL" --end-effector "$end_effector" \
           --backend "$G1_SONIC_BACKEND" --config-dir "$G1_SONIC_CONFIG"
       fi

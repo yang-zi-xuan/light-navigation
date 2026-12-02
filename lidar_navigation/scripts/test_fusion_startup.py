@@ -424,6 +424,30 @@ if sys.argv[1] == 'launch':
     def selection(self):
         return json.loads((self.root/'runtime/controller.json').read_text(encoding='utf-8'))
 
+    def test_sonic_hardware_preflight_uses_the_installed_hand_and_optional_record(self):
+        probe = self.root/'probe'
+        probe.write_text('#!/usr/bin/python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\nsys.exit(42)\n')
+        probe.chmod(0o755)
+        (self.root/'sonic.json').write_text('{}')
+        self.env.update(G1_SONIC_CONFIG=str(self.root), G1_SONIC_BIN=str(probe))
+        self.env.pop('G1_SONIC_QUALIFICATION', None)
+        for args, record, effector in (([], None, 'inspire_dfq'),
+                                       (['--end-effector', 'rubber_hand'], 'field record.json', 'rubber_hand')):
+            with self.subTest(record=record):
+                env = {'G1_SONIC_QUALIFICATION': record} if record else {}
+                result = self.run_entry('start', *args, '--controller', 'sonic', '--actuate', **env)
+                self.assertEqual(result.returncode, 42, result.stderr)
+                command = json.loads(result.stdout)
+                self.assertIn('--check-hardware-gate', command)
+                self.assertEqual(command[command.index('--end-effector')+1], effector)
+                self.assertNotIn('--run', command)
+                if record:
+                    self.assertEqual(Path(command[command.index('--standing-qualification')+1]),
+                                     Path.cwd()/record)
+                else:
+                    self.assertNotIn('--standing-qualification', command)
+                self.assertFalse(self.launched.exists())
+
     def test_default_start_selects_the_custom_controller(self):
         self.launch('--actuate')
         stored = self.selection()

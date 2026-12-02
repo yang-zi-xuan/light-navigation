@@ -9,8 +9,8 @@ namespace arm = navigation_bridge::arm;
 StandingArmLimits loadStandingArmLimits(const std::string& path, const std::string& config,
                                         const std::string& geometry, const std::string& effector,
                                         const std::string& backend) {
-    require(!path.empty() && std::ifstream(path).good(),
-            "SONIC standing arm commissioning record missing; use --no-actuate for preview");
+    if (path.empty()) return {};
+    require(std::ifstream(path).good(), "Specified SONIC standing arm record missing: " + path);
     const auto record = readJson(path);
     std::ifstream serialFile("/sys/firmware/devicetree/base/serial-number");
     std::string serial;
@@ -43,6 +43,7 @@ StandingArmLimits loadStandingArmLimits(const std::string& path, const std::stri
     if (record.contains("simultaneous_hands"))
         limits.simultaneous = record.at("simultaneous_hands").get<bool>();
     number("control_cycle_p99_ms", 20.);
+    limits.fromSiteRecord = true;
     return limits;
 }
 

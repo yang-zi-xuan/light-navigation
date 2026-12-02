@@ -56,7 +56,7 @@ ControlSocket::ControlSocket(std::string path, bool shadow, std::optional<Standi
     : path_(std::move(path)), shadow_(shadow), standing_(standing),
       bootId_(std::to_string(::getpid()) + "-" + std::to_string(static_cast<int64_t>(now()*1e9))) {
     sockaddr_un addr{};
-    require(shadow_ != standing_.has_value(), "SONIC live socket requires stationary arm qualification");
+    require(shadow_ != standing_.has_value(), "SONIC live socket requires stationary arm limits");
     require(!path_.empty() && path_.front() == '/' && path_.size() < sizeof(addr.sun_path),
             "Invalid SONIC control socket path");
     try {
@@ -187,7 +187,8 @@ Json ControlSocket::status(double time) const {
         hands[sides[side]] = std::move(data);
     }
     Json result{{"ok", true}, {"ready", ready_ && live}, {"shadow", shadow_},
-                {"qualification", shadow_ ? "shadow_only" : "stationary_sonic_palm"},
+                {"qualification", shadow_ ? "shadow_only" :
+                    (standing_->fromSiteRecord ? "stationary_sonic_palm" : "standing_defaults")},
                 {"walking_available", !standing_},
                 {"motion_epoch", epoch_}, {"boot_id", bootId_},
                 {"manual_latched", reason_ == "manual_takeover"}, {"mode", mode_},
@@ -196,7 +197,8 @@ Json ControlSocket::status(double time) const {
     if (live && q_) result["q_rad"] = *q_;
     if (standing_) {
         result["standing_still"] = standingProofTime_ > 0 && time-standingProofTime_ <= standingProofTimeout;
-        result["standing_envelope"] = {{"radius_m",standing_->radius}, {"speed_m_s",standing_->speed},
+        result["standing_envelope"] = {{"source", standing_->fromSiteRecord ? "site_record" : "builtin"},
+            {"radius_m",standing_->radius}, {"speed_m_s",standing_->speed},
             {"rotation_rad",standing_->rotation},{"simultaneous_hands",standing_->simultaneous}};
     }
     if (live && applied_) {
@@ -304,7 +306,7 @@ Json ControlSocket::request(const Json& message, double time) {
     if (standing_ && (!standingProofTime_ || time-standingProofTime_ > standingProofTimeout))
         return failed("stationary_odometry_unconfirmed");
     if (standing_ && !standing_->simultaneous && (input_.targets.has[1-side] || hands_[1-side].status == "releasing"))
-        return failed("simultaneous_hands_unqualified");
+        return failed(standing_->fromSiteRecord ? "simultaneous_hands_unqualified" : "standing_single_hand_only");
     if (position.size() != 3) return failed("invalid_position");
     const Eigen::Vector3d goal(position[0], position[1], position[2]);
     const double speed = message.value("speed_m_s", standing_ ? standing_->speed : .6);
@@ -312,7 +314,8 @@ Json ControlSocket::request(const Json& message, double time) {
         return failed("invalid_target_or_speed");
     if (standing_ && (!standingAnchor_ || !measured_ ||
         (goal-standingAnchor_->p[side]).norm() > standing_->radius || speed > standing_->speed))
-        return failed("outside_qualified_standing_palm_envelope");
+        return failed(standing_->fromSiteRecord ? "outside_qualified_standing_palm_envelope" :
+                                                 "outside_standing_palm_envelope");
     auto& targets = input_.targets;
     auto orientation = targets.target.q[side];
     bool hasOrientation = targets.hasRot[side];
@@ -324,7 +327,8 @@ Json ControlSocket::request(const Json& message, double time) {
             return failed("invalid_orientation");
         orientation = q.normalized();
         if (standing_ && orientation.angularDistance(standingAnchor_->q[side]) > standing_->rotation)
-            return failed("outside_qualified_standing_palm_orientation");
+            return failed(standing_->fromSiteRecord ? "outside_qualified_standing_palm_orientation" :
+                                                     "outside_standing_palm_orientation");
         hasOrientation = true;
     }
     const auto previous = hands_[side].status;

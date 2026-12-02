@@ -48,18 +48,30 @@ wrist yaw link. The encoder consumes two palm poses and a head reference. The
 decoder produces 29 motor targets. See the [operator example](../WORKSPACE_STARTUP.md#用-sonic-planner-预演手掌目标).
 Simulation receipts identify synthetic feedback and motor output as disabled.
 
-### Stationary hardware acceptance
+### Stationary hardware control
 
-Integrated hardware requires an explicit `--actuate --controller sonic`,
-the installed hand profile (G1 #15 uses `--end-effector inspire_dfq`), and a
-site acceptance record in `.runtime/sonic/standing-arm-acceptance.json` at the
-repository root. The early check runs before the launcher takes over navigation.
-Select the same inference backend used for the measurements. A missing or
-mismatched record leaves the machine at the no-output validation stage.
+On G1 #15, release the previous motor owner, then run the following command.
 
-The operator records the envelope established in supervised, supported standing
-trials with the installed hand, mounted equipment and a clear workspace.
-Only fill this record from field measurements. The required JSON fields are:
+```bash
+G1_SONIC_BACKEND=tensorrt bash /home/unitree/astra-navigation/lidar_navigation/scripts/fusion_control.sh start --controller sonic --actuate
+```
+
+The launcher selects the installed `inspire_dfq` hand by default. Release all
+handheld buttons, center the sticks and wait for `State: passive`. Press
+`Start` to enter fixed pose. After about two seconds in fixed pose, press
+`L1 + D-pad Right` to enter `sonic_planner`. Press `F1` for damping.
+
+With the built-in settings, one hand at a time can move within 0.05 m of its
+initial standing palm, at up to 0.04 m/s and through up to 0.10 rad. These
+are software limits. The launcher checks the installed geometry before
+taking over navigation.
+
+### Optional measured standing envelope
+
+To select limits measured on site, set `G1_SONIC_QUALIFICATION` to the path of
+the record from supervised standing trials with the installed equipment. The
+launcher validates an explicitly selected record against the robot, installed
+files and selected inference backend. The record has the following fields.
 
 | Field | Measured value or identifier |
 | --- | --- |
@@ -70,9 +82,7 @@ Only fill this record from field measurements. The required JSON fields are:
 | `position_tolerance_m`, `orientation_tolerance_rad`, `control_cycle_p99_ms` | Demonstrated tracking tolerances and measured 99th-percentile cycle duration under concurrent load. The control period is 20 ms. |
 | `simultaneous_hands` | Defaults to false. Enable only after qualifying both arms moving together. |
 
-Release the previous motor owner on site before starting this integration.
-The local physical controller selects fixed pose and arms the planner. The
-integrated path also watches publication discovery on `rt/lowcmd` and stops
+The integrated path watches publication discovery on `rt/lowcmd` and stops
 sending on a detected competing writer. DDS discovery is asynchronous. Physical
 control ownership and workspace clearance still require onsite confirmation.
 The stationary profile rejects walking velocities, requires fresh standing

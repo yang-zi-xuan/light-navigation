@@ -96,7 +96,17 @@ G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh 
 
 切换模式会重建定位会话，旧目标失效。前台运动模式运行时，不要再次执行 `robot_stack.sh start`。仅需单独运行雷达观察模式时，将最后一条命令的 `--actuate` 改为 `--no-actuate`。
 
-直接调用 `fusion_control.sh start` 或 `restart` 时默认启用运动输出，观察模式必须明确加 `--no-actuate`。本机使用 ROS 域 `0`、`eth0` 与 `config/g1_15_cyclonedds.xml`；不要套用其他机器的通信配置。
+直接调用 `fusion_control.sh start` 或 `restart` 时，旧自研和官方模式默认启用运动输出。SONIC 实机模式需显式加 `--actuate`。本机使用 ROS 域 `0`、`eth0` 与 `config/g1_15_cyclonedds.xml`。
+
+## 用 SONIC Planner 实机站立控臂
+
+先让原运控交出电机控制权，松开所有手柄按键并让摇杆回中。在 G1 #15 上运行以下命令。
+
+```bash
+G1_SONIC_BACKEND=tensorrt bash /home/unitree/astra-navigation/lidar_navigation/scripts/fusion_control.sh start --controller sonic --actuate
+```
+
+终端显示 `State: passive` 后按 `Start`，进入 `fixed` 约 2 秒后再按 `L1 + 方向键右`。看到 `State: sonic_planner` 后可用 `robot_arm_move` 提交 `reference_point="sonic_palm"` 的实机目标。`F1` 切到阻尼。此模式只支持原地控臂。
 
 ## 用 SONIC Planner 预演手掌目标
 
@@ -118,7 +128,7 @@ G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" G1_SONIC_BACKEND=tensorrt \
 用 `robot_query` 查询原请求，用 `robot_arm_release` 传入新的 `request_id`、`reason` 和
 `preview: true` 收手。坐标轴随骨盆，x 向前、y 向左、z 向上。目标代表腕部定义的虚拟掌心，
 规划和跟踪由 SONIC 统一完成。左右手可分别提交目标。预演反馈来自 MuJoCo，电机输出关闭。
-现场实测、站立模式的准入与限制见 [SONIC 运行说明](sonic_g1/README.md)。
+实机默认手掌运动范围和可选的现场实测配置见 [SONIC 运行说明](sonic_g1/README.md)。
 
 ## 使用官方运控与手臂
 

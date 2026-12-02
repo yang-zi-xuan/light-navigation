@@ -3,8 +3,10 @@
 
 namespace rm {
 struct StandingArmLimits {
-    double radius, speed, rotation, positionTolerance, orientationTolerance;
+    double radius = .05, speed = .04, rotation = .10;
+    double positionTolerance = .005, orientationTolerance = .04;
     bool simultaneous = false;
+    bool fromSiteRecord = false;
 };
 
 StandingArmLimits loadStandingArmLimits(const std::string& path, const std::string& config,

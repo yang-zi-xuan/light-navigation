@@ -67,9 +67,9 @@ void recordAndGeometry(const std::string& root, const std::string& config, const
     mustThrow([&] { StandingClearance invalid(model, "inspire_dfq", names); }, "order");
 }
 
-void standingSocket(const std::string& path) {
+void standingSocket(const std::string& path, const StandingArmLimits& limits) {
     // This socket is fed artificial state directly. No hardware I/O exists in this test.
-    ControlSocket outlet(path, false, StandingArmLimits{.05, .04, .1, .005, .04});
+    ControlSocket outlet(path, false, limits);
     ThreePoint hands;
     hands.p[0] = Eigen::Vector3d(.20, .20, .1);
     hands.p[1] = Eigen::Vector3d(.20, -.20, .1);
@@ -79,6 +79,8 @@ void standingSocket(const std::string& path) {
     sample();
     auto status = [&] { return request(path, {{"op","status"}}); };
     auto identity = status();
+    check(identity.at("qualification") == "standing_defaults" &&
+          identity.at("standing_envelope").at("source") == "builtin", "standing profile source");
     auto call = [&](Json msg) {
         sample();
         msg["boot_id"] = identity.at("boot_id");
@@ -106,11 +108,11 @@ void standingSocket(const std::string& path) {
     heartbeat(); sample(); feedback();
     auto candidate = move;
     candidate["speed_m_s"] = .041;
-    refused(call(candidate), "outside_qualified_standing_palm_envelope");
+    refused(call(candidate), "outside_standing_palm_envelope");
     candidate = move; candidate["position_m"] = {.251,.2,.1};
-    refused(call(candidate), "outside_qualified_standing_palm_envelope");
+    refused(call(candidate), "outside_standing_palm_envelope");
     candidate = move; candidate["orientation_wxyz"] = {0.,1.,0.,0.};
-    refused(call(candidate), "outside_qualified_standing_palm_orientation");
+    refused(call(candidate), "outside_standing_palm_orientation");
     candidate = move; candidate["preview"] = true;
     refused(call(candidate), "sonic_preview_mode_mismatch");
     Json velocity{{"op","velocity"},{"vx",0.},{"vy",0.},{"wz",0.},
@@ -128,7 +130,7 @@ void standingSocket(const std::string& path) {
     check(std::abs(command.targets.speed[0] - .04) < 1e-8, "requested hand speed");
     auto right = move;
     right["side"] = "right"; right["position_m"] = {.24,-.2,.1}; right["request_id"] = "right";
-    refused(call(right), "simultaneous_hands_unqualified");
+    refused(call(right), "standing_single_hand_only");
     auto outside = hands;
     outside.p[0].x() += .08;
     mustThrow([&] { outlet.checkStandingPalms(hands, outside); }, "standing reach");
@@ -146,7 +148,7 @@ void standingSocket(const std::string& path) {
     after["request_id"] = "after-stop";
     // Another +4 cm relative to the measured hand exceeds the original 5 cm limit.
     after["position_m"] = {.28,.2,.1};
-    refused(call(after), "outside_qualified_standing_palm_envelope");
+    refused(call(after), "outside_standing_palm_envelope");
     check(!sample().targets.has[0], "refused target still active");
     accepted(call(right));
     call({{"op","heartbeat"},{"standing_still",false}});
@@ -162,7 +164,11 @@ int main(int argc, char** argv) {
     int result = 0;
     try {
         recordAndGeometry(root, argv[1], argv[2]);
-        standingSocket(std::string(root) + "/test.sock");
+        auto limits = loadStandingArmLimits("", argv[1], argv[2], "inspire_dfq", "onnx");
+        check(!limits.fromSiteRecord && !limits.simultaneous && limits.radius == .05 &&
+              limits.speed == .04 && limits.rotation == .10 && limits.positionTolerance == .005 &&
+              limits.orientationTolerance == .04, "unexpected default standing limits");
+        standingSocket(std::string(root) + "/test.sock", limits);
     } catch (const std::exception& e) {
         std::cerr << e.what() << std::endl;
         result = 1;

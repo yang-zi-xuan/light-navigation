@@ -154,9 +154,11 @@ def _start_sonic(parameters, values, fusion):
         dds = values["dds"]
         command += ["--run", "--interface", str(dds["network_interface"]),
                     "--domain", str(dds["domain_id"]),
-                    "--standing-qualification", os.environ["G1_SONIC_QUALIFICATION"],
                     "--arm-geometry", os.environ["G1_SONIC_ARM_MODEL"],
-                    "--end-effector", os.environ["G1_END_EFFECTOR"]]
+                    "--end-effector", os.environ.get("G1_END_EFFECTOR") or "inspire_dfq"]
+        qualification = os.environ.get("G1_SONIC_QUALIFICATION")
+        if qualification:
+            command += ["--standing-qualification", qualification]
     else:
         command += ["--shadow"]
     sonic = ExecuteProcess(cmd=command, output="screen")

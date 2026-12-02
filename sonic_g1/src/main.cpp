@@ -36,7 +36,10 @@ Settings arguments(int argc, char** argv) {
         else if (name == "--shadow") settings.shadow = true;
         else if (name == "--control-socket") settings.controlSocket = value();
         else if (name == "--check-hardware-gate") settings.checkHardware = true;
-        else if (name == "--standing-qualification") settings.qualificationPath = value();
+        else if (name == "--standing-qualification") {
+            settings.qualificationPath = value();
+            require(!settings.qualificationPath.empty(), "--standing-qualification requires a file path");
+        }
         else if (name == "--arm-geometry") settings.armGeometry = value();
         else if (name == "--end-effector") settings.endEffector = value();
         else if (name == "--check-only") settings.run = false;
@@ -173,10 +176,9 @@ public:
         passive();
     }
 
-    void attach(ControlSocket& control) { control_ = &control; }
-    void qualifyStanding(const Settings& settings) {
-        clearance_ = std::make_unique<StandingClearance>(settings.armGeometry, settings.endEffector,
-                                                        planner_.config().at("motor_names"));
+    void attach(ControlSocket& control, std::unique_ptr<StandingClearance> clearance) {
+        control_ = &control;
+        clearance_ = std::move(clearance);
     }
     void checkClearance(const State& state) const {
         if (!clearance_ || stateName == "passive") return;
@@ -379,17 +381,25 @@ int main(int argc, char** argv) {
                          "  --backend onnx|tensorrt --config-dir PATH --threads N --domain N\n"
                          "  --release-motion --no-target-udp --no-cuda-graph\n"
                          "  --shadow [--control-socket PATH] | --check-hardware-gate\n"
-                         "  Integrated motors: --standing-qualification FILE --arm-geometry FILE --end-effector NAME\n"
+                         "  Integrated motors: --arm-geometry FILE --end-effector NAME [--standing-qualification FILE]\n"
                          "Controls: Start=fixed, L1+Right=planner, L1+Y=left palm, F1=damping\n";
             return 0;
         }
         const auto settings = arguments(argc, argv);
         std::optional<StandingArmLimits> standing;
+        std::unique_ptr<StandingClearance> clearance;
         if (settings.checkHardware || (settings.run && !settings.controlSocket.empty())) {
+            require(!settings.armGeometry.empty() && !settings.endEffector.empty(),
+                    "Integrated SONIC requires --arm-geometry and --end-effector");
             standing = loadStandingArmLimits(settings.qualificationPath, settings.config, settings.armGeometry,
                                              settings.endEffector, settings.backend);
+            const auto planner = readJson(settings.config + "/planner.json");
+            clearance = std::make_unique<StandingClearance>(settings.armGeometry, settings.endEffector,
+                                                            planner.at("motor_names"));
             if (settings.checkHardware) {
-                std::cout << "Stationary SONIC acceptance matches this deployment; DDS closed." << std::endl;
+                std::cout << "Stationary SONIC limits: "
+                          << (standing->fromSiteRecord ? "site record" : "built-in defaults")
+                          << ", hand: " << settings.endEffector << ". DDS closed." << std::endl;
                 return 0;
             }
         }
@@ -397,9 +407,8 @@ int main(int argc, char** argv) {
         controller.check();
         std::unique_ptr<ControlSocket> control;
         if (!settings.controlSocket.empty()) {
-            if (standing) controller.qualifyStanding(settings);
             control = std::make_unique<ControlSocket>(settings.controlSocket, settings.shadow, standing);
-            controller.attach(*control);
+            controller.attach(*control, std::move(clearance));
         }
         if (settings.shadow) runShadow(controller);
         else if (settings.run) runOnRobot(controller, settings);
