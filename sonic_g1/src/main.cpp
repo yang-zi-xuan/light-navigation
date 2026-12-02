@@ -4,9 +4,11 @@
 #include "robomimic/planner.h"
 #include "robomimic/control_socket.h"
 #include "robomimic/standing_arm.h"
+#include "robomimic/startup_pose.h"
 #include "robomimic/shadow_physics.h"
 #include <algorithm>
 #include <csignal>
+#include <future>
 #include <iostream>
 #include <thread>
 #include <unitree/robot/b2/motion_switcher/motion_switcher_client.hpp>
@@ -84,13 +86,17 @@ class Controller {
     std::unique_ptr<TargetServer> targets_;
     const bool enableUdp_;
     std::uint64_t targetSequence_ = 0;
-    Json fixed_;
-    Joints damping_{}, initial_{};
-    int fixedSteps_ = 0;
-    bool buttonActive_ = false, buttonHeld_ = false, plannerChordHeld_ = false, manualLatched_ = false;
+    Output fixedPose_{}, preparationHold_{};
+    Joints damping_{}, planningStart_{};
+    bool buttonActive_ = false, buttonHeld_ = false, rearmHeld_ = false, manualLatched_ = false;
     ControlSocket* control_ = nullptr;
     std::unique_ptr<StandingClearance> clearance_;
-    bool startReleased_ = false;
+    // The future is destroyed (joining the worker) before the geometry it uses.
+    std::future<std::vector<Joints>> startupPath_;
+    StartupPoseTransition startup_;
+    ReadyPlannerButton plannerButton_;
+    double preparationStarted_ = 0, motionStarted_ = 0;
+    bool startReleased_ = false, returningFromPlanner_ = false;
     std::uint64_t outputEpoch_ = 0;
     double lastStickMotion_ = 0.;
 
@@ -159,6 +165,81 @@ class Controller {
         control_->feedback(nullptr, nullptr, nullptr, false, time);
     }
 
+    bool pathFinished() const {
+        return startupPath_.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }
+
+    void prepare(const State& state, double time) {
+        // A cancelled worker may finish in the background. Never reuse its
+        // route or run two plans against the same clearance history.
+        if (startupPath_.valid()) {
+            require(pathFinished(), "Previous SONIC startup path is still being checked; release and press Start again");
+            startupPath_ = {};
+        }
+        require(planner_.withinJointLimits(state.q) && planner_.withinJointLimits(fixedPose_.q),
+                "SONIC startup joint position outside G1 limits");
+        returningFromPlanner_ = stateName == "sonic_planner";
+        if (returningFromPlanner_) {
+            preparationHold_ = output;
+            if (!outputIsCurrent()) preparationHold_.q = state.q;
+            require(planner_.withinJointLimits(preparationHold_.q), "SONIC startup hold outside G1 limits");
+            if (clearance_) clearance_->check(state.q, preparationHold_.q);
+        } else {
+            preparationHold_ = {};
+            preparationHold_.q = state.q;
+            preparationHold_.kd = damping_;
+        }
+        planner_.halt();
+        fault.clear();
+        buttonActive_ = false;
+        output = preparationHold_;
+        planningStart_ = state.q;
+        preparationStarted_ = motionStarted_ = time;
+        stateName = "preparing";
+        startupPath_ = std::async(std::launch::async, [this, start = state.q, goal = fixedPose_.q] {
+            // The previous inference can outlive halt(). Join away from the motor loop.
+            planner_.stop();
+            return clearance_ ? clearance_->planStartup(start, goal) : std::vector<Joints>{goal};
+        });
+    }
+
+    void tickPreparation(const State& state, double time) {
+        if (startupPath_.valid()) {
+            require(time - preparationStarted_ <= 5., "SONIC startup path planning timed out");
+            // Preserve support on re-entry from Planner. A first start remains in damping.
+            if (returningFromPlanner_) {
+                require(planner_.withinJointLimits(state.q), "SONIC startup feedback outside G1 limits");
+                if (clearance_) clearance_->check(state.q, preparationHold_.q);
+            }
+            if (!pathFinished()) return;
+            auto path = startupPath_.get();
+            require(StartupPoseTransition::distance(planningStart_, state.q) <= .04f,
+                    "Robot moved during SONIC startup path planning; release and press Start again");
+            if (returningFromPlanner_) {
+                // Retrace the verified hold-to-feedback segment without jumping the reference.
+                path.insert(path.begin(), state.q);
+                startup_.begin(preparationHold_.q, std::move(path), time);
+            } else {
+                startup_.begin(state.q, std::move(path), time);
+            }
+            motionStarted_ = time;
+        }
+        const auto next = startup_.advance(state, time);
+        require(planner_.withinJointLimits(state.q) && planner_.withinJointLimits(next),
+                "SONIC startup joint position outside G1 limits");
+        if (clearance_) clearance_->checkStartup(state.q, next);
+        output.q = next;
+        const float gain = static_cast<float>(std::clamp((time - motionStarted_) / .5, 0., 1.));
+        for (std::size_t j = 0; j < next.size(); ++j) {
+            output.kp[j] = (1 - gain) * preparationHold_.kp[j] + gain * fixedPose_.kp[j];
+            output.kd[j] = (1 - gain) * preparationHold_.kd[j] + gain * fixedPose_.kd[j];
+        }
+        if (gain == 1.f && startup_.settled()) {
+            if (clearance_) clearance_->check(state.q, fixedPose_.q);
+            stateName = "ready";
+        }
+    }
+
 public:
     Output output;
     std::string stateName = "passive";
@@ -169,15 +250,19 @@ public:
           planner_(settings.config+"/planner.json", settings.threads, settings.backend),
           driver_(planner_, sonic_),
           button_(TargetServer::parse(Json{{"left", planner_.config().at("button_target")}}.dump(), {})),
-          enableUdp_(settings.udp), fixed_(readJson(settings.config+"/fixedpose.json")) {
+          enableUdp_(settings.udp) {
+        const Json fixed = readJson(settings.config+"/fixedpose.json");
         damping_ = readJson(settings.config+"/passive.json").at("kds").get<Joints>();
         for (float value : damping_) require(std::isfinite(value) && value >= 0, "Invalid passive gain");
-        const auto order = fixed_.at("joint2motor_idx").get<std::array<int,29>>();
+        const auto order = fixed.at("joint2motor_idx").get<std::array<int,29>>();
         for (int i = 0; i < 29; ++i) require(order[i] == i, "Fixed pose must use motor order");
         for (const char* field : {"default_angles", "kps", "kds"})
-            for (float value : fixed_.at(field).get<Joints>()) require(std::isfinite(value), "Invalid fixed pose");
+            for (float value : fixed.at(field).get<Joints>()) require(std::isfinite(value), "Invalid fixed pose");
         for (const char* field : {"kps", "kds"})
-            for (float value : fixed_.at(field).get<Joints>()) require(value >= 0, "Invalid fixed gains");
+            for (float value : fixed.at(field).get<Joints>()) require(value >= 0, "Invalid fixed gains");
+        fixedPose_.q = fixed.at("default_angles").get<Joints>();
+        fixedPose_.kp = fixed.at("kps").get<Joints>();
+        fixedPose_.kd = fixed.at("kds").get<Joints>();
         require(button_.has[0] && button_.hasRot[0], "Button preset requires position and orientation");
         passive();
     }
@@ -239,9 +324,11 @@ public:
         const bool held = (keys & kSonicButtonChord) == kSonicButtonChord;
         const bool pressed = held && !buttonHeld_ && command == UserCommand::SONIC_BUTTON;
         buttonHeld_ = held;
-        const bool plannerHeld = (keys & kSonicPlannerChord) == kSonicPlannerChord;
-        const bool rearm = plannerHeld && !plannerChordHeld_ && command == UserCommand::SONIC_PLANNER;
-        plannerChordHeld_ = plannerHeld;
+        const bool startPlanner = plannerButton_.update(stateName == "ready",
+            (keys & kSonicPlannerChord) == kSonicPlannerChord) && command == UserCommand::SONIC_PLANNER;
+        const bool rearmHeld = (keys & kSonicRearmChord) == kSonicRearmChord;
+        const bool rearm = rearmHeld && !rearmHeld_ && command == UserCommand::SONIC_REARM;
+        rearmHeld_ = rearmHeld;
         if (command == UserCommand::PASSIVE) {
             startReleased_ = false;
             passive();
@@ -250,40 +337,34 @@ public:
         }
         try {
             validate(state);
-            const bool startAllowed = !clearance_ || startReleased_;
             if (keys == 0) startReleased_ = true;
-            if (command == UserCommand::START && stateName != "fixed" && startAllowed) {
+            if (command == UserCommand::START && startReleased_ &&
+                (stateName == "passive" || stateName == "sonic_planner")) {
                 startReleased_ = false;
-                planner_.halt();
-                fault.clear();
-                buttonActive_ = false;
-                stateName = "fixed";
-                initial_ = state.q;
-                fixedSteps_ = 0;
+                prepare(state, time);
             }
-            if (command == UserCommand::SONIC_PLANNER && (!clearance_ || rearm) &&
-                stateName == "fixed" && fixedSteps_ >= 100) {
-                if (enableUdp_ && !targets_)
-                    targets_ = std::make_unique<TargetServer>(planner_.config().at("target_port").get<int>());
-                if (targets_) targets_->latest(targetSequence_);
-                driver_.start(state, output);
-                lastStickMotion_ = time;
-                manualLatched_ = false;
-                stateName = "sonic_planner";
+            if (stateName == "preparing") {
+                tickPreparation(state, time);
+            } else if (stateName == "ready") {
+                require(planner_.withinJointLimits(state.q), "SONIC ready feedback outside G1 limits");
+                require(StartupPoseTransition::atRestAt(state, fixedPose_.q),
+                        "SONIC startup pose is no longer settled; release and press Start again");
+                checkClearance(state);
+                if (startPlanner) {
+                    if (enableUdp_ && !targets_)
+                        targets_ = std::make_unique<TargetServer>(planner_.config().at("target_port").get<int>());
+                    if (targets_) targets_->latest(targetSequence_);
+                    driver_.start(state, output);
+                    lastStickMotion_ = time;
+                    manualLatched_ = false;
+                    stateName = "sonic_planner";
+                }
             }
-            if (stateName == "fixed") {
-                fixedSteps_ = std::min(fixedSteps_+1, 100);
-                const float mix = fixedSteps_/100.f;
-                for (int i = 0; i < 29; ++i)
-                    output.q[i] = (1-mix)*initial_[i] + mix*fixed_["default_angles"][i].get<float>();
-                output.kp = fixed_.at("kps").get<Joints>();
-                output.kd = fixed_.at("kds").get<Joints>();
-            } else if (stateName == "sonic_planner") {
+            if (stateName == "sonic_planner") {
                 if (control_) tickIntegrated(state, rearm, time);
                 else tickPlanner(state, pressed, time);
                 return;
             }
-            checkClearance(state);
             notifyUnready(fault.empty() ? "operator_not_in_planner" : fault, time);
         } catch (const std::exception& error) {
             fault = error.what();
@@ -390,7 +471,8 @@ int main(int argc, char** argv) {
                          "  --shadow [--control-socket PATH] | --check-hardware-gate\n"
                          "  Integrated motors: --arm-geometry FILE --end-effector NAME [--standing-qualification FILE]\n"
                          "  --no-dry-run skips the startup model self-check for integrated hardware\n"
-                         "Controls: Start=fixed, L1+Right=planner, L1+Y=left palm, F1=damping\n";
+                         "Controls: Start=prepare startup pose, wait for ready, L1+Left=start planner, "
+                         "L1+Right=resume arm control, L1+Y=left palm, F1=damping\n";
             return 0;
         }
         const auto settings = arguments(argc, argv);

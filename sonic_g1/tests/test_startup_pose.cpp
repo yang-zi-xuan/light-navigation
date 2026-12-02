@@ -1,0 +1,130 @@
+#include "common/robomimic_buttons.h"
+#include "robomimic/standing_arm.h"
+#include "robomimic/startup_pose.h"
+#include <iostream>
+
+namespace {
+using namespace rm;
+
+// A passive G1 #15 feedback snapshot, in SDK motor order. Both hand envelopes
+// overlap lower_body. It is a test input and must never be used as a command.
+constexpr Joints captured = {
+    .06100982f, -.05465233f, .12023244f, .33732238f, -.34482810f, -.00142895f,
+    .02408350f, -.01929407f, .16470693f, .52311301f, -.48732466f, -.01439781f,
+    -.67184460f, -.02744470f, -.03435713f,
+    .04180098f, -.00511726f, -.28076643f, 1.58423066f, -.74921781f, -.21589582f, -.19748805f,
+    .13592508f, -.04956676f, .20781845f, 1.21363056f, -.02303368f, .23218238f, -.18455707f
+};
+
+template<class Operation>
+void expectRefusal(Operation op, const std::string& text) {
+    try { op(); }
+    catch (const std::runtime_error& e) {
+        require(std::string(e.what()).find(text) != std::string::npos, e.what());
+        return;
+    }
+    throw std::runtime_error("Expected startup refusal containing " + text);
+}
+
+void geometryAndFeedback(const std::string& config, const std::string& model) {
+    const auto names = readJson(config + "/planner.json").at("motor_names");
+    const auto fixed = readJson(config + "/fixedpose.json").at("default_angles").get<Joints>();
+    StandingClearance guard(model, "inspire_dfq", names);
+    expectRefusal([&] { guard.check(captured, captured); }, "lower_body");
+
+    State feedback;
+    feedback.q = captured;
+    const auto path = guard.planStartup(captured, fixed);
+    require(!path.empty() && path.back() == fixed, "Startup path misses fixed pose");
+    StartupPoseTransition transition;
+    transition.begin(captured, path, 0.);
+    constexpr double dt = .02;
+    for (int tick = 1; tick <= 1500 && !transition.settled(); ++tick) {
+        const auto command = transition.advance(feedback, tick * dt);
+        guard.checkStartup(feedback.q, command);
+        for (std::size_t j = 0; j < command.size(); ++j) {
+            feedback.dq[j] = (command[j] - feedback.q[j]) / dt;
+            require(std::abs(feedback.dq[j]) <= .401f, "Startup command speed exceeded");
+        }
+        feedback.q = command;
+    }
+    require(transition.settled() && feedback.q == fixed, "Captured pose failed to settle");
+    guard.check(feedback.q, fixed);
+
+    // A deeper right-hand overlap must be refused even if the left hand still
+    // has the smaller gap and the minimum gap across both arms is unchanged.
+    guard.planStartup(captured, fixed);
+    auto deeperRight = captured;
+    deeperRight[23] += .04f;
+    expectRefusal([&] { guard.checkStartup(captured, deeperRight); }, "lower_body");
+
+    // Improved measured clearance cannot be lost on a subsequent feedback frame.
+    guard.planStartup(captured, fixed);
+    auto improved = captured;
+    improved[23] -= .03f;
+    guard.checkStartup(captured, improved);
+    guard.checkStartup(improved, improved);
+    expectRefusal([&] { guard.checkStartup(captured, captured); }, "lower_body");
+
+    auto armsOverlap = captured;
+    armsOverlap[16] -= .15f;
+    expectRefusal([&] { guard.planStartup(armsOverlap, fixed); }, "other_arm");
+    expectRefusal([&] { guard.planStartup(fixed, captured); }, "lower_body");
+}
+
+void requireMeasuredArrival() {
+    State feedback;
+    Joints target{};
+    target[3] = .4f;
+    StartupPoseTransition transition;
+    transition.begin(feedback.q, {target}, 0.);
+    expectRefusal([&] {
+        for (int i = 1; i <= 200; ++i) {
+            const auto command = transition.advance(feedback, i * .02);
+            require(command[3] <= .081f, "Command ran ahead of stationary feedback");
+            require(!transition.settled(), "Stationary leg accepted as settled");
+        }
+    }, "stalled");
+
+    transition.begin(feedback.q, {target}, 0.);
+    feedback.q[4] = -.25f;
+    expectRefusal([&] { transition.advance(feedback, .02); }, "feedback");
+
+    feedback.q = target;
+    transition.begin(target, {target}, 0.);
+    for (int i = 1; i <= 38; ++i) {
+        // A moving ankle breaks the initial settling interval at tick 12.
+        feedback.dq[4] = i == 12 ? .3f : 0.f;
+        transition.advance(feedback, i * .02);
+        if (i <= 26) require(!transition.settled(), "Settled before continuous dwell");
+    }
+    require(transition.settled(), "Settled feedback did not arm the startup");
+    feedback.q[4] += .12f;
+    require(!StartupPoseTransition::atRestAt(feedback, target), "Drifting leg still ready");
+}
+
+void requireFreshPlannerChord() {
+    constexpr std::uint16_t l1 = 1 << 1, f1 = 1 << 6, left = 1 << 15, right = 1 << 13;
+    require(roboMimicButtons(l1 | left) == UserCommand::SONIC_PLANNER, "L1+Left mapping");
+    require(roboMimicButtons(l1 | right) == UserCommand::SONIC_REARM, "L1+Right mapping");
+    require(roboMimicButtons(l1 | left | f1) == UserCommand::PASSIVE, "F1 priority");
+    ReadyPlannerButton button;
+    require(!button.update(false, true), "Early chord entered planner");
+    require(!button.update(true, true), "Held chord started planner on arrival");
+    require(!button.update(true, false), "Releasing chord started planner");
+    require(button.update(true, true), "Fresh chord after arrival was ignored");
+    require(!button.update(true, true), "Held chord repeated");
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 3) return 2;
+    try {
+        geometryAndFeedback(argv[1], argv[2]);
+        requireMeasuredArrival();
+        requireFreshPlannerChord();
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

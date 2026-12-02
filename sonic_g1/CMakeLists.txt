@@ -101,6 +101,12 @@ target_link_libraries(test_standing_arm PRIVATE sonic_runtime "${ARM_JSON_LIBRAR
 add_test(NAME standing_arm_limits COMMAND test_standing_arm "${CMAKE_CURRENT_SOURCE_DIR}/config"
   "${G1_ARM_INCLUDE}/../config/g1_arm_model.json")
 set_tests_properties(standing_arm_limits PROPERTIES TIMEOUT 15)
+add_executable(test_startup_pose tests/test_startup_pose.cpp src/robomimic/standing_arm.cpp)
+target_include_directories(test_startup_pose PRIVATE "${G1_ARM_INCLUDE}" "${ARM_JSON_INCLUDE}")
+target_link_libraries(test_startup_pose PRIVATE sonic_runtime "${ARM_JSON_LIBRARY}")
+add_test(NAME startup_pose_transition COMMAND test_startup_pose "${CMAKE_CURRENT_SOURCE_DIR}/config"
+  "${G1_ARM_INCLUDE}/../config/g1_arm_model.json")
+set_tests_properties(startup_pose_transition PROPERTIES TIMEOUT 15)
 add_test(NAME standing_arm_preflight COMMAND sonic_planner --check-hardware-gate
   --config-dir "${CMAKE_CURRENT_SOURCE_DIR}/config"
   --arm-geometry "${G1_ARM_INCLUDE}/../config/g1_arm_model.json" --end-effector inspire_dfq)

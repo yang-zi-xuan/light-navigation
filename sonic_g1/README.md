@@ -61,9 +61,15 @@ The launcher selects the installed `inspire_dfq` hand. An explicit hardware
 start requests release of the official motion service and verifies the handoff.
 Append `--no-dry-run` to skip the synthetic test of the first plan, palm
 tracking and release. The controller still loads its models.
-Wait for `State: passive`. Press
-`Start` to enter fixed pose. After about two seconds in fixed pose, press
-`L1 + D-pad Right` to enter `sonic_planner`. Press `F1` for damping.
+At `State: passive`, press and release `Start`. The controller moves to the
+startup pose in `preparing`. Once measured joint feedback confirms arrival,
+the terminal displays `State: ready`. Press `L1 + D-pad Left` to enter
+`sonic_planner`. If you held the combination early, release it and press it
+again. Press `F1` for damping.
+
+If an arm starts inside the modeled torso or lower-body clearance margin, the
+controller checks a retreat path before moving. A blocked path or stalled joint
+returns the controller to `passive` and prints the reason.
 
 In a separate terminal, run the radar localization and navigation stack.
 Its odometry provides the stationary feedback required for palm targets.
