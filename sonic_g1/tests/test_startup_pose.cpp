@@ -116,6 +116,50 @@ void requireFreshPlannerChord() {
     require(button.update(true, true), "Fresh chord after arrival was ignored");
     require(!button.update(true, true), "Held chord repeated");
 }
+
+void requireStallDiagnostics(const std::string& config) {
+    const auto names = readJson(config + "/planner.json").at("motor_names");
+    StartupPoseTransition transition(names);
+    State feedback;
+    Joints target{};
+    target[12] = .6f;
+    target[18] = 1.5f;
+    transition.begin(feedback.q, target, 0.);
+    bool sawStall = false;
+    try {
+        for (int i = 1; i <= 300; ++i) {
+            const auto next = transition.advance(feedback, i * .02);
+            feedback.q = next;
+            feedback.q[12] = 0;  // The waist stays still while the elbow follows.
+        }
+    } catch (const std::runtime_error& e) {
+        const std::string detail = e.what();
+        for (const char* field : {"stalled before settling", "phase=lead_limited",
+                                  "step_limiter=waist_yaw_joint(target_rad=0.6000 reference_rad=0.0800 measured_rad=0.0000",
+                                  "max_target_error_joint=left_elbow_joint", "velocity_rad_s=",
+                                  "elapsed_s=", "no_progress_s="})
+            require(detail.find(field) != std::string::npos, detail);
+        sawStall = true;
+    }
+    require(sawStall, "Expected the waist to limit the synchronized trajectory");
+
+    // At the goal the trajectory has no lead limiter. A moving joint can
+    // independently prevent settling, even with zero measured position error.
+    feedback.q = target;
+    feedback.dq[18] = .4f;
+    transition.begin(feedback.q, target, 0.);
+    transition.advance(feedback, .02);
+    try {
+        transition.advance(feedback, 3.1);
+    } catch (const std::runtime_error& e) {
+        const std::string detail = e.what();
+        for (const char* field : {"timed out", "phase=settling", "step_limiter=none",
+                                  "max_speed_joint=left_elbow_joint", "step_age_s=3.0800"})
+            require(detail.find(field) != std::string::npos, detail);
+        return;
+    }
+    throw std::runtime_error("Expected a settling timeout");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -124,6 +168,7 @@ int main(int argc, char** argv) {
         geometryAndFeedback(argv[1], argv[2]);
         requireMeasuredArrival();
         requireFreshPlannerChord();
+        requireStallDiagnostics(argv[1]);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

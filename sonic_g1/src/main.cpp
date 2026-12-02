@@ -220,7 +220,7 @@ public:
           planner_(settings.config+"/planner.json", settings.threads, settings.backend),
           driver_(planner_, sonic_),
           button_(TargetServer::parse(Json{{"left", planner_.config().at("button_target")}}.dump(), {})),
-          enableUdp_(settings.udp) {
+          enableUdp_(settings.udp), startup_(planner_.config().at("motor_names")) {
         const Json fixed = readJson(settings.config+"/fixedpose.json");
         damping_ = readJson(settings.config+"/passive.json").at("kds").get<Joints>();
         for (float value : damping_) require(std::isfinite(value) && value >= 0, "Invalid passive gain");
@@ -346,6 +346,31 @@ public:
         }
     }
 
+    void reportStartupHardware(std::ostream& out, const LowlevelState& low, const State& state,
+                               const LowlevelCmd& submitted, std::optional<double> submittedAt,
+                               double time) const {
+        const auto limiter = startup_.stepLimiter();
+        const auto farthest = startup_.farthestJoint(state.q);
+        if (low.receivedTime > 0) out << " lowstate_age_s=" << time - low.receivedTime;
+        else out << " lowstate=unavailable";
+        if (submittedAt) out << " local_prepare_submit_age_s=" << time - *submittedAt;
+        else out << " local_prepare_submit=unavailable";
+        const auto append = [&](const char* label, std::size_t j) {
+            const auto& measured = low.motorState[j];
+            out << ' ' << label << "(motor_id=" << j;
+            if (low.receivedTime > 0)
+                out << " tau_est_Nm=" << measured.tauEst << " voltage_V=" << measured.voltage;
+            if (submittedAt) {
+                const auto& m = submitted.motorCmd[j];
+                out << " local_submit_q_rad=" << m.q << " kp=" << m.Kp << " kd=" << m.Kd;
+            }
+            out << ')';
+        };
+        if (limiter) append("limiter_sample", *limiter);
+        if (limiter && *limiter == farthest) out << " max_error_sample=same_as_limiter";
+        else append("max_error_sample", farthest);
+    }
+
     void report() const {
         if (stateName == "sonic_planner") {
             std::cout << "[sonic_planner] observation_ms=" << sonic_.observationMs
@@ -376,6 +401,8 @@ void runOnRobot(Controller& controller, const Settings& settings) {
     IOSDK io;
     LowlevelState low;
     LowlevelCmd command;
+    LowlevelCmd lastPreparationCommand;
+    std::optional<double> preparationSubmittedAt;
     std::string stateName, fault;
     auto next = std::chrono::steady_clock::now();
     unsigned ticks = 0;
@@ -400,15 +427,30 @@ void runOnRobot(Controller& controller, const Settings& settings) {
             motor.Kp = controller.output.kp[i];
             motor.Kd = controller.output.kd[i];
         }
-        if (controller.outputIsCurrent()) io.sendCmd(&command);
+        if (controller.outputIsCurrent()) {
+            io.sendCmd(&command);
+            if (controller.stateName == "preparing") {
+                lastPreparationCommand = command;
+                preparationSubmittedAt = now();
+            }
+        }
+        const bool preparationFailed = stateName == "preparing" && controller.stateName == "passive";
         if (stateName != controller.stateName) {
             stateName = controller.stateName;
             std::cout << "State: " << stateName << std::endl;
         }
         if (fault != controller.fault) {
             fault = controller.fault;
-            if (!fault.empty()) std::cerr << fault << std::endl;
+            if (!fault.empty()) {
+                std::ostringstream line;
+                line << fault;
+                if (preparationFailed)
+                    controller.reportStartupHardware(line, low, state, lastPreparationCommand,
+                                                     preparationSubmittedAt, now());
+                std::cerr << line.str() << std::endl;
+            }
         }
+        if (controller.stateName != "preparing") preparationSubmittedAt.reset();
         if (++ticks % 50 == 0) controller.report();
         next = std::max(next + std::chrono::milliseconds(20), std::chrono::steady_clock::now());
         std::this_thread::sleep_until(next);
