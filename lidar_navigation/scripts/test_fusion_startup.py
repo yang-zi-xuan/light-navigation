@@ -198,12 +198,17 @@ if sys.argv[1] == 'launch':
     def bridge_pids(self):
         return [int(line) for line in self.bridge.read_text().split()] if self.bridge.exists() else []
 
-    def test_actuator_bridge_survives_lidar_restart_and_stops_with_the_owner(self):
-        first = self.launch('--actuate')
+    def wait_for_bridge(self):
         deadline = time.monotonic()+5
         while not self.bridge_pids() and time.monotonic()<deadline:
             time.sleep(.02)
-        bridge = self.bridge_pids()
+        pids = self.bridge_pids()
+        self.assertTrue(pids, 'the actuator bridge did not start')
+        return pids
+
+    def test_actuator_bridge_survives_lidar_restart_and_stops_with_the_owner(self):
+        first = self.launch('--actuate')
+        bridge = self.wait_for_bridge()
         self.assertEqual(len(bridge), 1, 'the actuator bridge was not started as a companion')
         self.assertIn('ros2 launch navigation_bridge navigation_bridge.launch.py fusion_mode:=true', self.events.read_text())
         os.kill(first, signal.SIGKILL)
@@ -339,6 +344,7 @@ if sys.argv[1] == 'launch':
 
     def test_failed_restart_preflight_keeps_existing_instance(self):
         first_pid = self.launch()
+        self.wait_for_bridge()
         first_events = self.events.read_text()
         for environment in ({'TEST_INSTALL_RESULT':'1'}, {'TEST_CONSOLE_RESULT':'1'},
                             {'TEST_SCHEDULER_RESULT':'71'}):
@@ -464,9 +470,7 @@ if sys.argv[1] == 'launch':
         if probe.custom_controller_pids():
             self.skipTest('a real custom controller is running on this machine')
         first = self.launch('--actuate', '--controller', 'official', '--end-effector', 'dex3')
-        deadline = time.monotonic()+5
-        while not self.bridge_pids() and time.monotonic()<deadline:
-            time.sleep(.02)
+        self.wait_for_bridge()
         stored = self.selection()
         self.assertEqual((stored['controller'], stored['end_effector'], stored['actuate']), ('official', 'dex3', True))
         events = self.events.read_text().splitlines()
