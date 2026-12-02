@@ -57,7 +57,11 @@ G1_SONIC_BACKEND=tensorrt bash /home/unitree/astra-navigation/lidar_navigation/s
 ```
 
 The launcher selects the installed `inspire_dfq` hand by default. Release all
-handheld buttons, center the sticks and wait for `State: passive`. Press
+handheld buttons and center the sticks. To skip the synthetic startup test of
+the first plan, palm tracking and release, append `--no-dry-run` to the
+hardware command above. The models still load, and the controller checks
+motor ownership before entering `passive`.
+Wait for `State: passive`. Press
 `Start` to enter fixed pose. After about two seconds in fixed pose, press
 `L1 + D-pad Right` to enter `sonic_planner`. Press `F1` for damping.
 

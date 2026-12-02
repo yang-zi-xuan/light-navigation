@@ -18,7 +18,7 @@ void stop(int) { running = 0; }
 
 struct Settings {
     bool run = false, shadow = false, graph = false, graphSet = false, release = false, udp = true;
-    bool checkHardware = false;
+    bool checkHardware = false, skipModelSelfCheck = false;
     int domain = 0, threads = 4;
     std::string interface, backend = "onnx", config = "config", controlSocket;
     std::string qualificationPath, armGeometry, endEffector;
@@ -26,6 +26,7 @@ struct Settings {
 
 Settings arguments(int argc, char** argv) {
     Settings settings;
+    bool checkOnly = false;
     for (int i = 1; i < argc; ++i) {
         const std::string name = argv[i];
         auto value = [&] {
@@ -36,13 +37,14 @@ Settings arguments(int argc, char** argv) {
         else if (name == "--shadow") settings.shadow = true;
         else if (name == "--control-socket") settings.controlSocket = value();
         else if (name == "--check-hardware-gate") settings.checkHardware = true;
+        else if (name == "--no-dry-run") settings.skipModelSelfCheck = true;
         else if (name == "--standing-qualification") {
             settings.qualificationPath = value();
             require(!settings.qualificationPath.empty(), "--standing-qualification requires a file path");
         }
         else if (name == "--arm-geometry") settings.armGeometry = value();
         else if (name == "--end-effector") settings.endEffector = value();
-        else if (name == "--check-only") settings.run = false;
+        else if (name == "--check-only") { settings.run = false; checkOnly = true; }
         else if (name == "--interface") settings.interface = value();
         else if (name == "--domain") settings.domain = std::stoi(value());
         else if (name == "--backend") settings.backend = value();
@@ -61,6 +63,9 @@ Settings arguments(int argc, char** argv) {
     require(!settings.run || !settings.interface.empty(), "--run requires --interface");
     require(!settings.release || (settings.run && settings.domain == 0), "--release-motion requires --run and domain 0");
     require(!settings.run || !settings.shadow, "--run and --shadow are mutually exclusive");
+    require(!settings.skipModelSelfCheck ||
+            (settings.run && !checkOnly && !settings.checkHardware && !settings.controlSocket.empty()),
+            "--no-dry-run requires integrated hardware mode (--run with --control-socket)");
     if (settings.shadow && settings.controlSocket.empty()) settings.controlSocket = "/tmp/g1_sonic_outlet.sock";
     require(settings.controlSocket.empty() || settings.run || settings.shadow,
             "--control-socket requires --shadow or --run");
@@ -382,6 +387,7 @@ int main(int argc, char** argv) {
                          "  --release-motion --no-target-udp --no-cuda-graph\n"
                          "  --shadow [--control-socket PATH] | --check-hardware-gate\n"
                          "  Integrated motors: --arm-geometry FILE --end-effector NAME [--standing-qualification FILE]\n"
+                         "  --no-dry-run skips the startup model self-check for integrated hardware\n"
                          "Controls: Start=fixed, L1+Right=planner, L1+Y=left palm, F1=damping\n";
             return 0;
         }
@@ -404,7 +410,10 @@ int main(int argc, char** argv) {
             }
         }
         Controller controller(settings);
-        controller.check();
+        if (settings.skipModelSelfCheck)
+            std::cout << "Skipping startup model self-check (--no-dry-run)." << std::endl;
+        else
+            controller.check();
         std::unique_ptr<ControlSocket> control;
         if (!settings.controlSocket.empty()) {
             control = std::make_unique<ControlSocket>(settings.controlSocket, settings.shadow, standing);

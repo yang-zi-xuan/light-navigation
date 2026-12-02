@@ -88,6 +88,11 @@ endforeach()
 add_test(NAME offline_startup COMMAND sonic_planner --check-only --config-dir "${CMAKE_CURRENT_SOURCE_DIR}/config")
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  add_test(NAME startup_model_self_check_options
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_startup_options.py"
+            "$<TARGET_FILE:sonic_planner>" "${CMAKE_CURRENT_SOURCE_DIR}/config"
+            "${G1_ARM_INCLUDE}/../config/g1_arm_model.json")
+  set_tests_properties(startup_model_self_check_options PROPERTIES TIMEOUT 60)
   add_test(NAME shadow_control_socket
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shadow_control.py"
             "$<TARGET_FILE:sonic_planner>" "${CMAKE_CURRENT_SOURCE_DIR}/config")

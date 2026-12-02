@@ -10,8 +10,9 @@ end_effector=
 pockets=()
 pocket_usage="[--pocket3] [--pocket4]"
 if [[ "$action" == start || "$action" == restart ]]; then
-  usage="用法：$0 $action [--actuate|--no-actuate] [--controller custom|official|sonic] [--end-effector rubber_hand|dex3|inspire_dfq] $pocket_usage"
+  usage="用法：$0 $action [--actuate|--no-actuate] [--controller custom|official|sonic] [--no-dry-run] [--end-effector rubber_hand|dex3|inspire_dfq] $pocket_usage"
   mode_given=false
+  no_dry_run=false
   shift
   while (( $# > 0 )); do
     case "$1" in
@@ -19,6 +20,9 @@ if [[ "$action" == start || "$action" == restart ]]; then
         [[ "$mode_given" == false ]] || { echo "$usage" >&2; exit 2; }
         mode_given=true
         [[ "$1" != --no-actuate ]] || actuate=false
+        shift ;;
+      --no-dry-run)
+        no_dry_run=true
         shift ;;
       --controller)
         [[ "${2:-}" == custom || "${2:-}" == official || "${2:-}" == sonic ]] || { echo "$usage" >&2; exit 2; }
@@ -39,6 +43,9 @@ if [[ "$action" == start || "$action" == restart ]]; then
   fi
   # Always require an explicit motor-output selection for the SONIC profile.
   if [[ "$controller" == sonic && "$mode_given" == false ]]; then actuate=false; fi
+  if [[ "$no_dry_run" == true && ( "$controller" != sonic || "$actuate" != true ) ]]; then
+    echo "--no-dry-run 仅适用于 --controller sonic --actuate。$usage" >&2; exit 2
+  fi
   if [[ "$controller" == sonic && "$actuate" == true ]]; then
     end_effector=${end_effector:-inspire_dfq}
   else
@@ -113,6 +120,7 @@ case "$action" in
       export G1_SONIC_SOCKET="${G1_SONIC_SOCKET:-/tmp/g1_sonic_outlet.sock}"
       export G1_SONIC_BACKEND="${G1_SONIC_BACKEND:-onnx}"
       export G1_SONIC_ACTUATE="$actuate"
+      export G1_SONIC_NO_DRY_RUN="$no_dry_run"
       export G1_SONIC_ARM_MODEL="$ROOT/src/g1_navigation/navigation_bridge/config/g1_arm_model.json"
       if [[ ! -x "$G1_SONIC_BIN" || ! -r "$G1_SONIC_CONFIG/sonic.json" ]]; then
         echo "SONIC binary or configuration is unavailable: $G1_SONIC_BIN / $G1_SONIC_CONFIG" >&2
@@ -335,5 +343,5 @@ print(dds["network_interface"], dds["domain_id"])' "$share/config/navigation_bri
     exec "$node" --model "$share/config/g1_arm_model.json" --interface "$interface" --domain "$domain" \
       --release-and-exit true
     ;;
-  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status|controller-probe [次数]|arm-status|arm-probe [10..100]|arm-release [--direct]}；选项：[--actuate|--no-actuate] [--controller custom|official|sonic] [--end-effector rubber_hand|dex3|inspire_dfq] $pocket_usage" >&2; exit 2 ;;
+  *) echo "用法：$0 {build|start [选项]|restart [选项]|shutdown|lifecycle-status|pause|stop|resume|status|controller-probe [次数]|arm-status|arm-probe [10..100]|arm-release [--direct]}；选项：[--actuate|--no-actuate] [--controller custom|official|sonic] [--no-dry-run] [--end-effector rubber_hand|dex3|inspire_dfq] $pocket_usage" >&2; exit 2 ;;
 esac

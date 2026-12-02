@@ -365,6 +365,10 @@ if sys.argv[1] == 'launch':
         for args in (('start', '--bad'), ('start', '--actuate', 'unexpected'),
                      ('start', '--actuate', '--no-actuate'), ('start', '--controller'),
                      ('start', '--controller', 'vendor'), ('start', '--end-effector', 'gripper'),
+                     ('start', '--controller', 'sonic', '--no-dry-run'),
+                     ('restart', '--no-dry-run', '--controller', 'sonic', '--no-actuate'),
+                     ('start', '--actuate', '--no-dry-run'),
+                     ('start', '--controller', 'official', '--actuate', '--no-dry-run'),
                      # Observation mode starts no actuator outlet, so there is no controller to choose.
                      ('start', '--no-actuate', '--controller', 'official')):
             with self.subTest(args=args):
@@ -432,18 +436,24 @@ if sys.argv[1] == 'launch':
 
     def test_sonic_hardware_preflight_uses_the_installed_hand_and_optional_record(self):
         probe = self.root/'probe'
-        probe.write_text('#!/usr/bin/python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\nsys.exit(42)\n')
+        probe.write_text('#!/usr/bin/python3\nimport json, os, sys\n'
+                         'print(json.dumps([sys.argv[1:], os.environ["G1_SONIC_NO_DRY_RUN"]]))\nsys.exit(42)\n')
         probe.chmod(0o755)
         (self.root/'sonic.json').write_text('{}')
-        self.env.update(G1_SONIC_CONFIG=str(self.root), G1_SONIC_BIN=str(probe))
+        self.env.update(G1_SONIC_CONFIG=str(self.root), G1_SONIC_BIN=str(probe), G1_SONIC_NO_DRY_RUN='true')
         self.env.pop('G1_SONIC_QUALIFICATION', None)
-        for args, record, effector in (([], None, 'inspire_dfq'),
-                                       (['--end-effector', 'rubber_hand'], 'field record.json', 'rubber_hand')):
-            with self.subTest(record=record):
+        live = ['--controller', 'sonic', '--actuate']
+        for args, record, effector in ((live, None, 'inspire_dfq'),
+                                       (live + ['--no-dry-run'], None, 'inspire_dfq'),
+                                       (['--no-dry-run', '--end-effector', 'rubber_hand'] + live,
+                                        'field record.json', 'rubber_hand')):
+            with self.subTest(args=args):
                 env = {'G1_SONIC_QUALIFICATION': record} if record else {}
-                result = self.run_entry('start', *args, '--controller', 'sonic', '--actuate', **env)
+                result = self.run_entry('start', *args, **env)
                 self.assertEqual(result.returncode, 42, result.stderr)
-                command = json.loads(result.stdout)
+                command, no_dry_run = json.loads(result.stdout)
+                self.assertEqual(no_dry_run, 'true' if '--no-dry-run' in args else 'false')
+                self.assertNotIn('--no-dry-run', command)
                 self.assertIn('--check-hardware-gate', command)
                 self.assertEqual(command[command.index('--end-effector')+1], effector)
                 self.assertNotIn('--run', command)

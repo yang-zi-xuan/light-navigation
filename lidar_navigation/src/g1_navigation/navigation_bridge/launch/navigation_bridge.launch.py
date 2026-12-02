@@ -156,6 +156,8 @@ def _start_sonic(parameters, values, fusion):
                     "--domain", str(dds["domain_id"]),
                     "--arm-geometry", os.environ["G1_SONIC_ARM_MODEL"],
                     "--end-effector", os.environ.get("G1_END_EFFECTOR") or "inspire_dfq"]
+        if os.environ.get("G1_SONIC_NO_DRY_RUN") == "true":
+            command.append("--no-dry-run")
         qualification = os.environ.get("G1_SONIC_QUALIFICATION")
         if qualification:
             command += ["--standing-qualification", qualification]

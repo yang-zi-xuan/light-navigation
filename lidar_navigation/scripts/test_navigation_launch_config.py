@@ -105,6 +105,7 @@ class NavigationLaunchConfigTests(unittest.TestCase):
     def test_sonic_shadow_starts_only_the_daemon_and_ros_adapter(self):
         values = self.bridge_values('navigation_bridge.yaml')
         with patch.dict(os.environ, {'G1_WORKSPACE_ROOT': '/repo', 'G1_SONIC_ACTUATE': 'false',
+                                     'G1_SONIC_NO_DRY_RUN': 'true',
                                      'G1_SONIC_SOCKET': '/tmp/isolated-sonic.sock'}, clear=True), \
                 patch.object(self.bridge, 'ExecuteProcess', side_effect=lambda **kw: SimpleNamespace(**kw)), \
                 patch.object(self.bridge, 'Node', side_effect=lambda **kw: SimpleNamespace(**kw)), \
@@ -115,6 +116,7 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         self.assertEqual(daemon.cmd[0], '/repo/sonic_g1/build/sonic_planner')
         self.assertIn('--shadow', daemon.cmd)
         self.assertNotIn('--run', daemon.cmd)
+        self.assertNotIn('--no-dry-run', daemon.cmd)
         self.assertEqual(node.executable, 'navigation_bridge_node')
         self.assertTrue(node.parameters[-1]['sonic.enabled'])
         self.assertEqual(node.parameters[-1]['sonic.socket_path'], '/tmp/isolated-sonic.sock')
@@ -126,10 +128,12 @@ class NavigationLaunchConfigTests(unittest.TestCase):
                 patch.object(self.bridge, 'Node', side_effect=lambda **kw: SimpleNamespace(**kw)), \
                 patch.object(self.bridge, 'OnProcessExit', return_value=None), \
                 patch.object(self.bridge, 'RegisterEventHandler', return_value=None):
-            for extra in ({}, {'G1_SONIC_QUALIFICATION': '/site/acceptance.json', 'G1_END_EFFECTOR': 'dex3'}):
+            for extra in ({}, {'G1_SONIC_NO_DRY_RUN': 'true'}, {'G1_SONIC_QUALIFICATION': '/site/acceptance.json',
+                                                               'G1_END_EFFECTOR': 'dex3'}):
                 with self.subTest(extra=extra), patch.dict(os.environ, {**env, **extra}, clear=True):
                     daemon = self.bridge._start_sonic('/config.yaml', self.bridge_values('navigation_bridge.yaml'), True)[-2]
                     self.assertIn('--run', daemon.cmd)
+                    self.assertEqual('--no-dry-run' in daemon.cmd, extra.get('G1_SONIC_NO_DRY_RUN') == 'true')
                     self.assertNotIn('--release-motion', daemon.cmd)
                     self.assertEqual(daemon.cmd[daemon.cmd.index('--arm-geometry')+1], '/site/hand.json')
                     self.assertEqual(daemon.cmd[daemon.cmd.index('--end-effector')+1],
