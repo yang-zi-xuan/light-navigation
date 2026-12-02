@@ -128,11 +128,12 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["op"], "arm_move")
         self.assertEqual(request["motion_epoch"], 4)
         self.assertEqual(request["boot_id"], "sonic-boot-1")
-        self.assertAlmostEqual(request["speed_m_s"], .15)
+        self.assertNotIn("speed_m_s", request)  # use the SONIC configured target speed
         self.assertAlmostEqual(request["position_m"][0], .5)
         self.assertAlmostEqual(request["orientation_wxyz"][3], math.sqrt(.5))
-        self.assertEqual((await self.tool("robot_arm_move", self.args("hand2", "right")))["status"],
-                         "accepted")
+        right = {**self.args("hand2", "right"), "speed_m_s": .6}
+        self.assertEqual((await self.tool("robot_arm_move", right))["status"], "accepted")
+        self.assertEqual(self.sonic.calls[-1]["speed_m_s"], .6)
         self.assertEqual(self.sonic.hands["left"]["request_id"], result["command_id"])
         self.assertEqual((await self.tool("robot_query", {"request_id": "hand1"}))["status"], "tracking")
         self.sonic.requests[result["command_id"]].update(status="reached", reason="measured_joint_fk")

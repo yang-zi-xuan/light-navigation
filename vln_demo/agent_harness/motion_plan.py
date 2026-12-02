@@ -47,13 +47,12 @@ OFFICIAL_CALIBRATION = {
                 "turn_deg_s": math.degrees(0.8)},
     "startup_lag_s": {"forward": 0.0, "lateral": 0.0, "turn": 0.0},
 }
-# Read by the tool schema. These bounds are a provisional command envelope,
-# not a measured SONIC walking calibration.
+# Desktop SONIC's configured walk_speed and yaw_rate for full-stick input.
 SONIC_LIMITS = {
     "policy": "sonic",
     "measured": None,
     "max": {"forward_m_s": 0.4, "backward_m_s": 0.4, "lateral_m_s": 0.4,
-            "turn_deg_s": math.degrees(0.8)},
+            "turn_deg_s": math.degrees(1.0)},
 }
 CALIBRATIONS = {"custom": CALIBRATION, "official": OFFICIAL_CALIBRATION, "sonic": SONIC_LIMITS}
 UNMEASURED_WARNING = "open_loop_amounts_not_calibrated_for_this_controller"
@@ -121,7 +120,7 @@ def plan_sonic_move(segments):
         if speed <= 0 or turn_speed <= 0:
             raise MovePlanError("invalid_move_speed", "speed limits must be positive")
         speed = min(speed, SONIC_LIMITS["max"]["forward_m_s"])
-        turn_speed = min(turn_speed, 0.8)
+        turn_speed = min(turn_speed, math.radians(SONIC_LIMITS["max"]["turn_deg_s"]))
         seconds = max(distance / speed, abs(turn_rad) / turn_speed)
         total += seconds
         w = {"forward_m": forward, "left_m": left, "turn_rad": turn_rad,

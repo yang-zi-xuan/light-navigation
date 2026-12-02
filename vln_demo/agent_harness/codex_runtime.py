@@ -1788,15 +1788,12 @@ class RobotRuntime:
                 return failure("sonic_motion_epoch_unavailable", dispatched=False)
             wire_id = hashlib.sha256((self.owner + ":" + request_id).encode()).hexdigest()[:32]
             data = {} if release else hand_target(args, outlet)
-            if not release and "speed_m_s" not in data:
-                speed = ARM_DEFAULT_SPEED_M_S
-                envelope = outlet.get("standing_envelope")
-                if isinstance(envelope, dict):
-                    limit = envelope.get("speed_m_s")
-                    if not self.pose_number(limit) or limit <= 0:
-                        return failure("sonic_standing_speed_unavailable", dispatched=False)
-                    speed = min(speed, limit)
-                data["speed_m_s"] = speed
+            envelope = outlet.get("standing_envelope")
+            if not release and "speed_m_s" not in data and isinstance(envelope, dict):
+                limit = envelope.get("speed_m_s")
+                if not self.pose_number(limit) or limit <= 0:
+                    return failure("sonic_standing_speed_unavailable", dispatched=False)
+                data["speed_m_s"] = min(ARM_DEFAULT_SPEED_M_S, limit)
             payload = {"op": "arm_release" if release else "arm_move", "request_id": wire_id,
                        "boot_id": boot_id, "motion_epoch": outlet["motion_epoch"], **data}
             metadata = {"request_id": request_id, "command_id": wire_id, "completed": False,

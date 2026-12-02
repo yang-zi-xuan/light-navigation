@@ -44,7 +44,7 @@ int main()
   segment["left_m"] = 0.;
   segment["turn_rad"] = 0.;
   segment["speed_m_s"] = .25;
-  segment["turn_speed_rad_s"] = .4;
+  segment["turn_speed_rad_s"] = 1.0;
   request["segments"].append(segment);
   segment["forward_m"] = 0.;
   segment["left_m"] = .3;

@@ -469,7 +469,7 @@ private:
     sonic_route_at_ = steadyNs();
     const auto magnitude = std::hypot(message.v_x, message.v_y);
     const auto scale = magnitude > .4 ? .4 / magnitude : 1.0;
-    sonic_route_ = {message.v_x * scale, message.v_y * scale, std::clamp(message.v_yaw, -.8, .8)};
+    sonic_route_ = {message.v_x * scale, message.v_y * scale, std::clamp(message.v_yaw, -1., 1.)};
     ++accepted_;
   }
 
@@ -505,10 +505,10 @@ private:
     const auto old_epoch = sonic_status_["motion_epoch"];
     const auto old_boot = sonic_status_["boot_id"];
     Json::Value request(Json::objectValue);
-    request["op"] = "heartbeat";
     const bool known_generation = old_boot.isString() && !old_boot.asString().empty() && old_epoch.isUInt64();
-    request["standing_still"] = known_generation && standing_evidence_.still(steadyNs());
-    if (known_generation && request["standing_still"].asBool()) {
+    request["op"] = known_generation ? "heartbeat" : "status";
+    if (known_generation) {
+      request["standing_still"] = standing_evidence_.still(steadyNs());
       request["boot_id"] = old_boot;
       request["motion_epoch"] = old_epoch;
     }

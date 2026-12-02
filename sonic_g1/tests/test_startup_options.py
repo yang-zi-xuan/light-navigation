@@ -4,12 +4,12 @@ import sys
 
 
 def main():
-    binary, config, geometry = sys.argv[1:]
+    binary, config = sys.argv[1:]
     # ControlSocket rejects relative paths before opening a socket. Even if that
     # changes, this interface name exceeds the Linux limit and cannot be live.
     socket = ["--control-socket", "relative-path"]
     run = ["--run", "--interface", "invalid-interface-for-no-io-test"]
-    live = run + socket + ["--arm-geometry", geometry, "--end-effector", "inspire_dfq"]
+    live = run + socket
 
     def rejected(args, expected):
         result = subprocess.run([binary, "--config-dir", config, *args], capture_output=True,

@@ -121,9 +121,8 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         self.assertTrue(node.parameters[-1]['sonic.enabled'])
         self.assertEqual(node.parameters[-1]['sonic.socket_path'], '/tmp/isolated-sonic.sock')
 
-    def test_sonic_standing_launch_only_requests_takeover_for_an_explicit_operator_start(self):
-        env = {'G1_WORKSPACE_ROOT': '/repo', 'G1_SONIC_ACTUATE': 'true',
-               'G1_SONIC_ARM_MODEL': '/site/hand.json'}
+    def test_sonic_live_launch_only_requests_takeover_for_an_explicit_operator_start(self):
+        env = {'G1_WORKSPACE_ROOT': '/repo', 'G1_SONIC_ACTUATE': 'true'}
         with patch.object(self.bridge, 'ExecuteProcess', side_effect=lambda **kw: SimpleNamespace(**kw)), \
                 patch.object(self.bridge, 'Node', side_effect=lambda **kw: SimpleNamespace(**kw)), \
                 patch.object(self.bridge, 'OnProcessExit', return_value=None), \
@@ -140,13 +139,8 @@ class NavigationLaunchConfigTests(unittest.TestCase):
                     self.assertIn('--release-motion', takeover.cmd)
                     self.assertEqual(takeover.output, 'both')
                     self.assertIn('--pdeathsig TERM', takeover.prefix)
-                    self.assertEqual(daemon.cmd[daemon.cmd.index('--arm-geometry')+1], '/site/hand.json')
-                    self.assertEqual(daemon.cmd[daemon.cmd.index('--end-effector')+1],
-                                     extra.get('G1_END_EFFECTOR', 'inspire_dfq'))
-                    if 'G1_SONIC_QUALIFICATION' in extra:
-                        self.assertEqual(daemon.cmd[daemon.cmd.index('--standing-qualification')+1], '/site/acceptance.json')
-                    else:
-                        self.assertNotIn('--standing-qualification', daemon.cmd)
+                    self.assertNotIn('--arm-geometry', daemon.cmd)
+                    self.assertNotIn('--standing-qualification', daemon.cmd)
 
         with patch.dict(os.environ, {'G1_WORKSPACE_ROOT': '/repo', 'G1_SONIC_ACTUATE': 'false'}, clear=True):
             with self.assertRaisesRegex(ValueError, 'requires a live SONIC'):

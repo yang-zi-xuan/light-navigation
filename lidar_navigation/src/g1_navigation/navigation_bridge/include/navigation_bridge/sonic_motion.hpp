@@ -183,7 +183,7 @@ public:
         item["speed_m_s"].asDouble(), item["turn_speed_rad_s"].asDouble()};
       const auto distance = std::hypot(s.forward, s.left);
       if (distance > 2.0 || std::abs(s.yaw) > kPi || (distance <= .04 && std::abs(s.yaw) <= .07) ||
-          s.speed <= 0 || s.speed > .4 || s.turn_speed <= 0 || s.turn_speed > .8)
+          s.speed <= 0 || s.speed > .4 || s.turn_speed <= 0 || s.turn_speed > 1.0)
         return rejected("direct_segment_outside_sonic_envelope");
       seconds += std::max(distance / s.speed, std::abs(s.yaw) / s.turn_speed);
       incoming.push_back(s);

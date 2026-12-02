@@ -29,7 +29,6 @@ class SonicPlanner {
     std::unique_ptr<mjModel, decltype(&mj_deleteModel)> model_{nullptr, mj_deleteModel};
     std::unique_ptr<mjData, decltype(&mj_deleteData)> data_{nullptr, mj_deleteData};
     std::vector<int> qids_;
-    std::array<std::array<double, 2>, 29> jointLimits_{};
     std::array<int,4> bodies_{};  // pelvis, left wrist yaw, right wrist yaw, torso
 
     mutable std::mutex mutex_;
@@ -67,7 +66,6 @@ public:
     Window advance(const std::vector<int>& steps);
     // FK of one planner frame -> 3-point targets in its root frame.
     ThreePoint threePoint(const Frame& frame);
-    bool withinJointLimits(const Joints& q) const;
     std::string error() const;
     const Json& config() const { return cfg_; }
     std::atomic<double> lastInferenceMs{0};
@@ -92,12 +90,11 @@ class TargetServer {
     std::atomic<bool> running_{false};
     mutable std::mutex mutex_;
     TargetPacket latest_;
-    uint64_t sequence_ = 0;
 public:
     explicit TargetServer(int port);
     ~TargetServer();
-    // Returns the merged latest packet and its sequence number (0 = nothing received yet).
-    TargetPacket latest(uint64_t& sequence) const;
+    TargetPacket latest() const;
+    void discard();
     static TargetPacket parse(const std::string& text, const TargetPacket& previous);
 };
 

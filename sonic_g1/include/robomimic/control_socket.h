@@ -1,7 +1,6 @@
 #pragma once
 
 #include "robomimic/planner.h"
-#include "robomimic/standing_arm.h"
 
 #include <deque>
 #include <optional>
@@ -10,6 +9,7 @@ namespace rm {
 
 struct ControlInput {
     std::uint64_t epoch = 0;
+    bool releasingHands = false;
     Eigen::Vector3d velocity = Eigen::Vector3d::Zero();
     TargetPacket targets;
 };
@@ -23,9 +23,6 @@ class ControlSocket {
 
     const std::string path_;
     const bool shadow_;
-    const std::optional<StandingArmLimits> standing_;
-    std::optional<ThreePoint> standingAnchor_;
-    double standingProofTime_ = 0;
     const std::string bootId_;
     int server_ = -1;
     int lock_ = -1;
@@ -58,14 +55,13 @@ class ControlSocket {
     void clear(const std::string& reason, bool release);
 
 public:
-    ControlSocket(std::string path, bool shadow, std::optional<StandingArmLimits> standing = {});
+    ControlSocket(std::string path, bool shadow);
     ~ControlSocket();
     ControlSocket(const ControlSocket&) = delete;
     ControlSocket& operator=(const ControlSocket&) = delete;
 
     ControlInput sample(bool ready, const std::string& mode, const std::string& reason, double time);
     bool allowsOutput(std::uint64_t epoch);
-    void checkStandingPalms(const ThreePoint& measured, const ThreePoint& predicted);
     void feedback(const ThreePoint* measured, const Joints* q, const PlannerCommand* applied,
                   bool released, double time);
 };

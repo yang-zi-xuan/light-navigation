@@ -61,12 +61,11 @@ SonicPlanner::SonicPlanner(const std::string& config,int threads,const std::stri
     require(bool(model_),std::string("Planner FK MJCF: ")+err);require(model_->nq==kQpos,"Planner FK must be floating G1/29");
     data_.reset(mj_makeData(model_.get()));
     const auto& motors = cfg_.at("motor_names");
-    require(motors.size() == jointLimits_.size(), "Expected 29 planner motor names");
-    for (std::size_t i = 0; i < motors.size(); ++i) {
-        const int id = mj_name2id(model_.get(), mjOBJ_JOINT, motors[i].get<std::string>().c_str());
-        require(id >= 0 && model_->jnt_limited[id], "Missing FK joint or limit");
+    require(motors.size() == Joints{}.size(), "Expected 29 planner motor names");
+    for (const auto& name : motors) {
+        const int id = mj_name2id(model_.get(), mjOBJ_JOINT, name.get<std::string>().c_str());
+        require(id >= 0, "Unknown FK joint");
         qids_.push_back(model_->jnt_qposadr[id]);
-        jointLimits_[i] = {model_->jnt_range[2*id], model_->jnt_range[2*id+1]};
     }
     const char* names[]={"pelvis","left_wrist_yaw_link","right_wrist_yaw_link","torso_link"};
     for(int k=0;k<4;++k){bodies_[k]=mj_name2id(model_.get(),mjOBJ_BODY,names[k]);require(bodies_[k]>=0,std::string("Unknown FK body ")+names[k]);}
@@ -221,12 +220,6 @@ ThreePoint SonicPlanner::threePoint(const Frame& frame) {
     return t;
 }
 
-bool SonicPlanner::withinJointLimits(const Joints& q) const {
-    for (std::size_t i = 0; i < q.size(); ++i)
-        if (!std::isfinite(q[i]) || q[i] < jointLimits_[i][0] || q[i] > jointLimits_[i][1]) return false;
-    return true;
-}
-
 TargetServer::TargetServer(int port) {
     socket_=::socket(AF_INET,SOCK_DGRAM,0);require(socket_>=0,"Target socket");
     timeval timeout{0,200000};setsockopt(socket_,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
@@ -240,13 +233,20 @@ TargetServer::TargetServer(int port) {
             if(n<=0)continue;
             try {
                 std::lock_guard<std::mutex> lock(mutex_);
-                latest_=parse(std::string(buffer.data(),n),latest_);latest_.stamp=now();++sequence_;
+                latest_=parse(std::string(buffer.data(),n),latest_);latest_.stamp=now();
             } catch(const std::exception& e) {std::cerr<<"[targets] ignored packet: "<<e.what()<<std::endl;}
         }
     });
 }
 TargetServer::~TargetServer(){running_=false;if(worker_.joinable())worker_.join();if(socket_>=0)::close(socket_);}
-TargetPacket TargetServer::latest(uint64_t& sequence) const {std::lock_guard<std::mutex> lock(mutex_);sequence=sequence_;return latest_;}
+TargetPacket TargetServer::latest() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return latest_;
+}
+void TargetServer::discard() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    latest_ = {};
+}
 TargetPacket TargetServer::parse(const std::string& text,const TargetPacket& previous) {
     Json j=Json::parse(text);TargetPacket p=previous;p.release=j.value("release",false);
     const char* keys[]={"left","right","head"};

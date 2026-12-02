@@ -3,7 +3,6 @@
 #include "interface/motion_handoff.h"
 #include "robomimic/planner.h"
 #include "robomimic/control_socket.h"
-#include "robomimic/standing_arm.h"
 #include "default_pose_return.hpp"
 #include "robomimic/shadow_physics.h"
 #include <algorithm>
@@ -26,7 +25,6 @@ struct Settings {
     bool checkHardware = false, skipModelSelfCheck = false;
     int domain = 0, threads = 4;
     std::string interface, backend = "onnx", config = "config", controlSocket;
-    std::string qualificationPath, armGeometry, endEffector;
 };
 
 Settings arguments(int argc, char** argv) {
@@ -43,12 +41,9 @@ Settings arguments(int argc, char** argv) {
         else if (name == "--control-socket") settings.controlSocket = value();
         else if (name == "--check-hardware-gate") settings.checkHardware = true;
         else if (name == "--no-dry-run") settings.skipModelSelfCheck = true;
-        else if (name == "--standing-qualification") {
-            settings.qualificationPath = value();
-            require(!settings.qualificationPath.empty(), "--standing-qualification requires a file path");
-        }
-        else if (name == "--arm-geometry") settings.armGeometry = value();
-        else if (name == "--end-effector") settings.endEffector = value();
+        // Accept the arguments sent by older installed launchers.
+        else if (name == "--standing-qualification" || name == "--arm-geometry" || name == "--end-effector")
+            value();
         else if (name == "--check-only") { settings.run = false; checkOnly = true; }
         else if (name == "--interface") settings.interface = value();
         else if (name == "--domain") settings.domain = std::stoi(value());
@@ -76,7 +71,6 @@ Settings arguments(int argc, char** argv) {
     if (settings.shadow && settings.controlSocket.empty()) settings.controlSocket = "/tmp/g1_sonic_outlet.sock";
     require(settings.controlSocket.empty() || settings.run || settings.shadow,
             "--control-socket requires --shadow or --run");
-    if (!settings.controlSocket.empty()) settings.udp = false;
     return settings;
 }
 
@@ -87,13 +81,11 @@ class Controller {
     TargetPacket button_;
     std::unique_ptr<TargetServer> targets_;
     const bool enableUdp_;
-    std::uint64_t targetSequence_ = 0;
     Output fixedPose_{};
     std::optional<Joints> fixedTorqueLimits_;
     Joints damping_{};
     bool buttonActive_ = false, buttonHeld_ = false, rearmHeld_ = false, manualLatched_ = false;
     ControlSocket* control_ = nullptr;
-    std::unique_ptr<ArmJointLimits> armJointLimits_;
     std::future<void> previousPlanner_;
     g1::DefaultPoseReturn startup_;
     ReadyPlannerButton plannerButton_;
@@ -101,15 +93,12 @@ class Controller {
     std::uint64_t outputEpoch_ = 0;
     double lastStickMotion_ = 0.;
 
-    void tickPlanner(const State& state, bool pressed, double time) {
-        Eigen::Vector3d stick(state.velocity[0], state.velocity[1], state.velocity[2]);
-        TargetPacket packet;
-        std::uint64_t sequence = 0;
-        if (targets_) packet = targets_->latest(sequence);
-        const bool fresh = sequence > targetSequence_;
-        if (fresh && packet.hasMove && time - packet.moveStamp < .5) stick = packet.move;
+    bool sticksMoving(const Eigen::Vector3d& stick) const {
         const double dead = planner_.config().value("dead_zone", .1);
-        const bool moving = std::abs(stick.x()) >= dead || std::abs(stick.y()) >= dead || std::abs(stick.z()) > dead;
+        return std::abs(stick.x()) >= dead || std::abs(stick.y()) >= dead || std::abs(stick.z()) > dead;
+    }
+
+    void updatePalmButton(bool pressed, bool moving, double time) {
         if (moving) { lastStickMotion_ = time; buttonActive_ = false; }
         if (pressed) {
             if (buttonActive_) buttonActive_ = false;
@@ -118,45 +107,52 @@ class Controller {
                 fault.clear();
             } else fault = "Center the sticks for 0.5 s before extending";
         }
+    }
+
+    void tickPlanner(const State& state, bool pressed, bool rearm, double time) {
+        Eigen::Vector3d stick(state.velocity[0], state.velocity[1], state.velocity[2]);
+        const bool manual = sticksMoving(stick);
+        ControlInput input;
+        bool useSocket = false;
+        if (control_) {
+            updatePalmButton(pressed, manual, time);
+            if (manual || buttonActive_) manualLatched_ = true;
+            if (rearm && !manual && time-lastStickMotion_ >= .5) {
+                buttonActive_ = false;
+                manualLatched_ = false;
+            }
+            const bool planned = planner_.ready();
+            input = control_->sample(planned && !manualLatched_, stateName,
+                manualLatched_ ? "manual_takeover" : planned ? "" : "first_plan_pending", time);
+            useSocket = !input.velocity.isZero(0) || input.targets.has[0] || input.targets.has[1] || input.releasingHands;
+            // A stop, ownership change, or active socket command supersedes older UDP commands.
+            if (targets_ && (manualLatched_ || useSocket || (outputEpoch_ && outputEpoch_ != input.epoch)))
+                targets_->discard();
+            outputEpoch_ = input.epoch;
+        }
+        TargetPacket packet;
+        if (targets_ && !manualLatched_ && !useSocket) packet = targets_->latest();
+        const bool udpMove = packet.hasMove && time-packet.moveStamp < .5 && !manual;
+        if (udpMove) stick = packet.move;
+        if (!control_) updatePalmButton(pressed, sticksMoving(stick), time);
         if (buttonActive_) {
-            if (!fresh) packet = {};
             packet.release = false;
             packet.has[0] = packet.hasRot[0] = true;
             packet.target.p[0] = button_.target.p[0];
             packet.target.q[0] = button_.target.q[0];
         }
-        driver_.tick(state, stick, (fresh || buttonActive_) ? &packet : nullptr, output);
-    }
+        const TargetPacket* targets = useSocket ? &input.targets : &packet;
+        if (control_ && !manualLatched_ && !udpMove)
+            driver_.tickVelocity(state, input.velocity, time, targets, output);
+        else
+            driver_.tick(state, stick, targets, output);
 
-    void tickIntegrated(const State& state, bool rearm, double time) {
-        const Eigen::Vector3d stick(state.velocity[0], state.velocity[1], state.velocity[2]);
-        const double dead = planner_.config().value("dead_zone", .1);
-        const bool manual = stick.cwiseAbs().maxCoeff() >= dead;
-        if (manual) {
-            manualLatched_ = true;
-            lastStickMotion_ = time;
-        } else if (rearm && time-lastStickMotion_ >= .5) {
-            manualLatched_ = false;
+        if (control_) {
+            Frame feedback;
+            feedback.q = state.q;
+            const auto measured = planner_.threePoint(feedback);
+            control_->feedback(&measured, &state.q, &driver_.applied(), !driver_.teleop(), time);
         }
-        const bool planned = planner_.ready();
-        const auto input = control_->sample(planned && !manualLatched_, stateName,
-            manualLatched_ ? "manual_takeover" : planned ? "" : "first_plan_pending", time);
-        outputEpoch_ = input.epoch;
-        if (manualLatched_ && armJointLimits_) driver_.tickVelocity(state, Eigen::Vector3d::Zero(), time, nullptr, output);
-        else if (manualLatched_) driver_.tick(state, stick, nullptr, output);
-        else driver_.tickVelocity(state, input.velocity, time, &input.targets, output);
-        require(planner_.withinJointLimits(output.q), "SONIC predicted command exceeds G1 joint limits");
-
-        Frame feedback;
-        feedback.q = state.q;
-        const auto measured = planner_.threePoint(feedback);
-        if (armJointLimits_) {
-            armJointLimits_->check(state.q, output.q);
-            Frame prediction;
-            prediction.q = output.q;
-            control_->checkStandingPalms(measured, planner_.threePoint(prediction));
-        }
-        control_->feedback(&measured, &state.q, &driver_.applied(), !driver_.teleop(), time);
     }
 
     void notifyUnready(const std::string& reason, double time) {
@@ -211,9 +207,8 @@ public:
         passive();
     }
 
-    void attach(ControlSocket& control, std::unique_ptr<ArmJointLimits> armJointLimits) {
+    void attach(ControlSocket& control) {
         control_ = &control;
-        armJointLimits_ = std::move(armJointLimits);
     }
     bool outputIsCurrent() const { return !control_ || control_->allowsOutput(outputEpoch_); }
 
@@ -303,7 +298,7 @@ public:
                     plannerStartRequested_ = false;
                     if (enableUdp_ && !targets_)
                         targets_ = std::make_unique<TargetServer>(planner_.config().at("target_port").get<int>());
-                    if (targets_) targets_->latest(targetSequence_);
+                    if (targets_) targets_->discard();
                     plannerNeedsJoin_ = true;
                     driver_.start(state, output);
                     lastStickMotion_ = time;
@@ -312,8 +307,7 @@ public:
                 }
             }
             if (stateName == "sonic_planner") {
-                if (control_) tickIntegrated(state, rearm, time);
-                else tickPlanner(state, pressed, time);
+                tickPlanner(state, pressed, rearm, time);
                 return;
             }
             notifyUnready(fault.empty() ? "operator_not_in_planner" : fault, time);
@@ -420,29 +414,15 @@ int main(int argc, char** argv) {
                          "  --backend onnx|tensorrt --config-dir PATH --threads N --domain N\n"
                          "  --release-motion --no-target-udp --no-cuda-graph\n"
                          "  --shadow [--control-socket PATH] | --check-hardware-gate\n"
-                         "  Integrated motors: --arm-geometry FILE --end-effector NAME [--standing-qualification FILE]\n"
                          "  --no-dry-run skips the startup model self-check for integrated hardware\n"
                          "Controls: Start=prepare startup pose, wait for ready, L1+Left=start planner, "
                          "L1+Right=resume arm control, L1+Y=left palm, F1=damping\n";
             return 0;
         }
         const auto settings = arguments(argc, argv);
-        std::optional<StandingArmLimits> standing;
-        std::unique_ptr<ArmJointLimits> armJointLimits;
-        if (settings.checkHardware || (settings.run && !settings.controlSocket.empty())) {
-            require(!settings.armGeometry.empty() && !settings.endEffector.empty(),
-                    "Integrated SONIC requires --arm-geometry and --end-effector");
-            standing = loadStandingArmLimits(settings.qualificationPath, settings.config, settings.armGeometry,
-                                             settings.endEffector, settings.backend);
-            const auto planner = readJson(settings.config + "/planner.json");
-            armJointLimits = std::make_unique<ArmJointLimits>(settings.armGeometry, settings.endEffector,
-                                                              planner.at("motor_names"));
-            if (settings.checkHardware) {
-                std::cout << "Stationary SONIC limits: "
-                          << (standing->fromSiteRecord ? "site record" : "built-in defaults")
-                          << ", hand: " << settings.endEffector << ". DDS closed." << std::endl;
-                return 0;
-            }
+        if (settings.checkHardware) {
+            std::cout << "SONIC integrated control available. DDS closed." << std::endl;
+            return 0;
         }
         if (settings.run) std::cout << "正在加载 SONIC 模型。" << std::endl;
         Controller controller(settings);
@@ -452,8 +432,8 @@ int main(int argc, char** argv) {
             controller.check();
         std::unique_ptr<ControlSocket> control;
         if (!settings.controlSocket.empty()) {
-            control = std::make_unique<ControlSocket>(settings.controlSocket, settings.shadow, standing);
-            controller.attach(*control, std::move(armJointLimits));
+            control = std::make_unique<ControlSocket>(settings.controlSocket, settings.shadow);
+            controller.attach(*control);
         }
         if (settings.shadow) runShadow(controller);
         else if (settings.run) runOnRobot(controller, settings);

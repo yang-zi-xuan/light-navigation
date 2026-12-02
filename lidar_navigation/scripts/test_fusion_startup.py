@@ -450,7 +450,9 @@ if sys.argv[1] == 'launch':
 
     def test_standalone_sonic_starts_one_motion_launch_and_owns_its_selection(self):
         (self.root/'sonic.json').write_text('{}')
-        self.env.update(G1_SONIC_CONFIG=str(self.root), G1_SONIC_BIN='/bin/true', TEST_CONSOLE_RESULT='1')
+        # A live launch should not run a second binary to validate a standing record.
+        self.env.update(G1_SONIC_CONFIG=str(self.root), G1_SONIC_BIN='/bin/false',
+                        G1_SONIC_QUALIFICATION='/missing/record.json', TEST_CONSOLE_RESULT='1')
         args = ['start', '--controller', 'sonic', '--actuate', '--no-dry-run']
         self.child = subprocess.Popen(['bash', str(self.entry), *args], env=self.env,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -472,36 +474,6 @@ if sys.argv[1] == 'launch':
         self.assertEqual(failure.returncode, 17, failure.stderr)
         self.assertEqual(len(self.events.read_text().splitlines()), 2)
         self.assertFalse((self.root/'runtime/controller.json').exists())
-
-    def test_sonic_hardware_preflight_uses_the_installed_hand_and_optional_record(self):
-        probe = self.root/'probe'
-        probe.write_text('#!/usr/bin/python3\nimport json, os, sys\n'
-                         'print(json.dumps([sys.argv[1:], os.environ["G1_SONIC_NO_DRY_RUN"]]))\nsys.exit(42)\n')
-        probe.chmod(0o755)
-        (self.root/'sonic.json').write_text('{}')
-        self.env.update(G1_SONIC_CONFIG=str(self.root), G1_SONIC_BIN=str(probe), G1_SONIC_NO_DRY_RUN='true')
-        self.env.pop('G1_SONIC_QUALIFICATION', None)
-        live = ['--controller', 'sonic', '--actuate']
-        for args, record, effector in ((live, None, 'inspire_dfq'),
-                                       (live + ['--no-dry-run'], None, 'inspire_dfq'),
-                                       (['--no-dry-run', '--end-effector', 'rubber_hand'] + live,
-                                        'field record.json', 'rubber_hand')):
-            with self.subTest(args=args):
-                env = {'G1_SONIC_QUALIFICATION': record} if record else {}
-                result = self.run_entry('start', *args, **env)
-                self.assertEqual(result.returncode, 42, result.stderr)
-                command, no_dry_run = json.loads(result.stdout)
-                self.assertEqual(no_dry_run, 'true' if '--no-dry-run' in args else 'false')
-                self.assertNotIn('--no-dry-run', command)
-                self.assertIn('--check-hardware-gate', command)
-                self.assertEqual(command[command.index('--end-effector')+1], effector)
-                self.assertNotIn('--run', command)
-                if record:
-                    self.assertEqual(Path(command[command.index('--standing-qualification')+1]),
-                                     Path.cwd()/record)
-                else:
-                    self.assertNotIn('--standing-qualification', command)
-                self.assertFalse(self.launched.exists())
 
     def test_default_start_selects_the_custom_controller(self):
         self.launch('--actuate')

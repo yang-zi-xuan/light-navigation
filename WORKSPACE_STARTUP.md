@@ -98,7 +98,7 @@ G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh 
 
 直接调用 `fusion_control.sh start` 或 `restart` 时，旧自研和官方模式默认启用运动输出。SONIC 实机模式需显式加 `--actuate`。本机使用 ROS 域 `0`、`eth0` 与 `config/g1_15_cyclonedds.xml`。
 
-## 用 SONIC Planner 实机站立控臂
+## 用 SONIC Planner 实机走行和控臂
 
 在 G1 #15 上先让吊架承重，松开手柄按键并让摇杆回中。在第一个终端启动运控。SONIC 加载模型后通过宇树接口请求官方运控释放电机，确认交权后进入阻尼。
 
@@ -106,9 +106,9 @@ G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh 
 G1_SONIC_BACKEND=tensorrt bash /home/unitree/astra-navigation/lidar_navigation/scripts/fusion_control.sh start --controller sonic --actuate --no-dry-run
 ```
 
-终端显示 `State: passive` 后按一下 `Start`。`preparing` 使用旧自研的回位曲线、站姿和关节增益。回位时间结束后显示 `State: ready` 并保持站姿。确认机器人已摆好，再按 `L1 + 方向键左` 启动 Planner。`F1` 切到阻尼。此模式只支持原地控臂。
+终端显示 `State: passive` 后按一下 `Start`。`preparing` 使用旧自研的回位曲线、站姿和关节增益。回位时间结束后显示 `State: ready` 并保持站姿。确认机器人已摆好，再按 `L1 + 方向键左` 启动 Planner。`F1` 切到阻尼。摇杆控制走行和转向，回中至少 0.5 秒后可用 `L1 + Y` 切换左手平掌预设。
 
-在第二个终端运行雷达定位与导航，可在命令末尾加 `--pocket3`。两边各自输出日志。运动桥使用雷达里程计确认站稳后，`robot_arm_move` 才会接受 `reference_point="sonic_palm"` 的实机目标。
+在第二个终端运行雷达定位与导航，可在命令末尾加 `--pocket3`。雷达为导航和定距位移提供里程计。`robot_arm_move` 使用 SONIC 的关节反馈，左右手分别提交 `reference_point="sonic_palm"` 的目标，走行时可同时跟踪。
 
 ```bash
 bash /home/unitree/astra-navigation/lidar_navigation/scripts/sonic_radar.sh
@@ -134,7 +134,7 @@ G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" G1_SONIC_BACKEND=tensorrt \
 用 `robot_query` 查询原请求，用 `robot_arm_release` 传入新的 `request_id`、`reason` 和
 `preview: true` 收手。坐标轴随骨盆，x 向前、y 向左、z 向上。目标代表腕部定义的虚拟掌心，
 规划和跟踪由 SONIC 统一完成。左右手可分别提交目标。预演反馈来自 MuJoCo，电机输出关闭。
-实机默认手掌运动范围和可选的现场实测配置见 [SONIC 运行说明](sonic_g1/README.md)。
+手柄、导航和掌心控制的使用方式见 [SONIC 运行说明](sonic_g1/README.md)。
 
 ## 使用官方运控与手臂
 

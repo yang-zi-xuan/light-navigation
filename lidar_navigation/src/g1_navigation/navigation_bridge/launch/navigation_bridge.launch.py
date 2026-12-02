@@ -159,16 +159,11 @@ def _start_sonic(parameters, values, fusion, takeover=False):
     if os.environ.get("G1_SONIC_ACTUATE") == "true":
         dds = values["dds"]
         command += ["--run", "--interface", str(dds["network_interface"]),
-                    "--domain", str(dds["domain_id"]),
-                    "--arm-geometry", os.environ["G1_SONIC_ARM_MODEL"],
-                    "--end-effector", os.environ.get("G1_END_EFFECTOR") or "inspire_dfq"]
+                    "--domain", str(dds["domain_id"])]
         if os.environ.get("G1_SONIC_NO_DRY_RUN") == "true":
             command.append("--no-dry-run")
         if takeover:
             command.append("--release-motion")
-        qualification = os.environ.get("G1_SONIC_QUALIFICATION")
-        if qualification:
-            command += ["--standing-qualification", qualification]
     else:
         if takeover:
             raise ValueError("sonic_takeover requires a live SONIC controller")

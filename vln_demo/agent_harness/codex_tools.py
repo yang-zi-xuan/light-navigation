@@ -77,10 +77,10 @@ def move_segment(controller):
             fields[axis].update(minimum=-2, maximum=2)
         fields["turn_deg"].update(minimum=-180, maximum=180)
         fields["speed_m_s"].update(
-            description="平移速度上限，单位 m/s。缺省 0.25，暂定上限 0.4。")
+            description="平移速度上限，单位 m/s。缺省 0.25，上限 0.4。")
         fields["turn_speed_deg_s"].update(
             maximum=limit["turn_deg_s"],
-            description="转向速度上限，单位 °/s。缺省 25，暂定上限约 46。")
+            description="转向速度上限，单位 °/s。缺省 25，上限约 57.3。")
         segment["description"] = (
             "相对该段实测起点的闭环位姿。平移合长不超过 2 米，转角不超过 180°。"
             "至少满足平移超过 4 厘米或转角超过 0.07 弧度。需要新鲜定位和沿途净空。")
@@ -231,6 +231,8 @@ def catalogue(camera=None, controller=None):
             angle: [other for other in angles if other != angle] for angle in angles}
         if controller == "sonic":
             arm_input = tools["robot_arm_move"]["inputSchema"]
+            arm_input["properties"]["speed_m_s"].update(
+                maximum=0.6, description="可选，掌心移动速度上限，单位 m/s。省略时采用 SONIC 默认掌速。")
             arm_input["required"].append("reference_point")
             arm_input["properties"]["reference_point"] = {
                 "type": "string", "enum": ["sonic_palm"], "description": "SONIC 在腕部定义的虚拟参考点。"}

@@ -72,13 +72,6 @@ set(G1_POSE_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../hiking_deploy_g1/instinct_on
 target_include_directories(sonic_planner PRIVATE "${G1_POSE_INCLUDE}")
 target_sources(sonic_planner PRIVATE src/robomimic/shadow_physics.cpp)
 target_link_libraries(sonic_planner PRIVATE sonic_runtime unitree_sdk2)
-find_path(G1_ARM_INCLUDE navigation_bridge/arm_kinematics.hpp
-  HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../lidar_navigation/src/g1_navigation/navigation_bridge/include" REQUIRED)
-find_path(ARM_JSON_INCLUDE json/json.h PATH_SUFFIXES jsoncpp REQUIRED)
-find_library(ARM_JSON_LIBRARY jsoncpp REQUIRED)
-target_sources(sonic_planner PRIVATE src/robomimic/standing_arm.cpp)
-target_include_directories(sonic_planner PRIVATE "${G1_ARM_INCLUDE}" "${ARM_JSON_INCLUDE}")
-target_link_libraries(sonic_planner PRIVATE "${ARM_JSON_LIBRARY}")
 enable_testing()
 add_test(NAME offline_startup COMMAND sonic_planner --check-only --config-dir "${CMAKE_CURRENT_SOURCE_DIR}/config")
 add_executable(test_motion_handoff tests/test_motion_handoff.cpp)
@@ -89,25 +82,18 @@ find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME startup_model_self_check_options
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_startup_options.py"
-            "$<TARGET_FILE:sonic_planner>" "${CMAKE_CURRENT_SOURCE_DIR}/config"
-            "${G1_ARM_INCLUDE}/../config/g1_arm_model.json")
+            "$<TARGET_FILE:sonic_planner>" "${CMAKE_CURRENT_SOURCE_DIR}/config")
   set_tests_properties(startup_model_self_check_options PROPERTIES TIMEOUT 60)
   add_test(NAME shadow_control_socket
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shadow_control.py"
             "$<TARGET_FILE:sonic_planner>" "${CMAKE_CURRENT_SOURCE_DIR}/config")
   set_tests_properties(shadow_control_socket PROPERTIES TIMEOUT 60)
 endif()
-add_executable(test_standing_arm tests/test_standing_arm.cpp src/robomimic/standing_arm.cpp)
-target_include_directories(test_standing_arm PRIVATE "${G1_ARM_INCLUDE}" "${ARM_JSON_INCLUDE}")
-target_link_libraries(test_standing_arm PRIVATE sonic_runtime "${ARM_JSON_LIBRARY}")
-add_test(NAME standing_arm_limits COMMAND test_standing_arm "${CMAKE_CURRENT_SOURCE_DIR}/config"
-  "${G1_ARM_INCLUDE}/../config/g1_arm_model.json")
-set_tests_properties(standing_arm_limits PROPERTIES TIMEOUT 15)
+add_executable(test_live_control_socket tests/test_live_control_socket.cpp)
+target_link_libraries(test_live_control_socket PRIVATE sonic_runtime)
+add_test(NAME live_control_socket COMMAND test_live_control_socket)
+set_tests_properties(live_control_socket PROPERTIES TIMEOUT 15)
 add_executable(test_startup_pose tests/test_startup_pose.cpp)
 target_include_directories(test_startup_pose PRIVATE include "${G1_POSE_INCLUDE}")
 add_test(NAME startup_pose_transition COMMAND test_startup_pose)
 set_tests_properties(startup_pose_transition PROPERTIES TIMEOUT 15)
-add_test(NAME standing_arm_preflight COMMAND sonic_planner --check-hardware-gate
-  --config-dir "${CMAKE_CURRENT_SOURCE_DIR}/config"
-  --arm-geometry "${G1_ARM_INCLUDE}/../config/g1_arm_model.json" --end-effector inspire_dfq)
-set_tests_properties(standing_arm_preflight PROPERTIES PASS_REGULAR_EXPRESSION "built-in defaults")

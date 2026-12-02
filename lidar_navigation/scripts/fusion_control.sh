@@ -134,23 +134,11 @@ case "$action" in
       export G1_SONIC_BACKEND="${G1_SONIC_BACKEND:-onnx}"
       export G1_SONIC_ACTUATE="$actuate"
       export G1_SONIC_NO_DRY_RUN="$no_dry_run"
-      export G1_SONIC_ARM_MODEL="$ROOT/src/g1_navigation/navigation_bridge/config/g1_arm_model.json"
       if [[ ! -x "$G1_SONIC_BIN" || ! -r "$G1_SONIC_CONFIG/sonic.json" ]]; then
         echo "SONIC binary or configuration is unavailable: $G1_SONIC_BIN / $G1_SONIC_CONFIG" >&2
         exit 1
       fi
       if [[ "$actuate" == true ]]; then
-        qualification=()
-        if [[ -n "${G1_SONIC_QUALIFICATION:-}" ]]; then
-          # ROS launch children may start in a different working directory.
-          if [[ "$G1_SONIC_QUALIFICATION" != /* ]]; then
-            export G1_SONIC_QUALIFICATION="$PWD/$G1_SONIC_QUALIFICATION"
-          fi
-          qualification=(--standing-qualification "$G1_SONIC_QUALIFICATION")
-        fi
-        "$G1_SONIC_BIN" --check-hardware-gate "${qualification[@]}" \
-          --arm-geometry "$G1_SONIC_ARM_MODEL" --end-effector "$end_effector" \
-          --backend "$G1_SONIC_BACKEND" --config-dir "$G1_SONIC_CONFIG"
         mkdir -p "$shared_locks"
         exec 18>"$shared_locks/sonic-motion.lock"
         flock -n 18 || { echo "已有运控或联合导航实例，请在原终端按 Ctrl+C 后再启动 SONIC。" >&2; exit 73; }
