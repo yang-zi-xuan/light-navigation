@@ -182,14 +182,19 @@ class LidarRosBridge:
             return {"available": False, "reason": "actuator_bridge_not_seen"}
         age = time.monotonic() - received
         fresh = bool(age <= 1.0 and value.get("sdk_status_fresh"))
-        available = bool(fresh and value.get("ready")
-                         and not value.get("manual_latched") and not value.get("remote_active")
-                         and not value.get("sdk_paused") and value.get("control_enabled", True))
+        enabled = bool(fresh and not value.get("manual_latched") and not value.get("remote_active")
+                       and not value.get("sdk_paused") and value.get("control_enabled", True))
+        available = bool(enabled and value.get("ready"))
         result = {"available": available, "age_s": round(age, 2), "manual_step": value.get("manual_step"),
                   "controller": outlet_controller(value)}
         if result["controller"] == "sonic":
+            walking = value.get("walking_available", True) is True
+            available = available and walking
             result.update(boot_id=value.get("boot_id"), motion_epoch=value.get("control_epoch"),
-                          shadow=bool(value.get("shadow")))
+                          shadow=value.get("shadow"), available=available, walking_available=walking,
+                          arm_available=enabled and value.get("arm_ready", value.get("ready")) is True)
+            if not walking:
+                result["scope"] = "stationary_sonic_palm"
         if result["controller"] == "official":
             state = value.get("controller_state")
             walking = bool(fresh and state == "walking")
@@ -221,6 +226,7 @@ class LidarRosBridge:
                                 "manual_takeover" if value.get("manual_latched") or value.get("remote_active") else
                                 "controller_not_ready" if value.get("controller_holding") else
                                 "paused" if value.get("sdk_paused") or not value.get("control_enabled", True) else
+                                "sonic_stationary_only" if result.get("walking_available") is False else
                                 "sdk_not_ready")
         return result
 
@@ -627,6 +633,8 @@ class LidarRosBridge:
         elif (value.get("operator_paused") or value.get("manual_latched") or value.get("sdk_paused")
               or value.get("remote_active")):
             value.update(lidar_available=False, lidar_reason="paused_or_takeover")
+        elif control and control.get("walking_available") is False:
+            value.update(lidar_available=False, lidar_reason="sonic_stationary_only")
         elif not value.get("fresh"):
             value.update(lidar_available=False, lidar_reason="localization_not_ready")
         elif _frozen is None and self.localization_jumping(value.get("map_session_id")):
@@ -786,6 +794,10 @@ class LidarRosBridge:
             return self.observe(payload.get("include_image", False), payload.get("view", "fused"))
         if op not in self.clients:
             return {"ok": False, "error": "unknown_navigation_operation"}
+        adds_motion = (op in ("manual_step", "set_lidar_goal") or
+                       (op in POINT_OPS and payload.get("operation") in (1, 2, 5)))
+        if adds_motion and hasattr(self, "lock") and self.control_status().get("walking_available") is False:
+            return {"ok": False, "accepted": False, "dispatched": False, "error": "sonic_stationary_only"}
         deferred = getattr(self, "deferred", None)
         if op == "query_lidar_goal" and deferred is not None:
             held = deferred.query(payload.get("goal_id", ""))

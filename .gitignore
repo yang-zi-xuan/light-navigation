@@ -65,6 +65,7 @@ events.out.tfevents.*
 *.tar.gz
 *.tgz
 *.onnx
+/sonic_g1/models/
 *.pt
 *.pth
 *.ckpt

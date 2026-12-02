@@ -253,6 +253,11 @@ def catalogue(camera=None, controller=None):
         tools["robot_arm_release"] = spec(
             describe("robot_arm_release"),
             {"request_id": ID, "reason": REASON}, ["request_id", "reason"])
+        if controller == "sonic":
+            for name in ("robot_arm_move", "robot_arm_release"):
+                tools[name]["inputSchema"]["properties"]["preview"] = {
+                    "type": "boolean", "default": False,
+                    "description": "true 将请求送给无电机输出的 SONIC 预演。预演接收合成关节反馈。"}
     if camera == "pocket3":
         tools.update({
             "robot_camera": spec(

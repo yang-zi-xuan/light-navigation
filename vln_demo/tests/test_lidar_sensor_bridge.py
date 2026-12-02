@@ -99,6 +99,19 @@ class LidarSensorBridgeTests(unittest.TestCase):
         # An outlet built before the sink was reported.
         self.assertEqual(self.control()["controller"], "unknown")
 
+    def test_sonic_standing_arm_and_walking_capabilities_are_independent(self):
+        settings = {"sink": "sonic", "ready": False, "arm_ready": True, "walking_available": False}
+        result = self.control(**settings)
+        self.assertFalse(result["available"])
+        self.assertTrue(result["arm_available"])
+        self.assertEqual(result["scope"], "stationary_sonic_palm")
+        self.assertEqual(result["reason"], "sonic_stationary_only")
+        for flag in ({"remote_active": True}, {"sdk_paused": True}, {"sdk_status_fresh": False}):
+            self.assertFalse(self.control(**settings, **flag)["arm_available"])
+        legacy = self.control(sink="sonic", ready=True)
+        self.assertTrue(legacy["available"])
+        self.assertTrue(legacy["arm_available"])
+
     def test_a_controller_that_cannot_walk_is_the_reported_reason(self):
         held = self.control(sink="loco", controller_holding=True, sdk_paused=True, ready=False,
                             controller_state="not_walking", fsm_id=1, fsm_mode=0)

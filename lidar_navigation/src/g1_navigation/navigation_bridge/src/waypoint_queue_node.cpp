@@ -60,7 +60,8 @@ public:
       wp::Item item;std::string reason;bool accepted=false;
       if(codex_adapter_&&!codex_adapter_->acceptsGoals()&&
          req->operation!=Manage::Request::REMOVE_IDS&&req->operation!=Manage::Request::CLEAR_ALL) {
-        res->accepted=false;res->reason="manual_or_operator_pause";res->state=state();return;
+        res->accepted=false;res->reason=codex_adapter_->stationarySonic()?"sonic_stationary_only":"manual_or_operator_pause";
+        res->state=state();return;
       }
       switch(req->operation) {
         case Manage::Request::ADD_INTERMEDIATE:

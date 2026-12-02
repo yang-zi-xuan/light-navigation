@@ -204,10 +204,11 @@ public:
     last_generation_=queue_.generation();reason_=reason;
   }
 
-  void bridgeState(bool manual_latched,bool remote_active,bool sdk_paused) {
-    const bool was=manual_latched_||remote_active_||sdk_paused_;
+  void bridgeState(bool manual_latched,bool remote_active,bool sdk_paused,bool stationary_sonic=false) {
+    const bool was=manual_latched_||remote_active_||sdk_paused_||stationary_sonic_;
     manual_latched_=manual_latched;remote_active_=remote_active;sdk_paused_=sdk_paused;
-    if((manual_latched_||remote_active_||sdk_paused_)&&!was) {
+    stationary_sonic_=stationary_sonic;
+    if((manual_latched_||remote_active_||sdk_paused_||stationary_sonic_)&&!was) {
       clearQueue();finishChange(barrier());
     }
   }
@@ -239,6 +240,7 @@ public:
     paused_=false;manual_latched_=false;sdk_paused_=false;reason_="resumed";
   }
   bool acceptsGoals() const {return !blocked();}
+  bool stationarySonic() const {return stationary_sonic_;}
 
   void controllerState(const std::string &session,std::uint64_t generation,bool has_goal,
                        bool has_path,double progress,const std::string &reason) {
@@ -332,7 +334,7 @@ public:
         result["owner_id"]=result["active_goal"]["owner_id"];
       }
     }
-    result["status"]=blocked()?(paused_||sdk_paused_?"paused":"manual"):
+    result["status"]=blocked()?(paused_||sdk_paused_?"paused":(stationary_sonic_?"stationary":"manual")):
       (result["active_goal"].isObject()?result["active_goal"]["status"].asString():(active?"accepted":"idle"));
     result["reason"]=blocked()?barrier():reason_;
     result["active_id"]=last_active_request_.empty()?Json::Value(Json::nullValue):Json::Value(last_active_request_);
@@ -465,16 +467,21 @@ private:
     result["relative_pose_stamp_ns"]=pose_.valid?Json::Value(Json::Int64(pose_.stamp_ns)):Json::Value(Json::nullValue);
     return result;
   }
-  bool blocked() const {return paused_||manual_latched_||remote_active_||sdk_paused_;}
+  bool blocked() const {return paused_||manual_latched_||remote_active_||sdk_paused_||stationary_sonic_;}
   std::string mapSession() const {return map_epoch_?session_+":map:"+std::to_string(map_epoch_):session_;}
-  std::string barrier() const {return paused_?"operator_pause":(sdk_paused_?"sdk_paused":"manual_takeover");}
+  std::string barrier() const {
+    if(paused_)return "operator_pause";
+    if(sdk_paused_)return "sdk_paused";
+    if(manual_latched_||remote_active_)return "manual_takeover";
+    return "sonic_stationary_only";
+  }
   void clearQueue(){if(clear_)clear_();else queue_.clear();}
   void finishChange(const std::string &reason){onChanged(reason);if(changed_)changed_(reason);}
   Queue &queue_;std::string session_;Changed changed_;std::function<void()> clear_;
   std::function<void()> replan_;bool step_active_{false};
   std::map<std::string,Record> records_;std::map<std::string,std::string> bindings_;
   std::string last_active_request_,last_request_,reason_{"ready"};std::uint64_t last_generation_{},map_epoch_{},point_sequence_{};
-  bool manual_latched_{false},remote_active_{false},sdk_paused_{false},paused_{false};
+  bool manual_latched_{false},remote_active_{false},sdk_paused_{false},paused_{false},stationary_sonic_{false};
   Pose pose_,previous_pose_,anchor_pose_;std::string previous_session_,restored_from_;
   bool lineage_valid_{false},restore_pending_{false};std::uint64_t restore_count_{};
 };
@@ -514,7 +521,9 @@ public:
         if(!reader->parse(message->data.data(),message->data.data()+message->data.size(),&value,&error)||!value.isObject()||
            !value["manual_latched"].isBool()||!value["remote_active"].isBool()||!value["sdk_paused"].isBool())return;
         // reason/freshness strings are historical diagnostics, never a latch.
-        core_.bridgeState(value["manual_latched"].asBool(),value["remote_active"].asBool(),value["sdk_paused"].asBool());
+        const auto &walking=value["walking_available"];
+        core_.bridgeState(value["manual_latched"].asBool(),value["remote_active"].asBool(),value["sdk_paused"].asBool(),
+                          value["sink"]=="sonic"&&walking.isBool()&&!walking.asBool());
         core_.manualStepObserved(value["manual_step"]);
         arm_inhibit_seen_ns_=value["arm_velocity_inhibited"].isBool()&&value["arm_velocity_inhibited"].asBool()&&
           value["sdk_status_fresh"].isBool()&&value["sdk_status_fresh"].asBool()?steadyNs():0;
@@ -567,6 +576,7 @@ public:
   }
   void onChanged(){core_.onChanged(state_().reason);publish();}
   bool acceptsGoals() const {return core_.acceptsGoals();}
+  bool stationarySonic() const {return core_.stationarySonic();}
   void noteExternalReplacement(const std::vector<std::string> &ids){core_.noteExternalReplacement(ids);publish();}
   void setPose(const Pose &pose){core_.setPose(pose);}
   void setReplan(std::function<void()> replan){core_.setReplan(std::move(replan));}

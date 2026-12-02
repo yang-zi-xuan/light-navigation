@@ -35,6 +35,17 @@ def check_transport(path):
     status = wait_status(path, lambda item: item["ready"] and "planner_input" in item, 45)
     assert status["shadow"] and status["qualification"] == "shadow_only", status
     assert status["planner_input"]["mode"] == 0, status
+    # Stand through the recurrent policy warm-up. The simulated feedback
+    # must evolve even before submitting a goal, and stay ready throughout.
+    initial = status["q_rad"]
+    changed = False
+    until = time.monotonic() + 3.0
+    while time.monotonic() < until:
+        time.sleep(.05)
+        status = rpc(path, "status")
+        assert status["ready"], status
+        changed |= any(abs(a-b) > 1e-4 for a, b in zip(initial, status["q_rad"]))
+    assert changed, "G1 shadow joint feedback stayed frozen"
     epoch = status["motion_epoch"]
     assert rpc(path, "heartbeat", motion_epoch=epoch)["ready"]
     assert rpc(path, "velocity", vx=0.16, vy=0.09, wz=0.2, lease_ms=201,
@@ -47,7 +58,7 @@ def check_transport(path):
                     motion_epoch=epoch)
         assert reply["accepted"] and reply["status"] == "tracking", reply
 
-    reply = rpc(path, "velocity", vx=0.16, vy=0.09, wz=0.2, lease_ms=200,
+    reply = rpc(path, "velocity", vx=0.16, vy=0.09, wz=0, lease_ms=200,
                 source="navigation", motion_epoch=epoch)
     assert reply["accepted"], reply
     moving = wait_status(path, lambda item: item.get("planner_input", {}).get("mode") == 1, 0.17)
@@ -55,13 +66,23 @@ def check_transport(path):
     speed = math.hypot(0.16, 0.09)
     assert math.isclose(command["target_vel"], speed, abs_tol=1e-6), command
     direction = command["movement_direction"]
-    assert math.isclose(direction[0], 0.16/speed, abs_tol=1e-6), command
-    assert math.isclose(direction[1], 0.09/speed, abs_tol=1e-6), command
-    assert command["facing_direction"][1] > 0, command
+    facing = command["facing_direction"]
+    # The simulated body may already have a small yaw relative to planner world.
+    forward = direction[0]*facing[0] + direction[1]*facing[1]
+    left = direction[1]*facing[0] - direction[0]*facing[1]
+    assert math.isclose(forward, 0.16/speed, abs_tol=.005), command
+    assert math.isclose(left, 0.09/speed, abs_tol=.005), command
     for side in ("left", "right"):
         hand = moving["hands"][side]
         assert hand["request_id"] == f"{side}-1" and hand["status"] == "tracking", hand
         assert hand["feedback_source"] == "synthetic", hand
+
+    assert rpc(path, "velocity", vx=0.16, vy=0.09, wz=0.2, lease_ms=200,
+               source="navigation", motion_epoch=epoch)["accepted"]
+    def turned(item):
+        current = item.get("planner_input", {}).get("facing_direction", [0, 0, 0])
+        return item["ready"] and facing[0]*current[1] - facing[1]*current[0] > 1e-4
+    wait_status(path, turned, .17)
 
     expired = wait_status(path, lambda item: item["motion_epoch"] != epoch and
                           item.get("planner_input", {}).get("mode") == 0, 1.2)

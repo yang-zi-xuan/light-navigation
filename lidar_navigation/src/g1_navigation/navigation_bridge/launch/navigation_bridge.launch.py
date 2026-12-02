@@ -153,7 +153,10 @@ def _start_sonic(parameters, values, fusion):
     if os.environ.get("G1_SONIC_ACTUATE") == "true":
         dds = values["dds"]
         command += ["--run", "--interface", str(dds["network_interface"]),
-                    "--domain", str(dds["domain_id"]), "--release-motion"]
+                    "--domain", str(dds["domain_id"]),
+                    "--standing-qualification", os.environ["G1_SONIC_QUALIFICATION"],
+                    "--arm-geometry", os.environ["G1_SONIC_ARM_MODEL"],
+                    "--end-effector", os.environ["G1_END_EFFECTOR"]]
     else:
         command += ["--shadow"]
     sonic = ExecuteProcess(cmd=command, output="screen")

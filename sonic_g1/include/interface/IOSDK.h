@@ -1,5 +1,6 @@
 #pragma once
 #include "interface/IOInterface.h"
+#include "interface/publication_guard.h"
 #include "common/gamepad.hpp"
 #include "robomimic/runtime.h"
 #include <unitree/robot/channel/channel_publisher.hpp>
@@ -11,7 +12,8 @@
 #include <thread>
 
 class IOSDK : public IOInterface {
-    unitree::robot::ChannelPublisherPtr<unitree_hg::msg::dds_::LowCmd_> publisher_;
+    unitree::robot::ChannelPtr<unitree_hg::msg::dds_::LowCmd_> publisher_;
+    std::unique_ptr<PublicationGuard> publications_;
     unitree::robot::ChannelSubscriberPtr<unitree_hg::msg::dds_::LowState_> subscriber_;
     std::mutex mutex_;
     LowlevelState state_;
@@ -29,6 +31,7 @@ class IOSDK : public IOInterface {
 public:
     IOSDK();
     ~IOSDK() override;
+    bool writerConflict() const { return publications_->lost(); }
     void recvState(LowlevelState* state) override;
     void sendCmd(const LowlevelCmd* cmd) override;
 };

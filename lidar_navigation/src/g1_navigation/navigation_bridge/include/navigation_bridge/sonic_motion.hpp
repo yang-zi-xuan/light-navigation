@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <poll.h>
@@ -83,6 +84,43 @@ inline bool fresh(const Pose &pose, std::int64_t now)
   return pose.received > 0 && now - pose.received <= 250000000;
 }
 
+// Require a continuous sequence of measured body poses. Summing increments
+// keeps an excursion that returned to its starting pose visible in the window.
+class StandingEvidence {
+public:
+  void clear() {samples_.clear();}
+
+  void observe(const Pose &pose) {
+    if (!std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.yaw) ||
+        !std::isfinite(pose.speed) || !std::isfinite(pose.turning) ||
+        std::abs(pose.speed) > .04 || std::abs(pose.turning) > .10 || pose.received <= 0) {
+      clear();
+      return;
+    }
+    if (!samples_.empty() && (pose.received <= samples_.back().received ||
+        pose.received - samples_.back().received > max_gap_ns || samples_.size() >= 512)) clear();
+    samples_.push_back(pose);
+    while (samples_.size() >= 2 && pose.received - samples_[1].received >= window_ns)
+      samples_.pop_front();
+  }
+
+  bool still(std::int64_t now) const {
+    if (samples_.empty() || now < samples_.back().received ||
+        now - samples_.back().received > max_gap_ns ||
+        samples_.back().received - samples_.front().received < window_ns) return false;
+    double travel = 0, yaw_change = 0;
+    for (std::size_t i = 1; i < samples_.size(); ++i) {
+      travel += std::hypot(samples_[i].x - samples_[i-1].x, samples_[i].y - samples_[i-1].y);
+      yaw_change += std::abs(wrap(samples_[i].yaw - samples_[i-1].yaw));
+    }
+    return travel <= .01 && yaw_change <= .03;
+  }
+
+private:
+  static constexpr std::int64_t window_ns = 300000000, max_gap_ns = 150000000;
+  std::deque<Pose> samples_;
+};
+
 inline Pose target(const Pose &start, const Segment &segment)
 {
   const auto c = std::cos(start.yaw), s = std::sin(start.yaw);
@@ -114,7 +152,7 @@ public:
 
   Json::Value submit(const Json::Value &request, const Pose &odom,
     const manual::Outlet &outlet, std::int64_t now, std::int64_t wall,
-    const std::function<bool()> &acquire_velocity = {})
+    const std::function<bool()> &acquire_velocity = {}, bool walking_available = true)
   {
     const auto id = request["request_id"].asString();
     const auto owner = request["owner_id"].asString();
@@ -127,6 +165,7 @@ public:
       replay["replayed"] = true;
       return replay;
     }
+    if (!walking_available) return rejected("sonic_stationary_only");
     if (!outlet.fresh || !outlet.ready || outlet.takeover || outlet.paused)
       return rejected("sonic_not_ready");
     if (!fresh(odom, now)) return rejected("direct_odometry_stale");

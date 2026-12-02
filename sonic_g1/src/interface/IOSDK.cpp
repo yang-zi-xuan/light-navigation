@@ -24,7 +24,10 @@ bool passive(const LowlevelCmd& cmd) {
 }
 IOSDK::IOSDK() {
     using namespace unitree::robot;
-    publisher_=std::make_shared<ChannelPublisher<unitree_hg::msg::dds_::LowCmd_>>("rt/lowcmd");publisher_->InitChannel();
+    publisher_=ChannelFactory::Instance()->CreateSendChannel<unitree_hg::msg::dds_::LowCmd_>("rt/lowcmd");
+    auto writer = publisher_->GetWriter()->GetNative().delegate()->get_ddsc_entity();
+    publications_ = std::make_unique<PublicationGuard>(writer, "rt/lowcmd");
+    publications_->waitForDiscovery();
     subscriber_=std::make_shared<ChannelSubscriber<unitree_hg::msg::dds_::LowState_>>("rt/lowstate");
     subscriber_->InitChannel([this](const void* p){receive(p);},1);
     writer_=std::thread([this]{write();});
@@ -32,7 +35,7 @@ IOSDK::IOSDK() {
 IOSDK::~IOSDK() {
     LowlevelCmd damping;for(auto& c:damping.motorCmd)c.Kd=8;
     sendCmd(&damping);std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    stop_=true;if(writer_.joinable())writer_.join();subscriber_->CloseChannel();publisher_->CloseChannel();
+    stop_=true;if(writer_.joinable())writer_.join();subscriber_->CloseChannel();
 }
 void IOSDK::recvState(LowlevelState* state) {
     std::lock_guard<std::mutex> lock(mutex_);*state=state_;
@@ -85,7 +88,10 @@ void IOSDK::write() {
                 else {dest.q()=c.q;dest.dq()=c.dq;dest.kp()=c.Kp;dest.kd()=c.Kd;dest.tau()=c.tau;}
             }
         }
-        if(valid) {msg.crc()=crc(&msg,(sizeof(msg)/4)-1);publisher_->Write(msg);}
+        if (valid) {
+            msg.crc()=crc(&msg,(sizeof(msg)/4)-1);
+            if (publications_->allowWrite()) publisher_->Write(msg, 0);
+        }
         next+=std::chrono::milliseconds(2);
         if(next<std::chrono::steady_clock::now())next=std::chrono::steady_clock::now();
         std::this_thread::sleep_until(next);

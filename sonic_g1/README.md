@@ -42,7 +42,41 @@ feedback and no DDS motor output. Use `G1_SONIC_BACKEND=tensorrt` to select
 TensorRT when the matching engines are provisioned. Default fusion startup
 continues to select the existing custom controller.
 
-The integrated hardware path rejects startup while exclusive whole-body writer
-ownership and simultaneous walking/arm swept clearance remain unqualified.
-A successful dry run establishes the software contract with the supplied
-models. It does not establish motor tracking, clearance or stopping distance.
+The shadow plant advances the floating-base G1 with gravity, two-foot contact
+and torque-limited PD actuation in MuJoCo. The hand point is fixed to each
+wrist yaw link. The encoder consumes two palm poses and a head reference. The
+decoder produces 29 motor targets. See the [operator example](../WORKSPACE_STARTUP.md#用-sonic-planner-预演手掌目标).
+Simulation receipts identify synthetic feedback and motor output as disabled.
+
+### Stationary hardware acceptance
+
+Integrated hardware requires an explicit `--actuate --controller sonic`,
+the installed hand profile (G1 #15 uses `--end-effector inspire_dfq`), and a
+site acceptance record in `.runtime/sonic/standing-arm-acceptance.json` at the
+repository root. The early check runs before the launcher takes over navigation.
+Select the same inference backend used for the measurements. A missing or
+mismatched record leaves the machine at the no-output validation stage.
+
+The operator records the envelope established in supervised, supported standing
+trials with the installed hand, mounted equipment and a clear workspace.
+Only fill this record from field measurements. The required JSON fields are:
+
+| Field | Measured value or identifier |
+| --- | --- |
+| `scope`, `robot_serial`, `end_effector`, `backend` | `stationary_sonic_palm`, device-tree serial without the terminating NUL, installed hand profile and inference backend |
+| `sha256` | Object mapping `executable`, `hand_geometry`, `kinematics`, `sonic.json`, `planner.json`, `fixedpose.json` and `passive.json` to the SHA-256 of the tested files. Hand geometry is the installed `g1_arm_model.json`. Kinematics is the XML referenced by `planner.json`. |
+| `verified` | Confirmed field results for `exclusive_motor_owner`, `stationary_sweep`, `handheld_takeover` and `damping_stop` (booleans). Include all permitted hand poses, speeds and installed equipment in the sweep. |
+| `palm_radius_m`, `palm_speed_m_s`, `palm_rotation_rad` | Tested radius around each initially measured standing palm, speed and angular excursion. Software ceilings are 0.15 m, 0.10 m/s and 0.5 rad. |
+| `position_tolerance_m`, `orientation_tolerance_rad`, `control_cycle_p99_ms` | Demonstrated tracking tolerances and measured 99th-percentile cycle duration under concurrent load. The control period is 20 ms. |
+| `simultaneous_hands` | Defaults to false. Enable only after qualifying both arms moving together. |
+
+Release the previous motor owner on site before starting this integration.
+The local physical controller selects fixed pose and arms the planner. The
+integrated path also watches publication discovery on `rt/lowcmd` and stops
+sending on a detected competing writer. DDS discovery is asynchronous. Physical
+control ownership and workspace clearance still require onsite confirmation.
+The stationary profile rejects walking velocities, requires fresh standing
+odometry for hand commands, and checks waist and arm samples between feedback
+and proposed commands against the installed joint and body geometry. `F1`
+retains the independent damping path. Hardware walking with a hand target
+requires a separate combined-motion validation.

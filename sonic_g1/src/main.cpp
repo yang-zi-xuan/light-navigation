@@ -2,6 +2,8 @@
 #include "interface/IOSDK.h"
 #include "robomimic/planner.h"
 #include "robomimic/control_socket.h"
+#include "robomimic/standing_arm.h"
+#include "robomimic/shadow_physics.h"
 #include <algorithm>
 #include <csignal>
 #include <iostream>
@@ -16,8 +18,10 @@ void stop(int) { running = 0; }
 
 struct Settings {
     bool run = false, shadow = false, graph = false, graphSet = false, release = false, udp = true;
+    bool checkHardware = false;
     int domain = 0, threads = 4;
     std::string interface, backend = "onnx", config = "config", controlSocket;
+    std::string qualificationPath, armGeometry, endEffector;
 };
 
 Settings arguments(int argc, char** argv) {
@@ -31,6 +35,10 @@ Settings arguments(int argc, char** argv) {
         if (name == "--run") settings.run = true;
         else if (name == "--shadow") settings.shadow = true;
         else if (name == "--control-socket") settings.controlSocket = value();
+        else if (name == "--check-hardware-gate") settings.checkHardware = true;
+        else if (name == "--standing-qualification") settings.qualificationPath = value();
+        else if (name == "--arm-geometry") settings.armGeometry = value();
+        else if (name == "--end-effector") settings.endEffector = value();
         else if (name == "--check-only") settings.run = false;
         else if (name == "--interface") settings.interface = value();
         else if (name == "--domain") settings.domain = std::stoi(value());
@@ -54,14 +62,9 @@ Settings arguments(int argc, char** argv) {
     require(settings.controlSocket.empty() || settings.run || settings.shadow,
             "--control-socket requires --shadow or --run");
     if (!settings.controlSocket.empty()) settings.udp = false;
+    require(!(settings.release && !settings.controlSocket.empty()),
+            "Integrated SONIC requires the previous motor owner to be released on site");
     return settings;
-}
-
-// Lead operator and hardware validation must establish independent publisher
-// exclusion and collision clearance over the combined walking/reaching sweep.
-// The software limit check alone cannot establish either condition.
-const char* hardwareQualificationProblem() {
-    return "SONIC hardware qualification unavailable: swept clearance and exclusive ownership unverified";
 }
 
 class Controller {
@@ -77,6 +80,8 @@ class Controller {
     int fixedSteps_ = 0;
     bool buttonActive_ = false, buttonHeld_ = false, plannerChordHeld_ = false, manualLatched_ = false;
     ControlSocket* control_ = nullptr;
+    std::unique_ptr<StandingClearance> clearance_;
+    bool startReleased_ = false;
     std::uint64_t outputEpoch_ = 0;
     double lastStickMotion_ = 0.;
 
@@ -121,13 +126,20 @@ class Controller {
         const auto input = control_->sample(planned && !manualLatched_, stateName,
             manualLatched_ ? "manual_takeover" : planned ? "" : "first_plan_pending", time);
         outputEpoch_ = input.epoch;
-        if (manualLatched_) driver_.tick(state, stick, nullptr, output);
+        if (manualLatched_ && clearance_) driver_.tickVelocity(state, Eigen::Vector3d::Zero(), time, nullptr, output);
+        else if (manualLatched_) driver_.tick(state, stick, nullptr, output);
         else driver_.tickVelocity(state, input.velocity, time, &input.targets, output);
         require(planner_.withinJointLimits(output.q), "SONIC predicted command exceeds G1 joint limits");
 
         Frame feedback;
         feedback.q = state.q;
         const auto measured = planner_.threePoint(feedback);
+        if (clearance_) {
+            checkClearance(state);
+            Frame prediction;
+            prediction.q = output.q;
+            control_->checkStandingPalms(measured, planner_.threePoint(prediction));
+        }
         control_->feedback(&measured, &state.q, &driver_.applied(), !driver_.teleop(), time);
     }
 
@@ -162,16 +174,24 @@ public:
     }
 
     void attach(ControlSocket& control) { control_ = &control; }
+    void qualifyStanding(const Settings& settings) {
+        clearance_ = std::make_unique<StandingClearance>(settings.armGeometry, settings.endEffector,
+                                                        planner_.config().at("motor_names"));
+    }
+    void checkClearance(const State& state) const {
+        if (!clearance_ || stateName == "passive") return;
+        require(planner_.withinJointLimits(output.q), "SONIC command exceeds G1 joint limits");
+        clearance_->check(state.q, output.q);
+    }
     bool outputIsCurrent() const { return !control_ || control_->allowsOutput(outputEpoch_); }
 
-    State startShadow() {
+    ShadowPhysics startShadow() {
         require(control_, "Missing shadow control socket");
-        State state;
         output = sonic_.defaultOutput();
-        state.q = output.q;
-        driver_.start(state, output);
+        ShadowPhysics plant(planner_.config(), output.q);
+        driver_.start(plant.state(), output);
         stateName = "sonic_planner";
-        return state;
+        return plant;
     }
 
     void check() {
@@ -215,13 +235,17 @@ public:
         const bool rearm = plannerHeld && !plannerChordHeld_ && command == UserCommand::SONIC_PLANNER;
         plannerChordHeld_ = plannerHeld;
         if (command == UserCommand::PASSIVE) {
+            startReleased_ = false;
             passive();
             notifyUnready("passive_or_low_state_fault", time);
             return;
         }
         try {
             validate(state);
-            if (command == UserCommand::START && stateName != "fixed") {
+            const bool startAllowed = !clearance_ || startReleased_;
+            if (keys == 0) startReleased_ = true;
+            if (command == UserCommand::START && stateName != "fixed" && startAllowed) {
+                startReleased_ = false;
                 planner_.halt();
                 fault.clear();
                 buttonActive_ = false;
@@ -229,7 +253,8 @@ public:
                 initial_ = state.q;
                 fixedSteps_ = 0;
             }
-            if (command == UserCommand::SONIC_PLANNER && stateName == "fixed" && fixedSteps_ >= 100) {
+            if (command == UserCommand::SONIC_PLANNER && (!clearance_ || rearm) &&
+                stateName == "fixed" && fixedSteps_ >= 100) {
                 if (enableUdp_ && !targets_)
                     targets_ = std::make_unique<TargetServer>(planner_.config().at("target_port").get<int>());
                 if (targets_) targets_->latest(targetSequence_);
@@ -250,9 +275,11 @@ public:
                 else tickPlanner(state, pressed, time);
                 return;
             }
-            notifyUnready("operator_not_in_planner", time);
+            checkClearance(state);
+            notifyUnready(fault.empty() ? "operator_not_in_planner" : fault, time);
         } catch (const std::exception& error) {
             fault = error.what();
+            startReleased_ = false;
             passive();
             notifyUnready(fault, time);
         }
@@ -273,13 +300,13 @@ void runOnRobot(Controller& controller, const Settings& settings) {
     std::signal(SIGTERM, stop);
     // The motion switcher uses the same initialized DDS channel as low-level I/O.
     unitree::robot::ChannelFactory::Instance()->Init(settings.domain, settings.interface);
-    if (settings.release) {
+    if (settings.release || !settings.controlSocket.empty()) {
         unitree::robot::b2::MotionSwitcherClient client;
         client.SetTimeout(5.0f);
         client.Init();
         std::string form, name;
         require(client.CheckMode(form, name) == 0, "Cannot query robot motion service");
-        if (!name.empty()) require(client.ReleaseMode() == 0, "Cannot release robot motion service");
+        if (settings.release && !name.empty()) require(client.ReleaseMode() == 0, "Cannot release robot motion service");
         require(client.CheckMode(form, name) == 0 && name.empty(), "Robot motion service is still active");
     }
 
@@ -290,6 +317,7 @@ void runOnRobot(Controller& controller, const Settings& settings) {
     auto next = std::chrono::steady_clock::now();
     unsigned ticks = 0;
     while (running) {
+        require(!io.writerConflict(), "SONIC motor writer conflict: output stopped");
         const double time = now();
         io.recvState(&low);
         State state;
@@ -328,12 +356,15 @@ void runOnRobot(Controller& controller, const Settings& settings) {
 void runShadow(Controller& controller) {
     std::signal(SIGINT, stop);
     std::signal(SIGTERM, stop);
-    const auto state = controller.startShadow();
+    auto plant = controller.startShadow();
+    Output applied = controller.output;
     auto next = std::chrono::steady_clock::now();
     unsigned ticks = 0;
-    std::cout << "SONIC shadow mode: model inference with synthetic joint feedback, DDS closed." << std::endl;
+    std::cout << "SONIC shadow mode: MuJoCo flat-floor feedback, DDS closed." << std::endl;
     while (running) {
-        controller.tick(state, UserCommand::NONE, 0, now());
+        controller.tick(plant.state(), UserCommand::NONE, 0, now());
+        if (controller.outputIsCurrent()) applied = controller.output;
+        plant.advance(applied);
         if (++ticks % 50 == 0) controller.report();
         next = std::max(next + std::chrono::milliseconds(20), std::chrono::steady_clock::now());
         std::this_thread::sleep_until(next);
@@ -348,21 +379,26 @@ int main(int argc, char** argv) {
                          "  --backend onnx|tensorrt --config-dir PATH --threads N --domain N\n"
                          "  --release-motion --no-target-udp --no-cuda-graph\n"
                          "  --shadow [--control-socket PATH] | --check-hardware-gate\n"
+                         "  Integrated motors: --standing-qualification FILE --arm-geometry FILE --end-effector NAME\n"
                          "Controls: Start=fixed, L1+Right=planner, L1+Y=left palm, F1=damping\n";
             return 0;
         }
-        if (argc == 2 && std::string(argv[1]) == "--check-hardware-gate") {
-            std::cerr << hardwareQualificationProblem() << std::endl;
-            return 1;
-        }
         const auto settings = arguments(argc, argv);
-        if (settings.run && !settings.controlSocket.empty())
-            throw std::runtime_error(hardwareQualificationProblem());
+        std::optional<StandingArmLimits> standing;
+        if (settings.checkHardware || (settings.run && !settings.controlSocket.empty())) {
+            standing = loadStandingArmLimits(settings.qualificationPath, settings.config, settings.armGeometry,
+                                             settings.endEffector, settings.backend);
+            if (settings.checkHardware) {
+                std::cout << "Stationary SONIC acceptance matches this deployment; DDS closed." << std::endl;
+                return 0;
+            }
+        }
         Controller controller(settings);
         controller.check();
         std::unique_ptr<ControlSocket> control;
         if (!settings.controlSocket.empty()) {
-            control = std::make_unique<ControlSocket>(settings.controlSocket, settings.shadow);
+            if (standing) controller.qualifyStanding(settings);
+            control = std::make_unique<ControlSocket>(settings.controlSocket, settings.shadow, standing);
             controller.attach(*control);
         }
         if (settings.shadow) runShadow(controller);

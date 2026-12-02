@@ -68,7 +68,9 @@
 
 `robot_arm_move` 作用于每只手的 SONIC 虚拟参考点，必须写 `reference_point="sonic_palm"`。目标在骨盆坐标系，前、左、上为正。先用 `robot_status` 看 `arm` 的左右手位姿和反馈来源。手部到位以实测关节正运动学回执为准，使用 `robot_query` 可查询同一请求。手指由独立工具控制，接触和抓取继续使用相应运控。
 
-左右手可独立保持，走行时也可提交手部目标。选择路线时要确认伸手后的净空。`robot_arm_release` 让两只手返回 Planner 的参考姿态，导航可以继续。`robot_stop` 同时取消路线、直控和手部目标。
+先查看 `robot_status` 中的运控范围。`scope="stationary_sonic_palm"` 表示本次配置只支持原地手掌目标，走行和导航目标会返回 `sonic_stationary_only`。支持走行的配置可以同时提交手部目标，伸手时需确认净空。`robot_arm_release` 交还手部目标，`robot_stop` 同时取消路线、直控和手部目标。
+
+使用无电机输出的 SONIC 预演时，在 `robot_arm_move` 和 `robot_arm_release` 请求中显式填写 `preview=true`。回执中的 `motor_output=false` 表示预演，`feedback_source="synthetic"` 表示合成反馈。预演的受理、跟踪和交还只反映模型状态，真机是否到位仍待实测。
 
 ## 雷达图说明
 
@@ -114,8 +116,8 @@ y_goal = pose.y + dx*sin(pose.yaw) + dy*cos(pose.yaw)
 | `robot_move` | 开环直控，需本会话的 `observation_token`。每段可组合 `forward_m`（前正，米）、`left_m`（左正，米）、`turn_deg`（左正，度，同 `yaw_deg`）。同段各项同时起止，前进加转向走弧线。1–3 段顺序执行，段间不停，末段停。默认上限为前进 1.0 m/s、后退 0.6、横移 0.5、转向约 90°/s。短距离、小角度降速更准。`plan` 给各段速度、时长和预计位移，雷达在线时 `predicted_end` 给预计停止的 map 位姿。距离越远误差越大，按画面衔接下一段，轻微偏差不影响任务时继续。台阶、坡道中途无安全停点，一次走完到下一处能停的地方。雷达在线时保留队列，直控结束后从当前位置重规划。手柄接管、暂停或运控出口断开会中断（`interrupted`）。观察模式不可用。 | <!--custom-->
 | `robot_move` | 开环直控，需本会话的 `observation_token`。每段可组合 `forward_m`（前正，米）、`left_m`（左正，米）、`turn_deg`（左正，度，同 `yaw_deg`）。同段各项同时起止，前进加转向走弧线。1–3 段顺序执行，段间不停，末段停。默认按各轴上限执行，上限见参数说明。短距离、小角度降速更准。`plan` 给各段速度、时长和预计位移，雷达在线时 `predicted_end` 给预计停止的 map 位姿。距离越远误差越大，按画面衔接下一段，轻微偏差不影响任务时继续。雷达在线时保留队列，直控结束后从当前位置重规划。手柄接管、暂停、官方运控离开行走状态或运控出口断开会中断（`interrupted`）。观察模式不可用。 | <!--official-->
 | `robot_move` | SONIC 定距直控，需本会话的 `observation_token`。1–3 段相对目标，前正、左正、逆时针为正，单位米和度。以新鲜里程计闭环执行，反馈失效时中止。使用 `robot_query` 获取实测位移、转角和剩余误差。 | <!--sonic-->
-| `robot_arm_move` | `side` 选手；`reference_point` 固定为 `sonic_palm`。`x/y/z` 为骨盆系米制坐标；同时给 `roll_deg/pitch_deg/yaw_deg` 可约束朝向。`relative=true` 以该手最新实测虚拟点为起点。回执受理后用 `robot_query` 验证实测到位。 | <!--sonic_arm-->
-| `robot_arm_release` | 清除 SONIC 的左右手目标，平滑回到 Planner 的参考姿态，导航可以继续。 | <!--sonic_arm-->
+| `robot_arm_move` | `side` 选手，`reference_point` 固定为 `sonic_palm`。`x/y/z` 为骨盆系米制坐标，同时给 `roll_deg/pitch_deg/yaw_deg` 可约束朝向。`relative=true` 以该手最新反馈为起点。预演需 `preview=true`，通过 `robot_query` 查询合成反馈。真机到位以实测为准。 | <!--sonic_arm-->
+| `robot_arm_release` | 清除 SONIC 的左右手目标，平滑回到 Planner 的参考姿态，导航可以继续。预演需 `preview=true`，交还回执反映模型状态。 | <!--sonic_arm-->
 | `robot_arm_move` | `side` 选手，`x/y/z` 为骨盆机身坐标（米）。同时给 `roll_deg/pitch_deg/yaw_deg` 可约束朝向，省略则只约束位置。`relative=true` 通常以当前手臂指令和实测腰姿算出的掌部位姿为起点，替换正在执行的轨迹时以停稳后的实测掌部位姿为起点。官方 IK 优先走直线，必要时规划绕行。 | <!--arm-->
 | `robot_arm_step` | 官方常规运控接入手臂后，可开环小幅走位。`forward_m`、`left_m`、`turn_deg` 分别以前移、左移、左转为正，可组合，至少一项非零。单次合成平移最多 0.10 米，转向最多 10°；合成线速度上限 0.2 m/s、转向上限 20°/s，一段连续执行后停止。先看清机身和手臂沿途净空，走完用新图核对位置。 | <!--arm-->
 | `robot_arm_release` | 等待已受理的放手动作结束，确认双臂实测已放下并停稳后，将双臂和腰交还官方运控并返回结果；未放下时拒绝交还。 | <!--arm-->

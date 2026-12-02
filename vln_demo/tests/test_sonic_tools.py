@@ -22,6 +22,7 @@ class FakeSonic:
         self.motion_epoch = 4
         self.boot_id = "sonic-boot-1"
         self.shadow = False
+        self.capabilities = {}
         self.ready = True
         self.drop_reply = False
 
@@ -31,7 +32,7 @@ class FakeSonic:
         if operation == "status":
             return {"ok": True, "mode": "sonic_planner", "ready": self.ready,
                     "shadow": self.shadow, "motion_epoch": self.motion_epoch, "boot_id": self.boot_id,
-                    "requests": self.requests, "hands": self.hands}
+                    "requests": self.requests, "hands": self.hands, **self.capabilities}
         if operation == "arm_move":
             if self.drop_reply:
                 return {"ok": False, "error": "sonic_reply_unavailable", "transport_unknown": True}
@@ -75,6 +76,7 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.bridge_requests = []
         self.control_available = True
         self.bridge_boot_id = self.sonic.boot_id
+        self.control_overrides = {}
         self.manual = False
         self.runtime = RobotRuntime(controller="sonic", request=self.bridge,
                                     sonic_request=self.sonic.request)
@@ -83,7 +85,8 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.bridge_requests.append(data)
         if data.get("op") == "lidar_state":
             return {"ok": True, "control": {"controller": "sonic", "available": self.control_available,
-                                             "boot_id": self.bridge_boot_id},
+                                             "boot_id": self.bridge_boot_id, "motion_epoch": self.sonic.motion_epoch,
+                                             "shadow": self.sonic.shadow, **self.control_overrides},
                     "operator_paused": self.manual}
         if data.get("op") == "cancel_lidar_goal":
             return {"ok": True, "cancelled": True}
@@ -105,6 +108,9 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("robot_arm_step", sonic)
         self.assertIn("robot_arm_step", official)
         self.assertNotIn("robot_arm_move", custom)
+        for name in ("robot_arm_move", "robot_arm_release"):
+            self.assertIn("preview", sonic[name]["inputSchema"]["properties"])
+            self.assertNotIn("preview", official[name]["inputSchema"]["properties"])
         old_payload = self.args()
         old_payload.pop("reference_point")
         validate("robot_arm_move", old_payload, official)
@@ -142,14 +148,57 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("arm_move", [call["op"] for call in self.sonic.calls])
         self.manual = False
         self.sonic.shadow = True
-        receipt = await self.tool("robot_arm_move", self.args())
-        self.sonic.requests[receipt["command_id"]]["status"] = "reached"
+        denied = await self.tool("robot_arm_move", self.args())
+        self.assertEqual(denied["error"], "sonic_shadow_requires_preview")
+        self.sonic.hands["left"]["feedback_source"] = "synthetic"
+        receipt = await self.tool("robot_arm_move", {**self.args(), "preview": True, "relative": True})
+        self.assertTrue(receipt["preview"])
+        self.assertFalse(receipt["motor_output"])
+        self.assertTrue(self.sonic.calls[-1]["preview"])
+        self.assertEqual(receipt["feedback_source"], "synthetic")
+        self.assertAlmostEqual(self.sonic.calls[-1]["position_m"][0], .5)
+        self.sonic.requests[receipt["command_id"]].update(status="reached", reason="measured_joint_fk")
         status = await self.tool("robot_query", {"request_id": "hand1"})
         self.assertFalse(status["completed"])
         self.assertEqual(status["status"], "tracking")
+        self.assertEqual(status["reason"], "synthetic_feedback")
+        self.assertFalse(status["motor_output"])
         stale = await self.tool("robot_status", {})
         self.assertTrue(stale["arm"]["shadow"])
         self.assertEqual(stale["arm"]["reference_point"], "sonic_palm")
+
+    async def test_preview_fences_move_and_release_on_the_same_ready_shadow_instance(self):
+        for name, data in (("robot_arm_move", self.args()),
+                           ("robot_arm_release", {"request_id": "release", "reason": "test"})):
+            args = {**data, "preview": True}
+            self.sonic.shadow = False
+            self.assertEqual((await self.tool(name, args))["error"], "sonic_preview_requires_shadow")
+            self.sonic.shadow = True
+            self.assertEqual((await self.tool(name, data))["error"], "sonic_shadow_requires_preview")
+            self.manual = True
+            self.assertEqual((await self.tool(name, args))["error"], "sonic_not_ready")
+            self.manual = False
+            for field, value in (("boot_id", "previous-instance"), ("motion_epoch", 0), ("shadow", False)):
+                self.control_overrides = {field: value}
+                self.assertEqual((await self.tool(name, args))["error"], "sonic_shadow_bridge_mismatch")
+            self.control_overrides.clear()
+        self.assertTrue(all(call["op"] == "status" for call in self.sonic.calls))
+        args = {**self.args(), "preview": True}
+        accepted = await self.tool("robot_arm_move", args)
+        self.sonic.motion_epoch += 1
+        queried = await self.tool("robot_query", {"request_id": args["request_id"]})
+        self.assertTrue(accepted["accepted"])
+        self.assertEqual(queried["status"], "aborted")
+        self.assertFalse(queried["completed"])
+        release = await self.tool("robot_arm_release", {"request_id": "release", "reason": "test", "preview": True})
+        self.assertTrue(release["accepted"])
+        self.assertFalse(release["motor_output"])
+        for hand in self.sonic.hands.values():
+            hand["status"] = "released"
+        released = await self.tool("robot_query", {"request_id": "release"})
+        self.assertEqual(released["status"], "released")
+        self.assertFalse(released["completed"])
+        self.assertFalse(released["motor_output"])
 
     async def test_release_keeps_navigation_while_stop_cancels_both(self):
         await self.tool("robot_arm_move", self.args())
@@ -166,6 +215,21 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("cancel_lidar_goal", [call.get("op") for call in self.bridge_requests])
         arm = await self.tool("robot_query", {"request_id": "hand1"})
         self.assertFalse(arm["completed"])
+
+    async def test_stationary_profile_accepts_arm_but_no_walking_or_route_goals(self):
+        self.control_available = False
+        self.control_overrides = {"walking_available": False, "arm_available": True}
+        self.sonic.capabilities = {"walking_available": False, "standing_envelope": {"speed_m_s": .08}}
+        arm = await self.tool("robot_arm_move", self.args())
+        self.assertTrue(arm["accepted"])
+        self.assertEqual(arm["scope"], "stationary_sonic_palm")
+        self.assertEqual(self.sonic.calls[-1]["speed_m_s"], .08)
+        for tool, args in (("robot_goal", {"x": 1, "y": 0}),
+                           ("robot_move", {"segments": [{"forward_m": .1}], "observation_token": "seen"})):
+            result = await self.tool(tool, {"request_id": "walk", "reason": "test", **args})
+            self.assertEqual(result["error"], "sonic_stationary_only")
+            self.assertFalse(result["dispatched"])
+        self.assertTrue(all(op["op"] == "lidar_state" for op in self.bridge_requests))
 
     async def test_close_cancels_only_the_closing_sessions_hand(self):
         result = await self.tool("robot_arm_move", self.args())

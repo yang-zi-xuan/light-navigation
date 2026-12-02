@@ -98,9 +98,31 @@ G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh 
 
 直接调用 `fusion_control.sh start` 或 `restart` 时默认启用运动输出，观察模式必须明确加 `--no-actuate`。本机使用 ROS 域 `0`、`eth0` 与 `config/g1_15_cyclonedds.xml`；不要套用其他机器的通信配置。
 
+## 用 SONIC Planner 预演手掌目标
+
+G1 #15 上运行以下命令。保持终端打开，在另一个机载终端或 VS Code 远程窗口连接导航工具。
+
+```bash
+cd /home/unitree/astra-navigation/lidar_navigation
+G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" G1_SONIC_BACKEND=tensorrt \
+  bash scripts/fusion_control.sh start --controller sonic --no-actuate
+```
+
+在模型客户端重新连接导航工具后，调用 `robot_arm_move` 时传 `preview: true` 和
+`reference_point: "sonic_palm"`。例如将左掌相对当前模拟位置上移 2 厘米：
+
+```json
+{"request_id":"sonic-left-up-01","reason":"预演左掌上移","side":"left","relative":true,"x":0,"y":0,"z":0.02,"reference_point":"sonic_palm","preview":true}
+```
+
+用 `robot_query` 查询原请求，用 `robot_arm_release` 传入新的 `request_id`、`reason` 和
+`preview: true` 收手。坐标轴随骨盆，x 向前、y 向左、z 向上。目标代表腕部定义的虚拟掌心，
+规划和跟踪由 SONIC 统一完成。左右手可分别提交目标。预演反馈来自 MuJoCo，电机输出关闭。
+现场实测、站立模式的准入与限制见 [SONIC 运行说明](sonic_g1/README.md)。
+
 ## 使用官方运控与手臂
 
-机器人有两种底层运控，一次任务只用一种，由操作员在启动雷达运动模式时选定：
+一次任务只选一种底层运控。下表列出原有两种运控，SONIC 的启动方法见上一节。
 
 | | 自研运控（默认） | 官方运控 |
 | --- | --- | --- |

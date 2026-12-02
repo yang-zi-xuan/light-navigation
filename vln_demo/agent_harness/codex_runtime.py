@@ -175,7 +175,8 @@ class RobotRuntime:
         official = control.get("official") or {}
         live_official = control.get("controller") == "official" and (
             official.get("arm_sdk_available") is True or official.get("walking") is True)
-        if (control.get("available") or live_official) and control.get("controller") in CONTROLLERS:
+        live_sonic = control.get("controller") == "sonic" and control.get("arm_available") is True
+        if (control.get("available") or live_official or live_sonic) and control.get("controller") in CONTROLLERS:
             selected = control["controller"]
         if selected != self.controller:
             self.controller = selected
@@ -308,6 +309,9 @@ class RobotRuntime:
         if self.controller == "sonic":
             report["sonic_ready"] = arm.get("ready") is True
             report["sonic_shadow"] = arm.get("shadow")
+            if control.get("walking_available") is False:
+                report["scope"] = "stationary_sonic_palm"
+                steps.append("当前 SONIC 配置只接受原地手臂目标。")
             if mode and mode != "sonic":
                 steps.append("当前运动出口未选择 SONIC。")
         if not mode:
@@ -545,6 +549,12 @@ class RobotRuntime:
                 return {**self.records[rid]["receipt"], "replayed": True}
             if any(r["receipt"].get("command_outcome_unknown") for r in self.records.values() if r["owner"] == self.owner):
                 return failure("unresolved_motion: query or stop before a new command")
+            sonic_state = None
+            if planned_for == "sonic" and self.backend == "lidar" and name != "robot_remove_waypoints":
+                sonic_state = await self.state()
+                control = sonic_state.get("control") or {}
+                if control.get("controller") == "sonic" and control.get("walking_available") is False:
+                    return failure("sonic_stationary_only", dispatched=False, scope="stationary_sonic_palm")
             relative_goal = None
             if relative:
                 forward = float(args.get("forward_m", 0))
@@ -574,7 +584,7 @@ class RobotRuntime:
                     return failure("direct_backend_single_segment", dispatched=False)
             token = args.get("observation_token")
             if relative and not direct and token is None:
-                token = self.bind(await self.state())
+                token = self.bind(sonic_state if sonic_state is not None else await self.state())
                 if token is None:
                     return failure("relative_goal_pose_unavailable", dispatched=False)
             # A manual step requires an observation of this owner. A relative
@@ -1018,6 +1028,8 @@ class RobotRuntime:
             return {"state": arm.get("mode"), "ready": arm.get("ready") is True,
                     "reason": arm.get("reason"), "shadow": arm.get("shadow"),
                     "qualification": arm.get("qualification"), "frame": "pelvis",
+                    **({"scope": "stationary_sonic_palm", "standing_envelope": arm.get("standing_envelope")}
+                       if arm.get("walking_available") is False else {}),
                     "reference_point": "sonic_palm", "hands": arm.get("hands", {})}
         result = {"engaged": bool(arm.get("engaged")), "state": arm.get("state"),
                   "end_effector": arm.get("end_effector"), "frame": "body"}
@@ -1725,6 +1737,7 @@ class RobotRuntime:
 
     async def submit_sonic_arm(self, tool, args):
         release = tool == "robot_arm_release"
+        preview = args.get("preview") is True
         request_id = args["request_id"]
         signature = json.dumps([tool, args], sort_keys=True, allow_nan=False)
         fence = self.arm_stop_generation
@@ -1740,7 +1753,7 @@ class RobotRuntime:
                     record["backend"] in ("sonic_arm", "sonic_arm_release") and record["owner"] == self.owner
                     and record["receipt"].get("command_outcome_unknown") for record in self.records.values()):
                 return failure("unresolved_sonic_arm_motion: query or stop before a new command", dispatched=False)
-            if release:
+            if release and not preview:
                 outlet = await self.sonic_rpc({"op": "status"})
             else:
                 state, outlet = await asyncio.gather(self.state(), self.sonic_rpc({"op": "status"}))
@@ -1748,10 +1761,22 @@ class RobotRuntime:
                 return failure("sonic_arm_cancelled_before_dispatch", dispatched=False)
             if not outlet.get("ok"):
                 return failure(outlet.get("error", "sonic_unavailable"), dispatched=False)
-            if not release:
+            shadow = outlet.get("shadow")
+            if type(shadow) is not bool:
+                return failure("sonic_output_mode_unknown", dispatched=False)
+            if shadow != preview:
+                return failure("sonic_shadow_requires_preview" if shadow else "sonic_preview_requires_shadow",
+                               dispatched=False, shadow=shadow)
+            if not release or preview:
                 control = state.get("control") or {}
-                if (control.get("controller") != "sonic" or control.get("available") is not True or
+                if preview and (control.get("shadow") is not True or
+                                control.get("boot_id") != outlet.get("boot_id") or
+                                type(control.get("motion_epoch")) is not int or
+                                control["motion_epoch"] != outlet.get("motion_epoch")):
+                    return failure("sonic_shadow_bridge_mismatch", dispatched=False)
+                if (control.get("controller") != "sonic" or control.get("arm_available", control.get("available")) is not True or
                         any(state.get(key) for key in ("manual_latched", "remote_active", "operator_paused")) or
+                        any(outlet.get(key) for key in ("manual_latched", "remote_active")) or
                         outlet.get("ready") is not True or
                         control.get("boot_id", outlet.get("boot_id")) != outlet.get("boot_id") or
                         control.get("motion_epoch", outlet.get("motion_epoch")) != outlet.get("motion_epoch") or
@@ -1763,13 +1788,25 @@ class RobotRuntime:
                 return failure("sonic_motion_epoch_unavailable", dispatched=False)
             wire_id = hashlib.sha256((self.owner + ":" + request_id).encode()).hexdigest()[:32]
             data = {} if release else hand_target(args, outlet)
-            if not release:
-                data.setdefault("speed_m_s", ARM_DEFAULT_SPEED_M_S)
+            if not release and "speed_m_s" not in data:
+                speed = ARM_DEFAULT_SPEED_M_S
+                envelope = outlet.get("standing_envelope")
+                if isinstance(envelope, dict):
+                    limit = envelope.get("speed_m_s")
+                    if not self.pose_number(limit) or limit <= 0:
+                        return failure("sonic_standing_speed_unavailable", dispatched=False)
+                    speed = min(speed, limit)
+                data["speed_m_s"] = speed
             payload = {"op": "arm_release" if release else "arm_move", "request_id": wire_id,
                        "boot_id": boot_id, "motion_epoch": outlet["motion_epoch"], **data}
             metadata = {"request_id": request_id, "command_id": wire_id, "completed": False,
                         "controller": "sonic", "frame": "pelvis", "reference_point": "sonic_palm",
-                        "shadow": outlet.get("shadow") is True}
+                        "shadow": shadow}
+            if preview:
+                payload["preview"] = True
+                metadata.update(preview=True, motor_output=False, feedback_source="synthetic")
+            if outlet.get("walking_available") is False:
+                metadata["scope"] = "stationary_sonic_palm"
             if not release:
                 metadata.update(side=args["side"], target={key: value for key, value in data.items() if key != "side"})
             # Persist a pending receipt so retrying with the same logical request
@@ -1802,6 +1839,9 @@ class RobotRuntime:
         hands = reply.get("hands") or {}
         if reply.get("boot_id") != record.get("boot_id"):
             remotely_tracked = {"status": "aborted", "reason": "sonic_restarted"}
+        elif receipt.get("preview") and (reply.get("shadow") is not True or
+                                         reply.get("motion_epoch") != record["motion_epoch"]):
+            remotely_tracked = {"status": "aborted", "reason": "sonic_preview_session_changed"}
         if remotely_tracked is None:
             if reply.get("motion_epoch") != record["motion_epoch"]:
                 remotely_tracked = {"status": "aborted", "reason": "motion_epoch_changed"}
@@ -1825,9 +1865,12 @@ class RobotRuntime:
             completed = status == "released" and physical_feedback
         if status == "reached" and not completed:
             status = "tracking"
+        reason = remotely_tracked.get("reason")
+        if receipt["shadow"] and reason == "measured_joint_fk":
+            reason = "synthetic_feedback"
         record["receipt"] = {**receipt, "ok": status not in {"aborted", "rejected", "cancelled", "superseded"},
                              "accepted": True, "status": status, "completed": completed,
-                             "command_outcome_unknown": False, "reason": remotely_tracked.get("reason")}
+                             "command_outcome_unknown": False, "reason": reason}
         record["receipt"].pop("feedback", None)
         if measured is not None and measured.get("request_id") == record["wire_id"]:
             record["receipt"]["feedback"] = measured

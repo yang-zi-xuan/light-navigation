@@ -119,6 +119,13 @@ int main() {
   core.bridgeState(false,false,false);
   check(core.acceptsGoals()&&!queue.hasFinal(),"release does not replay cleared motion");
   check(!core.submit(single("manual-rejected"))["accepted"].asBool(),"retry of rejected request cannot become a fresh command");
+  core.submit(single("stationary-before"));core.bridgeState(false,false,false,true);
+  check(!queue.hasFinal()&&!core.acceptsGoals(),"stationary SONIC clears an old walk and holds future goals");
+  check(core.submit(single("stationary-move"))["reason"]=="sonic_stationary_only","stationary mode reports its scope");
+  core.confirmedResume();
+  check(!core.acceptsGoals(),"resume cannot enable walking on a stationary policy");
+  core.bridgeState(false,false,false);
+  check(core.acceptsGoals()&&!queue.hasFinal(),"a walking controller can accept a new route");
   core.submit(single("pause-before"));core.pause();
   check(!queue.hasFinal()&&!core.acceptsGoals(),"explicit pause clears and holds");
   core.bridgeState(false,false,false);check(!core.acceptsGoals(),"bridge release does not undo explicit pause");
