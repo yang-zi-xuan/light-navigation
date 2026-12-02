@@ -13,12 +13,12 @@ StandingArmLimits loadStandingArmLimits(const std::string& path, const std::stri
                                         const std::string& geometry, const std::string& effector,
                                         const std::string& backend);
 
-class StandingClearance {
+class ArmJointLimits {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 public:
-    StandingClearance(const std::string& geometry, const std::string& effector, const Json& motorNames);
-    ~StandingClearance();
+    ArmJointLimits(const std::string& geometry, const std::string& effector, const Json& motorNames);
+    ~ArmJointLimits();
     void check(const Joints& measured, const Joints& commanded) const;
 };
 }

@@ -43,7 +43,7 @@ Json request(const std::string& path, const Json& message) {
     return Json::parse(answer);
 }
 
-void recordAndGeometry(const std::string& root, const std::string& config, const std::string& model) {
+void recordAndJointLimits(const std::string& root, const std::string& config, const std::string& model) {
     const auto recordPath = root + "/invalid.json";
     auto load = [&] { loadStandingArmLimits(recordPath, config, model, "inspire_dfq", "onnx"); };
     mustThrow(load, "missing");
@@ -52,10 +52,17 @@ void recordAndGeometry(const std::string& root, const std::string& config, const
     mustThrow(load, "does not match");
 
     auto names = readJson(config + "/planner.json").at("motor_names");
-    StandingClearance guard(model, "inspire_dfq", names);
+    ArmJointLimits guard(model, "inspire_dfq", names);
     auto fixed = readJson(config + "/fixedpose.json").at("default_angles").get<Joints>();
     guard.check(fixed, fixed);
-    // These two clear poses have an obstructed sweep between them.
+    // The shared DFQ model places these poses in lower_body/other_arm and torso/head/chest_devices.
+    Joints hanging{}, acrossChest{};
+    hanging[18] = hanging[25] = 1.35f;
+    acrossChest[17] = -1.3f;
+    acrossChest[18] = -.6f;
+    guard.check(hanging, acrossChest);
+    guard.check(acrossChest, hanging);
+    // This sweep intersects a navigation keep-out volume while staying within SONIC's joint limits.
     Joints start{};
     start[15] = start[22] = .35f;
     start[16] = .18f;
@@ -65,11 +72,12 @@ void recordAndGeometry(const std::string& root, const std::string& config, const
     std::copy(alternate.begin(), alternate.end(), other.begin() + 15);
     guard.check(start, start);
     guard.check(other, other);
-    mustThrow([&] { guard.check(start, other); }, "swept arm clearance");
+    guard.check(start, other);
     other[18] = 6;
     mustThrow([&] { guard.check(fixed, other); }, "limit");
+    mustThrow([&] { guard.check(other, fixed); }, "limit");
     std::swap(names[15], names[16]);
-    mustThrow([&] { StandingClearance invalid(model, "inspire_dfq", names); }, "order");
+    mustThrow([&] { ArmJointLimits invalid(model, "inspire_dfq", names); }, "order");
 }
 
 void standingSocket(const std::string& path, const StandingArmLimits& limits) {
@@ -168,7 +176,7 @@ int main(int argc, char** argv) {
     if (!mkdtemp(root)) return 2;
     int result = 0;
     try {
-        recordAndGeometry(root, argv[1], argv[2]);
+        recordAndJointLimits(root, argv[1], argv[2]);
         auto limits = loadStandingArmLimits("", argv[1], argv[2], "inspire_dfq", "onnx");
         check(!limits.fromSiteRecord && !limits.simultaneous && limits.radius == .05 &&
               limits.speed == .04 && limits.rotation == .10 && limits.positionTolerance == .005 &&

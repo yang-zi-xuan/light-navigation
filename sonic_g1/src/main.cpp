@@ -93,7 +93,7 @@ class Controller {
     Joints damping_{};
     bool buttonActive_ = false, buttonHeld_ = false, rearmHeld_ = false, manualLatched_ = false;
     ControlSocket* control_ = nullptr;
-    std::unique_ptr<StandingClearance> clearance_;
+    std::unique_ptr<ArmJointLimits> armJointLimits_;
     std::future<void> previousPlanner_;
     g1::DefaultPoseReturn startup_;
     ReadyPlannerButton plannerButton_;
@@ -142,7 +142,7 @@ class Controller {
         const auto input = control_->sample(planned && !manualLatched_, stateName,
             manualLatched_ ? "manual_takeover" : planned ? "" : "first_plan_pending", time);
         outputEpoch_ = input.epoch;
-        if (manualLatched_ && clearance_) driver_.tickVelocity(state, Eigen::Vector3d::Zero(), time, nullptr, output);
+        if (manualLatched_ && armJointLimits_) driver_.tickVelocity(state, Eigen::Vector3d::Zero(), time, nullptr, output);
         else if (manualLatched_) driver_.tick(state, stick, nullptr, output);
         else driver_.tickVelocity(state, input.velocity, time, &input.targets, output);
         require(planner_.withinJointLimits(output.q), "SONIC predicted command exceeds G1 joint limits");
@@ -150,8 +150,8 @@ class Controller {
         Frame feedback;
         feedback.q = state.q;
         const auto measured = planner_.threePoint(feedback);
-        if (clearance_) {
-            clearance_->check(state.q, output.q);
+        if (armJointLimits_) {
+            armJointLimits_->check(state.q, output.q);
             Frame prediction;
             prediction.q = output.q;
             control_->checkStandingPalms(measured, planner_.threePoint(prediction));
@@ -211,9 +211,9 @@ public:
         passive();
     }
 
-    void attach(ControlSocket& control, std::unique_ptr<StandingClearance> clearance) {
+    void attach(ControlSocket& control, std::unique_ptr<ArmJointLimits> armJointLimits) {
         control_ = &control;
-        clearance_ = std::move(clearance);
+        armJointLimits_ = std::move(armJointLimits);
     }
     bool outputIsCurrent() const { return !control_ || control_->allowsOutput(outputEpoch_); }
 
@@ -428,15 +428,15 @@ int main(int argc, char** argv) {
         }
         const auto settings = arguments(argc, argv);
         std::optional<StandingArmLimits> standing;
-        std::unique_ptr<StandingClearance> clearance;
+        std::unique_ptr<ArmJointLimits> armJointLimits;
         if (settings.checkHardware || (settings.run && !settings.controlSocket.empty())) {
             require(!settings.armGeometry.empty() && !settings.endEffector.empty(),
                     "Integrated SONIC requires --arm-geometry and --end-effector");
             standing = loadStandingArmLimits(settings.qualificationPath, settings.config, settings.armGeometry,
                                              settings.endEffector, settings.backend);
             const auto planner = readJson(settings.config + "/planner.json");
-            clearance = std::make_unique<StandingClearance>(settings.armGeometry, settings.endEffector,
-                                                            planner.at("motor_names"));
+            armJointLimits = std::make_unique<ArmJointLimits>(settings.armGeometry, settings.endEffector,
+                                                              planner.at("motor_names"));
             if (settings.checkHardware) {
                 std::cout << "Stationary SONIC limits: "
                           << (standing->fromSiteRecord ? "site record" : "built-in defaults")
@@ -453,7 +453,7 @@ int main(int argc, char** argv) {
         std::unique_ptr<ControlSocket> control;
         if (!settings.controlSocket.empty()) {
             control = std::make_unique<ControlSocket>(settings.controlSocket, settings.shadow, standing);
-            controller.attach(*control, std::move(clearance));
+            controller.attach(*control, std::move(armJointLimits));
         }
         if (settings.shadow) runShadow(controller);
         else if (settings.run) runOnRobot(controller, settings);

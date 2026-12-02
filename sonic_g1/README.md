@@ -101,7 +101,7 @@ After the official motion service hands over control, SONIC continues to publish
 on `rt/lowcmd` even if another process sends commands on the same topic.
 Run only one active joint controller at a time.
 The stationary profile rejects walking velocities, requires fresh standing
-odometry for hand commands, and checks waist and arm samples between feedback
-and proposed commands against the installed joint and body geometry. `F1`
+odometry for hand commands, and checks measured and commanded waist and arm
+angles against the configured joint limits. `F1`
 retains the independent damping path. Hardware walking with a hand target
 requires a separate combined-motion validation.

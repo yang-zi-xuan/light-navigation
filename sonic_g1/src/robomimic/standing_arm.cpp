@@ -47,31 +47,23 @@ StandingArmLimits loadStandingArmLimits(const std::string& path, const std::stri
     return limits;
 }
 
-struct StandingClearance::Impl { arm::Model model; };
+struct ArmJointLimits::Impl { arm::Model model; };
 
-StandingClearance::StandingClearance(const std::string& file, const std::string& effector, const Json& names)
+ArmJointLimits::ArmJointLimits(const std::string& file, const std::string& effector, const Json& names)
     : impl_(std::make_unique<Impl>(Impl{arm::Model::load(file, effector)})) {
     require(impl_->model.firstMotor() == 12 && names.size() == 29, "Unexpected G1 arm motor layout");
     for (int j=0; j<arm::kJoints; ++j)
         require(names.at(12+j) == impl_->model.jointName(j)+"_joint", "SONIC arm motor order mismatch");
 }
-StandingClearance::~StandingClearance() = default;
+ArmJointLimits::~ArmJointLimits() = default;
 
-void StandingClearance::check(const Joints& measured, const Joints& command) const {
+void ArmJointLimits::check(const Joints& measured, const Joints& command) const {
     const auto& model = impl_->model;
-    arm::Config start{}, finish{};
-    double delta = 0;
+    arm::Config measuredArm{}, commandedArm{};
     for (int i=0; i<arm::kJoints; ++i) {
-        start[i] = measured[12+i]; finish[i] = command[12+i];
-        delta = std::max(delta, std::abs(finish[i]-start[i]));
+        measuredArm[i] = measured[12+i];
+        commandedArm[i] = command[12+i];
     }
-    require(model.withinLimits(start) && model.withinLimits(finish), "SONIC arm or waist limit");
-    const int steps = std::max(1, static_cast<int>(std::ceil(delta/model.limits().max_check_step)));
-    for (int s=0; s<=steps; ++s) {
-        arm::Config sample;
-        for (int i=0; i<arm::kJoints; ++i) sample[i] = start[i]+(finish[i]-start[i])*s/steps;
-        for (const auto& gap : model.clearances(sample))
-            if (!(gap.second >= 0)) throw std::runtime_error("SONIC swept arm clearance: "+gap.first);
-    }
+    require(model.withinLimits(measuredArm) && model.withinLimits(commandedArm), "SONIC arm or waist limit");
 }
 }
