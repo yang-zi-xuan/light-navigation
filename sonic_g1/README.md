@@ -67,9 +67,10 @@ the terminal displays `State: ready`. Press `L1 + D-pad Left` to enter
 `sonic_planner`. If you held the combination early, release it and press it
 again. Press `F1` for damping.
 
-If an arm starts inside the modeled torso or lower-body clearance margin, the
-controller checks a retreat path before moving. A blocked path or stalled joint
-returns the controller to `passive` and prints the reason.
+During the move to the startup pose the controller limits joint speed and
+monitors tracking. It first checks the arm clearance envelope once the joints
+have settled, before displaying `ready`. A stalled joint or insufficient
+clearance at the startup pose returns the controller to `passive`.
 
 In a separate terminal, run the radar localization and navigation stack.
 Its odometry provides the stationary feedback required for palm targets.

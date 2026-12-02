@@ -87,16 +87,15 @@ class Controller {
     const bool enableUdp_;
     std::uint64_t targetSequence_ = 0;
     Output fixedPose_{}, preparationHold_{};
-    Joints damping_{}, planningStart_{};
+    Joints damping_{};
     bool buttonActive_ = false, buttonHeld_ = false, rearmHeld_ = false, manualLatched_ = false;
     ControlSocket* control_ = nullptr;
     std::unique_ptr<StandingClearance> clearance_;
-    // The future is destroyed (joining the worker) before the geometry it uses.
-    std::future<std::vector<Joints>> startupPath_;
+    std::future<void> previousPlanner_;
     StartupPoseTransition startup_;
     ReadyPlannerButton plannerButton_;
-    double preparationStarted_ = 0, motionStarted_ = 0;
-    bool startReleased_ = false, returningFromPlanner_ = false;
+    double motionStarted_ = 0;
+    bool startReleased_ = false, plannerNeedsJoin_ = false;
     std::uint64_t outputEpoch_ = 0;
     double lastStickMotion_ = 0.;
 
@@ -165,69 +164,36 @@ class Controller {
         control_->feedback(nullptr, nullptr, nullptr, false, time);
     }
 
-    bool pathFinished() const {
-        return startupPath_.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-    }
-
     void prepare(const State& state, double time) {
-        // A cancelled worker may finish in the background. Never reuse its
-        // route or run two plans against the same clearance history.
-        if (startupPath_.valid()) {
-            require(pathFinished(), "Previous SONIC startup path is still being checked; release and press Start again");
-            startupPath_ = {};
-        }
         require(planner_.withinJointLimits(state.q) && planner_.withinJointLimits(fixedPose_.q),
                 "SONIC startup joint position outside G1 limits");
-        returningFromPlanner_ = stateName == "sonic_planner";
-        if (returningFromPlanner_) {
+        if (stateName == "sonic_planner") {
             preparationHold_ = output;
             if (!outputIsCurrent()) preparationHold_.q = state.q;
             require(planner_.withinJointLimits(preparationHold_.q), "SONIC startup hold outside G1 limits");
-            if (clearance_) clearance_->check(state.q, preparationHold_.q);
         } else {
             preparationHold_ = {};
             preparationHold_.q = state.q;
             preparationHold_.kd = damping_;
         }
-        planner_.halt();
+        if (plannerNeedsJoin_) {
+            planner_.halt();
+            // A previous inference can outlive halt(), including after an F1 stop.
+            previousPlanner_ = std::async(std::launch::async, [planner = &planner_] { planner->stop(); });
+            plannerNeedsJoin_ = false;
+        }
         fault.clear();
         buttonActive_ = false;
         output = preparationHold_;
-        planningStart_ = state.q;
-        preparationStarted_ = motionStarted_ = time;
+        startup_.begin(preparationHold_.q, fixedPose_.q, time);
+        motionStarted_ = time;
         stateName = "preparing";
-        startupPath_ = std::async(std::launch::async, [this, start = state.q, goal = fixedPose_.q] {
-            // The previous inference can outlive halt(). Join away from the motor loop.
-            planner_.stop();
-            return clearance_ ? clearance_->planStartup(start, goal) : std::vector<Joints>{goal};
-        });
     }
 
     void tickPreparation(const State& state, double time) {
-        if (startupPath_.valid()) {
-            require(time - preparationStarted_ <= 5., "SONIC startup path planning timed out");
-            // Preserve support on re-entry from Planner. A first start remains in damping.
-            if (returningFromPlanner_) {
-                require(planner_.withinJointLimits(state.q), "SONIC startup feedback outside G1 limits");
-                if (clearance_) clearance_->check(state.q, preparationHold_.q);
-            }
-            if (!pathFinished()) return;
-            auto path = startupPath_.get();
-            require(StartupPoseTransition::distance(planningStart_, state.q) <= .04f,
-                    "Robot moved during SONIC startup path planning; release and press Start again");
-            if (returningFromPlanner_) {
-                // Retrace the verified hold-to-feedback segment without jumping the reference.
-                path.insert(path.begin(), state.q);
-                startup_.begin(preparationHold_.q, std::move(path), time);
-            } else {
-                startup_.begin(state.q, std::move(path), time);
-            }
-            motionStarted_ = time;
-        }
         const auto next = startup_.advance(state, time);
         require(planner_.withinJointLimits(state.q) && planner_.withinJointLimits(next),
                 "SONIC startup joint position outside G1 limits");
-        if (clearance_) clearance_->checkStartup(state.q, next);
         output.q = next;
         const float gain = static_cast<float>(std::clamp((time - motionStarted_) / .5, 0., 1.));
         for (std::size_t j = 0; j < next.size(); ++j) {
@@ -236,6 +202,10 @@ class Controller {
         }
         if (gain == 1.f && startup_.settled()) {
             if (clearance_) clearance_->check(state.q, fixedPose_.q);
+            if (previousPlanner_.valid()) {
+                if (previousPlanner_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+                previousPlanner_.get();
+            }
             stateName = "ready";
         }
     }
@@ -282,6 +252,7 @@ public:
         require(control_, "Missing shadow control socket");
         output = sonic_.defaultOutput();
         ShadowPhysics plant(planner_.config(), output.q);
+        plannerNeedsJoin_ = true;
         driver_.start(plant.state(), output);
         stateName = "sonic_planner";
         return plant;
@@ -354,6 +325,7 @@ public:
                     if (enableUdp_ && !targets_)
                         targets_ = std::make_unique<TargetServer>(planner_.config().at("target_port").get<int>());
                     if (targets_) targets_->latest(targetSequence_);
+                    plannerNeedsJoin_ = true;
                     driver_.start(state, output);
                     lastStickMotion_ = time;
                     manualLatched_ = false;

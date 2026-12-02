@@ -26,50 +26,41 @@ void expectRefusal(Operation op, const std::string& text) {
     throw std::runtime_error("Expected startup refusal containing " + text);
 }
 
-void geometryAndFeedback(const std::string& config, const std::string& model) {
-    const auto names = readJson(config + "/planner.json").at("motor_names");
-    const auto fixed = readJson(config + "/fixedpose.json").at("default_angles").get<Joints>();
-    StandingClearance guard(model, "inspire_dfq", names);
-    expectRefusal([&] { guard.check(captured, captured); }, "lower_body");
-
+void settleFrom(const Joints& start, const Joints& fixed, const StandingClearance& guard) {
     State feedback;
-    feedback.q = captured;
-    const auto path = guard.planStartup(captured, fixed);
-    require(!path.empty() && path.back() == fixed, "Startup path misses fixed pose");
+    feedback.q = start;
     StartupPoseTransition transition;
-    transition.begin(captured, path, 0.);
+    transition.begin(start, fixed, 0.);
     constexpr double dt = .02;
     for (int tick = 1; tick <= 1500 && !transition.settled(); ++tick) {
         const auto command = transition.advance(feedback, tick * dt);
-        guard.checkStartup(feedback.q, command);
         for (std::size_t j = 0; j < command.size(); ++j) {
             feedback.dq[j] = (command[j] - feedback.q[j]) / dt;
             require(std::abs(feedback.dq[j]) <= .401f, "Startup command speed exceeded");
         }
         feedback.q = command;
     }
-    require(transition.settled() && feedback.q == fixed, "Captured pose failed to settle");
+    require(transition.settled() && feedback.q == fixed, "Failed to settle at fixed pose");
     guard.check(feedback.q, fixed);
+}
 
-    // A deeper right-hand overlap must be refused even if the left hand still
-    // has the smaller gap and the minimum gap across both arms is unchanged.
-    guard.planStartup(captured, fixed);
-    auto deeperRight = captured;
-    deeperRight[23] += .04f;
-    expectRefusal([&] { guard.checkStartup(captured, deeperRight); }, "lower_body");
+void geometryAndFeedback(const std::string& config, const std::string& model) {
+    const auto names = readJson(config + "/planner.json").at("motor_names");
+    const auto fixed = readJson(config + "/fixedpose.json").at("default_angles").get<Joints>();
+    StandingClearance guard(model, "inspire_dfq", names);
+    expectRefusal([&] { guard.check(captured, captured); }, "lower_body");
+    settleFrom(captured, fixed, guard);
 
-    // Improved measured clearance cannot be lost on a subsequent feedback frame.
-    guard.planStartup(captured, fixed);
-    auto improved = captured;
-    improved[23] -= .03f;
-    guard.checkStartup(captured, improved);
-    guard.checkStartup(improved, improved);
-    expectRefusal([&] { guard.checkStartup(captured, captured); }, "lower_body");
-
-    auto armsOverlap = captured;
-    armsOverlap[16] -= .15f;
-    expectRefusal([&] { guard.planStartup(armsOverlap, fixed); }, "other_arm");
-    expectRefusal([&] { guard.planStartup(fixed, captured); }, "lower_body");
+    // Synthetic pose with 4.7 cm of hand-to-hand envelope overlap. Every
+    // torso, pelvis or device volume is at least 4.4 cm clear.
+    auto handsOverlap = fixed;
+    handsOverlap[15] = handsOverlap[22] = -1.6f;
+    handsOverlap[16] = .2f; handsOverlap[23] = -.2f;
+    handsOverlap[17] = .3f; handsOverlap[24] = -.3f;
+    handsOverlap[18] = handsOverlap[25] = .5f;
+    settleFrom(handsOverlap, fixed, guard);
+    expectRefusal([&] { guard.check(handsOverlap, handsOverlap); }, "other_arm");
+    expectRefusal([&] { guard.check(fixed, captured); }, "clearance");
 }
 
 void requireMeasuredArrival() {
@@ -77,7 +68,7 @@ void requireMeasuredArrival() {
     Joints target{};
     target[3] = .4f;
     StartupPoseTransition transition;
-    transition.begin(feedback.q, {target}, 0.);
+    transition.begin(feedback.q, target, 0.);
     expectRefusal([&] {
         for (int i = 1; i <= 200; ++i) {
             const auto command = transition.advance(feedback, i * .02);
@@ -86,12 +77,12 @@ void requireMeasuredArrival() {
         }
     }, "stalled");
 
-    transition.begin(feedback.q, {target}, 0.);
+    transition.begin(feedback.q, target, 0.);
     feedback.q[4] = -.25f;
     expectRefusal([&] { transition.advance(feedback, .02); }, "feedback");
 
     feedback.q = target;
-    transition.begin(target, {target}, 0.);
+    transition.begin(target, target, 0.);
     for (int i = 1; i <= 38; ++i) {
         // A moving ankle breaks the initial settling interval at tick 12.
         feedback.dq[4] = i == 12 ? .3f : 0.f;
@@ -101,6 +92,16 @@ void requireMeasuredArrival() {
     require(transition.settled(), "Settled feedback did not arm the startup");
     feedback.q[4] += .12f;
     require(!StartupPoseTransition::atRestAt(feedback, target), "Drifting leg still ready");
+
+    // A previous command may lead feedback on re-entry from Planner. Returning
+    // toward feedback must make progress even when that lead exceeds 0.08 rad.
+    State measured;
+    Joints previous{};
+    previous[0] = .1f;
+    transition.begin(previous, measured.q, 0.);
+    const auto towardFeedback = transition.advance(measured, .02);
+    require(towardFeedback[0] < previous[0] && towardFeedback[0] > .09f,
+            "Re-entry reference stalled or jumped toward feedback");
 }
 
 void requireFreshPlannerChord() {
