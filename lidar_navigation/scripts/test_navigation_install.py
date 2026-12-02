@@ -114,8 +114,15 @@ class NavigationInstallTests(unittest.TestCase):
             self.assertIn('navigation_bridge.launch.py', launches)
             self.assertNotIn('navigation_bridge_sdk_node', executables)
             self.assertNotIn('g1_arm_sdk_node', executables)
-            self.assertEqual(check.configuration(actuate, 'sonic'),
-                             {'mpc_tracking': ('forward_tracking_sonic.yaml',)})
+        self.assertEqual(set(check.requirements(True, 'sonic')), {'launch', 'launch_ros', 'navigation_bridge'})
+        self.assertEqual(check.configuration(True, 'sonic'),
+                         {'navigation_bridge': ('navigation_bridge.yaml', 'g1_arm_model.json')})
+        self.assertEqual(check.configuration(False, 'sonic'), {'mpc_tracking': ('forward_tracking_sonic.yaml',)})
+        radar = check.requirements(False, 'sonic', radar_only=True)
+        self.assertIn('point_lio_enhance', radar)
+        self.assertIn('waypoint_queue', radar['navigation_bridge'][0])
+        self.assertNotIn('navigation_bridge_node', radar['navigation_bridge'][0])
+        self.assertNotIn('navigation_bridge.launch.py', radar['navigation_bridge'][1])
 
     def test_passive_install_does_not_require_sdk_but_requires_native_queue(self):
         self.install(False)

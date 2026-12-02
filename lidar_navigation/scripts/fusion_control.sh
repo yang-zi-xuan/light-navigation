@@ -9,6 +9,15 @@ controller=custom
 end_effector=
 pockets=()
 pocket_usage="[--pocket3] [--pocket4]"
+unset G1_SONIC_SPLIT_MOTION
+shared_locks="$HOME/.cache/g1-debug-locks"
+# Old combined entries may stop a bridge or clear its controller selection.
+# Keep them out while a separately started SONIC motion terminal owns it.
+lock_combined_mode() {
+  mkdir -p "$shared_locks"
+  exec 18>"$shared_locks/sonic-motion.lock"
+  flock -sn 18 || { echo "SONIC 运控单独运行中，请在其终端按 Ctrl+C 停止。" >&2; exit 73; }
+}
 if [[ "$action" == start || "$action" == restart ]]; then
   usage="用法：$0 $action [--actuate|--no-actuate] [--controller custom|official|sonic] [--no-dry-run] [--end-effector rubber_hand|dex3|inspire_dfq] $pocket_usage"
   mode_given=false
@@ -47,6 +56,9 @@ if [[ "$action" == start || "$action" == restart ]]; then
     echo "--no-dry-run 仅适用于 --controller sonic --actuate。$usage" >&2; exit 2
   fi
   if [[ "$controller" == sonic && "$actuate" == true ]]; then
+    if (( ${#pockets[@]} )); then
+      echo "Pocket 采集请在独立雷达终端使用 bash $ROOT/scripts/sonic_radar.sh $pocket_usage" >&2; exit 2
+    fi
     end_effector=${end_effector:-inspire_dfq}
   else
     end_effector=${end_effector:-rubber_hand}
@@ -65,6 +77,7 @@ case "$action" in
     ;;
   shutdown)
     [[ $# == 1 ]] || { echo "用法：$0 shutdown" >&2; exit 2; }
+    lock_combined_mode
     /usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --shutdown-owned "$ROOT"
     status=$?
     # An explicit shutdown discards the persisted route; the next start begins empty.
@@ -138,46 +151,21 @@ case "$action" in
         "$G1_SONIC_BIN" --check-hardware-gate "${qualification[@]}" \
           --arm-geometry "$G1_SONIC_ARM_MODEL" --end-effector "$end_effector" \
           --backend "$G1_SONIC_BACKEND" --config-dir "$G1_SONIC_CONFIG"
+        mkdir -p "$shared_locks"
+        exec 18>"$shared_locks/sonic-motion.lock"
+        flock -n 18 || { echo "已有运控或联合导航实例，请在原终端按 Ctrl+C 后再启动 SONIC。" >&2; exit 73; }
+        exec 17>"$shared_locks/bridge.lock"
+        flock -n 17 || { echo "已有运动桥在运行，请先退出原运控终端。" >&2; exit 73; }
+        /usr/bin/python3 "$ROOT/scripts/controller_selection.py" check --root "$ROOT" --controller sonic
+        source "$ROOT/../cpu_scheduler/enroll.sh"
+        astra_cpu_enroll control
+        export G1_CONTROLLER=sonic G1_END_EFFECTOR="$end_effector" G1_SONIC_SPLIT_MOTION=1
+        export G1_WORKSPACE_ROOT="$(dirname -- "$ROOT")"
+        exec /usr/bin/python3 "$ROOT/scripts/run_sonic_motion.py" "$ROOT" "$end_effector"
       fi
     fi
-    pocket_arguments=()
-    if (( ${#pockets[@]} )); then
-      export G1_FUSION_POCKET_ROOT="$ROOT"
-      sensor_root="$ROOT/../zixuan.yang-dev"
-      sensor_setup="$sensor_root/install/local_setup.bash"
-      pocket_guard="$sensor_root/sensor_hub/scripts/collection_process_guard.py"
-      [[ -f "$sensor_setup" && -f "$pocket_guard" ]] || {
-        echo "Pocket 采集需要先构建本仓库的 sensor_hub 工作区。" >&2; exit 1; }
-      set +u
-      source "$sensor_setup"
-      set -u
-      for camera in "${pockets[@]}"; do
-        case "$camera" in
-          pocket3) config=sensors_pocket3.yaml ;;
-          pocket4) config=sensors_phone_pocket4.yaml ;;
-        esac
-        config="$sensor_root/sensor_hub/config/$config"
-        python3 - "$camera" "$sensor_root/install" "$config" <<'PY'
-from pathlib import Path
-import os
-import sys
-from ament_index_python.packages import get_package_prefix
-from sensor_hub.config import active_streams, load_yaml
-
-camera, install, config = sys.argv[1:]
-for package in ("sensor_hub", "sensor_hub_msgs"):
-    prefix = Path(get_package_prefix(package))
-    if prefix.resolve() != (Path(install) / package).resolve():
-        raise SystemExit("Pocket 采集包来自其他工作区: " + str(prefix))
-executable = Path(install) / "sensor_hub/lib/sensor_hub" / (camera + "_node")
-if not executable.is_file() or not os.access(executable, os.X_OK):
-    raise SystemExit("缺少 Pocket 采集可执行文件: " + camera)
-if not any(stream.startswith(camera + "_image") for stream in active_streams(load_yaml(config))):
-    raise SystemExit("没有启用的 Pocket 图像流: " + camera)
-PY
-        pocket_arguments+=("${camera}_config:=$config")
-      done
-    fi
+    source "$ROOT/scripts/fusion_pockets.sh"
+    prepare_fusion_pockets
     # The official controller cannot walk while the custom one owns the motors.
     /usr/bin/python3 "$ROOT/scripts/controller_selection.py" check --root "$ROOT" --controller "$controller"
     export G1_CONSOLE_LAUNCHER="$ROOT/scripts/run_jiarun_console.sh"
@@ -190,19 +178,12 @@ PY
     # All launch children and later recovery attempts inherit this CPU group.
     source "$ROOT/../cpu_scheduler/enroll.sh"
     astra_cpu_enroll radar
-    shared_locks="$HOME/.cache/g1-debug-locks"
-    mkdir -p "$shared_locks"
+    lock_combined_mode
     # A short-lived lock serializes detection, shutdown and installation of the
     # next owner. The lifecycle owner releases it only after publishing its PID.
     exec 7>"$shared_locks/takeover.lock"
     flock -n 7 || { echo "另一雷达启动正在接替旧实例，请稍后再试。" >&2; exit 73; }
-    if (( ${#pockets[@]} )); then
-      collection_locks="${XDG_RUNTIME_DIR:-/tmp}/sensor-hub-${UID}"
-      mkdir -p -m 700 -- "$collection_locks"
-      exec 19>"$collection_locks/start-${ROS_DOMAIN_ID}.lock"
-      flock -w 30 19 || { echo "同一 ROS domain 的采集正在切换，本次未启动。" >&2; exit 73; }
-      /usr/bin/python3 "$pocket_guard" --domain "$ROS_DOMAIN_ID" --check-fusion "$ROOT" "${pockets[@]}"
-    fi
+    lock_fusion_pockets
     python3 - <<'PY'
 from pathlib import Path
 import os

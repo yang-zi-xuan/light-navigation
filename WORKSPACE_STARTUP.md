@@ -100,13 +100,19 @@ G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh 
 
 ## 用 SONIC Planner 实机站立控臂
 
-先让原运控交出电机控制权，松开所有手柄按键并让摇杆回中。在 G1 #15 上运行以下命令。
+在 G1 #15 上先让吊架承重，松开手柄按键并让摇杆回中。在第一个终端启动运控。SONIC 加载模型后通过宇树接口请求官方运控释放电机，确认交权后进入阻尼。
 
 ```bash
-G1_SONIC_BACKEND=tensorrt bash /home/unitree/astra-navigation/lidar_navigation/scripts/fusion_control.sh start --controller sonic --actuate
+G1_SONIC_BACKEND=tensorrt bash /home/unitree/astra-navigation/lidar_navigation/scripts/fusion_control.sh start --controller sonic --actuate --no-dry-run
 ```
 
-终端显示 `State: passive` 后按 `Start`，进入 `fixed` 约 2 秒后再按 `L1 + 方向键右`。看到 `State: sonic_planner` 后可用 `robot_arm_move` 提交 `reference_point="sonic_palm"` 的实机目标。`F1` 切到阻尼。此模式只支持原地控臂。
+终端显示 `State: passive` 后按 `Start`，进入 `fixed` 约 2 秒后再按 `L1 + 方向键右`。`F1` 切到阻尼。此模式只支持原地控臂。
+
+在第二个终端运行雷达定位与导航，可在命令末尾加 `--pocket3`。两边各自输出日志。运动桥使用雷达里程计确认站稳后，`robot_arm_move` 才会接受 `reference_point="sonic_palm"` 的实机目标。
+
+```bash
+bash /home/unitree/astra-navigation/lidar_navigation/scripts/sonic_radar.sh
+```
 
 ## 用 SONIC Planner 预演手掌目标
 

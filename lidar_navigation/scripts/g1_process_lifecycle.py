@@ -208,7 +208,11 @@ def run_owned(root, command, startup_lock_fd=None, companion=None):
         if old_owner and old_owner.start_time == old['start_time'] and old_owner.state not in {'Z', 'X'}:
             raise RuntimeError('存在仍活动的雷达 owner，拒绝覆盖其身份。')
         for token in owner_tokens(old):
-            stop_owned_children(old, token=token)
+            if os.environ.get('G1_SONIC_SPLIT_RADAR') == '1':
+                if owned_processes(old, token):
+                    raise RuntimeError('旧雷达或运动桥仍有子进程，请先退出旧实例。')
+            else:
+                stop_owned_children(old, token=token)
     owner = read_process(os.getpid())
     state = dict(root=root, uid=os.getuid(), pid=os.getpid(), start_time=owner.start_time,
                  token=uuid.uuid4().hex, phase='starting', attempt=0)

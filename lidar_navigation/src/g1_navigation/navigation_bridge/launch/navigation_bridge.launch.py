@@ -21,6 +21,12 @@ def _sdk_exited(event, context):
     return [EmitEvent(event=Shutdown(reason="navigation_bridge_sdk exited with code " + str(event.returncode)))]
 
 
+def _motion_exited(event, context):
+    if not context.is_shutdown and event.returncode:
+        os.environ.setdefault("G1_SONIC_CHILD_EXIT_CODE", str(event.returncode))
+    return _sdk_exited(event, context)
+
+
 def _socket_has_live_owner(path):
     # A bound AF_UNIX socket is listed in /proc/net/unix with its path. The file left
     # behind by a killed SDK has no kernel socket and is not listed.
@@ -143,7 +149,7 @@ def arm_command(executable, model, values, end_effector):
     ]
 
 
-def _start_sonic(parameters, values, fusion):
+def _start_sonic(parameters, values, fusion, takeover=False):
     workspace = Path(os.environ["G1_WORKSPACE_ROOT"])
     binary = os.environ.get("G1_SONIC_BIN") or str(workspace / "sonic_g1/build/sonic_planner")
     config = os.environ.get("G1_SONIC_CONFIG") or str(workspace / "sonic_g1/config")
@@ -158,19 +164,26 @@ def _start_sonic(parameters, values, fusion):
                     "--end-effector", os.environ.get("G1_END_EFFECTOR") or "inspire_dfq"]
         if os.environ.get("G1_SONIC_NO_DRY_RUN") == "true":
             command.append("--no-dry-run")
+        if takeover:
+            command.append("--release-motion")
         qualification = os.environ.get("G1_SONIC_QUALIFICATION")
         if qualification:
             command += ["--standing-qualification", qualification]
     else:
+        if takeover:
+            raise ValueError("sonic_takeover requires a live SONIC controller")
         command += ["--shadow"]
-    sonic = ExecuteProcess(cmd=command, output="screen")
+    # The children should exit even if the foreground launch PID is killed.
+    process_options = {"prefix": "/usr/bin/setpriv --pdeathsig TERM"} if takeover else {}
+    sonic = ExecuteProcess(cmd=command, output="both" if takeover else "screen", **process_options)
     ros = Node(
         package="navigation_bridge", executable="navigation_bridge_node", name="navigation_bridge_ros",
         output="screen", parameters=[str(parameters), {"fusion_mode": fusion, "sonic.enabled": True,
-                                                       "sonic.socket_path": socket_path}],
+                                                       "sonic.socket_path": socket_path}], **process_options,
     )
-    return [RegisterEventHandler(OnProcessExit(target_action=sonic, on_exit=_sdk_exited)),
-            RegisterEventHandler(OnProcessExit(target_action=ros, on_exit=_sdk_exited)), sonic, ros]
+    on_exit = _motion_exited if takeover else _sdk_exited
+    return [RegisterEventHandler(OnProcessExit(target_action=sonic, on_exit=on_exit)),
+            RegisterEventHandler(OnProcessExit(target_action=ros, on_exit=on_exit)), sonic, ros]
 
 
 def _start_processes(context):
@@ -183,7 +196,8 @@ def _start_processes(context):
     ipc = values["ipc"]
     fusion = LaunchConfiguration("fusion_mode").perform(context).lower() == "true"
     if controller == "sonic":
-        return _start_sonic(parameters, values, fusion)
+        takeover = LaunchConfiguration("sonic_takeover", default="false").perform(context).lower() == "true"
+        return _start_sonic(parameters, values, fusion, takeover)
     sdk_executable = os.path.join(
         get_package_prefix("navigation_bridge"), "lib", "navigation_bridge", "navigation_bridge_sdk_node")
     command = sdk_command(sdk_executable, values, fusion, controller)
@@ -240,6 +254,9 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             "fusion_mode", default_value="false", description="Give handheld input priority and release automatically at neutral"),
+        DeclareLaunchArgument(
+            "sonic_takeover", default_value="false", choices=["true", "false"],
+            description="Request motion service handoff on this operator-started SONIC launch"),
         DeclareLaunchArgument(
             "parameters", default_value="",
             description="Bridge parameter file; empty selects the file of the controller in G1_CONTROLLER"),

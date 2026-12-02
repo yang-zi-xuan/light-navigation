@@ -6,8 +6,11 @@ from pathlib import Path
 import sys
 
 
-def requirements(actuate, controller='custom'):
+def requirements(actuate, controller='custom', radar_only=False):
     """Packages and files used by the default Codex navigation launch."""
+    if actuate and controller == 'sonic':
+        return {'launch': ((), ()), 'launch_ros': ((), ()),
+                'navigation_bridge': (('navigation_bridge_node',), ('navigation_bridge.launch.py',))}
     packages = {
         'launch': ((), ()),
         'launch_ros': ((), ()),
@@ -22,7 +25,7 @@ def requirements(actuate, controller='custom'):
         'navigation_bridge': (('waypoint_queue', 'relative_goal_bridge'), ()),
         'lidar_fusion': (('navigation_manager',), ()),
     }
-    if actuate or controller == 'sonic':
+    if actuate or (controller == 'sonic' and not radar_only):
         executables, _ = packages['navigation_bridge']
         packages['navigation_bridge'] = (
             executables + ('navigation_bridge_node',) +
@@ -34,6 +37,8 @@ def requirements(actuate, controller='custom'):
 
 def configuration(actuate, controller='custom'):
     """Parameter files the selected controller needs, per package."""
+    if controller == 'sonic' and actuate:
+        return {'navigation_bridge': ('navigation_bridge.yaml', 'g1_arm_model.json')}
     if controller == 'sonic':
         return {'mpc_tracking': ('forward_tracking_sonic.yaml',)}
     if actuate and controller == 'official':
@@ -42,9 +47,9 @@ def configuration(actuate, controller='custom'):
     return {}
 
 
-def check_install(actuate, get_prefix, expected_install=None, controller='custom'):
+def check_install(actuate, get_prefix, expected_install=None, controller='custom', radar_only=False):
     problems = []
-    for package, (executables, launches) in requirements(actuate, controller).items():
+    for package, (executables, launches) in requirements(actuate, controller, radar_only).items():
         try:
             prefix = Path(get_prefix(package))
         except LookupError:
@@ -77,16 +82,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--actuate', choices=('true', 'false'), required=True)
     parser.add_argument('--controller', choices=('custom', 'official', 'sonic'), default='custom')
+    parser.add_argument('--radar-only', action='store_true')
     args = parser.parse_args(argv)
+    if args.radar_only and (args.actuate != 'false' or args.controller != 'sonic'):
+        parser.error('--radar-only requires --actuate false --controller sonic')
     root = Path(__file__).resolve().parents[1]
     try:
         from ament_index_python.packages import get_package_prefix
     except ImportError:
         problems = ['缺少 ament_index_python；当前环境未加载完整 ROS 安装']
     else:
-        problems = check_install(args.actuate == 'true', get_package_prefix, root / 'install', args.controller)
+        problems = check_install(args.actuate == 'true', get_package_prefix, root / 'install',
+                                 args.controller, args.radar_only)
     if problems:
-        print('雷达安装检查失败，未启动导航：', file=sys.stderr)
+        print('启动所需的 ROS 安装检查失败：', file=sys.stderr)
         for problem in problems:
             print('  - ' + problem, file=sys.stderr)
         print('请先成功构建本工作区：bash ' + str(root / 'scripts/fusion_control.sh') + ' build',

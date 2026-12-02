@@ -41,6 +41,7 @@ class Process:
     state: str = 'S'
     domain: str = '0'
     service: str = None
+    split_role: str = ''
 
 
 def classify(process):
@@ -88,6 +89,11 @@ def read_process(pid):
         argv = tuple(s.decode(errors='replace') for s in (directory/'cmdline').read_bytes().split(b'\0') if s)
         try:
             environment = dict(s.split(b'=', 1) for s in (directory/'environ').read_bytes().split(b'\0') if b'=' in s)
+            split_role = ''
+            if environment.get(b'G1_SONIC_SPLIT_MOTION') == b'1':
+                split_role = 'motion'
+            elif environment.get(b'G1_SONIC_SPLIT_RADAR') == b'1':
+                split_role = 'radar'
             domain = environment.get(b'ROS_DOMAIN_ID', environment.get(b'G1_ROS_DOMAIN_ID', b'0')).decode()
             if any(Path(arg).name == 'run_g1_debug.sh' for arg in argv[:2]):
                 domain = environment.get(b'G1_ROS_DOMAIN_ID', environment.get(b'ROS_DOMAIN_ID', b'0')).decode()
@@ -95,13 +101,14 @@ def read_process(pid):
             # Keep visible argv/owner information instead of hiding a foreign
             # radar merely because Linux protects that user's environment.
             domain = None
+            split_role = ''
         service = None
         for line in (directory/'cgroup').read_text().splitlines():
             components = line.split(':', 2)[-1].split('/')
             for component in components:
                 if component.endswith('.service') and not component.startswith('user@'):
                     service = component
-        return Process(int(pid), int(fields[1]), int(fields[19]), uid, argv, fields[0], domain, service)
+        return Process(int(pid), int(fields[1]), int(fields[19]), uid, argv, fields[0], domain, service, split_role)
     except (OSError, ValueError, IndexError):
         return None
 
@@ -116,7 +123,7 @@ def scan_processes():
     return result
 
 
-def select_targets(processes, current_uid, protected, domain='0'):
+def select_targets(processes, current_uid, protected, domain='0', *, radar_only=False):
     targets = {}
     children = {}
     for process in processes.values():
@@ -163,6 +170,11 @@ def select_targets(processes, current_uid, protected, domain='0'):
             continue
         if process.uid != current_uid:
             raise PermissionError('其他用户的雷达仍在运行，拒绝并行启动，PID: '+str(pid))
+        if process.split_role == 'motion' and radar_only:
+            continue
+        if process.split_role:
+            component = 'SONIC 运控' if process.split_role == 'motion' else '雷达导航'
+            raise RuntimeError('独立'+component+'终端已在运行，PID: '+str(pid))
         targets[pid] = process
     # Shells can export ROS_DOMAIN_ID after exec; /proc/environ may still hold
     # their initial environment. A recognised wrapper's child is authoritative.
@@ -298,7 +310,7 @@ def service_entry_matches(properties, entries, *, exact=False, modes=()):
     return any(entry.endswith(suffix) for suffix in entries)
 
 
-def plan_managed_services(targets, domain='0', protected=()):
+def plan_managed_services(targets, domain='0', protected=(), *, radar_only=False):
     """Validate service ownership without stopping anything."""
     services = {p.service for p in targets.values() if p.service} - SESSION_SERVICES
     unknown = services - {RADAR_SERVICE, USER_RADAR_SERVICE, USER_FUSION_SERVICE}
@@ -322,6 +334,8 @@ def plan_managed_services(targets, domain='0', protected=()):
         environment = dict(value.split('=', 1) for value in shlex.split(properties.get('Environment', '')) if '=' in value)
         service_domain = environment.get('G1_ROS_DOMAIN_ID', environment.get('ROS_DOMAIN_ID', '0'))
         main_process = read_process(main_pid) if main_pid else None
+        if radar_only and main_process and main_process.split_role == 'motion':
+            continue
         if main_process and main_process.domain is not None:
             service_domain = main_process.domain
         if service_domain != domain:
@@ -357,7 +371,9 @@ def stop_managed_services(targets, domain='0', protected=()):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--check-only', action='store_true', help='只列出冲突进程，不发送信号')
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument('--check-only', action='store_true', help='只列出冲突进程，不发送信号')
+    action.add_argument('--check-split-radar', action='store_true', help='检查独立雷达所需的节点与服务是否空闲')
     args = parser.parse_args()
     processes = scan_processes()
     protected = {os.getpid()}
@@ -367,7 +383,13 @@ def main():
         current = processes.get(current.ppid)
     domain = os.environ.get('ROS_DOMAIN_ID', '0')
     try:
-        targets = select_targets(processes, os.getuid(), protected, domain)
+        targets = select_targets(processes, os.getuid(), protected, domain, radar_only=args.check_split_radar)
+        if args.check_split_radar:
+            services = plan_managed_services(targets, domain, protected, radar_only=True)
+            if targets or services:
+                conflicts = [name for name, _, _ in services] + ['PID '+str(pid) for pid in sorted(targets)]
+                raise RuntimeError('已有雷达导航或运动桥，请先退出原实例。'+'，'.join(conflicts))
+            return
         if args.check_only:
             for service, _, _ in plan_managed_services(targets, domain, protected):
                 print('service=%s takeover=validated' % service)

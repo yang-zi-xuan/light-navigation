@@ -52,6 +52,17 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(guard.classify(process(1, ['/other/install/'+name])), 'radar_node')
         self.assertEqual(guard.classify(process(2, ['python3', '/other/install/navigation_manager'])), 'radar_node')
 
+    def test_standalone_radar_accepts_only_the_split_motion_bridge(self):
+        bridge = process(10, ['/robot/lib/navigation_bridge/navigation_bridge_node'])
+        hardware = replace(bridge, split_role='motion')
+        existing_radar = replace(lidar(12), split_role='radar')
+        self.assertEqual(guard.select_targets({10: hardware}, UID, set(), radar_only=True), {})
+        self.assertEqual(guard.select_targets({10: bridge}, UID, set(), radar_only=True), {10: bridge})
+        with self.assertRaisesRegex(RuntimeError, '独立雷达导航'):
+            guard.select_targets({12: existing_radar}, UID, set(), radar_only=True)
+        with self.assertRaisesRegex(RuntimeError, '独立SONIC'):
+            guard.select_targets({10: hardware}, UID, set())
+
     def test_radar_names_inside_other_arguments_are_not_executables(self):
         for argv in (['grep', 'point_lio_enhance_node'],
                      ['python3', '-c', 'point_lio_enhance_node'],

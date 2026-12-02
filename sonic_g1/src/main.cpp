@@ -1,5 +1,6 @@
 #include "common/robomimic_buttons.h"
 #include "interface/IOSDK.h"
+#include "interface/motion_handoff.h"
 #include "robomimic/planner.h"
 #include "robomimic/control_socket.h"
 #include "robomimic/standing_arm.h"
@@ -61,7 +62,9 @@ Settings arguments(int argc, char** argv) {
     require(!settings.graph || settings.backend == "tensorrt", "CUDA Graph requires TensorRT");
     require(settings.threads >= 1 && settings.threads <= 32 && settings.domain >= 0, "Invalid domain or thread count");
     require(!settings.run || !settings.interface.empty(), "--run requires --interface");
-    require(!settings.release || (settings.run && settings.domain == 0), "--release-motion requires --run and domain 0");
+    require(!settings.release ||
+            (settings.run && settings.domain == 0 && !settings.shadow && !checkOnly && !settings.checkHardware),
+            "--release-motion requires live --run on domain 0");
     require(!settings.run || !settings.shadow, "--run and --shadow are mutually exclusive");
     require(!settings.skipModelSelfCheck ||
             (settings.run && !checkOnly && !settings.checkHardware && !settings.controlSocket.empty()),
@@ -70,8 +73,6 @@ Settings arguments(int argc, char** argv) {
     require(settings.controlSocket.empty() || settings.run || settings.shadow,
             "--control-socket requires --shadow or --run");
     if (!settings.controlSocket.empty()) settings.udp = false;
-    require(!(settings.release && !settings.controlSocket.empty()),
-            "Integrated SONIC requires the previous motor owner to be released on site");
     return settings;
 }
 
@@ -305,18 +306,20 @@ public:
 void runOnRobot(Controller& controller, const Settings& settings) {
     std::signal(SIGINT, stop);
     std::signal(SIGTERM, stop);
-    // The motion switcher uses the same initialized DDS channel as low-level I/O.
-    unitree::robot::ChannelFactory::Instance()->Init(settings.domain, settings.interface);
+    // Release the shared factory after IOSDK and the RPC client are destroyed.
+    auto* channels = unitree::robot::ChannelFactory::Instance();
+    channels->Init(settings.domain, settings.interface);
+    struct ChannelCleanup {
+        unitree::robot::ChannelFactory* channels;
+        ~ChannelCleanup() { channels->Release(); }
+    } cleanup{channels};
     if (settings.release || !settings.controlSocket.empty()) {
         unitree::robot::b2::MotionSwitcherClient client;
         client.SetTimeout(5.0f);
         client.Init();
-        std::string form, name;
-        require(client.CheckMode(form, name) == 0, "Cannot query robot motion service");
-        if (settings.release && !name.empty()) require(client.ReleaseMode() == 0, "Cannot release robot motion service");
-        require(client.CheckMode(form, name) == 0 && name.empty(), "Robot motion service is still active");
+        handoffMotionService(client, settings.release, running);
     }
-
+    if (!running) return;
     IOSDK io;
     LowlevelState low;
     LowlevelCmd command;
@@ -409,6 +412,7 @@ int main(int argc, char** argv) {
                 return 0;
             }
         }
+        if (settings.run) std::cout << "正在加载 SONIC 模型。" << std::endl;
         Controller controller(settings);
         if (settings.skipModelSelfCheck)
             std::cout << "Skipping startup model self-check (--no-dry-run)." << std::endl;

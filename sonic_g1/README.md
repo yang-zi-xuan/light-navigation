@@ -50,20 +50,27 @@ Simulation receipts identify synthetic feedback and motor output as disabled.
 
 ### Stationary hardware control
 
-On G1 #15, release the previous motor owner, then run the following command.
+Support G1 #15 on its hoist, release the handheld buttons and center the sticks.
+Start the motion controller in its own terminal.
 
 ```bash
 G1_SONIC_BACKEND=tensorrt bash /home/unitree/astra-navigation/lidar_navigation/scripts/fusion_control.sh start --controller sonic --actuate
 ```
 
-The launcher selects the installed `inspire_dfq` hand by default. Release all
-handheld buttons and center the sticks. To skip the synthetic startup test of
-the first plan, palm tracking and release, append `--no-dry-run` to the
-hardware command above. The models still load, and the controller checks
-motor ownership before entering `passive`.
+The launcher selects the installed `inspire_dfq` hand. An explicit hardware
+start requests release of the official motion service and verifies the handoff.
+Append `--no-dry-run` to skip the synthetic test of the first plan, palm
+tracking and release. The controller still loads its models.
 Wait for `State: passive`. Press
 `Start` to enter fixed pose. After about two seconds in fixed pose, press
 `L1 + D-pad Right` to enter `sonic_planner`. Press `F1` for damping.
+
+In a separate terminal, run the radar localization and navigation stack.
+Its odometry provides the stationary feedback required for palm targets.
+
+```bash
+bash /home/unitree/astra-navigation/lidar_navigation/scripts/sonic_radar.sh
+```
 
 With the built-in settings, one hand at a time can move within 0.05 m of its
 initial standing palm, at up to 0.04 m/s and through up to 0.10 rad. These

@@ -20,7 +20,7 @@ class FusionStartupTests(unittest.TestCase):
         scheduler = self.root.parent/'cpu_scheduler'
         scheduler.mkdir()
         (scheduler/'enroll.sh').write_text(
-            'astra_cpu_enroll() { [[ "$1" == radar ]] || return 99; '
+            'astra_cpu_enroll() { [[ "$1" == radar || "$1" == control ]] || return 99; '
             'return "${TEST_SCHEDULER_RESULT:-0}"; }\n')
         scripts = self.root/'scripts'
         scripts.mkdir()
@@ -32,8 +32,21 @@ class FusionStartupTests(unittest.TestCase):
         original = original.replace('/tmp/longan-lidar-fusion-${UID}.lock', str(self.root/'test.lock'))
         self.entry = scripts/'fusion_control.sh'
         self.entry.write_text(original)
+        # The standalone owner invokes ros2cli in-process so the launch PID owns
+        # its selection. Run the same fake ros2 executable in that interpreter.
+        fake_cli = scripts/'ros2cli'
+        fake_cli.mkdir()
+        (fake_cli/'__init__.py').touch()
+        (fake_cli/'cli.py').write_text(
+            'import runpy, shutil, sys\n'
+            'def main(*, argv):\n'
+            '    sys.argv = ["ros2"] + argv\n'
+            '    try: runpy.run_path(shutil.which("ros2"), run_name="__main__")\n'
+            '    except SystemExit as e: return e.code\n')
+        shutil.copy2(Path(__file__).with_name('fusion_pockets.sh'), scripts/'fusion_pockets.sh')
         shutil.copy2(Path(__file__).with_name('g1_process_lifecycle.py'), scripts/'g1_process_lifecycle.py')
         shutil.copy2(Path(__file__).with_name('controller_selection.py'), scripts/'controller_selection.py')
+        shutil.copy2(Path(__file__).with_name('run_sonic_motion.py'), scripts/'run_sonic_motion.py')
         shutil.copy2(Path(__file__).with_name('g1_arm_ctl.py'), scripts/'g1_arm_ctl.py')
         # Installation validation has separate fixtures; this suite exercises lifecycle only.
         (scripts/'check_navigation_install.py').write_text('import os, sys\nsys.exit(int(os.environ.get("TEST_INSTALL_RESULT", "0")))\n')
@@ -68,6 +81,7 @@ if sys.argv[1] == 'launch' and sys.argv[2] == 'navigation_bridge':
   with open(os.environ['TEST_BRIDGE'], 'a') as log: log.write(str(os.getpid())+' ')
   signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
   signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+  if os.environ.get('TEST_BRIDGE_EXIT'): sys.exit(int(os.environ['TEST_BRIDGE_EXIT']))
   while True: time.sleep(.05)
 if sys.argv[1] == 'launch':
   try: os.fstat(9)
@@ -434,6 +448,31 @@ if sys.argv[1] == 'launch':
     def selection(self):
         return json.loads((self.root/'runtime/controller.json').read_text(encoding='utf-8'))
 
+    def test_standalone_sonic_starts_one_motion_launch_and_owns_its_selection(self):
+        (self.root/'sonic.json').write_text('{}')
+        self.env.update(G1_SONIC_CONFIG=str(self.root), G1_SONIC_BIN='/bin/true', TEST_CONSOLE_RESULT='1')
+        args = ['start', '--controller', 'sonic', '--actuate', '--no-dry-run']
+        self.child = subprocess.Popen(['bash', str(self.entry), *args], env=self.env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.wait_for_bridge()
+            selection = self.selection()
+            self.assertEqual((selection['controller'], selection['owner_pid']), ('sonic', self.child.pid))
+            events = self.events.read_text().splitlines()
+            self.assertEqual(len(events), 1, events)
+            self.assertIn('navigation_bridge.launch.py fusion_mode:=true sonic_takeover:=true', events[0])
+            self.assertEqual(self.run_entry(*args).returncode, 73)
+            self.assertEqual(self.run_entry('shutdown').returncode, 73)
+            self.assertEqual(self.selection(), selection)
+        finally:
+            self.child.send_signal(signal.SIGINT)
+            self.child.communicate(timeout=5)
+        self.assertFalse((self.root/'runtime/controller.json').exists())
+        failure = self.run_entry(*args, TEST_BRIDGE_EXIT='17')
+        self.assertEqual(failure.returncode, 17, failure.stderr)
+        self.assertEqual(len(self.events.read_text().splitlines()), 2)
+        self.assertFalse((self.root/'runtime/controller.json').exists())
+
     def test_sonic_hardware_preflight_uses_the_installed_hand_and_optional_record(self):
         probe = self.root/'probe'
         probe.write_text('#!/usr/bin/python3\nimport json, os, sys\n'
@@ -501,6 +540,57 @@ if sys.argv[1] == 'launch':
         self.assertEqual(self.run_entry('shutdown').returncode, 0)
         self.assertEqual(self.child.wait(timeout=5), 0)
         self.assertFalse((self.root/'runtime/controller.json').exists(), 'shutdown kept the controller selection')
+
+    def exercise_split_start(self, order):
+        scripts = self.root/'scripts'
+        radar = scripts/'sonic_radar.sh'
+        radar.write_text(Path(__file__).with_name(radar.name).read_text().replace(
+            '/tmp/longan-lidar-fusion-${UID}.lock', str(self.root/'test.lock')))
+        shutil.copy2(Path(__file__).with_name('run_sonic_motion.py'), scripts/'run_sonic_motion.py')
+        (scripts/'radar_process_guard.py').write_text(
+            "import sys\nassert sys.argv[1:] == ['--check-split-radar']\n")
+        (self.root.parent/'cpu_scheduler/enroll.sh').write_text(
+            'astra_cpu_enroll() { [[ "$1" == control || "$1" == radar ]]; }\n')
+        (self.root/'sonic.json').write_text('{}')
+        env = dict(self.env, G1_SONIC_CONFIG=str(self.root), G1_SONIC_BIN='/bin/true')
+        commands = {'radar': ['bash', str(radar), '--pocket3'],
+                    'motion': ['bash', str(self.entry), 'start', '--controller', 'sonic', '--actuate', '--no-dry-run']}
+        markers = {'radar': self.launched, 'motion': self.bridge}
+        owners = {}
+        try:
+            for component in order:
+                owners[component] = subprocess.Popen(commands[component], env=env, stdout=subprocess.PIPE,
+                                                     stderr=subprocess.PIPE, text=True)
+                deadline = time.monotonic()+8
+                while not markers[component].exists() and time.monotonic()<deadline:
+                    if owners[component].poll() is not None:
+                        self.fail(str(owners[component].communicate()))
+                    time.sleep(.02)
+                self.assertTrue(markers[component].exists(), component+' did not start')
+            self.assertEqual(self.selection()['owner_pid'], owners['motion'].pid)
+            events = self.events.read_text()
+            self.assertEqual(events.count('ros2 launch navigation_bridge '), 1)
+            self.assertEqual(events.count('ros2 launch g1_navigation_bringup '), 1)
+            self.assertIn('actuate:=false console:=true pocket3_config:=', events)
+            self.assertNotIn('guard\n', events, 'destructive radar guard invoked')
+            first, remaining = order
+            owners[first].send_signal(signal.SIGINT)
+            owners[first].communicate(timeout=6)
+            self.assertEqual(owners[first].returncode, 0)
+            self.assertIsNone(owners[remaining].poll())
+            os.kill(int(markers[remaining].read_text().strip()), 0)
+            self.assertEqual((self.root/'runtime/controller.json').exists(), remaining == 'motion')
+        finally:
+            for owner in owners.values():
+                if owner.poll() is None:
+                    owner.terminate()
+                owner.communicate(timeout=8)
+
+    def test_split_radar_can_start_and_stop_before_motion(self):
+        self.exercise_split_start(('radar', 'motion'))
+
+    def test_split_motion_can_start_and_stop_before_radar(self):
+        self.exercise_split_start(('motion', 'radar'))
 
     def test_a_new_start_replaces_the_previous_selection(self):
         self.launch('--actuate')

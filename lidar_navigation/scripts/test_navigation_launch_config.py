@@ -121,7 +121,7 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         self.assertTrue(node.parameters[-1]['sonic.enabled'])
         self.assertEqual(node.parameters[-1]['sonic.socket_path'], '/tmp/isolated-sonic.sock')
 
-    def test_sonic_standing_launch_uses_optional_acceptance_and_never_releases_another_controller(self):
+    def test_sonic_standing_launch_only_requests_takeover_for_an_explicit_operator_start(self):
         env = {'G1_WORKSPACE_ROOT': '/repo', 'G1_SONIC_ACTUATE': 'true',
                'G1_SONIC_ARM_MODEL': '/site/hand.json'}
         with patch.object(self.bridge, 'ExecuteProcess', side_effect=lambda **kw: SimpleNamespace(**kw)), \
@@ -135,6 +135,11 @@ class NavigationLaunchConfigTests(unittest.TestCase):
                     self.assertIn('--run', daemon.cmd)
                     self.assertEqual('--no-dry-run' in daemon.cmd, extra.get('G1_SONIC_NO_DRY_RUN') == 'true')
                     self.assertNotIn('--release-motion', daemon.cmd)
+                    takeover = self.bridge._start_sonic('/config.yaml', self.bridge_values('navigation_bridge.yaml'),
+                                                        True, takeover=True)[-2]
+                    self.assertIn('--release-motion', takeover.cmd)
+                    self.assertEqual(takeover.output, 'both')
+                    self.assertIn('--pdeathsig TERM', takeover.prefix)
                     self.assertEqual(daemon.cmd[daemon.cmd.index('--arm-geometry')+1], '/site/hand.json')
                     self.assertEqual(daemon.cmd[daemon.cmd.index('--end-effector')+1],
                                      extra.get('G1_END_EFFECTOR', 'inspire_dfq'))
@@ -142,6 +147,16 @@ class NavigationLaunchConfigTests(unittest.TestCase):
                         self.assertEqual(daemon.cmd[daemon.cmd.index('--standing-qualification')+1], '/site/acceptance.json')
                     else:
                         self.assertNotIn('--standing-qualification', daemon.cmd)
+
+        with patch.dict(os.environ, {'G1_WORKSPACE_ROOT': '/repo', 'G1_SONIC_ACTUATE': 'false'}, clear=True):
+            with self.assertRaisesRegex(ValueError, 'requires a live SONIC'):
+                self.bridge._start_sonic('/cfg.yaml', {}, True, takeover=True)
+        self.assertEqual(self.bridge._motion_exited(SimpleNamespace(returncode=1),
+                                                   SimpleNamespace(is_shutdown=True)), [])
+        with patch.dict(os.environ, {}, clear=True):
+            actions = self.bridge._motion_exited(SimpleNamespace(returncode=17), SimpleNamespace(is_shutdown=False))
+            self.assertEqual(len(actions), 1)
+            self.assertEqual(os.environ['G1_SONIC_CHILD_EXIT_CODE'], '17')
 
     def test_custom_controller_outlet_command_is_unchanged_and_names_no_sink(self):
         command = self.bridge.sdk_command('/sdk', self.bridge_values('navigation_bridge.yaml'), True, 'custom')

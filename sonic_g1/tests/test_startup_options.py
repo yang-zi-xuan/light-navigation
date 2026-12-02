@@ -21,12 +21,16 @@ def main():
     skipped = "Skipping startup model self-check (--no-dry-run)."
     normal = rejected(live, "Invalid SONIC control socket path")
     assert passed in normal and skipped not in normal, normal
-    fast = rejected(live + ["--no-dry-run"], "Invalid SONIC control socket path")
+    fast = rejected(live + ["--no-dry-run", "--release-motion"], "Invalid SONIC control socket path")
     assert skipped in fast and passed not in fast, fast
 
     for other in ([], ["--check-only"], ["--shadow", *socket], run,
                   [*live, "--check-hardware-gate"], ["--check-only", *live]):
         rejected([*other, "--no-dry-run"], "--no-dry-run requires integrated hardware mode")
+
+    for other in (["--shadow", *socket], [*live, "--domain", "1"],
+                  [*live, "--check-hardware-gate"], ["--check-only", *live]):
+        rejected([*other, "--release-motion"], "--release-motion requires live --run on domain 0")
 
 
 if __name__ == "__main__":
