@@ -10,13 +10,20 @@ import time
 import unittest
 
 
-@unittest.skipUnless(Path('/opt/ros/foxy/setup.bash').exists() and shutil.which('bash'),
-                     'requires the target Linux ROS setup scripts')
+@unittest.skipUnless(Path('/proc/self/stat').exists() and shutil.which('bash'), 'requires Linux and bash')
 class FusionStartupTests(unittest.TestCase):
+    def sandbox_entry(self, name):
+        source = Path(__file__).with_name(name).read_text()
+        return (source.replace('/tmp/longan-lidar-fusion-${UID}.lock', str(self.root/'test.lock'))
+                .replace('/proc/device-tree/serial-number', str(self.root/'serial-number'))
+                .replace('/opt/ros/foxy/setup.bash', str(self.root/'ros.bash')))
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='radar_startup_test_')
         self.root = Path(self.temporary.name) / 'lidar_navigation'
         self.root.mkdir()
+        (self.root/'ros.bash').write_text('true\n')
+        (self.root/'serial-number').touch()
         scheduler = self.root.parent/'cpu_scheduler'
         scheduler.mkdir()
         (scheduler/'enroll.sh').write_text(
@@ -25,7 +32,7 @@ class FusionStartupTests(unittest.TestCase):
         spatial = self.root.parent/'spatial_memory/scripts'
         spatial.mkdir(parents=True)
         (spatial/'services.py').write_text(
-            'import os, sys\nassert sys.argv[1:] in (["ensure"], ["check-observer"])\n'
+            'import os, sys\nassert sys.argv[1:] in (["ensure"], ["ensure-radar"], ["check-observer"])\n'
             'with open(os.environ["TEST_EVENTS"], "a") as f: f.write("spatial-"+sys.argv[1]+"\\n")\n'
             'sys.exit(int(os.environ.get("TEST_SPATIAL_RESULT", "0")))\n')
         scripts = self.root/'scripts'
@@ -33,11 +40,8 @@ class FusionStartupTests(unittest.TestCase):
         (self.root/'install').mkdir()
         binaries = self.root/'bin'
         binaries.mkdir()
-        original = Path(__file__).with_name('fusion_control.sh').read_text()
-        # Isolate the lock too: never acquire the production radar's lock.
-        original = original.replace('/tmp/longan-lidar-fusion-${UID}.lock', str(self.root/'test.lock'))
         self.entry = scripts/'fusion_control.sh'
-        self.entry.write_text(original)
+        self.entry.write_text(self.sandbox_entry('fusion_control.sh'))
         # The standalone owner invokes ros2cli in-process so the launch PID owns
         # its selection. Run the same fake ros2 executable in that interpreter.
         fake_cli = scripts/'ros2cli'
@@ -556,8 +560,7 @@ if sys.argv[1] == 'launch':
     def exercise_split_start(self, order):
         scripts = self.root/'scripts'
         radar = scripts/'sonic_radar.sh'
-        radar.write_text(Path(__file__).with_name(radar.name).read_text().replace(
-            '/tmp/longan-lidar-fusion-${UID}.lock', str(self.root/'test.lock')))
+        radar.write_text(self.sandbox_entry(radar.name))
         shutil.copy2(Path(__file__).with_name('run_sonic_motion.py'), scripts/'run_sonic_motion.py')
         (scripts/'radar_process_guard.py').write_text(
             "import sys\nassert sys.argv[1:] == ['--check-split-radar']\n")
@@ -581,8 +584,10 @@ if sys.argv[1] == 'launch':
                 self.assertTrue(markers[component].exists(), component+' did not start')
             self.assertEqual(self.selection()['owner_pid'], owners['motion'].pid)
             events = self.events.read_text()
-            self.assertEqual(events.count('spatial-ensure'),
+            self.assertEqual(events.splitlines().count('spatial-ensure-radar'),
                              0 if self.env.get('TEST_BOARD_SERIAL') == '1424325092443' else 1)
+            self.assertNotIn('spatial-ensure', events.splitlines())
+            self.assertNotIn('run-lio', events)
             self.assertEqual(events.count('ros2 launch navigation_bridge '), 1)
             self.assertEqual(events.count('ros2 launch g1_navigation_bringup '), 1)
             self.assertIn('actuate:=false console:=true pocket3_config:=', events)
@@ -609,6 +614,30 @@ if sys.argv[1] == 'launch':
 
     def test_split_motion_can_start_and_stop_before_radar(self):
         self.exercise_split_start(('motion', 'radar'))
+
+    def test_split_radar_checks_lio_conflicts_before_starting_services(self):
+        import fcntl
+        scripts = self.root/'scripts'
+        radar = scripts/'sonic_radar.sh'
+        radar.write_text(self.sandbox_entry(radar.name))
+        guard = scripts/'radar_process_guard.py'
+        guard.write_text('import sys\nsys.exit(73)\n')
+        locks = self.root/'.cache/g1-debug-locks'
+        locks.mkdir(parents=True)
+        with (locks/'localization.lock').open('w') as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = subprocess.run(['bash', str(radar)], env=self.env, capture_output=True)
+            self.assertEqual(result.returncode, 73)
+        # An unlocked, independently started LIO is caught by the process guard.
+        result = subprocess.run(['bash', str(radar)], env=self.env, capture_output=True)
+        self.assertEqual(result.returncode, 73)
+        self.assertFalse(self.events.exists())
+        self.assertFalse(self.launched.exists())
+        guard.write_text('pass\n')
+        result = subprocess.run(['bash', str(radar)], env=dict(self.env, TEST_SPATIAL_RESULT='6'), capture_output=True)
+        self.assertEqual(result.returncode, 6)
+        self.assertEqual(self.events.read_text().splitlines(), ['spatial-ensure-radar'])
+        self.assertFalse(self.launched.exists())
 
     def test_a_new_start_replaces_the_previous_selection(self):
         self.launch('--actuate')

@@ -11,6 +11,50 @@ spec.loader.exec_module(services)
 
 
 class ServicesTest(unittest.TestCase):
+    def test_split_radar_uses_one_driver_and_lio_is_owned_by_navigation(self):
+        expected = ['mid360s', 'tools', 'body', 'memory']
+        with patch.object(services, 'preflight') as check, patch.object(services, 'ensure_unit', return_value=False) as start:
+            services.ensure(radar=True)
+        self.assertEqual([c.args[0] for c in check.call_args_list], expected)
+        self.assertEqual([c.args[0] for c in start.call_args_list], expected)
+
+    def test_radar_rollback_keeps_preexisting_driver_and_body(self):
+        with patch.object(services, 'preflight'), patch.object(services, 'ensure_unit', side_effect=[
+                False, True, False, RuntimeError('map failed')]), patch.object(services, 'stop_unit') as stop:
+            with self.assertRaises(RuntimeError):
+                services.ensure(radar=True)
+        stop.assert_called_once_with('tools')
+
+    def test_bridge_reuse_checks_lidar_backend_checkout_and_domain(self):
+        script = str(services.ROOT / 'vln_demo/run_codex.sh')
+        command = '/usr/bin/bash ' + script + ' --backend lidar --bridge-only'
+        props = {'ExecStart': '{ path=/usr/bin/bash ; argv[]=' + command + ' ; ignore_errors=no }',
+                 'ActiveState': 'active', 'LoadState': 'loaded', 'Environment': 'ROS_DOMAIN_ID=0'}
+        with patch.object(services, 'unit_properties', return_value=props), patch.object(services, 'call') as call:
+            with patch.dict(services.os.environ, ROS_DOMAIN_ID='0'):
+                services.preflight('tools')
+                self.assertFalse(services.ensure_unit('tools'))
+            with patch.dict(services.os.environ, ROS_DOMAIN_ID='5'):
+                with self.assertRaisesRegex(RuntimeError, 'ROS_DOMAIN_ID'):
+                    services.preflight('tools')
+            saved = props['ExecStart']
+            for mismatch in (saved.replace('lidar --bridge-only', 'direct --bridge-only'),
+                             saved.replace(script, '/other/checkout/vln_demo/run_codex.sh'), ''):
+                props['ExecStart'] = mismatch
+                with self.assertRaisesRegex(RuntimeError, 'unit command'):
+                    services.ensure_unit('tools')
+            call.assert_not_called()
+
+    def test_failed_installed_unit_start_cancels_automatic_retry(self):
+        entry = services.ROOT / 'lidar_navigation/scripts/start_g1_15_mid360s.sh'
+        props = {'ExecStart': '{ path=/bin/bash ; argv[]=/bin/bash ' + str(entry) + ' ; ignore_errors=no }',
+                 'ActiveState': 'inactive', 'LoadState': 'loaded'}
+        error = services.subprocess.CalledProcessError(1, 'systemctl')
+        with patch.object(services, 'unit_properties', return_value=props), patch.object(services, 'call', side_effect=error), patch.object(services, 'stop_unit') as stop:
+            with self.assertRaises(services.subprocess.CalledProcessError):
+                services.ensure_unit('mid360s')
+        stop.assert_called_once_with('mid360s')
+
     def test_existing_units_keep_map_and_body(self):
         with patch.object(services, 'preflight') as check, patch.object(services, 'ensure_unit', return_value=False) as start, patch.object(services, 'stop_unit') as stop:
             services.ensure()

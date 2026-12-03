@@ -17,6 +17,8 @@ bash robot_stack.sh logs
 
 空间进程由 `spatial_memory/scripts/services.py` 内部统一管理。板卡必须匹配 15 号机序列号，入口以单一文件锁串行检查和启动，已有地图与机体单元保持原 PID。发现其他工作区的空间进程或同名单元时拒绝重复启动。启动前检查两个角色，启动失败只回收本次新建的机体读取器，保持原有地图。
 
+从全停状态使用 SONIC 时，先启动实机运控，再执行 `bash lidar_navigation/scripts/sonic_radar.sh`。在 15 号机上，第二条命令准备 Mid360s、任务工具桥、点池与机体反馈，随后由导航的 `localization.launch.py` 启动一份 `point_lio_enhance_node`。空间地图等待这个定位节点的 `/cloud_registered`、`/Odometry_to_base_link` 与 `/point_lio_enhance/lio_info`。机体反馈读取器不提供 LIO。更换定位会话后，已有任务标记需在新地图中复核。
+
 定位终端退出时保留空间点池。该点池会按 LIO 会话和新鲜度反映定位是否可用，旧会话坐标不能用于新的动作。显式结束整套采集使用：
 
 ```bash

@@ -103,7 +103,7 @@ G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh 
 在 G1 #15 上先让吊架承重，松开手柄按键并让摇杆回中。在第一个终端启动运控。SONIC 加载模型后通过宇树接口请求官方运控释放电机，确认交权后进入阻尼。
 
 ```bash
-G1_SONIC_BACKEND=tensorrt bash /home/unitree/astra-navigation/lidar_navigation/scripts/fusion_control.sh start --controller sonic --actuate --no-dry-run
+G1_SONIC_BACKEND=tensorrt bash /home/unitree/astra-navigation/lidar_navigation/scripts/fusion_control.sh start --controller sonic --actuate
 ```
 
 终端显示 `State: passive` 后按一下 `Start`。`preparing` 使用旧自研的回位曲线、站姿和关节增益。回位时间结束后显示 `State: ready` 并保持站姿。确认机器人已摆好，再按 `L1 + 方向键左` 启动 Planner。`F1` 切到阻尼。摇杆控制走行和转向，回中至少 0.5 秒后可用 `L1 + Y` 切换左手平掌预设。
@@ -113,6 +113,8 @@ G1_SONIC_BACKEND=tensorrt bash /home/unitree/astra-navigation/lidar_navigation/s
 ```bash
 bash /home/unitree/astra-navigation/lidar_navigation/scripts/sonic_radar.sh
 ```
+
+15 号机的第二个终端会从停止状态启动或复用 Mid360s、工具桥、空间点池与机体反馈。雷达导航拥有唯一的 LIO，导航和空间记忆共用其配准点云和位姿。定位锁被旧导航占用时先退出旧实例。空间地图的就绪状态用 `bash ~/astra-navigation/robot_stack.sh spatial-status` 检查。需要手机、D435 和 GPS 的完整采集命令见[日常启动说明](使用说明.md#sonic-planner-实机)。
 
 ## 用 SONIC Planner 预演手掌目标
 

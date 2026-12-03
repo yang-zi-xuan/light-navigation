@@ -5,6 +5,7 @@ Navigation starts call ensure. Ending a navigation terminal preserves geometry;
 only robot_stack's explicit stop ends these units. No motor entry is invoked.
 """
 import argparse
+from contextlib import ExitStack
 import fcntl
 import importlib.util
 import json
@@ -17,7 +18,14 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 UNITS = {'memory': 'astra-spatial-memory', 'body': 'astra-spatial-body',
-         'lio': 'astra-spatial-lio'}
+         'lio': 'astra-spatial-lio', 'mid360s': 'astra-mid360s',
+         'tools': 'robot-navigation-bridge'}
+# These units are already installed on G1 #15. Only their exact sensing and
+# lidar-backend commands are eligible for a split-radar start.
+INSTALLED_COMMANDS = {
+    'mid360s': ('lidar_navigation/scripts/start_g1_15_mid360s.sh',),
+    'tools': ('vln_demo/run_codex.sh', '--backend', 'lidar', '--bridge-only'),
+}
 PROCESSES = {'memory': {'spatial_memory_node', 'spatial_scene_bridge', 'spatial_scene_bridge.py'},
              'body': {'g1_body_model', 'g1_body_model.py'}}
 
@@ -35,13 +43,22 @@ def board_check():
 def unit_properties(role):
     result = call('systemctl', '--user', 'show', UNITS[role],
                   '-p', 'ActiveState', '-p', 'LoadState', '-p', 'ExecStart',
-                  '-p', 'MainPID', '-p', 'SubState', '-p', 'ExecMainStatus',
+                  '-p', 'MainPID', '-p', 'SubState', '-p', 'ExecMainStatus', '-p', 'Environment',
                   stdout=subprocess.PIPE).stdout
     return dict(line.split('=', 1) for line in result.splitlines() if '=' in line)
 
 
 def verify_unit_owner(role, properties):
     command = properties.get('ExecStart', '')
+    if role in INSTALLED_COMMANDS:
+        entry, *args = INSTALLED_COMMANDS[role]
+        raw = command.partition('argv[]=')[2].partition(' ;')[0]
+        argv = shlex.split(raw)
+        if (properties.get('LoadState') != 'loaded' or len(argv) < 2 or
+                argv[0] not in ('/bin/bash', '/usr/bin/bash') or
+                Path(argv[1]).resolve() != ROOT / entry or argv[2:] != args):
+            raise RuntimeError('Missing or unexpected installed unit command: ' + UNITS[role])
+        return
     if command and str(ROOT) + '/' not in command:
         raise RuntimeError('Unit name is owned by another checkout: ' + UNITS[role])
 
@@ -63,6 +80,21 @@ def conflicting_processes(role):
 def preflight(role):
     props = unit_properties(role)
     verify_unit_owner(role, props)
+    if role in INSTALLED_COMMANDS:
+        environment = dict(item.split('=', 1) for item in shlex.split(props.get('Environment', '')) if '=' in item)
+        domain = environment.get('ROS_DOMAIN_ID', '0')
+        radar_domain = os.environ.get('ROS_DOMAIN_ID', '0')
+        if domain != radar_domain:
+            raise RuntimeError('{} uses ROS_DOMAIN_ID={}, radar uses {}'.format(UNITS[role], domain, radar_domain))
+        if role == 'mid360s' and props.get('ActiveState') not in ('active', 'activating'):
+            # The driver wrapper holds this flock across exec. Catch a manual
+            # driver before starting a Restart=always service against it.
+            with Path('/tmp/g1-15-mid360s.lock').open('a') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError('Mid360s driver already has an independent owner.')
+        return
     if props.get('ActiveState') in ('active', 'activating'):
         return
     conflicts = conflicting_processes(role)
@@ -77,13 +109,24 @@ def preflight(role):
 def ensure_unit(role):
     props = unit_properties(role)
     verify_unit_owner(role, props)
-    if props.get('ActiveState') in ('active', 'activating'):
+    if props.get('ActiveState') == 'active':
+        return False
+    if props.get('ActiveState') == 'activating':
+        # Join the existing start job, including the tool bridge readiness probe.
+        call('systemctl', '--user', 'start', UNITS[role])
         return False
     # Loaded transient units can remain after a stop, including runtime overrides
     # migrated from the old entry. Reuse their verified command instead of racing
     # systemd-run for the same name.
     if props.get('LoadState') == 'loaded':
-        call('systemctl', '--user', 'start', UNITS[role])
+        try:
+            call('systemctl', '--user', 'start', UNITS[role])
+        except subprocess.CalledProcessError:
+            # Installed units can enter auto-restart even after start fails.
+            # Cancel this request before unwinding earlier newly started units.
+            if role in INSTALLED_COMMANDS:
+                stop_unit(role)
+            raise
     else:
         call('systemd-run', '--user', '--collect', '--unit=' + UNITS[role],
              '--property=Restart=no', '--property=KillSignal=SIGINT',
@@ -98,21 +141,21 @@ def stop_unit(role):
         call('systemctl', '--user', 'stop', UNITS[role])
 
 
-def ensure():
-    # Validate both roles before changing anything. If map creation fails, only
-    # the body created by this transaction is rolled back. Existing map/body
-    # instances and external processes are never stopped by failed startup.
-    for role in ('body', 'memory'):
+def ensure(radar=False):
+    # LIO belongs exclusively to the navigation launch. Body and memory
+    # subscribe to its output and may remain alive across navigation restarts.
+    roles = ('mid360s', 'tools', 'body', 'memory') if radar else ('body', 'memory')
+    for role in roles:
         preflight(role)
-    created_body = ensure_unit('body')
-    try:
-        created_map = ensure_unit('memory')
-    except Exception:
-        if created_body:
-            stop_unit('body')
-        raise
-    print(json.dumps({'spatial': 'running', 'map_preserved': not created_map,
-                      'body_preserved': not created_body}))
+    created = []
+    with ExitStack() as rollback:
+        for role in roles:
+            if ensure_unit(role):
+                created.append(role)
+                rollback.callback(stop_unit, role)
+        rollback.pop_all()
+    print(json.dumps({'spatial': 'start_requested' if radar else 'running', 'map_preserved': 'memory' not in created,
+                      'body_preserved': 'body' not in created}))
 
 
 def check_observer_reuse():
@@ -184,6 +227,7 @@ def status():
     for role in UNITS:
         props = unit_properties(role)
         props.pop('ExecStart', None)
+        props.pop('Environment', None)
         print(UNITS[role] + ': ' + json.dumps(props))
     for name in ('scene', 'task'):
         try:
@@ -210,7 +254,7 @@ def status():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['ensure', 'stop', 'status', 'body-reload', 'mcp', 'check-observer',
+    parser.add_argument('action', choices=['ensure', 'ensure-radar', 'stop', 'status', 'body-reload', 'mcp', 'check-observer',
                                          'run-memory', 'run-body', 'run-lio'])
     args = parser.parse_args()
     if args.action == 'status':
@@ -227,8 +271,8 @@ def main():
     lock_dir.mkdir(parents=True, exist_ok=True)
     with (lock_dir / 'spatial-services.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if args.action == 'ensure':
-            ensure()
+        if args.action in ('ensure', 'ensure-radar'):
+            ensure(radar=args.action == 'ensure-radar')
         elif args.action == 'body-reload':
             stop_unit('body')
             preflight('body')

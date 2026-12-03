@@ -50,10 +50,11 @@ done
 bash "$G1_CONSOLE_LAUNCHER" --check-only
 lock_fusion_pockets
 export G1_SONIC_SPLIT_RADAR=1
-# Only the configured G1 #15 receives this optional spatial side service.
+# G1 #15's installed driver and tool bridge are shared with the observer.
+# The spatial services subscribe to the single LIO started by fusion.launch.py.
 if [[ -r /proc/device-tree/serial-number ]] &&
    [[ "$(tr -d '\0' </proc/device-tree/serial-number)" == 1421426022480 ]]; then
-  /usr/bin/python3 "$ROOT/../spatial_memory/scripts/services.py" ensure
+  /usr/bin/python3 "$ROOT/../spatial_memory/scripts/services.py" ensure-radar
 fi
 launch=(/usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --startup-lock-fd 7 --run-owned "$ROOT" --
         ros2 launch g1_navigation_bringup fusion.launch.py actuate:=false console:=true "${pocket_arguments[@]}")
