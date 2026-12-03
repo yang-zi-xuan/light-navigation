@@ -29,6 +29,8 @@ from .sonic_outlet import hand_target, request as sonic_transport
 # timeout; a longer move returns status=executing and robot_query follows it.
 ARM_MODE_RPC_MS = 15000
 _ARM_RPY_FIELDS = ("roll_deg", "pitch_deg", "yaw_deg")
+_SONIC_OBSERVATION_FIELDS = ("feedback", "tracking_comparison", "position_residual_m",
+                             "feedback_sample_relation", "since_submission_s", "position_reference_limited")
 
 
 def _degrees(radians):
@@ -1751,7 +1753,8 @@ class RobotRuntime:
                 return failure("session_receipt_limit")
             if not release and any(
                     record["backend"] in ("sonic_arm", "sonic_arm_release") and record["owner"] == self.owner
-                    and record["receipt"].get("command_outcome_unknown") for record in self.records.values()):
+                    and not record.get("closed") and record["receipt"].get("command_outcome_unknown")
+                    for record in self.records.values()):
                 return failure("unresolved_sonic_arm_motion: query or stop before a new command", dispatched=False)
             if release and not preview:
                 outlet = await self.sonic_rpc({"op": "status"})
@@ -1809,7 +1812,7 @@ class RobotRuntime:
             # Persist a pending receipt so retrying with the same logical request
             # cannot send another target after a client or transport failure.
             record = {"signature": signature, "wire_id": wire_id, "owner": self.owner,
-                      "boot_id": boot_id, "motion_epoch": outlet["motion_epoch"],
+                      "boot_id": boot_id, "motion_epoch": outlet["motion_epoch"], "submitted_at": self.clock(),
                       "backend": "sonic_arm_release" if release else "sonic_arm",
                       "receipt": {**metadata, **failure("receipt_pending", command_outcome_unknown=True)}}
             self.records[request_id] = record
@@ -1830,17 +1833,23 @@ class RobotRuntime:
         if record.get("closed"):
             return receipt
         reply = await self.sonic_rpc({"op": "status"})
-        if not reply.get("ok"):
-            return {**receipt, "query_error": reply.get("error"), "current_status_unknown": True}
+        if record.get("closed") or receipt is not record["receipt"]:
+            # A stop, acknowledgement or another completed poll won the race.
+            return record["receipt"]
         remotely_tracked = (reply.get("requests") or {}).get(record["wire_id"])
         hands = reply.get("hands") or {}
-        if reply.get("boot_id") != record.get("boot_id"):
+        same_boot = reply.get("boot_id") == record.get("boot_id")
+        same_epoch = reply.get("motion_epoch") == record["motion_epoch"]
+        confirmed_by_id = same_boot and remotely_tracked is not None
+        if not reply.get("ok"):
+            remotely_tracked = None
+        elif not same_boot:
             remotely_tracked = {"status": "aborted", "reason": "sonic_restarted"}
         elif receipt.get("preview") and (reply.get("shadow") is not True or
-                                         reply.get("motion_epoch") != record["motion_epoch"]):
+                                         not same_epoch):
             remotely_tracked = {"status": "aborted", "reason": "sonic_preview_session_changed"}
-        if remotely_tracked is None:
-            if reply.get("motion_epoch") != record["motion_epoch"]:
+        elif remotely_tracked is None:
+            if not same_epoch:
                 remotely_tracked = {"status": "aborted", "reason": "motion_epoch_changed"}
             elif record["backend"] == "sonic_arm_release" and receipt.get("accepted"):
                 states = [(hands.get(side) or {}).get("status") for side in ("left", "right")]
@@ -1849,14 +1858,26 @@ class RobotRuntime:
                 elif all(state in ("releasing", "released") for state in states):
                     remotely_tracked = {"status": "releasing"}
         if remotely_tracked is None:
-            return {**receipt, "current_status_unknown": True}
+            # The previous poll may have seen the palm reach the target. This
+            # status is reversible; a lost observation cannot confirm it now.
+            result = {**receipt, "ok": False, "current_status_unknown": True,
+                      "last_known_status": receipt.get("status", "outcome_unknown"),
+                      "status": "unknown", "completed": False,
+                      "query_error": reply.get("error") or "sonic_request_not_observed"}
+            for key in _SONIC_OBSERVATION_FIELDS:
+                result.pop(key, None)
+            if record.pop("tracking_observed_at", None) is not None:
+                self.save()
+            return result
         status = remotely_tracked.get("status")
         side = receipt.get("side")
         measured = hands.get(side) if side else None
+        if (not same_boot or not same_epoch or not isinstance(measured, dict)
+                or measured.get("request_id") != record["wire_id"]):
+            measured = None
         physical_feedback = reply.get("shadow") is False and receipt["shadow"] is False
         completed = (status == "reached" and physical_feedback and
                      remotely_tracked.get("reason") == "measured_joint_fk" and
-                     (measured or {}).get("request_id") == record["wire_id"] and
                      (measured or {}).get("feedback_source") == "joint_fk")
         if record["backend"] == "sonic_arm_release":
             completed = status == "released" and physical_feedback
@@ -1865,16 +1886,65 @@ class RobotRuntime:
         reason = remotely_tracked.get("reason")
         if receipt["shadow"] and reason == "measured_joint_fk":
             reason = "synthetic_feedback"
-        record["receipt"] = {**receipt, "ok": status not in {"aborted", "rejected", "cancelled", "superseded"},
-                             "accepted": True, "status": status, "completed": completed,
-                             "command_outcome_unknown": False, "reason": reason}
-        record["receipt"].pop("feedback", None)
-        if measured is not None and measured.get("request_id") == record["wire_id"]:
-            record["receipt"]["feedback"] = measured
+        result = {**receipt, "ok": status not in {"aborted", "rejected", "cancelled", "superseded"},
+                  "status": status, "completed": completed, "reason": reason}
+        if confirmed_by_id:
+            result.update(accepted=True, dispatched=True, command_outcome_unknown=False)
+            for key in ("error", "transport_unknown"):
+                result.pop(key, None)
+        for key in _SONIC_OBSERVATION_FIELDS:
+            result.pop(key, None)
+        observed_at = self.clock()
+        if same_boot and "submitted_at" in record:
+            result["since_submission_s"] = round(observed_at - record["submitted_at"], 3)
+        if measured is not None:
+            result["feedback"] = measured
+            limited = remotely_tracked.get("position_reference_limited")
+            if (confirmed_by_id and status in ("tracking", "reached") and reply.get("ready") is True
+                    and reply.get("shadow") is receipt["shadow"] and type(limited) is bool
+                    and measured.get("feedback_source") == ("synthetic" if receipt["shadow"] else "joint_fk")):
+                result["position_reference_limited"] = limited
+        previous_at = record.pop("tracking_observed_at", None)
+        if physical_feedback and status in ("tracking", "reached") and measured and measured.get("feedback_source") == "joint_fk":
+            self.sonic_palm_observation(record, result, previous_at, observed_at)
+        record["receipt"] = result
         if status in {"aborted", "rejected", "cancelled", "superseded", "released"}:
             record["closed"] = True
         self.save()
         return record["receipt"]
+
+    def sonic_palm_observation(self, record, result, previous_at, observed_at):
+        measured = result["feedback"]
+        pose = measured.get("measured_pose") or {}
+        position = pose.get("position_m")
+        goal = (result.get("target") or {}).get("position_m")
+        if (pose.get("frame_id") != "pelvis" or pose.get("reference_point") != "sonic_palm"
+                or not all(isinstance(v, list) and len(v) == 3 and all(map(self.pose_number, v))
+                           for v in (position, goal))):
+            return
+        # Signed XYZ correction from this palm to this request's resolved goal.
+        residual = [wanted - actual for wanted, actual in zip(goal, position)]
+        result["position_residual_m"] = residual
+        result["feedback_sample_relation"] = "first_observation"
+        record["tracking_observed_at"] = observed_at
+        previous = record["receipt"]
+        if previous_at is None or observed_at <= previous_at or "position_residual_m" not in previous:
+            return
+        prior = previous["feedback"]
+        tick, last_tick = measured.get("feedback_sample_tick"), prior.get("feedback_sample_tick")
+        tagged = all(type(t) is int and 0 <= t < 2**32 for t in (tick, last_tick))
+        # rt/lowstate.tick is uint32 and wraps. A planner tick or another
+        # status poll cannot create a distinct physical joint measurement.
+        if tagged and tick == last_tick:
+            result["feedback_sample_relation"] = "same_tick"
+            record["tracking_observed_at"] = previous_at
+            return
+        result["feedback_sample_relation"] = "distinct_ticks" if tagged else "tick_unavailable"
+        result["tracking_comparison"] = {
+            "basis": "distinct_lowstate_ticks" if tagged else "query_receipts_only",
+            "query_interval_s": round(observed_at - previous_at, 3),
+            "palm_displacement_m": math.dist(position, prior["measured_pose"]["position_m"]),
+            "position_error_reduction_m": math.hypot(*previous["position_residual_m"]) - math.hypot(*residual)}
 
     async def stop_sonic(self, reason):
         self.arm_stop_generation += 1
@@ -1890,6 +1960,8 @@ class RobotRuntime:
                     record["closed"] = True
                     record["receipt"].update(status="cancelled", completed=False,
                                              command_outcome_unknown=False, reason=reason)
+                    for key in _SONIC_OBSERVATION_FIELDS:
+                        record["receipt"].pop(key, None)
             self.save()
         return {**walking, "ok": bool(walking.get("ok")) and accepted,
                 "status": "stop_requested" if accepted else "stop_unconfirmed",

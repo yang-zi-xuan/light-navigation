@@ -201,6 +201,43 @@ def read_transform(frame, snapshot, retained):
     return matrix
 
 
+def query_contact_point(spec, snapshot, output_matrix, frame_error, frame_observation, reference):
+    """Express a link-local point in the output frame, using the same FK snapshot as the marks."""
+    if not isinstance(spec, dict) or set(spec) != {"link", "offset_m"}:
+        raise ValueError("contact_point requires link and offset_m")
+    link = label(spec["link"], "contact_point.link")
+    link = link[5:] if link.startswith("body/") else link
+    if not link or "/" in link:
+        raise ValueError("invalid contact_point.link")
+    offset = vector(spec["offset_m"], "contact_point.offset_m")
+    output = dict(link=link, offset_m=offset.tolist(), status="unavailable", position_m=None)
+    if output_matrix is None:
+        return dict(output, reason=frame_error)
+    # Transform the offset as a point. Its axes turn with the selected link.
+    retained = dict(reference) if reference is not None else None
+    try:
+        origin = read_transform("body/" + link, snapshot, retained)
+    except ValueError as error:
+        return dict(output, reason=str(error))
+    world = origin[:3, :3] @ offset + origin[:3, 3]
+    point = output_matrix[:3, :3].T @ (world - output_matrix[:3, 3])
+    observation = dict(frame_observation, held=bool(retained), fresh=not retained)
+    if retained:
+        observation["retained_links"] = retained
+    body = snapshot["body"]
+    for field in ("feedback_epoch", "joint_tick"):
+        if body.get(field) is not None:
+            observation[field] = body[field]
+    row = next(row for row in body["links"] if row.get("name") == link)
+    if row.get("hand_side"):
+        side = row["hand_side"]
+        hand = body["hands"][side]
+        observation.update(hand_side=side, hand_sample_ns=hand["sample_ns"],
+                           hand_read_span_ms=hand["read_span_ms"], hand_age_ms=hand.get("age_ms"))
+    return dict(output, status="remembered" if retained else "observed", fresh=not retained,
+                held=bool(retained), position_m=point.tolist(), observation=observation)
+
+
 class TaskMarks:
     MAX_MARKS = 128
     MAX_BATCH = 32
@@ -336,12 +373,18 @@ class TaskMarks:
             result["frame_observation"]["joint_age_ms"] = round(
                 body["joint_age_ms"] + 1000 * float(body.get("receipt_age_s", 0)), 2)
         reference = {} if allow_held else None
+        frame_error = None
         try:
             matrix = read_transform(frame, snapshot, reference)
         except ValueError as error:
             matrix, frame_error = None, str(error)
         if reference:
             result["frame_observation"].update(held=True, fresh=False, retained_links=reference)
+        contact = None
+        if "contact_point" in args:
+            contact = query_contact_point(args["contact_point"], snapshot, matrix, frame_error,
+                                          result["frame_observation"], reference)
+            result["contact_point"] = dict(contact, frame=frame)
         for name in names:
             label(name, "name")
             output = dict(name=name, state="unavailable", quality="unknown", position_m=None)
@@ -358,6 +401,11 @@ class TaskMarks:
                     output["normal"] = (matrix[:3, :3].T @ normal).tolist()
                 if args.get("diagnostics"):
                     output["details"] = copy.deepcopy(marks[name])
+                if contact is not None and contact["position_m"] is not None:
+                    delta = np.subtract(output["position_m"], contact["position_m"])
+                    output["from_contact"] = dict(delta_m=delta.tolist(), distance_m=float(np.linalg.norm(delta)),
+                                                  held=bool(retained) or contact["held"],
+                                                  target_state=output["state"], target_quality=quality)
             except ValueError as error:
                 output["reason"] = str(error)
             result["marks"].append(output)

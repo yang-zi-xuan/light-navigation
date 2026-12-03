@@ -1,4 +1,7 @@
 #pragma once
+#include <cstdint>
+#include <optional>
+#include "robomimic/previous_command.h"
 #include <array>
 #include <chrono>
 #include <initializer_list>
@@ -22,7 +25,11 @@ std::string sha256(const std::string& path);
 void require(bool condition, const std::string& message);
 
 struct State {
+    std::optional<std::uint32_t> feedbackTick;
     Joints q{}, dq{};
+    PreviousCommand previousCommand;
+    double feedbackTime=0;
+    std::optional<Joints> measuredTorque;  // LowState tau_est, when physically observed
     std::array<float, 4> quat{1, 0, 0, 0};
     std::array<float, 3> omega{}, velocity{};
 };

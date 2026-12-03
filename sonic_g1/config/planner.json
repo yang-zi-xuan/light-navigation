@@ -37,6 +37,7 @@
   "yaw_rate": 1.0,
   "dead_zone": 0.1,
   "target_port": 15580,
+  "stationary_palm_feedback": {"left": false, "right": false},
   "target_speed": 0.6,
   "target_turn": 3.0,
   "planner": "../models/planner_sonic.onnx",

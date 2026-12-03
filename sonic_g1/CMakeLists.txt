@@ -88,6 +88,10 @@ if(Python3_Interpreter_FOUND)
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shadow_control.py"
             "$<TARGET_FILE:sonic_planner>" "${CMAKE_CURRENT_SOURCE_DIR}/config")
   set_tests_properties(shadow_control_socket PROPERTIES TIMEOUT 60)
+  add_test(NAME shadow_palm_position_right
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shadow_control.py"
+            "$<TARGET_FILE:sonic_planner>" "${CMAKE_CURRENT_SOURCE_DIR}/config" right .25 -.18 .10 .05)
+  set_tests_properties(shadow_palm_position_right PROPERTIES TIMEOUT 90)
 endif()
 add_executable(test_live_control_socket tests/test_live_control_socket.cpp)
 target_link_libraries(test_live_control_socket PRIVATE sonic_runtime)

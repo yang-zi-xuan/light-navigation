@@ -47,6 +47,14 @@ AI 在这张图上辨认接触处，把下例中的引用和像素换成本次�
 {"task":"door","names":["接触处","接近处","门框"],"frame":"body/R_hand_base_link","pairs":[["接触处","接近处"]]}
 ```
 
+要在骨盆系中读取从手部某点到目标的平移量，给 `get_spatial_marks` 增加 `contact_point`。例如下面的查询选取右掌根连杆原点。要看指尖或工具尖端，换成实际连杆名，并填写从该连杆原点到所选点的实测偏移。偏移按连杆自身的轴表示，单位为米。
+
+```json
+{"task":"door","names":["接触处","接近处"],"frame":"body/pelvis","contact_point":{"link":"R_hand_base_link","offset_m":[0,0,0]}}
+```
+
+`contact_point.position_m` 给出该点在输出系中的位置。每个可解析标记的 `from_contact.delta_m` 等于标记坐标减去该点坐标，`distance_m` 是两点间距。手形与腕部朝向保持时，可用这个向量判断手掌还需向哪个方向平移。姿态变化后重新查询。向量结果的 `target_state`、`target_quality` 保留标记的观测状态和质量。`held` 反映坐标换算是否用了留存的连杆观测。`contact_point.observation` 给出关节及适用的手指采样时刻。连续查询时，可用已有的 `feedback_epoch`、`joint_tick` 识别是否读到同一帧关节反馈，手指另看 `hand_sample_ns`。连杆暂缺时，`contact_point.reason` 给出原因，已有标记照常返回。接触结果由现场反馈确认。
+
 `surface` 使用重复观测修正可约束的分量，`fixed` 保存任务指定的世界位置，`relative` 随父标记变化。`attached` 需要指定 `parent_frame` 和 `attachment_confirmed=true`，用于已确认随该连杆运动的物体。`rigid` 的成员使用同一 `group`，需要重新确认同名位置的对应关系才能更新整体位姿。设置时可在 `get_spatial_marks` 开启 `diagnostics` 查看支持条件。
 
 遮挡后，`remembered` 表示位置依赖历史观测，`needs_view` 表示需要新视角确认目标，`unavailable` 表示缺少有效坐标关系。关节或手指反馈过期时，相应连杆查询返回不可用状态。距离、角度和重复性受定位、标定及表面可观测方向约束。

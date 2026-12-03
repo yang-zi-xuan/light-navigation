@@ -68,6 +68,10 @@
 
 `robot_arm_move` 作用于每只手的 SONIC 虚拟参考点，必须写 `reference_point="sonic_palm"`。目标在骨盆坐标系，前、左、上为正。先用 `robot_status` 看 `arm` 的左右手位姿和反馈来源。手部到位以实测关节正运动学回执为准，使用 `robot_query` 可查询同一请求。手指由独立工具控制，接触和抓取继续使用相应运控。
 
+接近目标时分两次核对。先给手在目标前方留出净空，选定预接近点。用同一 `request_id` 调 `robot_query`，读实测掌位和有向偏差 `position_residual_m`，其方向从实测掌点指向已下发目标，单位为米。同一命令在不同反馈帧上的误差持续下降时，让它继续跟踪。用 `tracking_comparison` 看两次查询间掌部实际移动了多少、误差减少了多少。`position_reference_limited=true` 表示控制器已限制参考点修正量。若多个新样本显示误差停在原处或增大，先保持当前任务阶段，检查朝向、站位、路径和是否已接触，再依据新观测再决定撤手、换站位或调整预接近点。读到 `current_status_unknown` 时，先恢复这条命令的反馈。重复读取同一帧只算一次观测。诊断偏差时，可读 `feedback.tracking_error` 对照策略的关节参考和实测掌位。关节参考用于产生电机力矩，掌部到位仍看实测值。
+
+掌部到达预接近点后，按下文的 `get_spatial_marks` 实测指尖或工具点到目标还差多少。先固定手形，留出净空，按骨盆坐标系的剩余向量只走一小段。需要保持腕部朝向时，`robot_arm_move` 使用 `relative=true` 并显式传入三个零姿态角。每次根据执行后新测到的接触点和目标重新算下一步。误差接近标记定位精度时用近景核对。进入接触阶段后靠按钮亮起、门把手转动等任务反馈判断结果。
+
 左右手可分别提交目标，也可与走行同时执行。伸手时确认手臂经过的位置有足够空间。`robot_arm_release` 交还双手目标，`robot_stop` 同时取消路线、直控和手部目标。手柄接管会取消软件掌部目标。若反馈为 `manual_takeover`，由现场人员将摇杆回中至少 0.5 秒，再按 `L1 + 方向键右` 交回软件控制。重新读取掌部反馈后再发新目标。
 
 安装因时手并挂载 `inspire_dfq` 时，用 `inspire_dfq_state` 读手指，`inspire_dfq_move_axis` 控制单轴，`inspire_dfq_move` 控制整手，`inspire_dfq_stop` 保持当前位置。点按可选 `finger=index`。掌心与指尖有随手形和朝向改变的偏移，掌部或手指到位后，仍要通过按钮反馈或目标状态变化确认接触效果。掌部预演只作用于 SONIC，独立手指工具按自身的实机配置执行。
@@ -146,3 +150,4 @@ y_goal = pose.y + dx*sin(pose.yaw) + dy*cos(pose.yaw)
 - **看图选点。** 用 `robot_observe` 的 `phone` 或 `phone_hd` 画面辨认目标，用 `get_spatial_view` 的 `view="chest"` 看前方点云。对照两幅图里的门框、面板边缘等特征，在空间图上选点。把这张空间图的 `view_ref` 和像素坐标 `pixels=[[u,v]]` 传给 `sample_spatial_view`，即可读取选中表面在 `map` 中的三维坐标，单位为米。
 - **保存任务位置。** 用 `set_spatial_marks` 在同一 `task` 下给位置命名。每个标记可用空间图的 `view_ref` 和 `pixel=[u,v]` 指定，也可直接给 `map` 坐标 `position_m=[x,y,z]`。例如把按钮表面记为 `button`，把手准备停在按钮前方的位置记为 `approach`。
 - **换位后查询。** 用 `get_spatial_marks` 传入同一 `task` 和标记名称 `names`。转身后用 `frame="base"` 看目标在机身哪个方向，伸手时用 `frame="body/R_hand_base_link"` 看目标相对右掌根的位置。手遮住按钮时仍可查询已有标记，再次看清目标后可更新同名标记。
+- **量接触点到目标的偏差。** 在 `get_spatial_marks` 中指定 `frame="body/pelvis"`，并在 `contact_point` 填入所用连杆及局部偏移。例如 `{"link":"R_hand_base_link","offset_m":[0,0,0]}` 量的是右掌根。量指尖时选对应指节和已知接触点，偏移以米计，沿连杆局部轴。在 `marks[].from_contact.delta_m` 读取从接触点指向标记的向量，`distance_m` 为间距。核对地图 `session`、接触点观测的关节或手指采样时刻，以及标记自身的 `state` 和 `quality`。留存姿态可用于恢复上下文。手在运动时等新的实测样本。粗略面板标记适合选接近方向，对准具体按钮还需确认按钮的位置。

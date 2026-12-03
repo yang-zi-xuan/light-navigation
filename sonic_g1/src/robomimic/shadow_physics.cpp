@@ -64,6 +64,9 @@ ShadowPhysics::ShadowPhysics(const Json& config, const Joints& initial) {
 
 State ShadowPhysics::state() const {
     State s;
+    s.previousCommand = previousCommand_;
+    s.feedbackTime = data_->time;
+    s.feedbackTick = static_cast<std::uint32_t>(std::llround(data_->time/.02));
     for (size_t i = 0; i < joints_.size(); ++i) {
         const int id = joints_[i];
         s.q[i] = data_->qpos[model_->jnt_qposadr[id]];
@@ -76,6 +79,10 @@ State ShadowPhysics::state() const {
 }
 
 void ShadowPhysics::advance(const Output& command) {
+    previousCommand_.q=command.q;
+    ++previousCommand_.sequence;
+    previousCommand_.time=data_->time;
+    previousCommand_.positionMode=std::all_of(command.kp.begin(),command.kp.end(),[](float kp){return kp>0;});
     for (int step = 0; step < substeps_; ++step) {
         for (size_t i = 0; i < joints_.size(); ++i) {
             const int id = joints_[i], dof = model_->jnt_dofadr[id];

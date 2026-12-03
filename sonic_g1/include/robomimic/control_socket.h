@@ -10,10 +10,24 @@ namespace rm {
 struct ControlInput {
     std::uint64_t epoch = 0;
     bool releasingHands = false;
+    std::array<std::string,2> handRequestIds;
     Eigen::Vector3d velocity = Eigen::Vector3d::Zero();
     TargetPacket targets;
 };
 
+// One coherent read-only sample of the FK and policy tick. Serialize only on
+// explicit request; it holds the sampled command identity across replacements.
+struct ArmTrackingTrace {
+    std::uint64_t epoch;
+    std::array<std::string,2> requests;
+    TargetPacket requested;
+    ThreePoint encoderReference;
+    State measured;
+    Output policyOutput;
+    std::array<bool,2> referenceLimited;
+    ThreePoint policyFK;
+    std::optional<ThreePoint> previousFK;
+};
 class ControlSocket {
     struct Hand {
         std::string requestId;
@@ -41,7 +55,9 @@ class ControlSocket {
     ControlInput input_;
     std::array<Hand, 2> hands_;
     std::optional<ThreePoint> measured_;
+    std::optional<std::uint32_t> feedbackTick_;
     std::optional<Joints> q_;
+    std::optional<ArmTrackingTrace> armTrace_;
     std::optional<PlannerCommand> applied_;
     std::map<std::string, Json> records_;
     std::map<std::string, Json> commands_;
@@ -50,7 +66,7 @@ class ControlSocket {
     void serve();
     void close() noexcept;
     Json request(const Json& request, double time);
-    Json status(double time) const;
+    Json status(double time, bool includeTrace=false) const;
     void setHandStatus(int side, const std::string& status, const std::string& reason);
     void clear(const std::string& reason, bool release);
 
@@ -63,7 +79,8 @@ public:
     ControlInput sample(bool ready, const std::string& mode, const std::string& reason, double time);
     bool allowsOutput(std::uint64_t epoch);
     void feedback(const ThreePoint* measured, const Joints* q, const PlannerCommand* applied,
-                  bool released, double time);
+                  bool released, double time, std::optional<std::uint32_t> feedbackTick=std::nullopt,
+                  const ArmTrackingTrace* trace=nullptr);
 };
 
 }

@@ -267,6 +267,13 @@ TargetPacket TargetServer::parse(const std::string& text,const TargetPacket& pre
     return p;
 }
 
+PlannerDriver::PlannerDriver(SonicPlanner& planner, Policy& sonic)
+    : planner_(planner), sonic_(sonic), feedbackEnabled_([&planner] {
+        const Json sides=planner.config().value("stationary_palm_feedback",Json::object());
+        require(sides.is_object(),"stationary_palm_feedback must be an object");
+        return std::array<bool,2>{sides.value("left",false),sides.value("right",false)};
+    }()) {}
+
 void PlannerDriver::start(const State& s,const Output& current) {
     teleop_=false;facing_=0;waiting_=0;
     initialYaw_ = bodyYaw(s);
@@ -286,7 +293,7 @@ void PlannerDriver::tick(const State& s,const Eigen::Vector3d& stick,const Targe
         command.mode=int(PlannerMode::SlowWalk);command.speed=cfg.value("walk_speed",.4);
         command.move=Eigen::Vector3d(std::cos(angle),std::sin(angle),0);
     }
-    track(s, command, packet, output);
+    track(s, command, packet, command.mode==int(PlannerMode::Idle) && std::abs(stick.z())<=dead, output);
 }
 
 void PlannerDriver::tickVelocity(const State& s, const Eigen::Vector3d& velocity, double time,
@@ -310,11 +317,55 @@ void PlannerDriver::tickVelocity(const State& s, const Eigen::Vector3d& velocity
         command.speed = speed;
         command.move = Eigen::Vector3d(std::cos(direction), std::sin(direction), 0);
     }
-    track(s, command, packet, output);
+    track(s, command, packet, !moving, output);
+}
+
+Eigen::Vector3d PalmPositionReference::advance(const Eigen::Vector3d& goal, const Eigen::Vector3d& measured,
+        const Eigen::Quaterniond& measuredAttitude, std::optional<std::uint32_t> tick,
+        const Eigen::Vector3d& sent, Eigen::Quaterniond& nominalAttitude) {
+    // Metres. A blocked hand can consume only one increment of reference travel.
+    constexpr double progress = .003, travelBudget = .025, maxCorrection = .24;
+    constexpr double settleDistance = .007, gainPerTick = 2. * .02;  // 2/s at 50 Hz
+    const bool changed = !active_ || (goal-goal_).squaredNorm() > 1e-12;
+    const Eigen::Vector3d error = goal-measured;
+    const double distance = error.norm();
+    if (changed) settled_ = false;
+    for (int axis=0; axis<3; ++axis) {
+        const int sign=(error[axis]>0)-(error[axis]<0);
+        // A lateral oscillation cannot re-arm the blocked normal. Repeated goals
+        // on the same side also retain that axis's high-water mark. Reversal
+        // immediately permits retreat.
+        if (!active_ || sign!=direction_[axis] ||
+            sign*(measured[axis]-progressPose_[axis])>=progress) {
+            direction_[axis]=sign;
+            progressPose_[axis]=measured[axis];
+            progressRef_[axis]=sent[axis];
+        }
+    }
+    if (!settled_) {
+        attitude_ = measuredAttitude;
+        settled_ = distance < settleDistance;
+    }
+    nominalAttitude = attitude_;
+    active_ = true;
+    goal_ = goal;
+    if (tick && lastTick_ == tick) return Eigen::Vector3d::Zero();
+    lastTick_ = tick;
+
+    const Eigen::Vector3d proposed = sent+gainPerTick*error;
+    Eigen::Vector3d next = proposed;
+    // The reference may start farther from a new goal. Only inward travel is
+    // allowed there. Keep the correction bounded even when the policy saturates.
+    const double radius = std::max(maxCorrection, (sent-goal).norm());
+    if ((next-goal).norm() > radius) next = goal+radius*(next-goal).normalized();
+    const Eigen::Vector3d travel = next-progressRef_;
+    if (travel.norm() > travelBudget) next = progressRef_+travelBudget*travel.normalized();
+    limited_ = (next-proposed).squaredNorm()>1e-14;
+    return next-sent;
 }
 
 void PlannerDriver::track(const State& s, const PlannerCommand& command,
-                          const TargetPacket* packet, Output& output) {
+                          const TargetPacket* packet, bool stationary, Output& output) {
     applied_ = command;
     planner_.setCommand(command);
     const Window window=planner_.advance(sonic_.futureSteps());
@@ -325,7 +376,7 @@ void PlannerDriver::track(const State& s, const PlannerCommand& command,
     // Upper body: planner arms (G1 encoder mode) until targets arrive, then VR 3-point teleop mode.
     const ThreePoint planned=planner_.threePoint(window.front());
     const bool wanted=packet && !packet->release && (packet->has[0] || packet->has[1] || packet->has[2]);
-    if(!teleop_ && wanted) {teleop_=true;sent_=planned;}
+    if(!teleop_ && wanted) {teleop_=true;sent_=planned;for(auto& palm:palms_) palm.reset();}
     if(teleop_) {
         ThreePoint desired=planned;
         if(wanted)for(int k=0;k<3;++k) {
@@ -336,10 +387,20 @@ void PlannerDriver::track(const State& s, const PlannerCommand& command,
         const auto& cfg = planner_.config();
         const double step=cfg.value("target_speed",.6)*.02,turn=cfg.value("target_turn",3.)*.02;
         bool settled=true;
+        Frame jointFrame;
+        jointFrame.q = s.q;
+        const auto measured = planner_.threePoint(jointFrame);
         for(int k=0;k<3;++k) {
             Eigen::Vector3d d=desired.p[k]-sent_.p[k];
             const double pointStep = wanted && packet->speed[k] > 0 ?
                 std::min(step, packet->speed[k]*.02) : step;
+            // For a position-only stationary palm request the learned teleop policy can
+            // settle far from its VR reference. Servo that reference using measured FK.
+            const bool positionOnly = k<2 && feedbackEnabled_[k] && wanted && packet->has[k] && !packet->hasRot[k] &&
+                stationary;
+            if(positionOnly) {
+                d=palms_[k].advance(desired.p[k],measured.p[k],measured.q[k],s.feedbackTick,sent_.p[k],desired.q[k]);
+            } else if(k<2) palms_[k].reset();
             if(d.norm()>pointStep){d*=pointStep/d.norm();settled=false;}
             sent_.p[k]+=d;
             double angle=sent_.q[k].angularDistance(desired.q[k]);

@@ -1,6 +1,8 @@
 import json
 import math
 import os
+from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -107,18 +109,65 @@ def check_transport(path):
     assert stopped["accepted"] and stopped["motion_epoch"] > epoch, stopped
 
 
+def check_position_tracking(path, side, target, speed):
+    # Shadow never issues a physical completion receipt. Check its evolving FK.
+    state = wait_status(path, lambda item: item["ready"] and item["hands"][side].get("measured_pose"), 45)
+    assert state["shadow"]
+    time.sleep(2)
+    epoch = state["motion_epoch"]
+    reply = rpc(path, "arm_move", side=side, request_id="position-only", position_m=target,
+                speed_m_s=speed, motion_epoch=epoch, preview=True)
+    assert reply.get("accepted"), reply
+    until = time.monotonic()+35
+    first_in_tolerance = None
+    while time.monotonic() < until:
+        rpc(path, "heartbeat", motion_epoch=epoch)
+        state = rpc(path, "status")
+        hand = state["hands"][side]
+        assert state["ready"] and hand["status"] == "tracking" and hand["feedback_source"] == "synthetic", state
+        error = math.sqrt(sum((a-b)**2 for a,b in zip(target,hand["measured_pose"]["position_m"])))
+        tick = hand["feedback_sample_tick"]
+        if error > .005:
+            first_in_tolerance = None
+        elif first_in_tolerance is None:
+            first_in_tolerance = tick
+        elif tick-first_in_tolerance >= 50:  # one second at 50 Hz
+            return
+        time.sleep(.06)
+    raise AssertionError(f"{side} palm failed to settle within 5 mm, last error {error} m")
+
+
 def main():
-    executable, config_dir = sys.argv[1:]
+    executable, config_dir = sys.argv[1:3]
+    case = sys.argv[3] if len(sys.argv)>3 else None
     with tempfile.TemporaryDirectory(prefix="g1-sonic-test-") as root:
+        if case:
+            # Experimental feedback stays off in deployed defaults. This shadow
+            # has its own config, linked assets and a private command socket.
+            source=Path(config_dir).resolve()
+            profile=Path(root)/"profile"
+            profile.mkdir()
+            for name in ("models","kinematics"):
+                (profile/name).symlink_to(source.parent/name)
+            staged=profile/"config"
+            shutil.copytree(source,staged)
+            planner=staged/"planner.json"
+            data=json.loads(planner.read_text())
+            data["stationary_palm_feedback"]={case:True}
+            planner.write_text(json.dumps(data))
+            config_dir=str(staged)
         path = os.path.join(root, "control.sock")
         log_path = os.path.join(root, "daemon.log")
         with open(log_path, "w+b") as log:
             worker = subprocess.Popen(
-                [executable, "--shadow", "--control-socket", path, "--config-dir", config_dir],
+                [executable, "--shadow", "--no-target-udp", "--control-socket", path, "--config-dir", config_dir],
                 stdout=log, stderr=subprocess.STDOUT,
             )
             try:
-                check_transport(path)
+                if case:
+                    check_position_tracking(path, case, [float(v) for v in sys.argv[4:7]], float(sys.argv[7]))
+                else:
+                    check_transport(path)
             except Exception:
                 log.seek(0)
                 print(log.read().decode(errors="replace"), file=sys.stderr)

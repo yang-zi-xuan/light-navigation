@@ -5,6 +5,31 @@ decoder. ASTRA passes body-frame SI velocities and independent pelvis-frame
 `sonic_palm` hand targets to the same process. The outlet reports the feedback
 source separately from the requested target.
 
+The `stationary_palm_feedback` object in `config/planner.json` enables FK
+position correction per hand for stationary, position-only targets. The shipped
+profile keeps the experimental correction disabled on both hands. Unspecified sides use the original SONIC
+reference. Explicit orientation, translation and turning use the original path.
+For each new low-state tick the corrected reference moves towards the measured
+position error at the requested speed limit. Each pelvis axis earns additional
+reference travel when its measured position progresses in the requested
+direction. `position_reference_limited` in the request receipt reports the
+reference travel limit. Hardware completion continues to use measured FK.
+
+The live status for an active request includes `hands[side].tracking_error`.
+In the pelvis frame, `goal_minus_policy_fk_m` plus
+`policy_fk_minus_measured_m` gives the requested minus measured palm position.
+The policy FK uses this tick's finite, reordered output intended for the joint
+PD loops. It precedes the independent DDS publication check. When available,
+`previous_command` repeats the decomposition against the last confirmed
+position-mode DDS write known when this LowState arrived. Its host-side
+sequence and age identify the prior sample. A successful write confirms SDK
+publication only. The shadow reports its previous applied simulation step.
+All vectors include their Euclidean norms and are associated with the sampled
+request ID and feedback tick. The outlet's read-only `status` operation accepts
+`arm_trace=true` to return the full motor-order arrays, motor feedback,
+policy PD gains and encoder reference for the currently sampled request.
+Hardware raw torque estimates use N m. Default status omits these trace arrays.
+
 ## Build and verify
 
 Build in Linux on the target architecture. Provide matching ONNX Runtime and

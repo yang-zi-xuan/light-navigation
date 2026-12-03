@@ -151,7 +151,19 @@ class Controller {
             Frame feedback;
             feedback.q = state.q;
             const auto measured = planner_.threePoint(feedback);
-            control_->feedback(&measured, &state.q, &driver_.applied(), !driver_.teleop(), time);
+            std::optional<ArmTrackingTrace> trace;
+            if (useSocket && driver_.teleop() && (input.targets.has[0] || input.targets.has[1])) {
+                Frame targetFrame;
+                targetFrame.q=output.q;
+                trace=ArmTrackingTrace{input.epoch,input.handRequestIds,input.targets,driver_.sent(),state,
+                                       output,driver_.palmReferenceLimited(),planner_.threePoint(targetFrame),std::nullopt};
+                if (state.previousCommand.positionMode && state.previousCommand.sequence) {
+                    targetFrame.q=state.previousCommand.q;
+                    trace->previousFK=planner_.threePoint(targetFrame);
+                }
+            }
+            control_->feedback(&measured,&state.q,&driver_.applied(),!driver_.teleop(),time,
+                               state.feedbackTick,trace ? &*trace : nullptr);
         }
     }
 
@@ -362,6 +374,11 @@ void runOnRobot(Controller& controller, const Settings& settings) {
         }
         std::copy_n(low.imu.quaternion, 4, state.quat.begin());
         std::copy_n(low.imu.gyroscope, 3, state.omega.begin());
+        state.measuredTorque.emplace();
+        for (int i = 0; i < 29; ++i) (*state.measuredTorque)[i]=low.motorState[i].tauEst;
+        state.previousCommand = low.previousCommand;
+        state.feedbackTime = low.receivedTime;
+        state.feedbackTick = low.feedbackTick;
         state.velocity = {low.userValue.ly, low.userValue.lx, low.userValue.rx};
         const bool stale = low.receivedTime <= 0 || time - low.receivedTime > .1;
         controller.tick(state, stale ? UserCommand::PASSIVE : low.userCmd, low.remoteKeys, time);

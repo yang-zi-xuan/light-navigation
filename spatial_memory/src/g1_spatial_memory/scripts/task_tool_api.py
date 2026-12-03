@@ -66,10 +66,13 @@ SCENE_TOOLS = [
                'Specify position_m in frame or view_ref and pixel. Relative marks accept parent and normal_offset_m or offset_m. '
                'For retryable writes reuse request_id.',obj(dict(**WRITE, marks=array(MARK,1,32),frame=NAME,session=NAME,output_frame=NAME),['marks'])),
     descriptor('get_spatial_marks','Read named task positions together in map, base, or body/<official link>. '
+               'contact_point={link,offset_m} locates a link-local point in the same snapshot and returns '
+               'each mark minus that point as from_contact.delta_m in the output frame. Use [0,0,0] for the link origin. '
                'Optionally request pairs for relative vectors in metres. For historical coordinates at the scan time '
                'use body_time_basis=scan_aligned. A default read can return a remembered link measurement for up to '
                '10 s with held=true and fresh=false. Inspect retained_links for timestamps and age.',
                obj(dict(**TASK,names=array(NAME,0,128),frame=NAME,pairs=array(array(NAME,2,2),0,32),diagnostics=BOOL,
+                        contact_point=obj(dict(link=NAME,offset_m=VEC),['link','offset_m']),
                         body_time_basis=choices('live','scan_aligned')))),
     descriptor('remove_spatial_marks','Remove named marks in this task. A mark with dependent children must be removed together with them or retained.',
                obj(dict(**WRITE,names=array(NAME,1,32),dependents=choices('reject','cascade','freeze')),['names'])),

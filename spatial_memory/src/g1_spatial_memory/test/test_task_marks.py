@@ -13,6 +13,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from task_marks import TaskMarks
+from task_tool_api import SCENE_SCHEMAS, validate_value
 from scene_data import BodyCache
 from task_observations import ObservationQueue, ObservationStream, cloud_xyz
 
@@ -43,6 +44,66 @@ class MarkTests(unittest.TestCase):
 
     def set_marks(self, marks, **extra):
         return self.store.set(dict(marks=marks, **extra), self.snap)
+
+    def test_contact_point_offsets_and_deltas_in_pelvis_frame(self):
+        self.set_marks([dict(name="target", position_m=[1, .2, .4])])
+        q = [0, 0, np.sqrt(.5), np.sqrt(.5)]
+        links = self.snap["body"]["links"]
+        self.snap["body"].update(feedback_epoch="boot-2", joint_tick=0)
+        links[0]["quat_xyzw"] = q
+        links.append(dict(name="pelvis", xyz=[.1, .1, 0], quat_xyzw=q))
+        args = dict(names=["target"], frame="body/pelvis",
+                    contact_point=dict(link="R_hand_base_link", offset_m=[.1, 0, 0]))
+        before = self.path.read_bytes()
+        validate_value(SCENE_SCHEMAS["get_spatial_marks"], args)
+        result = self.store.get(args, self.snap)
+        contact, mark = result["contact_point"], result["marks"][0]
+        np.testing.assert_allclose(contact["position_m"], [-.1, -.6, .4], atol=1e-10)
+        np.testing.assert_allclose(mark["from_contact"]["delta_m"], [.2, -.3, 0], atol=1e-10)
+        self.assertAlmostEqual(mark["from_contact"]["distance_m"], np.hypot(.2, .3))
+        self.assertEqual(mark["quality"], "coarse")
+        self.assertEqual(mark["from_contact"]["target_quality"], mark["quality"])
+        self.assertEqual(mark["from_contact"]["target_state"], mark["state"])
+        self.assertEqual(contact["status"], "observed")
+        self.assertEqual(contact["observation"]["joint_ns"], self.snap["pose_ns"])
+        self.assertEqual(contact["observation"]["feedback_epoch"], "boot-2")
+        self.assertEqual(contact["observation"]["joint_tick"], 0)
+        self.assertFalse(mark["from_contact"]["held"])
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_held_finger_contact_expiry_and_missing_link_preserve_marks(self):
+        self.set_marks([dict(name="target", position_m=[1, 0, 0])])
+        args = dict(names=["target","absent"], contact_point=dict(link="body/finger", offset_m=[0, 0, 0]))
+        body = self.snap["body"]
+        body["display_allowed"] = True
+        body["links"][0].update(name="finger", hand_side="right")
+        hand = dict(fresh=False, held=True, geometry_available=True, sample_ns="100000000",
+                    age_ms=905., read_span_ms=8.)
+        body["hands"] = {"right": hand}
+        res = self.store.get(args, self.snap)
+        contact = res["contact_point"]
+        self.assertEqual(contact["position_m"], body["links"][0]["xyz"])
+        self.assertTrue(contact["held"])
+        self.assertFalse(contact["fresh"])
+        self.assertEqual(contact["observation"]["hand_sample_ns"], "100000000")
+        self.assertTrue(res["marks"][0]["from_contact"]["held"])
+        self.assertNotIn("joint_tick", contact["observation"])
+        strict = self.store._query(self.store.data, args, self.snap, allow_held=False)
+        self.assertEqual(strict["contact_point"]["status"], "unavailable")
+        self.assertNotIn("from_contact", strict["marks"][0])
+        self.assertNotIn("from_contact", res["marks"][1])
+        expected = self.store.get(dict(names=args["names"]), self.snap)["marks"]
+        for cmd in [dict(args, body_time_basis="scan_aligned"),
+                    dict(args, contact_point=dict(link="missing", offset_m=[0,0,0]))]:
+            result = self.store.get(cmd, self.snap)
+            self.assertEqual(result["contact_point"]["status"], "unavailable")
+            self.assertEqual(result["marks"], expected)
+        hand["age_ms"] = 10001.
+        res = self.store.get(args, self.snap)
+        self.assertEqual(res["contact_point"]["status"], "unavailable")
+        self.assertEqual(res["marks"], expected)
+        with self.assertRaises(ValueError):
+            validate_value(SCENE_SCHEMAS["get_spatial_marks"], dict(contact_point={"link":"finger"}))
 
     def test_held_relative_measurement_in_reads_only(self):
         self.set_marks([dict(name="a", position_m=[1,0,0]), dict(name="b",position_m=[2,0,0]),

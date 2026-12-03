@@ -98,6 +98,25 @@ public:
     static TargetPacket parse(const std::string& text, const TargetPacket& previous);
 };
 
+// Correct the teleop encoder's requested palm position using measured FK. The
+// learned policy continues to produce all motor targets. The caller applies
+// the same per-hand reference speed and angular rate limits used for other moves.
+class PalmPositionReference {
+    bool active_ = false, settled_ = false, limited_ = false;
+    Eigen::Vector3d goal_ = Eigen::Vector3d::Zero(), progressRef_ = Eigen::Vector3d::Zero();
+    Eigen::Quaterniond attitude_ = Eigen::Quaterniond::Identity();
+    Eigen::Vector3d direction_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d progressPose_ = Eigen::Vector3d::Zero();
+    std::optional<std::uint32_t> lastTick_;
+public:
+    void reset() { active_ = limited_ = false; lastTick_.reset(); }
+    bool limited() const { return limited_; }
+    Eigen::Vector3d advance(const Eigen::Vector3d& goal, const Eigen::Vector3d& measured,
+                            const Eigen::Quaterniond& measuredAttitude,
+                            std::optional<std::uint32_t> tick, const Eigen::Vector3d& sent,
+                            Eigen::Quaterniond& nominalAttitude);
+};
+
 // Per-tick glue shared by the controller and the offline sim check: sticks/UDP move -> planner command,
 // planner window -> wrist SONIC, UDP targets -> rate-limited VR 3-point teleop (planner arms otherwise).
 class PlannerDriver {
@@ -108,16 +127,19 @@ class PlannerDriver {
     int waiting_ = 0;
     bool teleop_ = false;
     ThreePoint sent_;
+    std::array<PalmPositionReference,2> palms_;
+    const std::array<bool,2> feedbackEnabled_;
     PlannerCommand applied_;
-    void track(const State& state, const PlannerCommand& command, const TargetPacket* packet, Output& output);
+    void track(const State& state, const PlannerCommand& command, const TargetPacket* packet, bool stationary, Output& output);
 public:
-    PlannerDriver(SonicPlanner& planner, Policy& sonic) : planner_(planner), sonic_(sonic) {}
+    PlannerDriver(SonicPlanner& planner, Policy& sonic);
     void start(const State& state, const Output& current);
     // `stick` = (fwd, left, yaw) in [-1, 1]; `packet` = latest targets (nullptr = none since entry).
     void tick(const State& state, const Eigen::Vector3d& stick, const TargetPacket* packet, Output& output);
     void tickVelocity(const State& state, const Eigen::Vector3d& velocity, double time,
                       const TargetPacket* packet, Output& output);
     bool teleop() const { return teleop_; }
+    std::array<bool,2> palmReferenceLimited() const { return {palms_[0].limited(),palms_[1].limited()}; }
     const ThreePoint& sent() const { return sent_; }
     const PlannerCommand& applied() const { return applied_; }
 };

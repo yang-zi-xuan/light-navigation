@@ -15,6 +15,7 @@ class IOSDK : public IOInterface {
     unitree::robot::ChannelSubscriberPtr<unitree_hg::msg::dds_::LowState_> subscriber_;
     std::mutex mutex_;
     LowlevelState state_;
+    rm::PreviousCommand lastWrite_;
     LowlevelCmd command_;
     unitree::common::REMOTE_DATA_RX remote_{};
     uint8_t machine_=0;

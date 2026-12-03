@@ -10,6 +10,37 @@ using namespace rm;
 
 void check(bool ok, const std::string& why) { if (!ok) throw std::runtime_error(why); }
 
+void checkPalmReference() {
+    PalmPositionReference servo;
+    const Eigen::Vector3d goal(.25,-.18,.1);
+    const Eigen::Quaterniond attitude=Eigen::Quaterniond::Identity();
+    Eigen::Quaterniond nominal;
+    Eigen::Vector3d sent=Eigen::Vector3d::Zero();
+    const Eigen::Vector3d blocked=sent;
+    for (std::uint32_t tick=0; tick<200; ++tick) {
+        sent+=servo.advance(goal,blocked,attitude,tick,sent,nominal);
+        check(servo.advance(goal,blocked,attitude,tick,sent,nominal).norm()<1e-10,
+              "integrated the same feedback sample twice");
+    }
+    check(sent.norm()<=.025001 && sent.norm()>.024, "blocked arm accumulated unobserved reference travel");
+    const auto resumed=servo.advance(goal,.5*goal,attitude,201,sent,nominal);
+    check(resumed.dot(goal)>0, "measured progress did not restore reference authority");
+    const auto retarget=servo.advance(-goal,blocked,attitude,202,sent,nominal);
+    check(retarget.dot(goal)<0, "replacement target retained old correction direction");
+    // Tangential oscillation and micron-scale retargets do not authorize
+    // additional forward travel into a fixed surface.
+    servo.reset();
+    sent.setZero();
+    for (int i=0; i<600; ++i) {
+        Eigen::Vector3d target(.2, i%2 ? .000002 : 0., 0.);
+        Eigen::Vector3d fixedNormal(0., (i/12)%2 ? .002 : -.002, 0.);
+        sent+=servo.advance(target,fixedNormal,attitude,i,sent,nominal);
+        check(std::abs(sent.x())<=.025001,"orthogonal jitter renewed blocked normal");
+    }
+    servo.reset();
+    check(servo.advance(goal,blocked,attitude,202,sent,nominal).dot(goal)>0,"reset did not discard old feedback tick");
+}
+
 Json request(const std::string& path, const Json& message) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     check(fd >= 0, "socket");
@@ -97,8 +128,41 @@ void liveSocket(const std::string& path) {
 
     measured.p[0] = input.targets.target.p[0];
     measured.q[0] = input.targets.target.q[0];
+    State sampled;
+    sampled.feedbackTick=51;
+    sampled.previousCommand.sequence=18;
+    sampled.previousCommand.time=.98;
+    sampled.feedbackTime=1.0;
+    sampled.previousCommand.positionMode=true;
+    ArmTrackingTrace trace{input.epoch,input.handRequestIds,input.targets,input.targets.target,sampled,
+                           Output{}, {},measured,measured};
+    trace.policyFK.p[0].x()+=.03;
+    trace.previousFK->p[0].x()+=.01;
+    outlet.feedback(&measured,&q,nullptr,false,now(),51,&trace);
+    const auto compact=status();
+    const auto& e=compact.at("hands").at("left").at("tracking_error");
+    check(e.at("request_id")=="left" && e.at("feedback_sample_tick")==51 && !compact.contains("arm_trace"),
+          "compact decomposition must be bound to this hand request and measured source tick");
+    check(std::abs(e.at("goal_minus_policy_fk_m")[0].get<double>()+.03)<1e-8 &&
+          std::abs(e.at("policy_fk_minus_measured_m")[0].get<double>()-.03)<1e-8 &&
+          std::abs(e.at("previous_command").at("age_ms").get<double>()-20.)<1e-8,
+          "decomposition sign or previous write timing");
+    const auto debug=call({{"op","status"},{"arm_trace",true}}).at("arm_trace");
+    check(debug.at("policy_q_rad").size()==29 && debug.at("previous_command_q_rad").size()==29 &&
+          debug.at("hands").at("left").at("request_id")=="left","opt-in joint debug missing");
+    auto positionOnly=right;
+    positionOnly.erase("orientation_wxyz");
+    positionOnly["request_id"]="right-position-only";
+    accepted(call(positionOnly));
+    check(!status().at("hands").at("right").contains("tracking_error"),"mixed request trace after replacement");
+    check(!sample().targets.hasRot[1] && sample().targets.hasRot[0], "position-only inherited the previous attitude");
+    right["request_id"]="right-reoriented";
+    accepted(call(right));
+    check(sample().targets.hasRot[1], "explicit orientation did not resume");
     const double reachedAt = now();
-    outlet.feedback(&measured, &q, nullptr, false, reachedAt);
+    outlet.feedback(&measured, &q, nullptr, false, reachedAt, 57);
+    check(status()["hands"]["right"]["feedback_sample_tick"]==57 &&
+          status()["hands"]["right"]["feedback_sample_tick"]==57,"status did not preserve source tick");
     outlet.feedback(&measured, &q, nullptr, false, reachedAt+.31);
     auto hands = status().at("hands");
     check(hands.at("left").at("status") == "reached" && hands.at("right").at("status") == "tracking",
@@ -146,6 +210,7 @@ int main() {
     if (!mkdtemp(root)) return 2;
     int result = 0;
     try {
+        checkPalmReference();
         liveSocket(std::string(root) + "/test.sock");
     } catch (const std::exception& e) {
         std::cerr << e.what() << std::endl;

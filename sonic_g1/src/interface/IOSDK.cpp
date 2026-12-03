@@ -52,7 +52,8 @@ void IOSDK::receive(const void* message) {
     if(msg.crc()!=crc(&msg,(sizeof(msg)/4)-1))return;
     std::lock_guard<std::mutex> lock(mutex_);
     if(gotTick_ && msg.tick()==lastTick_)return;
-    gotTick_=true;lastTick_=msg.tick();
+    gotTick_=true;lastTick_=msg.tick();state_.feedbackTick=lastTick_;
+    state_.previousCommand=lastWrite_;
     for(int k=0;k<29;++k){state_.motorState[k].q=msg.motor_state()[k].q();state_.motorState[k].dq=msg.motor_state()[k].dq();
         state_.motorState[k].tauEst=msg.motor_state()[k].tau_est();
         state_.motorState[k].temperature=std::max(msg.motor_state()[k].temperature()[0],msg.motor_state()[k].temperature()[1]);
@@ -87,7 +88,16 @@ void IOSDK::write() {
         }
         if (valid) {
             msg.crc()=crc(&msg,(sizeof(msg)/4)-1);
-            publisher_->Write(msg, 0);
+            if (publisher_->Write(msg, 0)) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++lastWrite_.sequence;
+                lastWrite_.time=rm::now();
+                lastWrite_.positionMode=true;
+                for (int j=0;j<29;++j) {
+                    lastWrite_.q[j]=msg.motor_cmd()[j].q();
+                    if (msg.motor_cmd()[j].kp()<=0) lastWrite_.positionMode=false;
+                }
+            }
         }
         next+=std::chrono::milliseconds(2);
         if(next<std::chrono::steady_clock::now())next=std::chrono::steady_clock::now();

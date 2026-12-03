@@ -168,14 +168,36 @@ void ControlSocket::clear(const std::string& reason, bool release) {
     }
 }
 
-Json ControlSocket::status(double time) const {
+Json ControlSocket::status(double time, bool includeTrace) const {
     const bool live = time-tickTime_ <= controlTimeout;
     Json hands = Json::object();
     for (int side = 0; side < 2; ++side) {
         const auto& hand = hands_[side];
         Json data{{"request_id", hand.requestId}, {"status", hand.status},
                   {"feedback_source", live && measured_ ? (shadow_ ? "synthetic" : "joint_fk") : "unavailable"}};
-        if (live && measured_) data["measured_pose"] = pose(*measured_, side);
+        if (live && measured_) {
+            data["measured_pose"] = pose(*measured_, side);
+            if (feedbackTick_) data["feedback_sample_tick"] = *feedbackTick_;
+        }
+        if (live && measured_ && feedbackTick_ && armTrace_ && armTrace_->epoch==epoch_ &&
+            armTrace_->requested.has[side] && armTrace_->requests[side]==hand.requestId) {
+            const auto& t=*armTrace_;
+            const auto& goal=t.requested.target.p[side];
+            const auto& policy=t.policyFK.p[side];
+            const auto& actual=measured_->p[side];
+            Json error{{"frame_id","pelvis"},{"feedback_sample_tick",*feedbackTick_},{"request_id",hand.requestId},
+                       {"goal_minus_policy_fk_m",xyz(goal-policy)},{"goal_minus_policy_fk_norm_m",(goal-policy).norm()},
+                       {"policy_fk_minus_measured_m",xyz(policy-actual)},{"policy_fk_minus_measured_norm_m",(policy-actual).norm()}};
+            if (t.previousFK) {
+                const auto& prev=t.previousFK->p[side];
+                const auto& cmd=t.measured.previousCommand;
+                error["previous_command"]={{"basis",shadow_?"previous_shadow_step":"dds_write_before_lowstate"},
+                    {"sequence",cmd.sequence},{"age_ms",1000*(t.measured.feedbackTime-cmd.time)},
+                    {"goal_minus_fk_m",xyz(goal-prev)},{"goal_minus_fk_norm_m",(goal-prev).norm()},
+                    {"fk_minus_measured_m",xyz(prev-actual)},{"fk_minus_measured_norm_m",(prev-actual).norm()}};
+            }
+            data["tracking_error"]=std::move(error);
+        }
         if (!hand.requestId.empty()) {
             const auto& record = records_.at(hand.requestId);
             for (const char* field : {"position_error_m", "orientation_error_rad", "reason"})
@@ -191,6 +213,28 @@ Json ControlSocket::status(double time) const {
                 {"reason", live ? reason_ : "control_loop_stale"},
                 {"velocity_requested", xyz(input_.velocity)}, {"hands", hands}, {"requests", records_}};
     if (live && q_) result["q_rad"] = *q_;
+    if (includeTrace && live && measured_ && armTrace_ && armTrace_->epoch==epoch_) {
+        const auto& t=*armTrace_;
+        Json arms=Json::object();
+        for (int side=0; side<2; ++side) {
+            if (!t.requested.has[side] || t.requests[side]!=hands_[side].requestId) continue;
+            Json arm{{"request_id",t.requests[side]},{"goal_m",xyz(t.requested.target.p[side])},
+                     {"orientation_requested",t.requested.hasRot[side]},
+                     {"encoder_reference",pose(t.encoderReference,side)},
+                     {"measured_pose",pose(*measured_,side)},{"position_reference_limited",t.referenceLimited[side]}};
+            if (t.requested.hasRot[side]) arm["goal_orientation_wxyz"]=pose(t.requested.target,side)["orientation_wxyz"];
+            arms[sides[side]]=std::move(arm);
+        }
+        if (!arms.empty()) {
+            Json trace{{"frame_id","pelvis"},{"hands",std::move(arms)},{"q_rad",t.measured.q},
+                       {"dq_rad_s",t.measured.dq},{"policy_q_rad",t.policyOutput.q},
+                       {"policy_kp",t.policyOutput.kp},{"policy_kd",t.policyOutput.kd}};
+            if (t.previousFK) trace["previous_command_q_rad"]=t.measured.previousCommand.q;
+            if (t.measured.measuredTorque) trace["tau_est_nm"]=*t.measured.measuredTorque;
+            if (feedbackTick_) trace["feedback_sample_tick"]=*feedbackTick_;
+            result["arm_trace"]=std::move(trace);
+        }
+    }
     if (live && applied_) {
         result["planner_input"] = {{"mode", applied_->mode}, {"target_vel", applied_->speed},
                                    {"movement_direction", xyz(applied_->move)},
@@ -201,7 +245,7 @@ Json ControlSocket::status(double time) const {
 
 Json ControlSocket::request(const Json& message, double time) {
     const auto op = message.value("op", std::string{});
-    if (op == "status") return status(time);
+    if (op == "status") return status(time,message.value("arm_trace",false));
     if (op == "stop") {
         clear("stop_requested", true);
         return {{"ok", true}, {"accepted", true}, {"motion_epoch", epoch_}};
@@ -291,7 +335,7 @@ Json ControlSocket::request(const Json& message, double time) {
         return failed("invalid_target_or_speed");
     auto& targets = input_.targets;
     auto orientation = targets.target.q[side];
-    bool hasOrientation = targets.hasRot[side];
+    bool hasOrientation = false;
     if (message.contains("orientation_wxyz")) {
         const auto values = message["orientation_wxyz"].get<std::vector<double>>();
         if (values.size() != 4) return failed("invalid_orientation");
@@ -342,6 +386,7 @@ ControlInput ControlSocket::sample(bool ready, const std::string& mode, const st
         reason_ = "motion_lease_expired";
     }
     input_.epoch = epoch_;
+    for(int side=0; side<2; ++side) input_.handRequestIds[side]=hands_[side].requestId;
     input_.releasingHands = hands_[0].status == "releasing" || hands_[1].status == "releasing";
     return input_;
 }
@@ -352,8 +397,11 @@ bool ControlSocket::allowsOutput(std::uint64_t epoch) {
 }
 
 void ControlSocket::feedback(const ThreePoint* measured, const Joints* q, const PlannerCommand* applied,
-                             bool released, double time) {
+                             bool released, double time, std::optional<std::uint32_t> feedbackTick,
+                             const ArmTrackingTrace* trace) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if(trace) armTrace_=*trace; else armTrace_.reset();
+    feedbackTick_ = feedbackTick;
     measured_ = measured ? std::optional<ThreePoint>(*measured) : std::nullopt;
     q_ = q ? std::optional<Joints>(*q) : std::nullopt;
     applied_ = applied ? std::optional<PlannerCommand>(*applied) : std::nullopt;
@@ -367,6 +415,7 @@ void ControlSocket::feedback(const ThreePoint* measured, const Joints* q, const 
             measured->q[side].angularDistance(input_.targets.target.q[side]) : 0;
         auto& record = records_.at(hand.requestId);
         record["position_error_m"] = distance;
+        record["position_reference_limited"] = trace && trace->requests[side]==hand.requestId && trace->referenceLimited[side];
         if (input_.targets.hasRot[side]) record["orientation_error_rad"] = angle;
         if (shadow_ || distance > poseDistanceTolerance || angle > poseAngleTolerance) {
             hand.inToleranceSince = 0;

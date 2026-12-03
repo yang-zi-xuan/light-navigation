@@ -2,6 +2,7 @@
 #define LOWLEVELSTATE_HPP
 
 #include <iostream>
+#include "robomimic/previous_command.h"
 #include "common/mathTypes.h"
 #include "common/mathTools.h"
 #include "interface/CmdPanel.h"
@@ -69,6 +70,8 @@ struct LowlevelState
     IMU imu;
     MotorState motorState[29];
     UserCommand userCmd = UserCommand::NONE;
+    rm::PreviousCommand previousCommand;
+    uint32_t feedbackTick = 0;
     double receivedTime = 0;
     uint16_t remoteKeys = 0;
     UserValue userValue;

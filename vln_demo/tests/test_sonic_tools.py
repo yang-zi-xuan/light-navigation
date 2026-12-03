@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -8,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 from agent_harness.codex_runtime import RobotRuntime
 from agent_harness.codex_tools import catalogue, validate
+from agent_harness.model_projection import compact_codex_result
 from agent_harness.sonic_outlet import request
 
 
@@ -32,7 +34,7 @@ class FakeSonic:
         if operation == "status":
             return {"ok": True, "mode": "sonic_planner", "ready": self.ready,
                     "shadow": self.shadow, "motion_epoch": self.motion_epoch, "boot_id": self.boot_id,
-                    "requests": self.requests, "hands": self.hands, **self.capabilities}
+                    "requests": copy.deepcopy(self.requests), "hands": copy.deepcopy(self.hands), **self.capabilities}
         if operation == "arm_move":
             if self.drop_reply:
                 return {"ok": False, "error": "sonic_reply_unavailable", "transport_unknown": True}
@@ -167,6 +169,129 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         stale = await self.tool("robot_status", {})
         self.assertTrue(stale["arm"]["shadow"])
         self.assertEqual(stale["arm"]["reference_point"], "sonic_palm")
+
+    async def test_recorded_right_palm_queries_report_two_observations_only(self):
+        now = 100.0
+        self.runtime.clock = lambda: now
+        args = {**self.args("preapproach", "right"), "x": .25, "y": -.18, "z": .1, "speed_m_s": .05}
+        await self.tool("robot_arm_move", args)
+        lookup = {"request_id": args["request_id"]}
+        hand = self.sonic.hands["right"]
+        first = [.3788992961542677, -.15174032498369172, .21508876973825644]
+        second = [.378929241372495, -.1515814250063398, .21608557755895424]
+        for t, pos, residual in ((118.867, first, .17509729495614254),
+                                 (137.018, second, .1758016666665972)):
+            now = t
+            hand["measured_pose"] = {"frame_id": "pelvis", "reference_point": "sonic_palm", "position_m": pos}
+            hand["position_error_m"] = residual
+            result = compact_codex_result("robot_query", await self.tool("robot_query", lookup))
+            self.assertEqual(result["status"], "tracking")
+            self.assertFalse(result["completed"])
+            if pos is first:
+                self.assertNotIn("tracking_comparison", result)
+        self.assertEqual(result["since_submission_s"], 37.018)
+        for component, expected in zip(result["position_residual_m"], [-.12892924137, -.028418575, -.116085578]):
+            self.assertAlmostEqual(component, expected)
+        comparison = result["tracking_comparison"]
+        self.assertEqual(result["feedback_sample_relation"], "tick_unavailable")
+        self.assertEqual(comparison["basis"], "query_receipts_only")
+        self.assertAlmostEqual(comparison["palm_displacement_m"], math.dist(first, second))
+        self.assertAlmostEqual(comparison["position_error_reduction_m"], -.00070437171045466)
+        self.assertEqual(comparison["query_interval_s"], 18.151)
+        hand["request_id"] = "a-different-goal-on-the-same-hand"
+        different_goal = await self.tool("robot_query", lookup)
+        self.assertNotIn("feedback", different_goal)
+        self.assertNotIn("tracking_comparison", different_goal)
+        self.assertNotIn("position_residual_m", different_goal)
+
+    async def test_reference_limit_only_from_current_matching_request(self):
+        accepted = await self.tool("robot_arm_move", self.args())
+        wire = accepted["command_id"]
+        lookup = {"request_id": "hand1"}
+        record = self.sonic.requests[wire]
+        hand = self.sonic.hands["left"]
+        for value in (True, False):
+            record["position_reference_limited"] = value
+            result = compact_codex_result("robot_query", await self.tool("robot_query", lookup))
+            self.assertIs(result["position_reference_limited"], value)
+        with patch.object(self.runtime, "sonic_request", return_value={"ok": False, "error": "timeout"}):
+            self.assertNotIn("position_reference_limited", await self.tool("robot_query", lookup))
+        for invalid in (1, None):
+            record["position_reference_limited"] = invalid
+            self.assertNotIn("position_reference_limited", await self.tool("robot_query", lookup))
+        del record["position_reference_limited"]
+        self.assertNotIn("position_reference_limited", await self.tool("robot_query", lookup))
+        record["position_reference_limited"] = True
+        hand["request_id"] = "replacement"
+        self.assertNotIn("position_reference_limited", await self.tool("robot_query", lookup))
+        hand["request_id"] = wire
+        self.sonic.ready = False
+        self.assertNotIn("position_reference_limited", await self.tool("robot_query", lookup))
+        self.sonic.ready = True
+        self.sonic.motion_epoch += 1
+        self.assertNotIn("position_reference_limited", await self.tool("robot_query", lookup))
+
+    async def test_repeated_hardware_tick_wrap_and_missing_poll(self):
+        now = 101.0
+        self.runtime.clock = lambda: now
+        await self.tool("robot_arm_move", self.args())
+        lookup = {"request_id": "hand1"}
+        hand = self.sonic.hands["left"]
+        hand["measured_pose"].update(frame_id="pelvis", reference_point="sonic_palm")
+        hand["feedback_sample_tick"] = 2**32 - 1
+        first = await self.tool("robot_query", lookup)
+        self.assertEqual(first["feedback_sample_relation"], "first_observation")
+        now += .1
+        duplicate = await self.tool("robot_query", lookup)
+        self.assertEqual(duplicate["feedback_sample_relation"], "same_tick")
+        self.assertNotIn("tracking_comparison", duplicate)
+        now += .2
+        hand["feedback_sample_tick"] = 0
+        wrapped = await self.tool("robot_query", lookup)
+        self.assertEqual(wrapped["feedback_sample_relation"], "distinct_ticks")
+        self.assertEqual(wrapped["tracking_comparison"]["query_interval_s"], .3)
+        self.assertEqual(wrapped["tracking_comparison"]["basis"], "distinct_lowstate_ticks")
+        with patch.object(self.runtime, "sonic_request", return_value={"ok": False, "error": "timeout"}):
+            lost = await self.tool("robot_query", lookup)
+        self.assertNotIn("position_residual_m", lost)
+        self.assertNotIn("tracking_comparison", lost)
+        now += .3
+        hand["feedback_sample_tick"] = 20
+        recovered = await self.tool("robot_query", lookup)
+        self.assertEqual(recovered["feedback_sample_relation"], "first_observation")
+        self.assertNotIn("tracking_comparison", recovered)
+
+    async def test_query_failure_after_reach_does_not_return_cached_fk_as_current(self):
+        accepted = await self.tool("robot_arm_move", self.args())
+        wire = accepted["command_id"]
+        self.sonic.requests[wire].update(status="reached", reason="measured_joint_fk")
+        lookup = {"request_id": "hand1"}
+        reached = await self.tool("robot_query", lookup)
+        self.assertTrue(reached["completed"])
+        with patch.object(self.runtime, "sonic_request", return_value={"ok": False, "error": "timeout"}):
+            lost = await self.tool("robot_query", lookup)
+        self.assertFalse(lost["ok"])
+        self.assertFalse(lost["completed"])
+        self.assertEqual(lost["last_known_status"], "reached")
+        self.assertTrue(lost["current_status_unknown"])
+        self.assertNotIn("feedback", lost)
+        self.assertTrue((await self.tool("robot_query", lookup))["completed"])
+        self.sonic.boot_id = "restarted-with-old-hand-state"
+        restarted = await self.tool("robot_query", lookup)
+        self.assertEqual(restarted["status"], "aborted")
+        self.assertNotIn("feedback", restarted)
+
+    async def test_acknowledgement_lost_then_resolved_only_by_matching_remote_record(self):
+        self.sonic.drop_reply = True
+        args = self.args()
+        unknown = await self.tool("robot_arm_move", args)
+        self.sonic.requests[unknown["command_id"]] = {"status": "tracking"}
+        recovered = await self.tool("robot_query", {"request_id": args["request_id"]})
+        self.assertTrue(recovered["ok"] and recovered["accepted"] and recovered["dispatched"])
+        self.assertFalse(recovered["command_outcome_unknown"])
+        self.assertNotIn("transport_unknown", recovered)
+        self.assertNotIn("error", recovered)
+        self.assertEqual(sum(call["op"] == "arm_move" for call in self.sonic.calls), 1)
 
     async def test_preview_fences_move_and_release_on_the_same_ready_shadow_instance(self):
         for name, data in (("robot_arm_move", self.args()),
