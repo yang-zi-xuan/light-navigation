@@ -20,6 +20,34 @@ def camera_module():
     return module
 
 
+@pytest.mark.parametrize("listing, serial, expected, error", [
+    ("phone\tdevice\nspare\toffline", None, "phone", None),
+    ("phone\tdevice\nspare\tdevice", "spare", "spare", None),
+    ("phone\tdevice\nspare\tdevice", None, None, "多台.*serial.*phone.*spare"),
+    ("phone\tunauthorized", None, None, "phone unauthorized.*解锁.*USB 调试"),
+    ("phone\toffline", None, None, "phone offline.*重新连接"),
+    ("phone\tunauthorized\nspare\toffline", None, None, "unauthorized.*offline.*解锁.*重新连接"),
+    ("other\tdevice\nphone\tunauthorized", "phone", None, "phone unauthorized.*解锁"),
+    ("other\tdevice", "phone", None, "未发现指定手机 phone"),
+    ("emulator-5554\tdevice", None, None, "未发现实体手机"),
+    ("emulator-5554\tdevice", "emulator-5554", "emulator-5554", None),
+    ("", None, None, "未发现实体手机"),
+    ("phone\trecovery", None, None, "phone recovery"),
+])
+def test_adb_device_selection(camera_module, monkeypatch, listing, serial, expected, error):
+    calls = []
+    def list_devices(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(stdout="List of devices attached\n" + listing + "\n")
+    monkeypatch.setattr(camera_module.subprocess, "run", list_devices)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            camera_module.ScrcpyCamera._find_device(serial)
+    else:
+        assert camera_module.ScrcpyCamera._find_device(serial) == expected
+    assert calls == [["adb", "devices"]]
+
+
 class FakeProcess:
     def __init__(self, stdout=None, hung=False):
         self.stdin, self.stdout, self.stderr = None, stdout, None

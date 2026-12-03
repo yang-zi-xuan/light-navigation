@@ -107,6 +107,8 @@ def validate_config(config: Dict[str, Any]) -> None:
             raise ValueError("driver %s must be a mapping" % name)
         if "enabled" in spec and not isinstance(spec["enabled"], bool):
             raise ValueError("driver %s enabled must be boolean" % name)
+        if "fail_on_stream_timeout" in spec and not isinstance(spec["fail_on_stream_timeout"], bool):
+            raise ValueError("driver %s fail_on_stream_timeout must be boolean" % name)
         timeout = float(spec.get("startup_timeout_sec", 0.0))
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("driver %s startup_timeout_sec must be finite and >= 0" % name)

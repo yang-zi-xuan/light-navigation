@@ -22,6 +22,7 @@ drivers:
   phone:
     enabled: true
     required: true
+    fail_on_stream_timeout: false  # Keep collecting while the phone reconnects; missing images degrade system health.
     command: []
     startup_timeout_sec: 30
   odometry:

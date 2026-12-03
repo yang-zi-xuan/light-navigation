@@ -1,4 +1,4 @@
-"""Monitor required sensor buffers and fail the full launch on timeout."""
+"""Monitor required streams and apply each driver's collection timeout policy."""
 from __future__ import annotations
 
 import argparse
@@ -164,6 +164,7 @@ class SupervisorNode(Node):
             return
         now = time.monotonic()
         required = []
+        recoverable = set()
         for name, spec in self.streams.items():
             if (not isinstance(spec, dict) or spec.get("enabled", True) is False
                     or not bool(spec.get("required", False))):
@@ -174,6 +175,8 @@ class SupervisorNode(Node):
                 if (driver_config.get("enabled", True) is False
                         or driver_config.get("required", True) is False):
                     continue
+                if driver_config.get("fail_on_stream_timeout", True) is False:
+                    recoverable.add(name)
             required.append(name)
         missing = [name for name in required if name not in self._stream_states
                    or self._stream_states[name]["size"] <= 0
@@ -186,23 +189,24 @@ class SupervisorNode(Node):
                    and self._stream_states[name].get("valid") is False]
         healthy = not missing and not stale and not invalid
         unhealthy = set(missing + stale + invalid)
+        blocking = unhealthy - recoverable
         elapsed = now - self.started
         runtime = self._ready
         expired_startup = []
         expired_runtime = []
         if runtime:
             for name in tuple(self._unhealthy_since):
-                if name not in unhealthy:
+                if name not in blocking:
                     self._unhealthy_since.pop(name, None)
             for name in required:
-                if name in unhealthy:
+                if name in blocking:
                     since = self._unhealthy_since.setdefault(name, now)
                     if now - since >= self.recovery_timeout:
                         expired_runtime.append(name)
         else:
             self._unhealthy_since.clear()
             for name in required:
-                if name not in unhealthy:
+                if name not in blocking:
                     continue
                 stream = self.streams.get(name, {})
                 driver = stream.get("driver") if isinstance(stream, dict) else None
@@ -212,10 +216,18 @@ class SupervisorNode(Node):
                 if elapsed >= timeout:
                     expired_startup.append(name)
         expired = expired_runtime or expired_startup
+        if blocking:
+            phase = "recovery" if runtime else "startup"
+        else:
+            # Once strict streams are ready, enforce their runtime recovery deadlines
+            # even when a disconnected camera has never published its first frame.
+            self._ready = True
+            phase = "running" if healthy else "degraded"
         values = {"active": True, "required_streams": ",".join(required), "missing_streams": ",".join(missing),
                   "stale_streams": ",".join(stale), "invalid_streams": ",".join(invalid),
-                  "phase": "running" if healthy else "recovery" if runtime else "startup",
-                  "startup_elapsed_seconds": round(elapsed, 2) if not runtime and not healthy else None,
+                  "degraded_streams": ",".join(name for name in required if name in recoverable and name in unhealthy),
+                  "phase": phase,
+                  "startup_elapsed_seconds": round(elapsed, 2) if phase == "startup" else None,
                   "expired_startup_streams": ",".join(expired_startup),
                   "expired_runtime_streams": ",".join(expired_runtime),
                   "recovery_timeout_seconds": self.recovery_timeout,
@@ -223,8 +235,9 @@ class SupervisorNode(Node):
                       name: round(now - since, 2) for name, since in self._unhealthy_since.items()
                   }}
         if healthy:
-            self._ready = True
             self.status.set("all required streams healthy", DiagnosticStatus.OK, values)
+        elif phase == "degraded":
+            self.status.set("collection degraded; waiting for stream recovery", DiagnosticStatus.WARN, values)
         elif runtime:
             self.status.set(
                 "required streams failed runtime recovery" if expired_runtime

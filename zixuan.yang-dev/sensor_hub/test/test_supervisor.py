@@ -1,5 +1,6 @@
 """Health checks with a fake clock and no live ROS nodes."""
 import json
+from pathlib import Path
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 pytest.importorskip("rclpy")
 
 from sensor_hub import supervisor_node
+from sensor_hub.config import active_streams, load_yaml, validate_config
 from sensor_hub.supervisor_node import SupervisorNode
 
 
@@ -343,3 +345,91 @@ def test_hd_and_ordinary_health_are_tracked_independently(supervisor):
         "hd_published_count":1,"hd_last_publish_timestamp_ns":clock.wall_ns-3_000_000_000,"hd_latest_age_seconds":3.}.items()]
     node.phone(message);node.check()
     assert node.status.calls[-1][2]["stale_streams"] == "phone_image_hd"
+
+
+@pytest.fixture
+def navigation(supervisor):
+    node, clock = supervisor
+    config = load_yaml(Path(__file__).resolve().parents[1] / "config/sensors_g1_15_navigation.yaml")
+    node.streams = active_streams(config)
+    node.drivers = config["drivers"]
+    node._direct_streams = {name for name, spec in node.streams.items()
+                            if spec.get("buffer", {}).get("enabled", True) is False}
+    node.phone = MethodType(SupervisorNode._on_phone_status, node)
+    return node, clock
+
+
+def publish_navigation(node, clock, streams=("depth_image", "odometry")):
+    for name in streams:
+        node.callback(diagnostic(clock, stream=name))
+
+
+def publish_both_phone_images(node, clock):
+    report = phone_diagnostic(clock)
+    metrics = report.status[0].values
+    metrics.extend(SimpleNamespace(key="hd_" + item.key, value=item.value)
+                   for item in list(metrics) if item.key != "phase")
+    node.phone(report)
+
+
+def test_navigation_can_start_without_phone_and_recover_from_later_disconnect(navigation):
+    node, clock = navigation
+    publish_navigation(node, clock)
+    node.check()
+    advance(clock, 45)  # Exceeds the phone driver's startup deadline.
+    publish_navigation(node, clock)
+    node.check()
+    _, level, values = node.status.calls[-1]
+    assert level == supervisor_node.DiagnosticStatus.WARN
+    assert values["phase"] == "degraded"
+    assert values["missing_streams"] == values["degraded_streams"] == "phone_image,phone_image_hd"
+    assert set(values["required_streams"].split(",")) == {"depth_image", "odometry", "phone_image", "phone_image_hd"}
+
+    node.phone(phone_diagnostic(clock))
+    node.check()
+    assert node.status.calls[-1][2]["degraded_streams"] == "phone_image_hd"
+    publish_both_phone_images(node, clock)
+    node.check()
+    _, level, values = node.status.calls[-1]
+    assert level == supervisor_node.DiagnosticStatus.OK and values["phase"] == "running"
+    assert not values["degraded_streams"]
+
+    advance(clock, 6)
+    publish_navigation(node, clock)
+    node.check()
+    advance(clock, 9)  # Both previously healthy images stay stale past runtime recovery.
+    publish_navigation(node, clock)
+    node.check()
+    _, level, values = node.status.calls[-1]
+    assert level == supervisor_node.DiagnosticStatus.WARN and values["phase"] == "degraded"
+    assert values["stale_streams"] == values["degraded_streams"] == "phone_image,phone_image_hd"
+    publish_both_phone_images(node, clock)
+    node.check()
+    assert node.status.calls[-1][1] == supervisor_node.DiagnosticStatus.OK
+
+
+@pytest.mark.parametrize("failed,remaining", [("depth_image", "odometry"), ("odometry", "depth_image")])
+@pytest.mark.parametrize("runtime", [False, True])
+def test_navigation_keeps_strict_deadlines_while_phone_is_absent(navigation, failed, remaining, runtime):
+    node, clock = navigation
+    if runtime:
+        publish_navigation(node, clock)
+        node.check()
+        advance(clock, 3)
+        publish_navigation(node, clock, [remaining])
+        node.check()
+        advance(clock, node.recovery_timeout)
+    else:
+        advance(clock, 21)
+    publish_navigation(node, clock, [remaining])
+    with pytest.raises(SystemExit) as error:
+        node.check()
+    assert error.value.code == 2
+    values = node.status.calls[-1][2]
+    assert values["expired_runtime_streams" if runtime else "expired_startup_streams"] == failed
+    assert values["degraded_streams"] == "phone_image,phone_image_hd"
+
+
+def test_timeout_policy_requires_a_boolean():
+    with pytest.raises(ValueError, match="fail_on_stream_timeout must be boolean"):
+        validate_config({"drivers": {"phone": {"fail_on_stream_timeout": "false"}}})

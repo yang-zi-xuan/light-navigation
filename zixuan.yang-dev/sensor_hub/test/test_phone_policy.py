@@ -188,6 +188,7 @@ def test_decoder_pipeline_downscales_before_python_frame_reads(monkeypatch, tmp_
         def poll(self): return 0
         def wait(self, timeout): return 0
     monkeypatch.setattr(module.subprocess, "Popen", lambda args, **kw: commands.append(args) or Process())
+    monkeypatch.setattr(module.ScrcpyCamera, "_find_device", staticmethod(lambda serial: serial))
     camera = module.ScrcpyCamera(serial="fake", width=640, height=360, capture_width=1280, capture_height=720, read_fps=read_fps)
     try:
         camera.start()

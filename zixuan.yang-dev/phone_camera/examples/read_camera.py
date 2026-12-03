@@ -59,7 +59,7 @@ class ScrcpyCamera:
             raise RuntimeError(f"scrcpy 客户端不存在或不可执行: {SCRCPY}")
         if not SERVER.is_file():
             raise RuntimeError(f"scrcpy-server 不存在: {SERVER}")
-        self.serial = serial or self._find_device()
+        self.serial = self._find_device(serial)
         self.facing = facing
         self.camera_id = camera_id
         self.width = width
@@ -80,16 +80,35 @@ class ScrcpyCamera:
         self._gst: Optional[subprocess.Popen] = None
 
     @staticmethod
-    def _find_device() -> str:
+    def _find_device(serial: Optional[str] = None) -> str:
         result = subprocess.run(["adb", "devices"], check=True, text=True, capture_output=True, timeout=3.0)
-        devices = [
-            line.split()[0]
-            for line in result.stdout.splitlines()
-            if len(line.split()) >= 2 and line.split()[1] == "device" and not line.startswith("emulator-")
-        ]
-        if len(devices) != 1:
-            raise RuntimeError("需要恰好一台已授权的实体手机；请通过 serial 参数指定设备。")
-        return devices[0]
+        devices = {}
+        for line in result.stdout.splitlines():
+            name, tab, state = line.partition("\t")
+            if tab and (name == serial or not name.startswith("emulator-")):
+                devices[name] = state.strip()
+        if serial:
+            if serial not in devices:
+                raise RuntimeError(f"ADB 未发现指定手机 {serial}，请核对 serial 和 USB 连接。")
+            devices = {serial: devices[serial]}
+
+        ready = [name for name, state in devices.items() if state == "device"]
+        if len(ready) == 1:
+            return ready[0]
+        if ready:
+            raise RuntimeError("发现多台已授权的实体手机，请用 serial 指定一台：" + "、".join(ready))
+        if not devices:
+            raise RuntimeError("ADB 未发现实体手机，请检查 USB 数据线和手机的 USB 调试设置。")
+
+        details = "、".join(f"{name} {state}" for name, state in devices.items())
+        hints = []
+        if "unauthorized" in devices.values():
+            hints.append("请解锁对应手机，在手机上确认允许此主机进行 USB 调试。")
+        if "offline" in devices.values():
+            hints.append("请重新连接离线手机并检查 USB 连接。")
+        if not hints:
+            hints.append("请用 adb devices -l 核对设备状态。")
+        raise RuntimeError("ADB 手机状态：" + details + "。" + "".join(hints))
 
     def __enter__(self) -> "ScrcpyCamera":
         self.start()
