@@ -16,12 +16,13 @@ T_map_link = T_map_base × T_base_lidar × inverse(T_pelvis_mid360) × T_pelvis_
 
 ## 时间、坐标和返回状态
 
-关节来自 `/lf/lowstate` 的单一发布者，15 号机当前读取到约 20 Hz。消息包含设备 tick，缺少与 LIO 同域的 ROS 采样时戳。节点记录每次接收的机器人 ROS 时间和单调时间，在最多 80 份反馈中选出最接近当前定位源时刻的一份，保留原始角度和 tick。最大配对差为 100 ms，新鲜度门限为 350 ms。重复 tick 不会更新状态，时钟或机型变化会清空历史。所报时差包含传输与接收延迟，关节实际采样时刻仍需独立核验。
+关节来自 `/lf/lowstate` 的单一发布者，15 号机当前读取到约 20 Hz。消息包含设备 tick，缺少与 LIO 同域的 ROS 采样时戳。节点记录每次接收的机器人 ROS 时间和单调时间，在最多 512 份反馈中选出最接近当前定位源时刻的一份，保留原始角度和 tick。实时配对差上限为 100 ms，本体反馈的新鲜度门限为 350 ms。短时缺包可沿用最近实测的角度，最多 10 s。定位仍更新时，用当前接受的定位姿态重新解算各连杆位置。重复 tick 保留原始采样时间。时钟回退、机型变化和定位会话切换清空留存。所报时差包含传输与接收延迟，关节实际采样时刻仍需独立核验。
 
 | 字段 | 语义 |
 | --- | --- |
-| `frame`、`fresh`、`status` | `ok` 表示位姿、关节与雷达外参均可用于地图系换算。关节有效而定位或外参缺失时，返回 `pelvis` 坐标并给出降级原因。关节过期、数据无效或输入多源时返回空几何。 |
+| `frame`、`fresh`、`status` | `ok` 表示位姿、关节与雷达外参均可用于地图系换算。关节有效而定位或外参缺失时，返回 `pelvis` 坐标并给出降级原因。沿用实测关节时返回 `status=held_joints`、`fresh=false`。超过 10 s、数据无效或输入多源时返回空几何。 |
 | `session`、`pose_ns`、`joint_ns`、`joint_offset_ms`、`joint_tick` | 地图会话、定位源时间、所选关节包的机器人接收时间、两者的有符号毫秒差及设备 tick。纳秒和会话按十进制字符串传输。 |
+| `feedback_epoch` | 机体反馈历史的标识。进程启动、历史清空时更新。读取方可用它隔离前后两段反馈。 |
 | `links`、`joints_rad` | 按名称给出连杆原点、朝向和 29 轴的关节角。所有连杆姿态均已表达在本条消息的 `frame` 中。 |
 | `segments`、`sensors` | 提供显示线段的两端、半径及部位类别，以及 Mid-360、D435i 安装坐标和各自用途。 |
 | `sources` | 模型名、校验值、输入话题、对齐来源、基座与雷达的帧名和时间类别。 |
@@ -34,9 +35,9 @@ T_map_link = T_map_base × T_base_lidar × inverse(T_pelvis_mid360) × T_pelvis_
 
 15 号机现有项目的两路实物接线配置为 FTDI 板 FTBJJUCX 的 if02 接左手、if01 接右手。Modbus 地址均为 1，波特率为 115200。机上每侧的两种 Dex3 状态话题在域 0 中各发现一个发布端，4 秒同时订阅共收到零条消息。直接读取两侧 FC03 寄存器 1546 分别得到六个 0 至 1000 的实测位置。通道顺序为小指、无名指、中指、食指、拇指屈伸、拇指侧摆。状态寄存器 255 表示未报告。原始有符号力数据可用于查看寄存器变化，尚无已标定的接触判断或触觉阵列。目标寄存器 1486 的实测读数有多轴与位置不同。[实测寄存器、接线及 DDS 记录](../../docs/local_spatial_memory/evidence/scene21/dfq-readonly-hands.json)
 
-`hands.left` 和 `hands.right` 各自输出 `status`、`fresh`、`geometry_available`、`positions_raw` 和 `model_joints_rad`。独立线程先向已经运行的共享服务发状态查询。服务报告忙或缓存时，该侧当前几何失效。现场可选的空闲串口模式只读取位置寄存器，沿用实机协议的设备互斥锁，每帧读完释放，有持有者时返回 `serial_busy`。共享服务能返回完整诊断时一并给出相应原始字段。来源 `dfq_fc03_1546` 表示空闲串口读取，`dfq_broker_state` 表示共享服务读取。[反馈实现](scripts/dfq_feedback.py) · [串口交还验证](../../docs/local_spatial_memory/evidence/scene21/dfq-port-handoff.json)
+`hands.left` 和 `hands.right` 各自输出 `status`、`fresh`、`geometry_available`、`positions_raw` 和 `model_joints_rad`。独立线程先向已经运行的共享服务发状态查询。服务报告忙、返回缓存或发生短时断流时，各侧可沿用最近一次实测指位。现场可选的空闲串口模式只读取位置寄存器，沿用实机协议的设备互斥锁，每帧读完释放，有持有者时返回 `serial_busy`。共享服务能返回完整诊断时一并给出相应原始字段。来源 `dfq_fc03_1546` 表示空闲串口读取，`dfq_broker_state` 表示共享服务读取。[反馈实现](scripts/dfq_feedback.py) · [串口交还验证](../../docs/local_spatial_memory/evidence/scene21/dfq-port-handoff.json)
 
-主机记录一次读取的开始和结束时间，用中点作为 `sample_ns`，同时提供 `read_span_ms`。每侧保存最近 16 份实测。可用期限为 500 ms；测量区间两端与本体参考时间的偏差均需在 130 ms 内，才向 `links` 输出该侧 12 个指骨。四指的掌指关节将原始值从 1000 至 0 线性换算成 0 至 1.7 rad，拇指屈伸为 0 至 0.5 rad，侧摆为 −0.1 至 1.3 rad。其余角度按 URDF mimic 与关节限位计算。每个指骨返回 `position_basis=uncalibrated_encoder_fk`。AI 通过 `get_body_model` 查询六轴读数与模型角度，通过 `locate` 的 `body/<link>` 查询目标的指骨系位置。指骨系查询额外检查手数据与选定地图位姿的时差。[宇树仿真角度换算](https://github.com/unitreerobotics/unitree_sim_isaaclab/blob/main/dds/inspire_dds.py#L93-L103)
+主机记录一次读取的开始和结束时间，用中点作为 `sample_ns`，同时提供 `read_span_ms`。每侧保存最近 16 份实测。在 500 ms 内，测量区间两端与本体参考时间的偏差都在 130 ms 内时，该侧按实时反馈输出 12 个指骨。短时断流或配对超时时，节点最多沿用 10 s 内的实测指位，以本条快照的掌根重新计算指骨，标为 `held=true`、`fresh=false`。原始 `sample_ns` 和读取来源保留，`age_ms` 随时间增长。新实测按配对时刻重新参与解算。四指的掌指关节将原始值从 1000 至 0 线性换算成 0 至 1.7 rad，拇指屈伸为 0 至 0.5 rad，侧摆为 −0.1 至 1.3 rad。其余角度按 URDF mimic 与关节限位计算。每个指骨返回 `position_basis=uncalibrated_encoder_fk`。AI 通过 `get_body_model` 查询六轴读数与模型角度，通过 `locate` 的 `body/<link>` 查询目标的指骨系位置。指骨系查询额外检查手数据与选定地图位姿的时差。[宇树仿真角度换算](https://github.com/unitreerobotics/unitree_sim_isaaclab/blob/main/dds/inspire_dds.py#L93-L103)
 
 12 秒实机影子验证中，双手各读取 71 次，两侧采样间隔中位数均约 171 ms。135 条机体状态有 19 条新鲜地图姿态，其余 116 条标为 `stale_pose`。19 条均成功对齐双手，逐指骨与机上独立 DFQ 规划器换算比对，最大连杆原点偏差 0.79 微米。两者使用相同的名义运动学模型；实机手指与外部量具之间的精度尚未标定。[双手逐帧数据及运动学核对](../../docs/local_spatial_memory/evidence/scene21/dfq-live-fk.json) · [复测程序](test/probe_dfq_feedback.py)
 

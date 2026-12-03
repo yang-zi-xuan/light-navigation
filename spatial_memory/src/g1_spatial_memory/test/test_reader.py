@@ -153,18 +153,49 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(failed['error']['code'],-32600)
         self.assertEqual(success['id'],1)
 
-    def test_cached_body_expires_each_hand_geometry(self):
+    def test_cached_body_holds_then_expires_each_hand_geometry(self):
         clock=100.
         hand=dict(status='ok',fresh=True,geometry_available=True,age_ms=450.,positions_raw=[0]*6,
                   model_joints_rad={'L_index_proximal_joint':1.7})
-        with patch('scene_data.time.monotonic',side_effect=[clock,clock+.1]):
+        with patch('scene_data.time.monotonic',side_effect=[clock,clock+.1,clock+9.6]):
             self.reader.body.update(NS(data=json.dumps(dict(schema_version=1,status='ok',fresh=True,
                 session='1',frame='map',pose_ns='2',hands={'left':hand},
                 links=[dict(name='L_index_proximal',hand_side='left'),dict(name='L_hand_base_link')]))))
             result=self.reader.body.view()
+            expired=self.reader.body.view()
         self.assertTrue(result['fresh'])
-        self.assertEqual(result['hands']['left']['status'],'stale_feedback')
-        self.assertEqual(result['links'],[dict(name='L_hand_base_link')])
+        self.assertTrue(result['hands']['left']['held'])
+        self.assertFalse(result['hands']['left']['fresh'])
+        self.assertEqual(result['hands']['left']['positions_raw'],[0]*6)
+        self.assertEqual(len(result['links']),2)
+        self.assertEqual(expired['hands']['left']['status'],'stale_feedback')
+        self.assertEqual(expired['links'],[dict(name='L_hand_base_link')])
+
+    def test_map_hold_tracks_source_age_session_and_recovery(self):
+        cache = self.reader.body
+        scene = dict(session='4', frame='map', pose_ns='5000000000', fresh=True)
+        good = dict(scene, schema_version=1, status='ok', feedback_epoch='a', joint_age_ms=90.,
+                    links=[dict(name='R_hand_base_link', xyz=[.4,-.2,1.])], joint_tick=12)
+        gap = dict(good, status='stale_pose', frame='pelvis', session=None, links=[])
+        with patch('scene_data.time.monotonic') as clock:
+            clock.return_value=5.
+            cache.update(NS(data=json.dumps(good)))
+            self.assertTrue(cache.view(scene)['overlay_allowed'])
+            clock.return_value=9.
+            cache.update(NS(data=json.dumps(gap)))
+            retained=cache.view(scene)
+            self.assertEqual(retained['links'],good['links'])
+            self.assertEqual(retained['joint_tick'],12)
+            self.assertTrue(retained['held'] and retained['display_allowed'])
+            self.assertFalse(retained['fresh'] or retained['overlay_allowed'])
+            self.assertFalse(cache.view(dict(scene,session='5'))['display_allowed'])
+            clock.return_value=14.92
+            cache.update(NS(data=json.dumps(gap)))
+            self.assertFalse(cache.view(scene)['display_allowed'])
+            cache.update(NS(data=json.dumps(dict(good,joint_tick=13))))
+            self.assertTrue(cache.view(scene)['overlay_allowed'])
+            cache.update(NS(data=json.dumps(dict(gap,feedback_epoch='b'))))
+            self.assertFalse(cache.view(scene)['display_allowed'])
 
     def test_locate_body_frames(self):
         stamp=2000000000
@@ -223,6 +254,7 @@ class ReaderTests(unittest.TestCase):
 
     def test_timeout_drops_pending_request(self):
         client = Mock()
+        self.reader.services = {'get_history': NS(Request=NS)}
         self.reader.clients = {'get_history':client}
         future = client.call_async.return_value
         with patch.object(mcp.threading,'Event') as make_event:
@@ -238,6 +270,7 @@ class ReaderTests(unittest.TestCase):
 class MiddlewareTests(unittest.TestCase):
     def test_real_late_reply_then_success(self):
         import uuid
+        from g1_spatial_memory.srv import GetHistory
         rclpy.init()
         client_node = rclpy.create_node('test_reader_timeout_client')
         server_node = rclpy.create_node('test_reader_timeout_server')
@@ -246,9 +279,10 @@ class MiddlewareTests(unittest.TestCase):
             response.status = 'ok'
             response.point_available = False
             return response
-        server_node.create_service(mcp.GetHistory, service, respond)
-        client = client_node.create_client(mcp.GetHistory, service)
+        server_node.create_service(GetHistory, service, respond)
+        client = client_node.create_client(GetHistory, service)
         reader = object.__new__(mcp.Reader)
+        reader.services = {'get_history':GetHistory}
         reader.clients = {'get_history':client}
         executors = [SingleThreadedExecutor(), SingleThreadedExecutor()]
         workers = []

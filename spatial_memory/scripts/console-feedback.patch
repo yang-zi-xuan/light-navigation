@@ -1,0 +1,162 @@
+--- a/src/scene/spatialMemory.ts
++++ b/src/scene/spatialMemory.ts
+@@ -30,10 +30,12 @@
+   return {session,revision,coordinates,slots,stored};
+ }
+ export type Segment = { a: XYZ; b: XYZ; radius_m: number; kind: string };
++type HandFeedback = {status:string;fresh:boolean;held?:boolean;geometry_available:boolean;source:string;age_ms?:number;mapping?:string};
+ export type Body = {
+-  status: string; fresh: boolean; overlay_allowed: boolean; frame: string; session: string | null;
++  status: string; fresh: boolean; overlay_allowed: boolean; display_allowed?: boolean; held?: boolean; frame: string; session: string | null;
+   pose_ns: string; joint_ns: string; joint_offset_ms?: number; joints_rad?: Record<string, number>;
+   segments: Segment[]; sensors?: { name: string; xyz: XYZ }[];
++  hands?:Partial<Record<'left'|'right',HandFeedback>>;
+   links?: { name: string; xyz: XYZ; quat_xyzw: [number,number,number,number] }[];
+ };
+ export type MemorySnapshot = {
+@@ -50,13 +52,16 @@
+ }
+ 
+ // Timestamps stay decimal strings; JS Number cannot preserve epoch nanoseconds.
+-export function bodyAligned(snapshot: MemorySnapshot) {
++export function bodyDisplayState(snapshot: MemorySnapshot): 'live' | 'held' | 'hidden' {
+   const body = snapshot.body;
+-  if (!snapshot.fresh || !body?.fresh || !body.overlay_allowed || body.status !== 'ok' || body.frame !== 'map' ||
+-      !snapshot.session || snapshot.session !== body.session || !/^\d+$/.test(body.pose_ns) ||
+-      !/^\d+$/.test(snapshot.pose_ns)) return false;
+-  const delta = BigInt(body.pose_ns) - BigInt(snapshot.pose_ns);
+-  return delta >= -200000000n && delta <= 200000000n;
++  if (!body || body.display_allowed === false || body.frame !== 'map' || !snapshot.session ||
++      snapshot.session !== body.session || !/^[1-9]\d*$/.test(body.pose_ns) ||
++      !/^[1-9]\d*$/.test(snapshot.pose_ns)) return 'hidden';
++  const delta = BigInt(snapshot.pose_ns) - BigInt(body.pose_ns);
++  if (body.display_allowed && body.held) return 'held';
++  if (snapshot.fresh && body.fresh && body.overlay_allowed && body.status === 'ok' &&
++      delta >= -200000000n && delta <= 200000000n) return 'live';
++  return 'hidden';
+ }
+ 
+ export function validateSnapshot(value: MemorySnapshot) {
+--- a/src/scene/spatialRenderer.ts
++++ b/src/scene/spatialRenderer.ts
+@@ -1,7 +1,7 @@
+ import * as THREE from 'three';
+ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+-import { bodyAligned, xyz, type MemorySnapshot } from './spatialMemory';
++import { xyz, type MemorySnapshot } from './spatialMemory';
+ import { createBody } from './spatialBody';
+ 
+ import { createPointLayers } from './spatialPointLayers';
+@@ -111,9 +111,8 @@
+     relief.uniforms.pixel.value.set(1/target.width,1/target.height);render();
+   });resize.observe(host);home();
+ 
+-  function update(s:MemorySnapshot|null,layers:Layers,live:boolean,cloud:CloudState|null,pointSize:number) {
+-    const aligned=live && !!s && bodyAligned(s);
+-    const currentBody=aligned ? s?.body || null : null;
++  function update(s:MemorySnapshot|null,layers:Layers,bodyVisible:boolean,cloud:CloudState|null,pointSize:number) {
++    const currentBody=bodyVisible ? s?.body || null : null;
+     if(xyz(s?.base?.position)){
+       focus.set(...s.base.position);
+       const footEnds=(currentBody?.segments||[]).filter(seg=>seg.kind==='foot' && xyz(seg.a) && xyz(seg.b))
+--- a/src/scene/SpatialMemoryPage.tsx
++++ b/src/scene/SpatialMemoryPage.tsx
+@@ -1,7 +1,7 @@
+ import { useEffect, useRef, useState } from 'react';
+ import Icon from '../components/Icon';
+ import { get } from '../api/client';
+-import { bodyAligned, validateSnapshot, type MemorySnapshot } from './spatialMemory';
++import { bodyDisplayState, validateSnapshot, type MemorySnapshot } from './spatialMemory';
+ import { createSpatialRenderer } from './spatialRenderer';
+ import { useSpatialPoints } from './useSpatialPoints';
+ import '../styles/spatialMemory.css';
+@@ -59,19 +59,19 @@
+   const snapshot=pending ? displayed.current : incoming;
+   useEffect(()=>{if(!pending && incoming)displayed.current=incoming;},[incoming,pending]);
+   const live=active && recent && !pending && !!snapshot?.fresh;
+-  const aligned=live && !!snapshot && bodyAligned(snapshot);
+-  // Map geometry carries its own session and stream lifetime. A late pose only hides the body.
++  const bodyDisplay=active && recent && !pending && snapshot ? bodyDisplayState(snapshot) : 'hidden';
++  const bodyVisible=bodyDisplay!=='hidden';
+   const revisions=Array.from(clouds?.blocks.values()||[],block=>BigInt(block.revision));
+   const revisionRange=revisions.length ? revisions.reduce((a,b)=>a<b?a:b)+' 至 '+revisions.reduce((a,b)=>a>b?a:b) : '';
+   useEffect(()=>{
+-    scene.current?.update(snapshot,layers,live,clouds,pointSize);
++    scene.current?.update(snapshot,layers,bodyVisible,clouds,pointSize);
+     const data=host.current?.dataset;
+     setRendered(Number(data?.gpuPoints||0));
+     const state=data?.modelState||'loading',shown=Number(data?.shownBodyLinks||0);
+     const total=Number(data?.totalBodyLinks||0),reference=Number(data?.referenceBodyLinks||0);
+     setModel(last=>last.state===state && last.shown===shown && last.total===total && last.reference===reference
+       ? last : {state,shown,total,reference});
+-  },[snapshot,layers,live,clouds,pointSize]);
++  },[snapshot,layers,bodyVisible,clouds,pointSize]);
+   const body=snapshot?.body;
+   const sourceKind=snapshot?.source_kind||'';
+   const inherited=snapshot?.inherited_centroid_cutoff_ns||'0';
+@@ -81,17 +81,17 @@
+   const confirmedEmpty=clouds && !pending && clouds.pass>0 && clouds.count===0 && (clouds.complete||clouds.total===0);
+   const status=pending ? '上一会话，加载新图' : historical ? '历史点云' : live ? '实时' : snapshot ? '历史快照' : failure ? '服务离线' : '等待快照';
+   let bodyState='等待关节数据';
+-  if(body && !aligned){
++  if(body && !bodyVisible){
+     if(body.frame==='pelvis')bodyState='仅有机体系姿态';
+     else if(!live || !body.fresh)bodyState='关节或定位已过期';
+     else bodyState='时间或坐标未对齐';
+   }
+-  if(aligned)bodyState='已对齐地图';
+   if(!layers.body)bodyState='图层已关闭';
+   else if(pending)bodyState='等待新会话完整点图';
+   else if(model.state==='loading')bodyState='正在加载官方模型';
+   else if(model.state==='error')bodyState='官方模型资源不可用';
+-  else if(aligned)bodyState=model.shown===model.total ? '官方网格已对齐' : '部分连杆缺少位姿';
++  else if(bodyDisplay==='held')bodyState='沿用上次关节姿态';
++  else if(bodyVisible)bodyState=model.shown===model.total ? '官方网格已对齐' : '部分连杆缺少位姿';
+   const stats=[
+     ['已保留点', snapshot ? number.format(snapshot.stored_points || 0) : '待采集'],
+     ['实际绘制点', number.format(rendered)],
+@@ -138,9 +138,15 @@
+     </div>
+     <div className="memory-stats">{stats.map(([label,value])=><div key={label}><small>{label}</small><strong>{value}</strong></div>)}</div>
+     <div className="memory-readout"><span>机体模型 <b>{bodyState}</b></span>
+-      {aligned && <span>关节 <b>{Object.keys(body?.joints_rad || {}).length}</b></span>}
++      {bodyVisible && <span>关节 <b>{Object.keys(body?.joints_rad || {}).length}</b></span>}
+       {model.shown>0 && <span>网格连杆 <b>{model.shown} / {model.total}</b></span>}
+-      {model.reference>0 && <span>手指 <b>零位参考姿态</b></span>}
++      {bodyVisible && model.shown>0 && body?.hands ? (['left','right'] as const).map(side=>{
++        const hand=body.hands?.[side];
++        const retained=hand?.geometry_available && (hand.held || bodyDisplay==='held');
++        const tracked=hand?.geometry_available && hand.fresh;
++        return <span key={side} data-hand-side={side} data-feedback={retained?'held':tracked?'live':'reference'}>
++          {side==='left'?'左手':'右手'} <b>{retained?'沿用上次手姿':tracked?'反馈推算姿态':'零位参考姿态'}</b></span>;
++      }) : model.reference>0 && <span>手指 <b>零位参考姿态</b></span>}
+       {!pending && Number.isFinite(body?.joint_offset_ms) && <span>关节与位姿时差 <b>{body!.joint_offset_ms!.toFixed(1)} ms</b></span>}
+       <span>位姿时刻 <b>{timeOf(snapshot?.pose_ns)}</b></span>
+       {clouds?.complete && <span title={'当前各块来源修订号 '+revisionRange}>全量扫描 <b>第 {clouds.pass} 轮</b></span>}
+--- /dev/null
++++ b/src/scene/bodyDisplayState.test.ts
+@@ -0,0 +1,23 @@
++import {describe, expect, it} from 'vitest';
++import {bodyDisplayState, type Body, type MemorySnapshot} from './spatialMemory';
++
++const current:Body={status:'ok',fresh:true,overlay_allowed:true,frame:'map',session:'12',
++  pose_ns:'1800000000000000000',joint_ns:'1800000000000000000',segments:[]};
++const snapshot={session:'12',fresh:true,pose_ns:current.pose_ns} as MemorySnapshot;
++
++describe('body pose display',()=>{
++  it('distinguishes a retained observation from fresh feedback and resumes the new pose',()=>{
++    const held={...current,status:'held',held:true,fresh:false,display_allowed:true,overlay_allowed:false};
++    const later={...snapshot,pose_ns:'1800000009000000000'};
++    expect(bodyDisplayState({...later,body:held})).toBe('held');
++    expect(bodyDisplayState({...later,body:{...held,display_allowed:false}})).toBe('hidden');
++    expect(bodyDisplayState({...later,body:{...current,pose_ns:later.pose_ns}})).toBe('live');
++  });
++  it('respects session and frame changes, and preserves the alignment check on older bridges',()=>{
++    const held={...current,held:true,fresh:false,display_allowed:true,overlay_allowed:false};
++    expect(bodyDisplayState({...snapshot,session:'14',body:held})).toBe('hidden');
++    expect(bodyDisplayState({...snapshot,body:{...held,frame:'pelvis'}})).toBe('hidden');
++    expect(bodyDisplayState({...snapshot,body:current})).toBe('live');
++    expect(bodyDisplayState({...snapshot,pose_ns:'1800000002000000000',body:current})).toBe('hidden');
++  });
++});

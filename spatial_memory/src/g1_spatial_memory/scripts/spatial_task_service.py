@@ -13,7 +13,7 @@ from urllib.parse import urlencode, urlsplit
 import numpy as np
 
 from task_marks import TaskMarks, map_transform
-from task_scene_cache import BridgeClient, SceneMirror
+from task_scene_cache import BridgeClient, SceneMirror, aged_body
 from task_tool_api import SCENE_SCHEMAS, validate_value
 from task_views import TaskViews
 from task_surface_map import SurfaceMap
@@ -213,11 +213,25 @@ class SpatialTasks:
             while True:
                 try:
                     now = self.bridge.snapshot()
-                except (OSError,ValueError):
+                except OSError:
+                    now = {}
+                    if name == 'get_spatial_marks' and args.get('body_time_basis','live') == 'live':
+                        # Freeze again after the transport timeout. The cache's
+                        # original receipt time includes the wait for this request.
+                        cached, _, _ = self.mirror.freeze()
+                        if (cached.get('session') == scene.get('session') and
+                                cached.get('frame') == scene.get('frame') and cached.get('body')):
+                            scene = dict(cached, fresh=False, base=None, status='directory_unavailable')
+                            scene['body'] = aged_body(scene, 0.)
+                            break
+                except ValueError:
                     now = {}
                 aligned = now.get('session') == scene.get('session') and now.get('frame') == scene.get('frame')
                 if aligned:
-                    for key in ('fresh','base','body','pose_ns','sole_z_m','sole_available','status'):
+                    # A newer directory may have no body sample. Never combine
+                    # its map pose with a link left over from the earlier reply.
+                    scene['body'] = now.get('body') or {}
+                    for key in ('fresh','base','pose_ns','sole_z_m','sole_available','status'):
                         if key in now:
                             scene[key] = now[key]
                     if (now.get('fresh') and now.get('status') == 'ok' and

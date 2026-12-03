@@ -7,7 +7,7 @@ import os
 import time
 
 from body_kinematics import G1Model, transform
-from dfq_feedback import FingerModel, HandFeedback, HandObserver
+from dfq_feedback import FEEDBACK_HOLD_NS, FingerModel, HandFeedback, HandObserver
 
 
 def xyz(v):
@@ -20,8 +20,11 @@ def quat(q):
 
 class BodyState:
     """Keep timestamp domains explicit: lowstate has a device tick and a host receipt time."""
-    def __init__(self, model, joint_age_ns, pose_age_ns, pair_slop_ns, pose_history_ns=None):
+    def __init__(self, model, joint_age_ns, pose_age_ns, pair_slop_ns, pose_history_ns=None, hold_ns=FEEDBACK_HOLD_NS):
         self.model=model
+        self.hold_ns=hold_ns
+        self.session=None
+        self.epoch=time.monotonic_ns()
         self.joint_age=joint_age_ns
         self.pose_age=pose_age_ns
         self.slop=pair_slop_ns
@@ -32,16 +35,20 @@ class BodyState:
         self.pose=None
         self.issue='waiting_for_joints'
 
+    def reset(self, issue):
+        self.samples.clear()
+        self.pose=None
+        self.epoch+=1
+        self.issue=issue
+
     def joints(self, stamp, received, tick, mode, machine, angles):
         if mode!=0 or len(angles)!=29 or not all(math.isfinite(v) for v in angles):
-            self.samples.clear()
-            self.issue='unsupported_joint_mode' if mode!=0 else 'invalid_joints'
+            self.reset('unsupported_joint_mode' if mode!=0 else 'invalid_joints')
             return
         if self.samples:
             prev=self.samples[-1]
-            if stamp<prev[0] or machine!=prev[4] or (tick-prev[2])%2**32>2**31:
-                self.samples.clear()
-                self.pose=None
+            if stamp<prev[0] or received<prev[1] or machine!=prev[4] or (tick-prev[2])%2**32>2**31:
+                self.reset('waiting_for_joints')
             elif tick==prev[2]:
                 return
         self.samples.append((stamp,received,tick,angles,machine))
@@ -51,13 +58,16 @@ class BodyState:
         if stamp<=0 or not session:
             self.pose=None
             return False
-        if self.pose and self.pose[2]==session and stamp<=self.pose[0]:
+        if self.session is not None and self.session!=session:
+            self.reset('waiting_for_joints')
+        self.session=session
+        if self.pose and stamp<=self.pose[0]:
             return False
         self.pose=(stamp,received,session,matrix)
         return True
 
     def snapshot(self, now, steady, mount, ambiguous_source=False):
-        row=dict(schema_version=1,status=self.issue,frame='pelvis',fresh=False,
+        row=dict(schema_version=1,feedback_epoch=str(self.epoch),status=self.issue,frame='pelvis',fresh=False,
                  session=None,pose_ns=None,joint_ns=None,joint_offset_ms=None,joint_tick=None,
                  links=[],segments=[],sensors=[],joints_rad={},
                  sources=dict(urdf=self.model.source,urdf_sha256=self.model.checksum,
@@ -65,14 +75,22 @@ class BodyState:
                               mount='urdf_mid360_link',map_anchor='unavailable',
                               finger_state='unobserved'))
         if ambiguous_source:
-            row['status']='multiple_joint_sources'
+            self.reset('multiple_joint_sources')
+            row.update(status=self.issue,feedback_epoch=str(self.epoch))
             return row
         if not self.samples:
             return row
         latest=self.samples[-1]
-        if not (0<=steady-latest[1]<=self.joint_age and 0<=now-latest[0]<=self.joint_age):
+        def age(sample):
+            return max(steady-sample[1], now-sample[0])
+        if steady<latest[1] or now<latest[0]:
+            self.reset('joint_clock_reset')
+            row.update(status=self.issue,feedback_epoch=str(self.epoch))
+            return row
+        if age(latest)>self.hold_ns:
             row['status']='stale_joints'
             return row
+        held=age(latest)>self.joint_age
         sample=latest
         reference=None
         row.update(status='pose_unavailable',fresh=True)
@@ -84,17 +102,25 @@ class BodyState:
                 row['status']='mount_tf_unavailable'
             else:
                 matched=min(self.samples,key=lambda s:abs(s[0]-t))
-                if abs(matched[0]-t)>self.slop or not 0<=steady-matched[1]<=self.pose_history:
+                aligned=abs(matched[0]-t)<=self.slop and 0<=steady-matched[1]<=self.pose_history
+                # A missed pair can use the last actual angles before this pose. Re-anchor
+                # those angles at the accepted LIO pose so the model follows the robot.
+                if not aligned:
+                    matched=next((s for s in reversed(self.samples) if s[0]<=t), None)
+                if matched is None or age(matched)>self.hold_ns:
                     row['status']='joint_pose_unaligned'
                 else:
                     sample=matched
+                    held=held or not aligned
                     reference=matrix @ mount
                     row.update(status='ok',frame='map',session=str(session),pose_ns=str(t),
                                pose_source_age_ms=round((now-t)/1e6,3),
                                joint_offset_ms=round((sample[0]-t)/1e6,3))
                     row['sources']['map_anchor']='accepted_lio_pose_and_lidar_tf'
+        if held:
+            row.update(status='held_joints',fresh=False)
         row.update(joint_ns=str(sample[0]),joint_tick=sample[2],
-                   joint_age_ms=round((steady-sample[1])/1e6,3),mode_pr=0,mode_machine=sample[4],
+                   joint_age_ms=round(age(sample)/1e6,3),mode_pr=0,mode_machine=sample[4],
                    **self.model.geometry(sample[3],reference))
         return row
 
@@ -124,6 +150,7 @@ def main():
             default_fingers=os.path.join(os.path.dirname(default_model),'g1_dfq_fingers.json')
             self.fingers=FingerModel(self.declare_parameter('finger_model_file',default_fingers).value,model.checksum)
             self.hands=HandFeedback()
+            self.hand_epoch=self.state.epoch
             ports={side:self.declare_parameter('dfq_'+side+'_port',os.getenv('G1_DFQ_'+side.upper()+'_PORT','')).value
                    for side in ('left','right')}
             if ports['left'] and ports['right'] and os.path.realpath(ports['left'])==os.path.realpath(ports['right']):
@@ -172,6 +199,9 @@ def main():
                     pass
             row=self.state.snapshot(self.get_clock().now().nanoseconds,time.monotonic_ns(),mount,
                                     self.count_publishers(self.joint_topic)>1)
+            if self.hand_epoch!=self.state.epoch:
+                self.hands.reset(time.monotonic_ns())
+                self.hand_epoch=self.state.epoch
             self.hands.attach(row,self.fingers,self.get_clock().now().nanoseconds,time.monotonic_ns())
             row['sources'].update(joint_topic=self.joint_topic,base_frame=self.base,lidar_frame=self.lidar)
             self.out.publish(String(data=json.dumps(row,separators=(',',':'),allow_nan=False)))

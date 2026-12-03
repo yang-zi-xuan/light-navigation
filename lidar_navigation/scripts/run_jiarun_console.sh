@@ -12,8 +12,13 @@ console_python=${G1_CONSOLE_PYTHON:-$workspace/.venv/bin/python}
 port=${G1_CONSOLE_PORT:-8875}
 goals=${G1_CONSOLE_ENABLE_GOALS:-false}
 [[ "$goals" == true || "$goals" == false ]] || { echo "G1_CONSOLE_ENABLE_GOALS must be true or false" >&2; exit 2; }
+web_root="$share/web/dist"
+astra_web="$ROOT/../spatial_memory/install/console-web"
+if [[ "$workspace" == "$HOME/jiarun/G1_of_Astra_ws" && -z "${G1_CONSOLE_INSTALL_ROOT:-}" && -f "$astra_web/index.html" ]]; then
+  web_root="$astra_web"
+fi
 for required in "$share/package.bash" "$share/package.xml" "$share/launch/console.launch.py" \
-                "$share/config/observe.yaml" "$share/web/dist/index.html"; do
+                "$share/config/observe.yaml" "$web_root/index.html"; do
   [[ -f "$required" ]] || { echo "Missing local console file: $required" >&2; exit 1; }
 done
 [[ -x "$console_python" ]] || { echo "Missing console Python: $console_python" >&2; exit 1; }
@@ -50,7 +55,7 @@ with socket.socket() as probe:
         raise SystemExit('Console port is already occupied; existing server unchanged: ' + str(error))
 PYCODE
 [[ $# == 0 ]] || exit 0
-web_index=$(readlink -f -- "$share/web/dist/index.html")
+web_index=$(readlink -f -- "$web_root/index.html")
 goal_flag=--disable-goals
 [[ "$goals" != true ]] || goal_flag=--enable-goals
 exec "$console_python" -m g1_console.server --profile "$share/config/observe.yaml" \

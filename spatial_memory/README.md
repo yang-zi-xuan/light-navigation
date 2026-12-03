@@ -36,6 +36,8 @@ bash robot_stack.sh spatial-status
 
 此操作只停止并重新启动 `astra-spatial-body`，保留地图、bridge、LIO。`config/hands.sh` 使用 15 号机 FTDI 的 if02 左手和 if01 右手，优先读取共享同用户 broker。空闲串口回退仅以 FC03 读取位置寄存器，禁止写目标、力或使能。手指网格映射继续标记为 `unitree_sim_uncalibrated`。
 
+网页显示关节和指姿时，短时断流可沿用最近 10 秒内的实测并标出留存状态。Astra 的 console 启动脚本优先从 `spatial_memory/install/console-web` 读取页面。复现这一版时，使用 15 号机原生产 console 的 web 源码，在 web 目录应用 `spatial_memory/scripts/console-feedback.patch`，执行 `npm ci` 和 `npm run build`，将生成的入口和 assets 连同原版 g1-model 资源放入该目录。
+
 ## 进程、端口与数据
 
 | 位置 | 内容 | 所属资源 |

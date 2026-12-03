@@ -10,6 +10,7 @@ import threading
 import time
 
 from body_kinematics import pose_json, rotation, transform
+from scene_data import FEEDBACK_HOLD_S
 import numpy as np
 
 
@@ -17,6 +18,11 @@ SIDES = ('left', 'right')
 AXES = ('pinky', 'ring', 'middle', 'index', 'thumb_bend', 'thumb_rotation')
 MAX_AGE_NS = 500_000_000
 PAIR_NS = 130_000_000
+FEEDBACK_HOLD_NS = int(FEEDBACK_HOLD_S * 1_000_000_000)
+# These outcomes supply no new sample but leave the last measured angles usable for display.
+TRANSIENT_READ_STATUS = {'cached_feedback', 'serial_busy', 'hand_busy', 'broker_unavailable',
+                         'hand_unavailable', 'hand_read_failed', 'serial_timeout', 'serial_disconnected',
+                         'serial_open_failed', 'serial_io_failed'}
 
 
 class FingerModel:
@@ -66,8 +72,17 @@ class HandFeedback:
         self.samples = {side: deque(maxlen=16) for side in SIDES}
         self.status = {side: 'waiting_for_hand' for side in SIDES}
         self.lock = threading.Lock()
+        self.reset_steady_ns = -1
 
-    def observe(self, side, source, data, begin_ns, end_ns, received):
+    def reset(self, steady_ns):
+        with self.lock:
+            self.reset_steady_ns = steady_ns
+            for side in SIDES:
+                self.samples[side].clear()
+                if self.status[side] != 'hand_port_unconfigured':
+                    self.status[side] = 'waiting_for_hand'
+
+    def observe(self, side, source, data, begin_ns, end_ns, received, started=None):
         status = data.get('status','ok')
         positions = data.get('positions')
         if status == 'ok':
@@ -79,12 +94,16 @@ class HandFeedback:
             elif not 0 <= end_ns-begin_ns <= 250_000_000:
                 status = 'read_time_unbounded'
         with self.lock:
-            self.status[side] = status
-            if status != 'ok':
+            if (received if started is None else started) < self.reset_steady_ns:
                 return
+            self.status[side] = status
             history = self.samples[side]
-            if history and begin_ns < history[-1][0]:
+            if history and (begin_ns < history[-1][0] or received < history[-1][1]):
                 history.clear()
+            if status != 'ok':
+                if status not in TRANSIENT_READ_STATUS:
+                    history.clear()
+                return
             diagnostics = {key: data[key] for key in ('force_actual_raw','current_ma','errors','statuses','temperatures_c')
                            if isinstance(data.get(key),list) and len(data[key]) == 6}
             history.append(((begin_ns+end_ns)//2, received, source, list(positions), end_ns-begin_ns, diagnostics))
@@ -97,28 +116,43 @@ class HandFeedback:
             with self.lock:
                 status = self.status[side]
                 history = list(self.samples[side])
-            hand = hands[side] = dict(status=status, fresh=False, geometry_available=False, model='RH56DFQ',
+            hand = hands[side] = dict(status=status, fresh=False, held=False, geometry_available=False, model='RH56DFQ',
                                       axis_order=AXES, positions_raw=None, model_joints_rad={},
                                       mapping='unitree_sim_uncalibrated', tactile_array_available=False)
-            if status!='ok' or not history:
+            if not history:
                 continue
-            # Prefer the measured sample nearest the accepted body pose, within its receive-time uncertainty.
-            recent = [v for v in history if 0<=steady_ns-v[1]<=MAX_AGE_NS and 0<=now_ns-v[0]<=MAX_AGE_NS]
-            if not recent:
-                hand['status'] = 'stale_feedback'
+            retained = [v for v in history if 0<=steady_ns-v[1]<=FEEDBACK_HOLD_NS
+                        and 0<=now_ns-v[0]<=FEEDBACK_HOLD_NS]
+            if not retained:
+                if status=='ok':
+                    hand['status'] = 'stale_feedback'
                 continue
-            sample = min(recent,key=lambda v:abs(v[0]-target)) if target else recent[-1]
-            stamp, _, source, positions, span, diagnostics = sample
-            hand.update(fresh=True, source=source, sample_ns=str(stamp), age_ms=round((now_ns-stamp)/1e6,2),
+            # Prefer a fresh, aligned measurement. For gaps use only preceding
+            # measurements, re-solving the finger chain from this snapshot's palm.
+            aligned = [v for v in retained if abs(v[0]-target)+v[4]//2<=PAIR_NS] if target else []
+            if aligned:
+                sample = min(aligned,key=lambda v:abs(v[0]-target))
+            else:
+                sample = next((v for v in reversed(retained) if v[0]<=target), None) if target else retained[-1]
+                if sample is None:
+                    hand['status']='hand_pose_unaligned'
+                    continue
+            stamp, received, source, positions, span, diagnostics = sample
+            measured_age = max(now_ns-stamp, steady_ns-received)
+            within_age = measured_age<=MAX_AGE_NS
+            hand.update(source=source, sample_ns=str(stamp), age_ms=round(measured_age/1e6,2),
                         read_span_ms=round(span/1e6,2), positions_raw=positions, **diagnostics)
             palm = palms.get(prefix+'hand_base_link')
             if not palm or not target:
+                hand['fresh'] = status=='ok' and within_age
+                hand['held'] = not hand['fresh']
                 hand['status'] = 'palm_unavailable'
                 continue
             hand['pose_offset_ms'] = round((stamp-target)/1e6,2)
-            if abs(stamp-target)+span//2 > PAIR_NS:
-                hand['status'] = 'hand_pose_unaligned'
-                continue
+            hand['fresh'] = bool(aligned) and within_age and status=='ok' and body.get('status')!='held_joints'
+            hand['held'] = not hand['fresh']
+            if hand['held']:
+                hand.update(status='held_feedback',read_status=status)
             hand['model_joints_rad'], links = model.chain(side, positions, palm)
             hand['geometry_available'] = True
             body['links'].extend(links)
@@ -194,12 +228,13 @@ class HandObserver:
 
     def run(self, side):
         while not self.stop.is_set():
+            started = time.monotonic_ns()
             begin = self.ros_now()
             try:
                 source,sample = self.read(side)
             except self.read_errors as error:
                 source,sample = 'dfq_feedback',{'status':str(getattr(error,'code','hand_read_failed'))}
-            self.feedback.observe(side,source,sample,begin,self.ros_now(),time.monotonic_ns())
+            self.feedback.observe(side,source,sample,begin,self.ros_now(),time.monotonic_ns(),started)
             self.stop.wait(.15 if self.feedback.status[side]=='ok' else .4)
 
     def close(self):

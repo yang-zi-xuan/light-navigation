@@ -17,6 +17,7 @@ import threading
 import time
 
 import numpy as np
+from scene_data import FEEDBACK_HOLD_S
 
 from body_kinematics import transform, quaternion
 from task_surface import SurfaceObservation
@@ -118,7 +119,7 @@ def map_transform(frame, snapshot):
     if not isinstance(frame, str) or not frame.startswith("body/"):
         raise ValueError("unsupported_frame")
     body = snapshot.get("body") or {}
-    if (not body.get("fresh") or not body.get("overlay_allowed") or body.get("status") != "ok"
+    if (body.get("held") or not body.get("fresh") or not body.get("overlay_allowed") or body.get("status") != "ok"
             or str(body.get("session")) != str(snapshot.get("session")) or body.get("frame") != snapshot.get("frame")):
         raise ValueError("body_unavailable")
     try:
@@ -137,12 +138,67 @@ def map_transform(frame, snapshot):
         if side:
             hand = body.get("hands", {}).get(side, {})
             span = float(hand["read_span_ms"]) * 1e6
-            if (not hand.get("fresh") or not hand.get("geometry_available") or not 0 <= span <= 250_000_000
+            if (hand.get("held") or not hand.get("fresh") or not hand.get("geometry_available") or not 0 <= span <= 250_000_000
                     or abs(current - int(hand["sample_ns"])) + span / 2 > 130_000_000):
                 raise ValueError("hand_time_unaligned")
         return transform(link["xyz"], link["quat_xyzw"])
     except (KeyError, TypeError, OverflowError) as error:
         raise ValueError("body_time_unavailable") from error
+
+
+def read_transform(frame, snapshot, retained):
+    """Use bridge-approved display geometry as remembered data only in default reads."""
+    try:
+        return map_transform(frame, snapshot)
+    except ValueError:
+        if retained is None or not frame.startswith("body/") or snapshot.get("body_time_basis") != "live":
+            raise
+        body = snapshot.get("body") or {}
+        if (not body.get("display_allowed") or not snapshot.get("session") or
+                str(snapshot["session"]) == "0" or str(body.get("session")) != str(snapshot["session"]) or
+                not snapshot.get("frame") or body.get("frame") != snapshot["frame"]):
+            raise
+        links = [row for row in body.get("links", []) if row.get("name") == frame[5:]]
+        if len(links) != 1:
+            raise
+        link = links[0]
+        side = link.get("hand_side")
+        hand = (body.get("hands") or {}).get(side, {}) if side else {}
+    try:
+        pose, joint = int(body["pose_ns"]), int(body["joint_ns"])
+        residence_ms = 1000 * float(body["receipt_age_s"])
+        age = float(body["joint_age_ms"]) + residence_ms
+        pose_age = float(body.get("pose_source_age_ms", 0.)) + residence_ms
+        # held_joints explicitly combines a newer base pose with measured older
+        # encoders. Preserve both times; it cannot satisfy a scan-aligned query.
+        skew_limit_ns = FEEDBACK_HOLD_S * 1e9 if body.get("held") and body.get("status") == "held_joints" else 200_000_000
+        if (min(pose, joint) <= 0 or abs(pose-joint) > skew_limit_ns or
+                not 0 <= age <= FEEDBACK_HOLD_S*1000 or not 0 <= pose_age <= FEEDBACK_HOLD_S*1000):
+            raise ValueError("retained_body_expired_or_unaligned")
+        if not body.get("held"):
+            # The bridge may still have a valid display overlay after the stricter
+            # 350 ms age or 100 ms alignment gate failed. Label this output held.
+            current = int(snapshot["pose_ns"])
+            if (not body.get("fresh") or not body.get("overlay_allowed") or body.get("status") != "ok" or
+                    not snapshot.get("fresh") or snapshot.get("status") != "ok" or current <= 0 or
+                    abs(pose-current) > 200_000_000):
+                raise ValueError("body_unavailable")
+        evidence = dict(body_pose_ns=str(pose), pose_age_ms=round(pose_age, 2),
+                        joint_ns=str(joint), joint_age_ms=round(age, 2),
+                        pose_minus_joint_ms=round((pose-joint)*1e-6, 2))
+        if side:
+            stamp, hand_age = int(hand["sample_ns"]), float(hand["age_ms"])
+            span_ms = float(hand["read_span_ms"])
+            if (not hand.get("geometry_available") or not (hand.get("fresh") or hand.get("held")) or
+                    stamp <= 0 or not 0 <= span_ms <= 250 or not 0 <= hand_age <= FEEDBACK_HOLD_S*1000 or
+                    abs(stamp-pose) > FEEDBACK_HOLD_S*1e9):
+                raise ValueError("retained_hand_expired_or_unavailable")
+            evidence.update(hand_side=side, hand_sample_ns=str(stamp), hand_age_ms=round(hand_age, 2))
+        matrix = transform(link["xyz"], link["quat_xyzw"])
+    except (KeyError, TypeError, OverflowError) as error:
+        raise ValueError("retained_body_time_unavailable") from error
+    retained[frame] = evidence
+    return matrix
 
 
 class TaskMarks:
@@ -220,7 +276,7 @@ class TaskMarks:
         return result
 
     @staticmethod
-    def _resolve(name, marks, snapshot, visiting=None):
+    def _resolve(name, marks, snapshot, visiting=None, retained=None):
         visiting = set() if visiting is None else visiting
         if name in visiting:
             raise ValueError("cyclic_mark_dependency")
@@ -233,14 +289,14 @@ class TaskMarks:
         state, quality = row["state"], row["quality"]
         normal = np.asarray(row["normal"]) if row.get("normal") else None
         if row["mode"] == "relative":
-            position, normal, state, quality = TaskMarks._resolve(row["parent"], marks, snapshot, visiting)
+            position, normal, state, quality = TaskMarks._resolve(row["parent"], marks, snapshot, visiting, retained)
             position = position + vector(row.get("offset_m", [0, 0, 0]))
             if row.get("normal_offset_m"):
                 if normal is None:
                     raise ValueError("parent_normal_unavailable")
                 position = position + normal * row["normal_offset_m"]
         elif row["mode"] in ("attached", "rigid"):
-            matrix = (map_transform(row["parent_frame"], snapshot) if row["mode"] == "attached"
+            matrix = (read_transform(row["parent_frame"], snapshot, retained) if row["mode"] == "attached"
                       else transform(row["group_pose"]["xyz"], row["group_pose"]["quat_xyzw"]))
             position = matrix[:3, :3] @ vector(row["local_position_m"]) + matrix[:3, 3]
             normal = matrix[:3, :3] @ normal if normal is not None else None
@@ -257,7 +313,7 @@ class TaskMarks:
         visiting.remove(name)
         return position, normal, state, quality
 
-    def _query(self, data, args, snapshot):
+    def _query(self, data, args, snapshot, allow_held=False):
         if not isinstance(args, dict):
             raise ValueError("arguments must be an object")
         task = label(args.get("task", "default"), "task")
@@ -279,18 +335,25 @@ class TaskMarks:
         if isinstance(body.get("joint_age_ms"), (int, float)):
             result["frame_observation"]["joint_age_ms"] = round(
                 body["joint_age_ms"] + 1000 * float(body.get("receipt_age_s", 0)), 2)
+        reference = {} if allow_held else None
         try:
-            matrix = map_transform(frame, snapshot)
+            matrix = read_transform(frame, snapshot, reference)
         except ValueError as error:
             matrix, frame_error = None, str(error)
+        if reference:
+            result["frame_observation"].update(held=True, fresh=False, retained_links=reference)
         for name in names:
             label(name, "name")
             output = dict(name=name, state="unavailable", quality="unknown", position_m=None)
             try:
                 if matrix is None:
                     raise ValueError(frame_error)
-                position, normal, state, quality = self._resolve(name, marks, snapshot)
+                retained = dict(reference) if allow_held else None
+                position, normal, state, quality = self._resolve(name, marks, snapshot, retained=retained)
                 output.update(position_m=(matrix[:3, :3].T @ (position - matrix[:3, 3])).tolist(), state=state, quality=quality)
+                if retained:
+                    output.update(state="needs_view" if state=="needs_view" else "remembered",
+                                  held=True, fresh=False, retained_links=retained)
                 if normal is not None:
                     output["normal"] = (matrix[:3, :3].T @ normal).tolist()
                 if args.get("diagnostics"):
@@ -310,13 +373,17 @@ class TaskMarks:
                     label(name, "name")
                 relation = dict(names=pair, state="unavailable")
                 try:
-                    a, _, sa, _ = self._resolve(pair[0], marks, snapshot)
-                    b, _, sb, _ = self._resolve(pair[1], marks, snapshot)
+                    retained = dict(reference) if allow_held else None
+                    a, _, sa, _ = self._resolve(pair[0], marks, snapshot, retained=retained)
+                    b, _, sb, _ = self._resolve(pair[1], marks, snapshot, retained=retained)
                     if matrix is None:
                         raise ValueError(frame_error)
                     delta = matrix[:3, :3].T @ (b - a)
                     relation.update(vector_m=delta.tolist(), distance_m=float(np.linalg.norm(delta)),
                                     state="needs_view" if "needs_view" in (sa, sb) else "usable" if sa == sb == "usable" else "remembered")
+                    if retained:
+                        relation.update(state="needs_view" if relation["state"]=="needs_view" else "remembered",
+                                        held=True, fresh=False, retained_links=retained)
                 except ValueError as error:
                     relation["reason"] = str(error)
                 result["relations"].append(relation)
@@ -324,7 +391,7 @@ class TaskMarks:
 
     def get(self, args, snapshot):
         with self.lock:
-            return self._query(self.data, args, snapshot)
+            return self._query(self.data, args, snapshot, allow_held=True)
 
     def set(self, args, snapshot, resolve_pixel=None):
         with self.lock:

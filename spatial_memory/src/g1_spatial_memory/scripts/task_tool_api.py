@@ -67,7 +67,8 @@ SCENE_TOOLS = [
                'For retryable writes reuse request_id.',obj(dict(**WRITE, marks=array(MARK,1,32),frame=NAME,session=NAME,output_frame=NAME),['marks'])),
     descriptor('get_spatial_marks','Read named task positions together in map, base, or body/<official link>. '
                'Optionally request pairs for relative vectors in metres. For historical coordinates at the scan time '
-               'use body_time_basis=scan_aligned. Inspect frame_observation for timestamps and age.',
+               'use body_time_basis=scan_aligned. A default read can return a remembered link measurement for up to '
+               '10 s with held=true and fresh=false. Inspect retained_links for timestamps and age.',
                obj(dict(**TASK,names=array(NAME,0,128),frame=NAME,pairs=array(array(NAME,2,2),0,32),diagnostics=BOOL,
                         body_time_basis=choices('live','scan_aligned')))),
     descriptor('remove_spatial_marks','Remove named marks in this task. A mark with dependent children must be removed together with them or retained.',

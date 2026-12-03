@@ -5,10 +5,52 @@ import time
 from urllib.request import ProxyHandler, build_opener
 
 import numpy as np
+from scene_data import FEEDBACK_HOLD_S
 
 
 CHUNK = 65536
 MAX_SLOTS = 128 * CHUNK
+
+
+def aged_body(scene, elapsed):
+    """Age the immutable bridge reply once, including per-hand measurement clocks."""
+    body = scene['body'].copy()
+    receipt = float(body.get('receipt_age_s', 0.)) + elapsed
+    body['receipt_age_s'] = receipt
+    matching = (scene.get('session') and str(scene['session']) != '0' and
+                str(body.get('session')) == str(scene['session']) and scene.get('frame') == body.get('frame') == 'map')
+    joint_age = receipt + float(body.get('joint_age_ms', 0.)) / 1000.
+    pose_age = receipt + float(body.get('pose_source_age_ms', 0.)) / 1000.
+    within_hold = (matching and body.get('display_allowed') and body.get('links') and
+                   body.get('status') in ('ok','held_joints') and
+                   0 <= joint_age <= FEEDBACK_HOLD_S and 0 <= pose_age <= FEEDBACK_HOLD_S)
+    fresh = bool(matching and scene.get('fresh') and body.get('fresh') and
+                 not body.get('held') and body.get('overlay_allowed') and 0 <= receipt <= .8 and
+                 0 <= joint_age <= FEEDBACK_HOLD_S and 0 <= pose_age <= FEEDBACK_HOLD_S)
+    if not fresh:
+        body.update(fresh=False, overlay_allowed=False, held=bool(within_hold), display_allowed=bool(within_hold))
+        if not within_hold:
+            body.update(links=[], segments=[], sensors=[], joints_rad={})
+    if 'hands' in body:
+        hands = {side:dict(row) for side,row in body['hands'].items()}
+        for hand in hands.values():
+            if not (hand.get('fresh') or hand.get('held')):
+                continue
+            # Bridge hand age already includes wait time on the robot. Only
+            # residence since receipt on this workstation is additional.
+            age_ms = hand.get('age_ms')
+            if isinstance(age_ms,(int,float)):
+                age_ms += elapsed * 1000
+                hand['age_ms'] = age_ms
+            if (not body.get('links') or not isinstance(age_ms,(int,float)) or not 0 <= age_ms <= FEEDBACK_HOLD_S*1000):
+                hand.update(fresh=False, held=False, geometry_available=False, positions_raw=None, model_joints_rad={})
+            elif age_ms > 500 or not fresh:
+                hand.update(fresh=False, held=bool(hand.get('geometry_available') and body.get('display_allowed')))
+                hand['geometry_available'] = hand['held']
+        body['hands'] = hands
+        body['links'] = [link for link in body.get('links',[]) if not link.get('hand_side') or
+                         hands.get(link['hand_side'],{}).get('geometry_available')]
+    return body
 
 
 class BridgeClient:
@@ -195,10 +237,8 @@ class SceneMirror:
             if not recent or not aligned:
                 scene['fresh'] = False
             if scene.get('body'):
-                body=scene['body']=dict(scene['body'])
-                body['receipt_age_s']=body.get('receipt_age_s',0.)+elapsed
-                if body['receipt_age_s']>.8:
-                    body.update(fresh=False,overlay_allowed=False)
+                # A reset can leave an old directory until its replacement arrives.
+                scene['body'] = aged_body(scene, elapsed) if aligned else {}
             scene.update(cloud_complete=complete and recent, cloud_point_count=sum(self.counts.values()),
                          directory_age_s=elapsed,
                          geometry_version=str(self.cursor), delta_lag=max(0,self.target-(self.cursor or 0)),

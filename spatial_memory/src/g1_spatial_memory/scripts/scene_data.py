@@ -5,8 +5,11 @@ import time
 from collections import deque
 
 
+FEEDBACK_HOLD_S = 10.0
+
+
 class BodyCache:
-    """Store one published articulated model. Safety of map overlay is decided per query."""
+    """Keep measured map geometry through short gaps, with its original sample age."""
     def __init__(self):
         self.latest = None
         self.received = 0.
@@ -24,58 +27,89 @@ class BodyCache:
                 hands=body['hands']
                 if not isinstance(hands,dict) or set(hands)-{'left','right'}:
                     return
-                if any(not isinstance(row,dict) or (row.get('fresh') and
+                if any(not isinstance(row,dict) or ((row.get('fresh') or row.get('held')) and
                         (type(row.get('age_ms')) not in (int,float) or
                          not math.isfinite(row['age_ms']) or row['age_ms']<0)) for row in hands.values()):
                     return
         except (ValueError, RecursionError):
             return
-        if not self.latest or self.latest.get('session') != body.get('session') or body.get('status') != 'ok':
+        status = body.get('status')
+        if self.recent and (body.get('session') is not None and
+                            body['session'] != self.recent[-1][2].get('session') or
+                            body.get('feedback_epoch') != self.recent[-1][2].get('feedback_epoch')):
+            self.recent.clear()
+        # A missing pose/TF or a delayed scan can separate two good map snapshots.
+        if status not in ('ok','held_joints','stale_pose','pose_unavailable','mount_tf_unavailable','joint_pose_unaligned'):
             self.recent.clear()
         self.latest, self.received = body, time.monotonic()
-        if body.get('status')=='ok' and body.get('pose_ns') is not None:
+        if status in ('ok','held_joints') and body.get('frame')=='map' and body.get('session') and body.get('pose_ns') is not None:
             try:
-                self.recent.append((int(body['pose_ns']),self.received,body))
+                stamp = int(body['pose_ns'])
+                if self.recent and stamp < self.recent[-1][0]:
+                    self.recent.clear()
+                self.recent.append((stamp,self.received,body))
             except (TypeError,ValueError):
                 self.recent.clear()
 
     def view(self, scene=None):
         if self.latest is None:
             return dict(schema_version=1,status='body_unavailable',frame=None,fresh=False,
-                        overlay_allowed=False,links=[],segments=[],sensors=[])
+                        overlay_allowed=False,display_allowed=False,links=[],segments=[],sensors=[])
         now = time.monotonic()
         sample,received = self.latest,self.received
-        if (scene and scene.get('fresh') and self.recent and self.latest.get('fresh') and
-                str(scene.get('session'))==str(self.latest.get('session'))):
+        fallback = False
+        if (scene and self.recent and scene.get('frame')=='map' and
+                str(scene.get('session'))==str(self.recent[-1][2].get('session'))):
             try:
                 stamp=int(scene['pose_ns'])
-                _,received,sample=min(self.recent,key=lambda r:abs(r[0]-stamp))
+                if stamp > 0:
+                    # For duplicate scan stamps prefer the latest feedback, including hand updates.
+                    _,received,sample=min(reversed(self.recent),key=lambda r:abs(r[0]-stamp))
+                    fallback = self.latest.get('frame') != 'map'
             except (ValueError,TypeError,KeyError):
                 pass
         body=sample.copy()
         age = max(0., now-received)
         body['receipt_age_s'] = round(age,3)
-        body['fresh'] = age <= .8 and body.get('fresh') is True
-        if 'hands' in body:
-            # A cached body heartbeat must not extend the independent encoder sample lifetime.
-            hands = {side:dict(row) for side,row in body['hands'].items()}
-            for row in hands.values():
-                if row.get('fresh'):
-                    row['age_ms'] = round(row['age_ms']+age*1000,2)
-                    if row['age_ms']>500 or not body['fresh']:
-                        row.update(status='stale_feedback',fresh=False,geometry_available=False,
-                                   positions_raw=None,model_joints_rad={})
-            body['hands'] = hands
-            body['links'] = [link for link in body.get('links',[]) if not link.get('hand_side') or
-                             hands.get(link['hand_side'],{}).get('geometry_available')]
+        body['fresh'] = not fallback and age <= .8 and body.get('fresh') is True
         try:
             pose_delta = abs(int(scene['pose_ns'])-int(body['pose_ns'])) if scene else None
         except (KeyError, TypeError, ValueError):
             pose_delta = None
-        body['overlay_allowed'] = bool(body['fresh'] and scene and scene.get('fresh') and
-            body.get('frame')==scene.get('frame') and body.get('session') is not None and
-            str(body['session'])==str(scene.get('session')) and body.get('status')=='ok' and
-            pose_delta is not None and pose_delta<=200000000)
+        same_map = (scene and scene.get('frame') == body.get('frame') == 'map' and
+                    body.get('session') is not None and str(body['session']) == str(scene.get('session')))
+        body['overlay_allowed'] = bool(same_map and body['fresh'] and scene.get('fresh') and
+            body.get('status')=='ok' and pose_delta is not None and pose_delta<=200000000)
+        joint_age = age + body.get('joint_age_ms', 0.) / 1000.
+        pose_age = age + body.get('pose_source_age_ms', 0.) / 1000.
+        body['display_allowed'] = bool(body['overlay_allowed'] or (same_map and body.get('links') and
+            body.get('status') in ('ok','held_joints') and max(joint_age,pose_age)<=FEEDBACK_HOLD_S and
+            pose_delta is not None and pose_delta<=FEEDBACK_HOLD_S*1e9))
+        body['held'] = bool(body.get('held') or body.get('status')=='held_joints' or
+                            (body['display_allowed'] and not body['overlay_allowed']) or
+                            (scene is None and not body['fresh'] and body.get('links') and joint_age<=FEEDBACK_HOLD_S))
+        if body['held']:
+            body['fresh'] = False
+        if joint_age > FEEDBACK_HOLD_S or (fallback and not body['display_allowed']):
+            body.update(held=False,fresh=False,overlay_allowed=False,display_allowed=False,
+                        status='stale_joints' if joint_age > FEEDBACK_HOLD_S else 'stale_pose',
+                        joints_rad={},links=[],segments=[],sensors=[])
+        if 'hands' in body:
+            # A cached body heartbeat must not extend the independent encoder sample lifetime.
+            hands = {side:dict(row) for side,row in body['hands'].items()}
+            for row in hands.values():
+                if row.get('fresh') or row.get('held'):
+                    row['age_ms'] = round(row['age_ms']+age*1000,2)
+                    if row['age_ms']>FEEDBACK_HOLD_S*1000 or not body.get('links'):
+                        row.update(status='stale_feedback',fresh=False,held=False,geometry_available=False,
+                                   positions_raw=None,model_joints_rad={})
+                    elif row.get('geometry_available') and (row['age_ms']>500 or not body['fresh']):
+                        row.update(fresh=False,held=True)
+                    elif row['age_ms']>500:
+                        row['fresh']=False
+            body['hands'] = hands
+            body['links'] = [link for link in body.get('links',[]) if not link.get('hand_side') or
+                             hands.get(link['hand_side'],{}).get('geometry_available')]
         return body
 
 

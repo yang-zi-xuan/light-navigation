@@ -171,6 +171,35 @@ class ServiceObservationTest(unittest.TestCase):
         self.service.call_scene('get_spatial_view', dict(geometry='raw'))
         self.service.views.render.assert_called_once()
 
+    def test_refreshed_pose_cannot_inherit_missing_body(self):
+        scene=dict(self.scene,status='ok',body=dict(fresh=True,overlay_allowed=True))
+        self.service.mirror.freeze=lambda **_: (dict(scene), (), 'ready')
+        self.service.bridge=Mock()
+        self.service.bridge.snapshot.return_value=dict(self.scene,status='ok')
+        self.service.marks.get.return_value=dict(marks=[])
+        self.service.call_scene('get_spatial_marks',dict(frame='body/R_hand_base_link'))
+        self.assertEqual(self.service.marks.get.call_args.args[1]['body'],{})
+
+    def test_transport_gap_uses_only_same_session_read_only_held_transform(self):
+        body=dict(session='7',frame='map',status='ok',fresh=True,held=False,overlay_allowed=True,
+                  display_allowed=True,receipt_age_s=.1,joint_age_ms=20.,pose_source_age_ms=5.,
+                  pose_ns=self.scene['pose_ns'],joint_ns=self.scene['pose_ns'],links=[dict(name='wrist')])
+        self.service.mirror.freeze = lambda **_: (dict(self.scene,status='ok',body=body), (), 'ready')
+        self.service.bridge=Mock()
+        self.service.bridge.snapshot.side_effect=OSError('bridge unreachable')
+        self.service.marks.get.return_value=dict(marks=[])
+        self.service.call_scene('get_spatial_marks',dict(frame='body/wrist'))
+        scene=self.service.marks.get.call_args.args[1]
+        self.assertFalse(scene['fresh'] or scene['body']['fresh'] or scene['body']['overlay_allowed'])
+        self.assertTrue(scene['body']['held'])
+        self.assertIsNone(scene['base'])
+        self.assertEqual(scene['body']['joint_ns'],self.scene['pose_ns'])
+        self.assertFalse(body['held'])
+        self.service.mirror.freeze=Mock(side_effect=[(dict(self.scene,body=body),(), 'ready'),
+                                                      (dict(self.scene,session='8',body=body),(), 'ready')])
+        self.service.call_scene('get_spatial_marks',dict(frame='body/wrist'))
+        self.assertEqual(self.service.marks.get.call_args.args[1]['body'],{})
+
 
 if __name__ == '__main__':
     unittest.main()

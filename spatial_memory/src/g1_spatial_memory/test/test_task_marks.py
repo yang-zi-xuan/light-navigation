@@ -1,6 +1,7 @@
 """Task coordinates, live scan refinement and binary observation regressions."""
 import copy
 import inspect
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from task_marks import TaskMarks
+from scene_data import BodyCache
 from task_observations import ObservationQueue, ObservationStream, cloud_xyz
 
 
@@ -41,6 +43,111 @@ class MarkTests(unittest.TestCase):
 
     def set_marks(self, marks, **extra):
         return self.store.set(dict(marks=marks, **extra), self.snap)
+
+    def test_held_relative_measurement_in_reads_only(self):
+        self.set_marks([dict(name="a", position_m=[1,0,0]), dict(name="b",position_m=[2,0,0]),
+                        dict(name="grip",mode="attached",position_m=[.75,-.1,.4],
+                             parent_frame="body/R_hand_base_link",attachment_confirmed=True),
+                        dict(name="tip",mode="relative",parent="grip",offset_m=[.05,0,0])])
+        held=copy.deepcopy(self.snap)
+        held["pose_ns"]="4000000000"
+        held["body"].update(fresh=False,overlay_allowed=False,held=True,display_allowed=True,receipt_age_s=3.)
+        args=dict(frame="body/R_hand_base_link",names=["a","b"],pairs=[["a","b"]])
+        result=self.store.get(args,held)
+        obs=result["frame_observation"]
+        self.assertTrue(obs["held"])
+        self.assertFalse(obs["fresh"])
+        self.assertEqual(obs["retained_links"][args["frame"]]["joint_age_ms"],3005)
+        self.assertEqual(obs["body_pose_ns"],self.snap["pose_ns"])
+        self.assertEqual(obs["map_pose_ns"],held["pose_ns"])
+        np.testing.assert_allclose(result["marks"][0]["position_m"],[.3,.1,-.4])
+        self.assertEqual(result["marks"][0]["state"],"remembered")
+        self.assertEqual(result["relations"][0]["state"],"remembered")
+        attached=self.store.get(dict(names=["grip","tip"]),held)["marks"]
+        self.assertTrue(all(p["held"] and p["state"]=="remembered" for p in attached))
+        np.testing.assert_allclose(attached[1]["position_m"],[.8,-.1,.4])
+        strict=self.store.get(dict(args,body_time_basis="scan_aligned"),held)
+        self.assertIsNone(strict["marks"][0]["position_m"])
+        with self.assertRaises(ValueError):
+            self.store.set(dict(marks=[dict(name="bad",position_m=[1,0,0],frame=args["frame"])]),held)
+        with self.assertRaises(ValueError):
+            self.store.set(dict(marks=[dict(name="bad",mode="attached",position_m=[1,0,0],
+                parent_frame=args["frame"],attachment_confirmed=True)]),held)
+        for key,value in (("receipt_age_s",10.),("session","8"),("display_allowed",False)):
+            invalid=dict(held,body=dict(held["body"],**{key:value}))
+            self.assertIsNone(self.store.get(args,invalid)["marks"][0]["position_m"])
+        newer_base=dict(held,body=dict(held["body"],pose_ns=held["pose_ns"],status="held_joints"))
+        merged=self.store.get(args,newer_base)["marks"][0]
+        self.assertEqual(merged["state"],"remembered")
+        self.assertEqual(merged["retained_links"][args["frame"]]["pose_minus_joint_ms"],3000.)
+        newer_base["body"]["pose_ns"]="11000000001"
+        self.assertIsNone(self.store.get(args,newer_base)["marks"][0]["position_m"])
+
+    def test_finger_age_and_live_parent_are_checked_separately(self):
+        self.set_marks([dict(name="target",position_m=[1,0,0])])
+        now=copy.deepcopy(self.snap)
+        body=now["body"]
+        body["display_allowed"]=True
+        body["links"][0].update(hand_side="right",name="right_finger")
+        hand=dict(geometry_available=True,held=True,fresh=False,sample_ns="100000000",age_ms=905.,read_span_ms=8.)
+        body["hands"]=dict(right=hand)
+        args=dict(names=["target"],frame="body/right_finger")
+        row=self.store.get(args,now)["marks"][0]
+        self.assertEqual(row["state"],"remembered")
+        self.assertEqual(row["retained_links"][args["frame"]]["hand_age_ms"],905.)
+        for key,value in (("age_ms",10001.),("held",False)):
+            body["hands"]["right"]=dict(hand,**{key:value})
+            self.assertIsNone(self.store.get(args,now)["marks"][0]["position_m"])
+        body["hands"]["right"]=hand
+        body["overlay_allowed"]=False
+        self.assertIsNone(self.store.get(args,now)["marks"][0]["position_m"])
+
+    def test_bridge_held_link_read_then_fresh_recovery(self):
+        self.set_marks([dict(name="target",mode="fixed",position_m=[1,0,0])])
+        cache=BodyCache()
+        body=dict(self.snap["body"],schema_version=1,pose_source_age_ms=25.)
+        args=dict(names=["target"],frame="body/R_hand_base_link")
+        def receive(payload):
+            cache.update(SimpleNamespace(data=json.dumps(payload)))
+        with patch("scene_data.time.monotonic",return_value=10.):
+            receive(body)
+        with patch("scene_data.time.monotonic",return_value=13.):
+            row=self.store.get(args,dict(self.snap,body=cache.view(self.snap)))["marks"][0]
+            self.assertEqual(row["state"],"remembered")
+            self.assertEqual(row["retained_links"][args["frame"]]["pose_age_ms"],3025.)
+            receive(dict(body,pose_ns="4000000000",joint_ns="4000000000"))
+            scene=dict(self.snap,pose_ns="4000000000")
+            changed=self.store.get(args,dict(scene,body=cache.view(scene)))["marks"][0]
+            self.assertEqual(changed["state"],"usable")
+            self.assertNotIn("held",changed)
+
+    def test_display_approved_age_and_alignment_gap_is_read_only(self):
+        self.set_marks([dict(name="target",mode="fixed",position_m=[1,0,0])])
+        scene=copy.deepcopy(self.snap)
+        body=scene["body"]
+        body.update(display_allowed=True,held=False,joint_age_ms=390.)
+        args=dict(names=["target"],frame="body/R_hand_base_link")
+        def check_remembered():
+            row=self.store.get(args,scene)["marks"][0]
+            self.assertEqual(row["state"],"remembered")
+            self.assertTrue(row["held"])
+            self.assertFalse(row["fresh"])
+            np.testing.assert_allclose(row["position_m"],[.3,.1,-.4])
+            with self.assertRaises(ValueError):
+                self.store.set(dict(marks=[dict(name="new",frame=args["frame"],position_m=[1,0,0])]),scene)
+        check_remembered()
+        self.assertEqual(self.store.get(dict(args,body_time_basis="scan_aligned"),scene)["marks"][0]["state"],"usable")
+        body["joint_age_ms"]=5.
+        scene["pose_ns"]="1150000000"
+        check_remembered()
+        self.assertIsNone(self.store.get(dict(args,body_time_basis="scan_aligned"),scene)["marks"][0]["position_m"])
+        scene["pose_ns"]=body["pose_ns"]
+        body["links"][0].update(name="tip",hand_side="right")
+        body["hands"]=dict(right=dict(age_ms=150.,fresh=True,held=False,geometry_available=True,
+                                     sample_ns="850000000",read_span_ms=8.))
+        args["frame"]="body/tip"
+        check_remembered()
+        self.assertIsNone(self.store.get(dict(args,body_time_basis="scan_aligned"),scene)["marks"][0]["position_m"])
 
     def test_batch_frames_relations_and_moving_robot(self):
         self.set_marks([dict(name="a", mode="fixed", frame="base", position_m=[.8, 0, 0]),
