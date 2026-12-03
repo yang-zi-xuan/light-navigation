@@ -50,6 +50,11 @@ done
 bash "$G1_CONSOLE_LAUNCHER" --check-only
 lock_fusion_pockets
 export G1_SONIC_SPLIT_RADAR=1
+# Only the configured G1 #15 receives this optional spatial side service.
+if [[ -r /proc/device-tree/serial-number ]] &&
+   [[ "$(tr -d '\0' </proc/device-tree/serial-number)" == 1421426022480 ]]; then
+  /usr/bin/python3 "$ROOT/../spatial_memory/scripts/services.py" ensure
+fi
 launch=(/usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --startup-lock-fd 7 --run-owned "$ROOT" --
         ros2 launch g1_navigation_bringup fusion.launch.py actuate:=false console:=true "${pocket_arguments[@]}")
 echo '启动独立雷达导航。此终端提供定位、地图和导航，Ctrl+C 退出雷达。'

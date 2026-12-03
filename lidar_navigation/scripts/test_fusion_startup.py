@@ -22,6 +22,12 @@ class FusionStartupTests(unittest.TestCase):
         (scheduler/'enroll.sh').write_text(
             'astra_cpu_enroll() { [[ "$1" == radar || "$1" == control ]] || return 99; '
             'return "${TEST_SCHEDULER_RESULT:-0}"; }\n')
+        spatial = self.root.parent/'spatial_memory/scripts'
+        spatial.mkdir(parents=True)
+        (spatial/'services.py').write_text(
+            'import os, sys\nassert sys.argv[1:] in (["ensure"], ["check-observer"])\n'
+            'with open(os.environ["TEST_EVENTS"], "a") as f: f.write("spatial-"+sys.argv[1]+"\\n")\n'
+            'sys.exit(int(os.environ.get("TEST_SPATIAL_RESULT", "0")))\n')
         scripts = self.root/'scripts'
         scripts.mkdir()
         (self.root/'install').mkdir()
@@ -66,6 +72,7 @@ class FusionStartupTests(unittest.TestCase):
             'sys.exit(int(os.environ.get("TEST_POCKET_GUARD_RESULT", "0")))\n')
         (self.root/'install/setup.bash').write_text('export PATH="$TEST_BIN:$PATH"\n')
         (scripts/'build_g1_workspace.sh').write_text('echo build >> "$TEST_EVENTS"\n')
+        (binaries/'tr').write_text('#!/usr/bin/env bash\nprintf \'%s\\n\' "${TEST_BOARD_SERIAL:-1421426022480}"\n')
         (binaries/'python3').write_text('''#!/usr/bin/env bash
 if [[ "$1" == - ]]; then cat >/dev/null; exit 0; fi
 echo guard >> "$TEST_EVENTS"
@@ -150,11 +157,44 @@ if sys.argv[1] == 'launch':
         self.assertEqual(first.returncode, 0)
         self.assertIsNone(self.child.poll())
         self.assertEqual(self.events.read_text().splitlines().count('guard'), 2)
+        self.assertEqual(self.events.read_text().splitlines().count('spatial-ensure'), 2)
         self.assertIn('actuate:=true', self.events.read_text())
         self.assertNotIn('pocket3_config:=', self.events.read_text())
         self.assertNotIn('pocket4_config:=', self.events.read_text())
         self.assertEqual(self.run_entry('shutdown').returncode, 0)
         self.assertEqual(self.child.wait(timeout=5), 0)
+
+    def test_other_board_keeps_original_navigation_without_spatial(self):
+        self.launch('--no-actuate', TEST_BOARD_SERIAL='1424325092443')
+        self.assertIn('ros2 launch g1_navigation_bringup', self.events.read_text())
+        self.assertNotIn('spatial-', self.events.read_text())
+        self.assertEqual(self.run_entry('shutdown').returncode, 0)
+        self.child.communicate(timeout=5)
+
+    def test_owned_lio_reuse_keeps_full_observer_without_takeover(self):
+        import fcntl
+        directory = self.root/'.cache/g1-debug-locks'
+        directory.mkdir(parents=True)
+        owned_lio = (directory/'localization.lock').open('w')
+        self.addCleanup(owned_lio.close)
+        fcntl.flock(owned_lio, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.launch('--no-actuate', '--reuse-owned-lio')
+        events = self.events.read_text()
+        self.assertIn('spatial-check-observer', events)
+        self.assertIn('spatial-ensure', events)
+        self.assertIn('localization:=false', events)
+        self.assertIn('console:=true', events)
+        self.assertNotIn('guard\n', events)
+        self.assertEqual(self.run_entry('shutdown').returncode, 0)
+        self.child.communicate(timeout=5)
+
+    def test_owned_lio_reuse_never_enables_motion_or_ignores_conflicts(self):
+        self.assertEqual(self.run_entry('start', '--actuate', '--reuse-owned-lio').returncode, 2)
+        self.assertFalse(self.events.exists())
+        result = self.run_entry('start', '--no-actuate', '--reuse-owned-lio', TEST_SPATIAL_RESULT='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn('guard\n', self.events.read_text())
+        self.assertFalse(self.launched.exists())
 
     def test_explicit_pocket_flags_start_only_selected_cameras(self):
         first = self.launch('--no-actuate', '--pocket3')
@@ -541,6 +581,8 @@ if sys.argv[1] == 'launch':
                 self.assertTrue(markers[component].exists(), component+' did not start')
             self.assertEqual(self.selection()['owner_pid'], owners['motion'].pid)
             events = self.events.read_text()
+            self.assertEqual(events.count('spatial-ensure'),
+                             0 if self.env.get('TEST_BOARD_SERIAL') == '1424325092443' else 1)
             self.assertEqual(events.count('ros2 launch navigation_bridge '), 1)
             self.assertEqual(events.count('ros2 launch g1_navigation_bringup '), 1)
             self.assertIn('actuate:=false console:=true pocket3_config:=', events)
@@ -559,6 +601,10 @@ if sys.argv[1] == 'launch':
                 owner.communicate(timeout=8)
 
     def test_split_radar_can_start_and_stop_before_motion(self):
+        self.exercise_split_start(('radar', 'motion'))
+
+    def test_other_board_split_radar_preserves_original_behavior(self):
+        self.env['TEST_BOARD_SERIAL'] = '1424325092443'
         self.exercise_split_start(('radar', 'motion'))
 
     def test_split_motion_can_start_and_stop_before_radar(self):

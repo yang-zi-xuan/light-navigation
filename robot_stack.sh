@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ACT="${1:-status}"
-UNITS=(astra-mid360s astra-lidar-observe astra-sensors)
+UNITS=(astra-mid360s astra-lidar-observe astra-sensors astra-spatial-memory astra-spatial-body)
 start_unit() {
   local unit="$1"; shift
   if systemctl --user is-active --quiet "$unit"; then
@@ -26,6 +26,9 @@ start_unit() {
     /bin/bash "$@"
 }
 case "$ACT" in
+ spatial-mcp) exec /usr/bin/python3 "$ROOT/spatial_memory/scripts/services.py" mcp ;;
+ spatial-status) exec /usr/bin/python3 "$ROOT/spatial_memory/scripts/services.py" status ;;
+ body-reload) exec /usr/bin/python3 "$ROOT/spatial_memory/scripts/services.py" body-reload ;;
  start)
   serial="$(tr -d '\0' </sys/firmware/devicetree/base/serial-number)"
   [[ "$serial" == 1421426022480 ]] || { echo "仅适用于已配置的新 G1 #15。" >&2; exit 2; }
@@ -39,11 +42,13 @@ case "$ACT" in
   start_unit astra-mid360s "$ROOT/lidar_navigation/scripts/start_g1_15_mid360s.sh"
   start_unit astra-lidar-observe "$ROOT/lidar_navigation/scripts/start_g1_15_observe.sh"
   start_unit astra-sensors "$ROOT/run_g1_15_sensors.sh"
+  /usr/bin/python3 "$ROOT/spatial_memory/scripts/services.py" ensure
   # Existing MCP sensor service: read-only until an explicit tool command.
   systemctl --user start robot-navigation-bridge.service
   echo "已启动采集与雷达定位（actuate=false）。正在初始化；用 status / logs 查看。"
   ;;
  stop)
+  /usr/bin/python3 "$ROOT/spatial_memory/scripts/services.py" stop
   # Only these owned units; never pkill unrelated controllers or cameras.
   for unit in astra-sensors astra-lidar-observe astra-mid360s; do
     if systemctl --user is-active --quiet "$unit"; then systemctl --user stop "$unit"; fi
@@ -58,7 +63,7 @@ case "$ACT" in
   ;;
  logs)
   exec journalctl --user-unit=astra-mid360s --user-unit=astra-lidar-observe \
-    --user-unit=astra-sensors --user-unit=robot-navigation-bridge -n 80 -f
+    --user-unit=astra-sensors --user-unit=astra-spatial-memory --user-unit=astra-spatial-body --user-unit=robot-navigation-bridge -n 80 -f
   ;;
- *) echo "用法：bash $0 {start|status|logs|stop}" >&2; exit 2 ;;
+ *) echo "用法：bash $0 {start|status|logs|stop|spatial-status|body-reload|spatial-mcp}" >&2; exit 2 ;;
 esac

@@ -1,0 +1,3408 @@
+{
+  "schema": 1,
+  "source": {
+    "repository": "https://github.com/unitreerobotics/unitree_ros",
+    "commit": "de7f712acbe0b9dde77ca4e1c35183396c2a9b82",
+    "upstream_directory": "robots/g1_description",
+    "urdf": "g1_29dof_rev_1_0_with_inspire_hand_DFQ.urdf",
+    "urdf_sha256": "e2b2d6bfe58f6b8d57b9f28df9ad9e5e5d0ea728f562e925b8b1482a902b6ff3",
+    "license": "BSD-3-Clause",
+    "license_file": "LICENSE.txt",
+    "license_sha256": "84aac59fd3246e3ddc49d1387644e8fcf43b0def4f0b9fe687f372e90446df2d"
+  },
+  "root_link": "pelvis",
+  "links": {
+    "pelvis": [
+      {
+        "mesh": "meshes/pelvis.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "pelvis_contour_link": [
+      {
+        "mesh": "meshes/pelvis_contour_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "left_hip_pitch_link": [
+      {
+        "mesh": "meshes/left_hip_pitch_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "left_hip_roll_link": [
+      {
+        "mesh": "meshes/left_hip_roll_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "left_hip_yaw_link": [
+      {
+        "mesh": "meshes/left_hip_yaw_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "left_knee_link": [
+      {
+        "mesh": "meshes/left_knee_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "left_ankle_pitch_link": [
+      {
+        "mesh": "meshes/left_ankle_pitch_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "left_ankle_roll_link": [
+      {
+        "mesh": "meshes/left_ankle_roll_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "right_hip_pitch_link": [
+      {
+        "mesh": "meshes/right_hip_pitch_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "right_hip_roll_link": [
+      {
+        "mesh": "meshes/right_hip_roll_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "right_hip_yaw_link": [
+      {
+        "mesh": "meshes/right_hip_yaw_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "right_knee_link": [
+      {
+        "mesh": "meshes/right_knee_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "right_ankle_pitch_link": [
+      {
+        "mesh": "meshes/right_ankle_pitch_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "right_ankle_roll_link": [
+      {
+        "mesh": "meshes/right_ankle_roll_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "waist_yaw_link": [
+      {
+        "mesh": "meshes/waist_yaw_link_rev_1_0.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "waist_roll_link": [
+      {
+        "mesh": "meshes/waist_roll_link_rev_1_0.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "torso_link": [
+      {
+        "mesh": "meshes/torso_link_rev_1_0.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "logo_link": [
+      {
+        "mesh": "meshes/logo_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "head_link": [
+      {
+        "mesh": "meshes/head_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "imu_in_torso": [],
+    "imu_in_pelvis": [],
+    "d435_link": [],
+    "mid360_link": [],
+    "left_shoulder_pitch_link": [
+      {
+        "mesh": "meshes/left_shoulder_pitch_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "left_shoulder_roll_link": [
+      {
+        "mesh": "meshes/left_shoulder_roll_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "left_shoulder_yaw_link": [
+      {
+        "mesh": "meshes/left_shoulder_yaw_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "left_elbow_link": [
+      {
+        "mesh": "meshes/left_elbow_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "left_wrist_roll_link": [
+      {
+        "mesh": "meshes/left_wrist_roll_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "left_wrist_pitch_link": [
+      {
+        "mesh": "meshes/left_wrist_pitch_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "left_wrist_yaw_link": [
+      {
+        "mesh": "meshes/left_wrist_yaw_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "right_shoulder_pitch_link": [
+      {
+        "mesh": "meshes/right_shoulder_pitch_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "right_shoulder_roll_link": [
+      {
+        "mesh": "meshes/right_shoulder_roll_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "right_shoulder_yaw_link": [
+      {
+        "mesh": "meshes/right_shoulder_yaw_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "right_elbow_link": [
+      {
+        "mesh": "meshes/right_elbow_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "right_wrist_roll_link": [
+      {
+        "mesh": "meshes/right_wrist_roll_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "right_wrist_pitch_link": [
+      {
+        "mesh": "meshes/right_wrist_pitch_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "right_wrist_yaw_link": [
+      {
+        "mesh": "meshes/right_wrist_yaw_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "L_hand_base_link": [
+      {
+        "mesh": "meshes/L_hand_base_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "L_thumb_proximal_base": [
+      {
+        "mesh": "meshes/Link11_L.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "L_thumb_proximal": [
+      {
+        "mesh": "meshes/Link12_L.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "L_thumb_intermediate": [
+      {
+        "mesh": "meshes/Link13_L.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "L_thumb_distal": [
+      {
+        "mesh": "meshes/Link14_L.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "L_index_proximal": [
+      {
+        "mesh": "meshes/Link15_L.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "L_index_intermediate": [
+      {
+        "mesh": "meshes/Link16_L.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "L_middle_proximal": [
+      {
+        "mesh": "meshes/Link17_L.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "L_middle_intermediate": [
+      {
+        "mesh": "meshes/Link18_L.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "L_ring_proximal": [
+      {
+        "mesh": "meshes/Link19_L.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "L_ring_intermediate": [
+      {
+        "mesh": "meshes/Link20_L.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "L_pinky_proximal": [
+      {
+        "mesh": "meshes/Link21_L.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "L_pinky_intermediate": [
+      {
+        "mesh": "meshes/Link22_L.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "R_hand_base_link": [
+      {
+        "mesh": "meshes/R_hand_base_link.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "R_thumb_proximal_base": [
+      {
+        "mesh": "meshes/Link11_R.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "R_thumb_proximal": [
+      {
+        "mesh": "meshes/Link12_R.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "R_thumb_intermediate": [
+      {
+        "mesh": "meshes/Link13_R.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "R_thumb_distal": [
+      {
+        "mesh": "meshes/Link14_R.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "R_index_proximal": [
+      {
+        "mesh": "meshes/Link15_R.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "R_index_intermediate": [
+      {
+        "mesh": "meshes/Link16_R.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "R_middle_proximal": [
+      {
+        "mesh": "meshes/Link17_R.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "R_middle_intermediate": [
+      {
+        "mesh": "meshes/Link18_R.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "R_ring_proximal": [
+      {
+        "mesh": "meshes/Link19_R.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "R_ring_intermediate": [
+      {
+        "mesh": "meshes/Link20_R.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "R_pinky_proximal": [
+      {
+        "mesh": "meshes/Link21_R.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ],
+    "R_pinky_intermediate": [
+      {
+        "mesh": "meshes/Link22_R.glb",
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "xyz": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "quat_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    ]
+  },
+  "fixed_joints": [
+    {
+      "name": "pelvis_contour_joint",
+      "parent": "pelvis",
+      "child": "pelvis_contour_link",
+      "xyz": [
+        0,
+        0,
+        0
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "name": "logo_joint",
+      "parent": "torso_link",
+      "child": "logo_link",
+      "xyz": [
+        0.0039635,
+        0.0,
+        -0.044
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "name": "head_joint",
+      "parent": "torso_link",
+      "child": "head_link",
+      "xyz": [
+        0.0039635,
+        0.0,
+        -0.044
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "name": "imu_in_torso_joint",
+      "parent": "torso_link",
+      "child": "imu_in_torso",
+      "xyz": [
+        -0.03959,
+        -0.00224,
+        0.14792
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "name": "imu_in_pelvis_joint",
+      "parent": "pelvis",
+      "child": "imu_in_pelvis",
+      "xyz": [
+        0.04525,
+        0.0,
+        -0.08339
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "name": "d435_joint",
+      "parent": "torso_link",
+      "child": "d435_link",
+      "xyz": [
+        0.0576235,
+        0.01753,
+        0.42987
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.40354529635239006,
+        0.0,
+        0.9149596678498247
+      ]
+    },
+    {
+      "name": "mid360_joint",
+      "parent": "torso_link",
+      "child": "mid360_link",
+      "xyz": [
+        0.0002835,
+        3e-05,
+        0.428434
+      ],
+      "quat_xyzw": [
+        0.9996733521179809,
+        1.5649494324581189e-18,
+        -0.025557563757120788,
+        6.121233854320952e-17
+      ]
+    },
+    {
+      "name": "L_base_link_joint",
+      "parent": "left_wrist_yaw_link",
+      "child": "L_hand_base_link",
+      "xyz": [
+        0.0415,
+        0.0,
+        0.0
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.7071067811865476,
+        0.7071067811865476
+      ]
+    },
+    {
+      "name": "R_base_link_joint",
+      "parent": "right_wrist_yaw_link",
+      "child": "R_hand_base_link",
+      "xyz": [
+        0.0415,
+        0.0,
+        0.0
+      ],
+      "quat_xyzw": [
+        0.7071067811865476,
+        -0.7071067811865476,
+        -4.329780281177467e-17,
+        4.329780281177467e-17
+      ]
+    }
+  ],
+  "reference_joints": [
+    {
+      "name": "L_thumb_proximal_yaw_joint",
+      "parent": "L_hand_base_link",
+      "child": "L_thumb_proximal_base",
+      "xyz": [
+        -0.01696,
+        -0.0691,
+        0.02045
+      ],
+      "quat_xyzw": [
+        0.49999999999662686,
+        -0.49999999999662686,
+        0.5000018366025516,
+        0.4999981633974483
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "name": "L_thumb_proximal_pitch_joint",
+      "parent": "L_thumb_proximal_base",
+      "child": "L_thumb_proximal",
+      "xyz": [
+        0.0099867,
+        0.0098242,
+        -0.0089
+      ],
+      "quat_xyzw": [
+        -0.7045734664686423,
+        -0.05981694534922953,
+        0.05981672562972414,
+        0.7045708784305427
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ]
+    },
+    {
+      "name": "L_thumb_intermediate_joint",
+      "parent": "L_thumb_proximal",
+      "child": "L_thumb_intermediate",
+      "xyz": [
+        0.04407,
+        -0.034553,
+        -0.0008
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "mimic": {
+        "joint": "L_thumb_proximal_pitch_joint",
+        "multiplier": "1.6",
+        "offset": "0"
+      }
+    },
+    {
+      "name": "L_thumb_distal_joint",
+      "parent": "L_thumb_intermediate",
+      "child": "L_thumb_distal",
+      "xyz": [
+        0.020248,
+        -0.010156,
+        -0.0012
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "mimic": {
+        "joint": "L_thumb_proximal_pitch_joint",
+        "multiplier": "2.4",
+        "offset": "0"
+      }
+    },
+    {
+      "name": "L_index_proximal_joint",
+      "parent": "L_hand_base_link",
+      "child": "L_index_proximal",
+      "xyz": [
+        0.00028533,
+        -0.13653,
+        0.032268
+      ],
+      "quat_xyzw": [
+        -0.017452613885739623,
+        0.0,
+        0.0,
+        0.9998476915353435
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ]
+    },
+    {
+      "name": "L_index_intermediate_joint",
+      "parent": "L_index_proximal",
+      "child": "L_index_intermediate",
+      "xyz": [
+        -0.0024229,
+        -0.032041,
+        -0.001
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "mimic": {
+        "joint": "L_index_proximal_joint",
+        "multiplier": "1",
+        "offset": "0"
+      }
+    },
+    {
+      "name": "L_middle_proximal_joint",
+      "parent": "L_hand_base_link",
+      "child": "L_middle_proximal",
+      "xyz": [
+        0.00028533,
+        -0.1371,
+        0.01295
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ]
+    },
+    {
+      "name": "L_middle_intermediate_joint",
+      "parent": "L_middle_proximal",
+      "child": "L_middle_intermediate",
+      "xyz": [
+        -0.0024229,
+        -0.032041,
+        -0.001
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "mimic": {
+        "joint": "L_middle_proximal_joint",
+        "multiplier": "1",
+        "offset": "0"
+      }
+    },
+    {
+      "name": "L_ring_proximal_joint",
+      "parent": "L_hand_base_link",
+      "child": "L_ring_proximal",
+      "xyz": [
+        0.00028533,
+        -0.13691,
+        -0.0062872
+      ],
+      "quat_xyzw": [
+        0.026177009506979564,
+        0.0,
+        0.0,
+        0.9996573233730004
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ]
+    },
+    {
+      "name": "L_ring_intermediate_joint",
+      "parent": "L_ring_proximal",
+      "child": "L_ring_intermediate",
+      "xyz": [
+        -0.0024229,
+        -0.032041,
+        -0.001
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "mimic": {
+        "joint": "L_ring_proximal_joint",
+        "multiplier": "1",
+        "offset": "0"
+      }
+    },
+    {
+      "name": "L_pinky_proximal_joint",
+      "parent": "L_hand_base_link",
+      "child": "L_pinky_proximal",
+      "xyz": [
+        0.00028533,
+        -0.13571,
+        -0.025488
+      ],
+      "quat_xyzw": [
+        0.05233607851531355,
+        0.0,
+        0.0,
+        0.998629528346543
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ]
+    },
+    {
+      "name": "L_pinky_intermediate_joint",
+      "parent": "L_pinky_proximal",
+      "child": "L_pinky_intermediate",
+      "xyz": [
+        -0.0024229,
+        -0.032041,
+        -0.001
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "mimic": {
+        "joint": "L_pinky_proximal_joint",
+        "multiplier": "1",
+        "offset": "0"
+      }
+    },
+    {
+      "name": "R_thumb_proximal_yaw_joint",
+      "parent": "R_hand_base_link",
+      "child": "R_thumb_proximal_base",
+      "xyz": [
+        -0.01696,
+        -0.0691,
+        -0.02045
+      ],
+      "quat_xyzw": [
+        0.49999999999662686,
+        -0.49999999999662686,
+        0.5000018366025516,
+        0.4999981633974483
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        -1.0
+      ]
+    },
+    {
+      "name": "R_thumb_proximal_pitch_joint",
+      "parent": "R_thumb_proximal_base",
+      "child": "R_thumb_proximal",
+      "xyz": [
+        -0.0088099,
+        0.010892,
+        -0.00925
+      ],
+      "quat_xyzw": [
+        0.09968466346702105,
+        0.7000462873782122,
+        0.7000437159693395,
+        0.09968429730547897
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "name": "R_thumb_intermediate_joint",
+      "parent": "R_thumb_proximal",
+      "child": "R_thumb_intermediate",
+      "xyz": [
+        0.04407,
+        0.034553,
+        -0.0008
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "mimic": {
+        "joint": "R_thumb_proximal_pitch_joint",
+        "multiplier": "1.6",
+        "offset": "0"
+      }
+    },
+    {
+      "name": "R_thumb_distal_joint",
+      "parent": "R_thumb_intermediate",
+      "child": "R_thumb_distal",
+      "xyz": [
+        0.020248,
+        0.010156,
+        -0.0012
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "mimic": {
+        "joint": "R_thumb_proximal_pitch_joint",
+        "multiplier": "2.4",
+        "offset": "0"
+      }
+    },
+    {
+      "name": "R_index_proximal_joint",
+      "parent": "R_hand_base_link",
+      "child": "R_index_proximal",
+      "xyz": [
+        0.00028533,
+        -0.13653,
+        -0.032268
+      ],
+      "quat_xyzw": [
+        -0.9998478167007989,
+        0.0,
+        0.0,
+        0.01744544177272714
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "name": "R_index_intermediate_joint",
+      "parent": "R_index_proximal",
+      "child": "R_index_intermediate",
+      "xyz": [
+        -0.0026138,
+        0.032026,
+        -0.001
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "mimic": {
+        "joint": "R_index_proximal_joint",
+        "multiplier": "1",
+        "offset": "0"
+      }
+    },
+    {
+      "name": "R_middle_proximal_joint",
+      "parent": "R_hand_base_link",
+      "child": "R_middle_proximal",
+      "xyz": [
+        0.00028533,
+        -0.1371,
+        -0.01295
+      ],
+      "quat_xyzw": [
+        -0.9999999999932537,
+        -0.0,
+        0.0,
+        -3.673205103346574e-06
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "name": "R_middle_intermediate_joint",
+      "parent": "R_middle_proximal",
+      "child": "R_middle_intermediate",
+      "xyz": [
+        -0.0024229,
+        0.032041,
+        -0.001
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "mimic": {
+        "joint": "R_middle_proximal_joint",
+        "multiplier": "1",
+        "offset": "0"
+      }
+    },
+    {
+      "name": "R_ring_proximal_joint",
+      "parent": "R_hand_base_link",
+      "child": "R_ring_proximal",
+      "xyz": [
+        0.00028533,
+        -0.13691,
+        0.0062872
+      ],
+      "quat_xyzw": [
+        0.9996568958530988,
+        0.0,
+        0.0,
+        0.026193330703575556
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "name": "R_ring_intermediate_joint",
+      "parent": "R_ring_proximal",
+      "child": "R_ring_intermediate",
+      "xyz": [
+        -0.0024229,
+        0.032041,
+        -0.001
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "mimic": {
+        "joint": "R_ring_proximal_joint",
+        "multiplier": "1",
+        "offset": "0"
+      }
+    },
+    {
+      "name": "R_pinky_proximal_joint",
+      "parent": "R_hand_base_link",
+      "child": "R_pinky_proximal",
+      "xyz": [
+        0.00028533,
+        -0.13571,
+        0.025488
+      ],
+      "quat_xyzw": [
+        0.9986302438551287,
+        0.0,
+        0.0,
+        0.05232242404405824
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "name": "R_pinky_intermediate_joint",
+      "parent": "R_pinky_proximal",
+      "child": "R_pinky_intermediate",
+      "xyz": [
+        -0.0024229,
+        0.032041,
+        -0.001
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "reference_rad": 0.0,
+      "feedback": "unobserved",
+      "axis": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "mimic": {
+        "joint": "R_pinky_proximal_joint",
+        "multiplier": "1",
+        "offset": "0"
+      }
+    }
+  ],
+  "measured_joints": [
+    {
+      "name": "left_hip_pitch_joint",
+      "parent": "pelvis",
+      "child": "left_hip_pitch_link",
+      "xyz": [
+        0.0,
+        0.064452,
+        -0.1027
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 0
+    },
+    {
+      "name": "left_hip_roll_joint",
+      "parent": "left_hip_pitch_link",
+      "child": "left_hip_roll_link",
+      "xyz": [
+        0.0,
+        0.052,
+        -0.030465
+      ],
+      "quat_xyzw": [
+        0.0,
+        -0.08733858026373247,
+        0.0,
+        0.9961786849744957
+      ],
+      "motor_index": 1
+    },
+    {
+      "name": "left_hip_yaw_joint",
+      "parent": "left_hip_roll_link",
+      "child": "left_hip_yaw_link",
+      "xyz": [
+        0.025001,
+        0.0,
+        -0.12412
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 2
+    },
+    {
+      "name": "left_knee_joint",
+      "parent": "left_hip_yaw_link",
+      "child": "left_knee_link",
+      "xyz": [
+        -0.078273,
+        0.0021489,
+        -0.17734
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.08733858026373247,
+        0.0,
+        0.9961786849744957
+      ],
+      "motor_index": 3
+    },
+    {
+      "name": "left_ankle_pitch_joint",
+      "parent": "left_knee_link",
+      "child": "left_ankle_pitch_link",
+      "xyz": [
+        0.0,
+        -9.4445e-05,
+        -0.30001
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 4
+    },
+    {
+      "name": "left_ankle_roll_joint",
+      "parent": "left_ankle_pitch_link",
+      "child": "left_ankle_roll_link",
+      "xyz": [
+        0.0,
+        0.0,
+        -0.017558
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 5
+    },
+    {
+      "name": "right_hip_pitch_joint",
+      "parent": "pelvis",
+      "child": "right_hip_pitch_link",
+      "xyz": [
+        0.0,
+        -0.064452,
+        -0.1027
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 6
+    },
+    {
+      "name": "right_hip_roll_joint",
+      "parent": "right_hip_pitch_link",
+      "child": "right_hip_roll_link",
+      "xyz": [
+        0.0,
+        -0.052,
+        -0.030465
+      ],
+      "quat_xyzw": [
+        0.0,
+        -0.08733858026373247,
+        0.0,
+        0.9961786849744957
+      ],
+      "motor_index": 7
+    },
+    {
+      "name": "right_hip_yaw_joint",
+      "parent": "right_hip_roll_link",
+      "child": "right_hip_yaw_link",
+      "xyz": [
+        0.025001,
+        0.0,
+        -0.12412
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 8
+    },
+    {
+      "name": "right_knee_joint",
+      "parent": "right_hip_yaw_link",
+      "child": "right_knee_link",
+      "xyz": [
+        -0.078273,
+        -0.0021489,
+        -0.17734
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.08733858026373247,
+        0.0,
+        0.9961786849744957
+      ],
+      "motor_index": 9
+    },
+    {
+      "name": "right_ankle_pitch_joint",
+      "parent": "right_knee_link",
+      "child": "right_ankle_pitch_link",
+      "xyz": [
+        0.0,
+        9.4445e-05,
+        -0.30001
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 10
+    },
+    {
+      "name": "right_ankle_roll_joint",
+      "parent": "right_ankle_pitch_link",
+      "child": "right_ankle_roll_link",
+      "xyz": [
+        0.0,
+        0.0,
+        -0.017558
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 11
+    },
+    {
+      "name": "waist_yaw_joint",
+      "parent": "pelvis",
+      "child": "waist_yaw_link",
+      "xyz": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 12
+    },
+    {
+      "name": "waist_roll_joint",
+      "parent": "waist_yaw_link",
+      "child": "waist_roll_link",
+      "xyz": [
+        -0.0039635,
+        0.0,
+        0.044
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 13
+    },
+    {
+      "name": "waist_pitch_joint",
+      "parent": "waist_roll_link",
+      "child": "torso_link",
+      "xyz": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 14
+    },
+    {
+      "name": "left_shoulder_pitch_joint",
+      "parent": "torso_link",
+      "child": "left_shoulder_pitch_link",
+      "xyz": [
+        0.0039563,
+        0.10022,
+        0.24778
+      ],
+      "quat_xyzw": [
+        0.13920148374281427,
+        1.3872204401988457e-05,
+        -9.868683842420437e-05,
+        0.9902640743722195
+      ],
+      "motor_index": 15
+    },
+    {
+      "name": "left_shoulder_roll_joint",
+      "parent": "left_shoulder_pitch_link",
+      "child": "left_shoulder_roll_link",
+      "xyz": [
+        0.0,
+        0.038,
+        -0.013831
+      ],
+      "quat_xyzw": [
+        -0.1391717738427347,
+        0.0,
+        0.0,
+        0.9902682552548409
+      ],
+      "motor_index": 16
+    },
+    {
+      "name": "left_shoulder_yaw_joint",
+      "parent": "left_shoulder_roll_link",
+      "child": "left_shoulder_yaw_link",
+      "xyz": [
+        0.0,
+        0.00624,
+        -0.1032
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 17
+    },
+    {
+      "name": "left_elbow_joint",
+      "parent": "left_shoulder_yaw_link",
+      "child": "left_elbow_link",
+      "xyz": [
+        0.015783,
+        0.0,
+        -0.080518
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 18
+    },
+    {
+      "name": "left_wrist_roll_joint",
+      "parent": "left_elbow_link",
+      "child": "left_wrist_roll_link",
+      "xyz": [
+        0.1,
+        0.00188791,
+        -0.01
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 19
+    },
+    {
+      "name": "left_wrist_pitch_joint",
+      "parent": "left_wrist_roll_link",
+      "child": "left_wrist_pitch_link",
+      "xyz": [
+        0.038,
+        0.0,
+        0.0
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 20
+    },
+    {
+      "name": "left_wrist_yaw_joint",
+      "parent": "left_wrist_pitch_link",
+      "child": "left_wrist_yaw_link",
+      "xyz": [
+        0.046,
+        0.0,
+        0.0
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 21
+    },
+    {
+      "name": "right_shoulder_pitch_joint",
+      "parent": "torso_link",
+      "child": "right_shoulder_pitch_link",
+      "xyz": [
+        0.0039563,
+        -0.10021,
+        0.24778
+      ],
+      "quat_xyzw": [
+        -0.13920148374281427,
+        1.3872204401988457e-05,
+        9.868683842420437e-05,
+        0.9902640743722195
+      ],
+      "motor_index": 22
+    },
+    {
+      "name": "right_shoulder_roll_joint",
+      "parent": "right_shoulder_pitch_link",
+      "child": "right_shoulder_roll_link",
+      "xyz": [
+        0.0,
+        -0.038,
+        -0.013831
+      ],
+      "quat_xyzw": [
+        0.1391717738427347,
+        0.0,
+        0.0,
+        0.9902682552548409
+      ],
+      "motor_index": 23
+    },
+    {
+      "name": "right_shoulder_yaw_joint",
+      "parent": "right_shoulder_roll_link",
+      "child": "right_shoulder_yaw_link",
+      "xyz": [
+        0.0,
+        -0.00624,
+        -0.1032
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 24
+    },
+    {
+      "name": "right_elbow_joint",
+      "parent": "right_shoulder_yaw_link",
+      "child": "right_elbow_link",
+      "xyz": [
+        0.015783,
+        0.0,
+        -0.080518
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 25
+    },
+    {
+      "name": "right_wrist_roll_joint",
+      "parent": "right_elbow_link",
+      "child": "right_wrist_roll_link",
+      "xyz": [
+        0.1,
+        -0.00188791,
+        -0.01
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 26
+    },
+    {
+      "name": "right_wrist_pitch_joint",
+      "parent": "right_wrist_roll_link",
+      "child": "right_wrist_pitch_link",
+      "xyz": [
+        0.038,
+        0.0,
+        0.0
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 27
+    },
+    {
+      "name": "right_wrist_yaw_joint",
+      "parent": "right_wrist_pitch_link",
+      "child": "right_wrist_yaw_link",
+      "xyz": [
+        0.046,
+        0.0,
+        0.0
+      ],
+      "quat_xyzw": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "motor_index": 28
+    }
+  ],
+  "assets": {
+    "meshes/pelvis.glb": {
+      "upstream": "meshes/pelvis.STL",
+      "stl_sha256": "5ba6bbc888e630550140d3c26763f10206da8c8bd30ed886b8ede41c61f57a31",
+      "glb_sha256": "4068a1b938424c80f2e7fd0598ff643fbb7ba24a303cdba4825e7aa45dee7123",
+      "vertices": 10620,
+      "triangles": 21216,
+      "bytes": 255644,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/pelvis_contour_link.glb": {
+      "upstream": "meshes/pelvis_contour_link.STL",
+      "stl_sha256": "5cc5c2c7a312329e3feeb2b03d3fc09fc29705bd01864f6767e51be959662420",
+      "glb_sha256": "757d33fb10d4f978f21a6bc8f78a90aabdba3dcca0626001193e629d04b8fbc1",
+      "vertices": 18055,
+      "triangles": 36102,
+      "bytes": 434220,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/left_hip_pitch_link.glb": {
+      "upstream": "meshes/left_hip_pitch_link.STL",
+      "stl_sha256": "4725168105ee768ee31638ef22b53f6be2d7641bfd7cfefe803488d884776fa4",
+      "glb_sha256": "46e130a1a6e9967b86f02c3f32a290e9c70516d8ba0736d3e27388ef6e1de6d2",
+      "vertices": 1811,
+      "triangles": 3632,
+      "bytes": 44464,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/left_hip_roll_link.glb": {
+      "upstream": "meshes/left_hip_roll_link.STL",
+      "stl_sha256": "91f25922ee8a7c3152790051bebad17b4d9cd243569c38fe340285ff93a97acf",
+      "glb_sha256": "21e25a8c54834e04a3d80cf17247a28c52a961c99c3b05ebf516532b76c77827",
+      "vertices": 1925,
+      "triangles": 3842,
+      "bytes": 47092,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/left_hip_yaw_link.glb": {
+      "upstream": "meshes/left_hip_yaw_link.STL",
+      "stl_sha256": "a16d88aa6ddac8083aa7ad55ed317bea44b1fa003d314fba88965b7ed0f3b55b",
+      "glb_sha256": "af67308137ade85a58feeb990c677fc17625a7554344c7b4ab8b6b7af9e172a2",
+      "vertices": 2987,
+      "triangles": 5924,
+      "bytes": 72324,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/left_knee_link.glb": {
+      "upstream": "meshes/left_knee_link.STL",
+      "stl_sha256": "8d92b9e3d3a636761150bb8025e32514c4602b91c7028d523ee42b3e632de477",
+      "glb_sha256": "0b24f1b264ce426f5e710fd178e2bcff6e0d2726cc3348b12ddd633b2c3932ac",
+      "vertices": 8558,
+      "triangles": 17096,
+      "bytes": 206200,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/left_ankle_pitch_link.glb": {
+      "upstream": "meshes/left_ankle_pitch_link.STL",
+      "stl_sha256": "d49e3abc6f5b12e532062cd575b87b5ef40cd2a3fc18f54a1ca5bba4f773d51d",
+      "glb_sha256": "4a827c27fdba3d0a02fc611dc2ecf97ad688b1b65792f91dff759df77866f2ea",
+      "vertices": 714,
+      "triangles": 1422,
+      "bytes": 18044,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/left_ankle_roll_link.glb": {
+      "upstream": "meshes/left_ankle_roll_link.STL",
+      "stl_sha256": "c4092af943141d4d9f74232f3cfa345afc6565f46a077793b8ae0e68b39dc33f",
+      "glb_sha256": "8800e47034469c728420ad71bf15b75963b3bb2e04084389099f9d5fa7933c4c",
+      "vertices": 6543,
+      "triangles": 13066,
+      "bytes": 157856,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/right_hip_pitch_link.glb": {
+      "upstream": "meshes/right_hip_pitch_link.STL",
+      "stl_sha256": "e4f3c99d7f4a7d34eadbef9461fc66e3486cb5442db1ec50c86317d459f1a9c6",
+      "glb_sha256": "792727b322a95e766a6170f040266c35863171ea422364f986d0b323ca95fd06",
+      "vertices": 1807,
+      "triangles": 3624,
+      "bytes": 44372,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/right_hip_roll_link.glb": {
+      "upstream": "meshes/right_hip_roll_link.STL",
+      "stl_sha256": "4c254ef66a356f492947f360dd931965477b631e3fcc841f91ccc46d945d54f6",
+      "glb_sha256": "42e6936065cc6978c7bea72dd0ffcb58d0670b69f4404a55090738b5f6eb3133",
+      "vertices": 1930,
+      "triangles": 3852,
+      "bytes": 47216,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/right_hip_yaw_link.glb": {
+      "upstream": "meshes/right_hip_yaw_link.STL",
+      "stl_sha256": "e479c2936ca2057e9eb2f7dff6c189b7419d7b8484dea0b298cbb36a2a6aa668",
+      "glb_sha256": "5d3016856b8fd60478dda802d6b67c6f4d0fce584af8b5818605265270153ecb",
+      "vertices": 2987,
+      "triangles": 5924,
+      "bytes": 72324,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/right_knee_link.glb": {
+      "upstream": "meshes/right_knee_link.STL",
+      "stl_sha256": "63c4008449c9bbe701a6e2b557b7a252e90cf3a5abcf54cee46862b9a69f8ec8",
+      "glb_sha256": "f25904b9c3a69cced0dbc2353fd7b353906ed9ad9556adfb8f5bda0095fb5c61",
+      "vertices": 8532,
+      "triangles": 17044,
+      "bytes": 205580,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/right_ankle_pitch_link.glb": {
+      "upstream": "meshes/right_ankle_pitch_link.STL",
+      "stl_sha256": "15be426539ec1be70246d4d82a168806db64a41301af8b35c197a33348c787a9",
+      "glb_sha256": "4bb0d2aaccf2d77211c50d64c28066016808e25cf659b42175c9085101780d3e",
+      "vertices": 714,
+      "triangles": 1422,
+      "bytes": 18044,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/right_ankle_roll_link.glb": {
+      "upstream": "meshes/right_ankle_roll_link.STL",
+      "stl_sha256": "4b66222ea56653e627711b56d0a8949b4920da5df091da0ceb343f54e884e3a5",
+      "glb_sha256": "9920152456c1b544ba655d65139ea0caa73c3fd40f49bc57c9d13ae91bb29777",
+      "vertices": 6547,
+      "triangles": 13074,
+      "bytes": 157956,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/waist_yaw_link_rev_1_0.glb": {
+      "upstream": "meshes/waist_yaw_link_rev_1_0.STL",
+      "stl_sha256": "ec6db442b11f25eed898b5add07940c85d804f300de24dcbd264ccd8be7d554c",
+      "glb_sha256": "305bfb658880b70845fa0c3ab6f6e8cdf0f6a321634d8950931b6764c99757ee",
+      "vertices": 6100,
+      "triangles": 12398,
+      "bytes": 148540,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/waist_roll_link_rev_1_0.glb": {
+      "upstream": "meshes/waist_roll_link_rev_1_0.STL",
+      "stl_sha256": "b67c347a05abc3e8ddae600d98a082bee273bb39f8e651647708b0a7140a8a97",
+      "glb_sha256": "8e6f554b35952f5e4c39acf9b70709c077e5dd57075c3dc08c156ddc55bd11ce",
+      "vertices": 858,
+      "triangles": 1716,
+      "bytes": 21540,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/torso_link_rev_1_0.glb": {
+      "upstream": "meshes/torso_link_rev_1_0.STL",
+      "stl_sha256": "11ddb46f2098efbbd8816b1d65893632d8e78be936376c7cdcd6771899ccc723",
+      "glb_sha256": "d81554cfe849d0e44b0ed8f042556811f7607bb3e236865c524589cf2d3bc893",
+      "vertices": 25663,
+      "triangles": 51410,
+      "bytes": 617360,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/logo_link.glb": {
+      "upstream": "meshes/logo_link.STL",
+      "stl_sha256": "8571a0a19bc4916fa55f91449f51d5fdefd751000054865a842449429d5f155b",
+      "glb_sha256": "6781a69c705c2570870495a3d43c5f7bb35a2d6ce7e2c0454d952ffcf6c64745",
+      "vertices": 2462,
+      "triangles": 4866,
+      "bytes": 59648,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/head_link.glb": {
+      "upstream": "meshes/head_link.STL",
+      "stl_sha256": "005fb67fbd3eff94aa8bf4a6e83238174e9f91b6721f7111594322f223724411",
+      "glb_sha256": "093b6d8ea30a71fc582495a819424d3646cf641921b637be164bc2b28376592f",
+      "vertices": 9327,
+      "triangles": 18654,
+      "bytes": 224760,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/left_shoulder_pitch_link.glb": {
+      "upstream": "meshes/left_shoulder_pitch_link.STL",
+      "stl_sha256": "f0d1cfd02fcf0d42f95e678eeca33da3afbcc366ffba5c052847773ec4f31d52",
+      "glb_sha256": "49ade639dc15786b88d270e263e7a3fe8c415f8a24abdf3f629de94ef5154505",
+      "vertices": 1770,
+      "triangles": 3534,
+      "bytes": 43404,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/left_shoulder_roll_link.glb": {
+      "upstream": "meshes/left_shoulder_roll_link.STL",
+      "stl_sha256": "fb9df21687773522598dc384f1a2945c7519f11cbc8bd372a49170316d6eee88",
+      "glb_sha256": "f37f180fead1ccd3685661aba5d26431a81ab464149a5c51ed335aad3a752226",
+      "vertices": 4004,
+      "triangles": 8004,
+      "bytes": 97024,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/left_shoulder_yaw_link.glb": {
+      "upstream": "meshes/left_shoulder_yaw_link.STL",
+      "stl_sha256": "1aa97e9748e924336567992181f78c7cd0652fd52a4afcca3df6b2ef6f9e712e",
+      "glb_sha256": "0db4244d2c0c42db9821d171818bf34a70f576f473990c9f5f236b9ed6a5fbec",
+      "vertices": 2493,
+      "triangles": 4982,
+      "bytes": 60760,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/left_elbow_link.glb": {
+      "upstream": "meshes/left_elbow_link.STL",
+      "stl_sha256": "fa752198accd104d5c4c3a01382e45165b944fbbc5acce085059223324e5bed3",
+      "glb_sha256": "8ceb73d8c67481b0656b0edb3af055769e31a799def46a43b2a401f3558adc31",
+      "vertices": 905,
+      "triangles": 1774,
+      "bytes": 22432,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/left_wrist_roll_link.glb": {
+      "upstream": "meshes/left_wrist_roll_link.STL",
+      "stl_sha256": "edc387c9a0ba8c2237e9b296d32531426fabeb6f53e58df45c76106bca74148c",
+      "glb_sha256": "2ec44a0281ef6e127b0b9638267a79c841e267783ef37093c6bf007fbd9c7eb0",
+      "vertices": 3563,
+      "triangles": 7122,
+      "bytes": 86436,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/left_wrist_pitch_link.glb": {
+      "upstream": "meshes/left_wrist_pitch_link.STL",
+      "stl_sha256": "b251d8e05047f695d0f536cd78c11973cfa4e78d08cfe82759336cc3471de3a9",
+      "glb_sha256": "30c63b6ac53b346bd820363460f2d14f63469437bfa3e41c015546abe54641bf",
+      "vertices": 861,
+      "triangles": 1718,
+      "bytes": 21588,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/left_wrist_yaw_link.glb": {
+      "upstream": "meshes/left_wrist_yaw_link.STL",
+      "stl_sha256": "83f8fb3a726bf9613d65dd14f0f447cb918c3c95b3938042a0c9c09749267d3b",
+      "glb_sha256": "ea784ca6aab8a09aa637f8efffe962402995485a5a5fa131dc736d291699c3ca",
+      "vertices": 3188,
+      "triangles": 6372,
+      "bytes": 77432,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/right_shoulder_pitch_link.glb": {
+      "upstream": "meshes/right_shoulder_pitch_link.STL",
+      "stl_sha256": "24cdb387e0128dfe602770a81c56cdce3a0181d34d039a11d1aaf8819b7b8c02",
+      "glb_sha256": "7f90a62fca5c16ec61600c2eb8601a41b27f19f344acfc3eceeee15897adbcb2",
+      "vertices": 1770,
+      "triangles": 3534,
+      "bytes": 43408,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/right_shoulder_roll_link.glb": {
+      "upstream": "meshes/right_shoulder_roll_link.STL",
+      "stl_sha256": "962b97c48f9ce9e8399f45dd9522e0865d19aa9fd299406b2d475a8fc4a53e81",
+      "glb_sha256": "66a96be343c23ebf4779e99bf7234f82c3dbe114f0464e3a37cdb8324f5d1a2b",
+      "vertices": 4020,
+      "triangles": 8036,
+      "bytes": 97412,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/right_shoulder_yaw_link.glb": {
+      "upstream": "meshes/right_shoulder_yaw_link.STL",
+      "stl_sha256": "a0b76489271da0c72461a344c9ffb0f0c6e64f019ea5014c1624886c442a2fe5",
+      "glb_sha256": "6e2e97af41eac2c7eb249dd33b19d784e378f859b1b6dde5bf174c1bfc35491d",
+      "vertices": 2501,
+      "triangles": 4998,
+      "bytes": 60956,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/right_elbow_link.glb": {
+      "upstream": "meshes/right_elbow_link.STL",
+      "stl_sha256": "1be925d7aa268bb8fddf5362b9173066890c7d32092c05638608126e59d1e2ab",
+      "glb_sha256": "46e06fbe3650e04cec9714ee1f7198f44ecc64f8856ca82157d1a89ebd8e9ef7",
+      "vertices": 889,
+      "triangles": 1774,
+      "bytes": 22240,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/right_wrist_roll_link.glb": {
+      "upstream": "meshes/right_wrist_roll_link.STL",
+      "stl_sha256": "a7ee9212ff5b94d6cb7f52bb1bbf3f352194d5b598acff74f4c77d340c5b344f",
+      "glb_sha256": "7b0956e75cdb370ef3e8750c22c6fb1b7e10d7e7669e702e86c63f6e131fd1de",
+      "vertices": 3562,
+      "triangles": 7120,
+      "bytes": 86412,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/right_wrist_pitch_link.glb": {
+      "upstream": "meshes/right_wrist_pitch_link.STL",
+      "stl_sha256": "d22f8f3b3127f15a63e5be1ee273cd5075786c3142f1c3d9f76cbf43d2a26477",
+      "glb_sha256": "8c82445ceac558dad3cbc38db5e54a7b9c1deac0eec7c8c4a282b0afb9e87ef3",
+      "vertices": 797,
+      "triangles": 1590,
+      "bytes": 20052,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/right_wrist_yaw_link.glb": {
+      "upstream": "meshes/right_wrist_yaw_link.STL",
+      "stl_sha256": "bc9dece2d12509707e0057ba2e48df8f3d56db0c79410212963a25e8a50f61a6",
+      "glb_sha256": "dc9dd76ce6706c6e6101e8a7ff1f3e73d2a94897444065d6cb1b3f57bcf38ef7",
+      "vertices": 3425,
+      "triangles": 6828,
+      "bytes": 83012,
+      "material": "white",
+      "rgba": [
+        0.7,
+        0.7,
+        0.7,
+        1.0
+      ]
+    },
+    "meshes/L_hand_base_link.glb": {
+      "upstream": "meshes/L_hand_base_link.STL",
+      "stl_sha256": "33ab4e97801bd5421903a78f5977a44e477ae8653eaf32358d35633e465411e0",
+      "glb_sha256": "98e087499fe4fc5ffe9055ed1e138a228b1b3860edbb13e15a6c97b9513c9d4c",
+      "vertices": 14410,
+      "triangles": 28960,
+      "bytes": 347624,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link11_L.glb": {
+      "upstream": "meshes/Link11_L.STL",
+      "stl_sha256": "d87cb704d80de840555d0a393117d32f9bd5e91425e0458363e0a799aa4e5339",
+      "glb_sha256": "f1c3d10e9bb1560e37931ad8bbbfd8dd7b5c35d47e533843ab46dfab969059c2",
+      "vertices": 455,
+      "triangles": 930,
+      "bytes": 11948,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link12_L.glb": {
+      "upstream": "meshes/Link12_L.STL",
+      "stl_sha256": "9f35b78a9cab1007ac8b73023a5862ed055d33951b5742f9a783997d38e99551",
+      "glb_sha256": "6f879305ba18fa8ff058d0ea9a91d24eef94038a6d8b70be5972c836df980c19",
+      "vertices": 9152,
+      "triangles": 18344,
+      "bytes": 220804,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link13_L.glb": {
+      "upstream": "meshes/Link13_L.STL",
+      "stl_sha256": "7e93b55f2ae73fe0f62cd27e81d8a4620211068cb1c9b25e6414e802a37541ee",
+      "glb_sha256": "00ef7db7894bf77171a68ebc62ecc9c71388defb77a8d6fb950dea7d4653fa91",
+      "vertices": 4873,
+      "triangles": 9770,
+      "bytes": 118012,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link14_L.glb": {
+      "upstream": "meshes/Link14_L.STL",
+      "stl_sha256": "b677bcdcddcd90ff4b005f83daa9e50eb4003d5e67ea4eeefbf857718716c164",
+      "glb_sha256": "92f806069793d211ab7fb04d1c00943e119c731607c274b243ada3abf0440214",
+      "vertices": 1545,
+      "triangles": 3102,
+      "bytes": 38060,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link15_L.glb": {
+      "upstream": "meshes/Link15_L.STL",
+      "stl_sha256": "8c601e7aa8e1c91310a75190dfb6b95a8dc981b707e5f104f9ca9ecbea118b34",
+      "glb_sha256": "4a754aea5313be22a1039ed58cdf813f10a09af5f2ec6560df049b09cd3a49b9",
+      "vertices": 4055,
+      "triangles": 8142,
+      "bytes": 98424,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link16_L.glb": {
+      "upstream": "meshes/Link16_L.STL",
+      "stl_sha256": "7d8508c65db44e2349f37e8ab4c057d204a40093d4733897ae5b51075b00f5e9",
+      "glb_sha256": "93b16e74e3d8f86b966c25fae8b036682191c5f929d85ec1ad2f682c7fd72537",
+      "vertices": 3287,
+      "triangles": 6586,
+      "bytes": 79872,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link17_L.glb": {
+      "upstream": "meshes/Link17_L.STL",
+      "stl_sha256": "ca2a68fed635eca290b234fbdc649779036ba5bac753addcb7ce6a086ad95949",
+      "glb_sha256": "5e976f376f7c613972e0c72c735da3825a7e257614f9c72a2878f2fb29e28519",
+      "vertices": 4055,
+      "triangles": 8142,
+      "bytes": 98424,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link18_L.glb": {
+      "upstream": "meshes/Link18_L.STL",
+      "stl_sha256": "9425aea7ebbf6d1dfb2eb0714fb44dfaea6b6a81c71d6e96c8d3950f636dfa62",
+      "glb_sha256": "c67d0847eac8bc463746e3bc8bebf21aa1c24239a37acbbb976cc4824b78d2c7",
+      "vertices": 1820,
+      "triangles": 3652,
+      "bytes": 44664,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link19_L.glb": {
+      "upstream": "meshes/Link19_L.STL",
+      "stl_sha256": "cbb256a70c17e21c995df66807f0755dc136d0312df245112d6d4bfcd29c43a4",
+      "glb_sha256": "a2aa981bd88dbe7d54143b1d6913e0f23a1d212c089fa2bda40a1a94bd969efd",
+      "vertices": 4055,
+      "triangles": 8142,
+      "bytes": 98424,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link20_L.glb": {
+      "upstream": "meshes/Link20_L.STL",
+      "stl_sha256": "e9145af7a515bce4c1c06d16b5be8900ec3f8375fc8e34d371315ce76f600877",
+      "glb_sha256": "2c3072061dd0ef1d78e45d61f5ed45572b1e8b6eb22c497d6401d74f77b68cb7",
+      "vertices": 3288,
+      "triangles": 6588,
+      "bytes": 79896,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link21_L.glb": {
+      "upstream": "meshes/Link21_L.STL",
+      "stl_sha256": "180ab4ac01dab60407d0b33819883eb0ec869e4d4f349f786972135c7114fc0d",
+      "glb_sha256": "23013f9758f995d1e2a1d84c7c2fb7927359a1c619539f23187baf6e1f530996",
+      "vertices": 4055,
+      "triangles": 8142,
+      "bytes": 98424,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link22_L.glb": {
+      "upstream": "meshes/Link22_L.STL",
+      "stl_sha256": "5e64ea976ecf08c46e8cb80a5dd56ee3e8c5f36a0573ab3c69160d9337f941e1",
+      "glb_sha256": "c1341f276339e4051c5766f2dfb801c9ac27d91910af5b16c0866ed444a1bdd0",
+      "vertices": 4147,
+      "triangles": 8266,
+      "bytes": 100272,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/R_hand_base_link.glb": {
+      "upstream": "meshes/R_hand_base_link.STL",
+      "stl_sha256": "b4d84504242a99fa915c4ed5195ce4724c67cb94d9217cd4c254cfb5937ecf5c",
+      "glb_sha256": "fd287d981c992cc10967818becbce195aaa10683825330e3e441bc8b8afc5040",
+      "vertices": 14645,
+      "triangles": 29446,
+      "bytes": 353360,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link11_R.glb": {
+      "upstream": "meshes/Link11_R.STL",
+      "stl_sha256": "b49b6463f801f0402bac9c65bb989c4097f6d2c1fa1597ba560aedd640561778",
+      "glb_sha256": "1c92387d3d286ef3a389f2b2cc0be888fa839ff533cfc1d8af0b1fca35b6eab9",
+      "vertices": 458,
+      "triangles": 936,
+      "bytes": 12016,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link12_R.glb": {
+      "upstream": "meshes/Link12_R.STL",
+      "stl_sha256": "347212bdb22d80fb364dd889de934d6fbb935e38d1f24c682caed84f7b6ea8cb",
+      "glb_sha256": "0fdf13506aa84e13ff844a9f7f30c05007c985ad3c1ef42f967684eb84c0b0dd",
+      "vertices": 9199,
+      "triangles": 18438,
+      "bytes": 221932,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link13_R.glb": {
+      "upstream": "meshes/Link13_R.STL",
+      "stl_sha256": "c157dfe5b666efb1c3d51342e56f5caad2fc350930ac21ee1e02d956c1034ca3",
+      "glb_sha256": "24240f565a7f9e03805b368df9464fae2cf08e823d2f2fee478f8931be2ab2b1",
+      "vertices": 4820,
+      "triangles": 9664,
+      "bytes": 116736,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link14_R.glb": {
+      "upstream": "meshes/Link14_R.STL",
+      "stl_sha256": "564aa8c3d2ff0e51b75736a8b01b4c309c7098582a424ea1391ccb75125519d8",
+      "glb_sha256": "9256eab912479571a4c426822f043e64be387da93c2d4a324fdbcae9a5c463ef",
+      "vertices": 1549,
+      "triangles": 3110,
+      "bytes": 38160,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link15_R.glb": {
+      "upstream": "meshes/Link15_R.STL",
+      "stl_sha256": "09c120f7fb7761aa97d89240cd8cb8e30c40ee60093cbb8b1c2e13a68a8e3845",
+      "glb_sha256": "e5f15b2075fa3910a004b42fa2ec8964ac77c7a1780c0d81152a1e023d975b38",
+      "vertices": 4102,
+      "triangles": 8236,
+      "bytes": 99552,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link16_R.glb": {
+      "upstream": "meshes/Link16_R.STL",
+      "stl_sha256": "6942ada1189cdf442124c6b8935f3e3a3ae310092a3a1414fdeb0bd6d23578bb",
+      "glb_sha256": "bbfd68e175813e9c8355799c86eb657eec82eb5c9cc5c839f76b173922edbe1d",
+      "vertices": 3348,
+      "triangles": 6708,
+      "bytes": 81336,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link17_R.glb": {
+      "upstream": "meshes/Link17_R.STL",
+      "stl_sha256": "36fc62c609800ce6d4521ae6f3c4c9b8a732be28654f32f04893696c17e6930c",
+      "glb_sha256": "92bfe67bc071068d6562f43573d4eaaa52f72e602abe78c5150d03ce342d6a11",
+      "vertices": 4102,
+      "triangles": 8236,
+      "bytes": 99552,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link18_R.glb": {
+      "upstream": "meshes/Link18_R.STL",
+      "stl_sha256": "9711fac7df0c09a372e1529f74b9d506d37abf3ebc3241d976ad45e5ee7e2d69",
+      "glb_sha256": "332793455bdaa5b021ca37a41ab3c9fc928c97b444377e0951c359fbe212fa18",
+      "vertices": 1823,
+      "triangles": 3658,
+      "bytes": 44736,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link19_R.glb": {
+      "upstream": "meshes/Link19_R.STL",
+      "stl_sha256": "46619bd6a887615d7dfe850d39a6f5d8f8c5ecfa9429c567338f3a659a5d4d75",
+      "glb_sha256": "af5ece355fa0f632346751b4a95d37eec6bb810f76ce5ed5cb027ea5d8b2eefb",
+      "vertices": 4102,
+      "triangles": 8236,
+      "bytes": 99552,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link20_R.glb": {
+      "upstream": "meshes/Link20_R.STL",
+      "stl_sha256": "a517debff6b924c22ae0f87dbb6aac199a1f130c7fef353a7d659e365f30b1f4",
+      "glb_sha256": "7119fc99b1f5a115d21be89d2c8bafc0deafcaf05bfa2454cdb34256e4f36e13",
+      "vertices": 3341,
+      "triangles": 6694,
+      "bytes": 81164,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link21_R.glb": {
+      "upstream": "meshes/Link21_R.STL",
+      "stl_sha256": "ed0a29d2376e8874f724bc2c20384eeec93d8268e59bb8c45628335f7ab6742e",
+      "glb_sha256": "60e233709839d3b10def0146ba7f986d73289fbe01506d8de18afe446ba6ce71",
+      "vertices": 4102,
+      "triangles": 8236,
+      "bytes": 99552,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    },
+    "meshes/Link22_R.glb": {
+      "upstream": "meshes/Link22_R.STL",
+      "stl_sha256": "1aa3fb46f689251ee38f5262b71364c680f70d1ad1dd9c6f1cae8c098b0e8422",
+      "glb_sha256": "cab1eaba642e9b90e827164bc6e8ee43f7ed19527a72e6c0a4fd5b6ab41e8918",
+      "vertices": 4162,
+      "triangles": 8328,
+      "bytes": 100824,
+      "material": "dark",
+      "rgba": [
+        0.2,
+        0.2,
+        0.2,
+        1.0
+      ]
+    }
+  },
+  "meters_per_unit": 1,
+  "totals": {
+    "visual_meshes": 59,
+    "triangles": 542362,
+    "vertices": 270838,
+    "glb_bytes": 6559072
+  }
+}

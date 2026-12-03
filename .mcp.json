@@ -18,14 +18,29 @@
       "type": "stdio",
       "command": "/home/unitree/astra-navigation/vln_demo/.venv-codex/bin/python",
       "args": [
-        "-m", "agent_harness.inspire_dfq_mcp",
-        "--left-port", "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBJJUCX-if02-port0",
-        "--right-port", "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBJJUCX-if01-port0",
-        "--finger-force", "500",
+        "-m",
+        "agent_harness.inspire_dfq_mcp",
+        "--left-port",
+        "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBJJUCX-if02-port0",
+        "--right-port",
+        "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBJJUCX-if01-port0",
+        "--finger-force",
+        "500",
         "--actuate"
       ],
       "env": {
         "PYTHONPATH": "/home/unitree/astra-navigation/vln_demo"
+      }
+    },
+    "g1_spatial_memory": {
+      "type": "stdio",
+      "command": "bash",
+      "args": [
+        "/home/unitree/astra-navigation/robot_stack.sh",
+        "spatial-mcp"
+      ],
+      "env": {
+        "G1_SPATIAL_TASK_URL": "http://127.0.0.1:9228"
       }
     }
   }

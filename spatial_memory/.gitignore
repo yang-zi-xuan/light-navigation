@@ -1,0 +1,4 @@
+# Model payloads are deployed and validated locally, not stored in this repository.
+# manifest.json and LICENSE.txt remain versioned for provenance and verification.
+/src/g1_console/web/public/g1-model/meshes/
+/src/g1_console/web/public/g1-model/*.urdf

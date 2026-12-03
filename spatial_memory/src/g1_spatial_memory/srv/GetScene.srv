@@ -1,0 +1,36 @@
+# Whole-map display sample, exactly one memory revision. 0 uses 4096; maximum 131072.
+uint32 limit
+---
+# Position provenance for this map session. Native increments contain LIO batch centroids.
+string source_kind
+string cloud_topic
+string status
+string frame
+uint64 session
+uint64 revision
+int64 pose_ns
+int64 cloud_ns
+# Earlier retained measurements were LIO batch centroids before an in-place history handoff.
+int64 inherited_centroid_cutoff_ns
+bool fresh
+geometry_msgs/Pose base
+# Active window is radius about base XY and [sole_z_m, sole_z_m+height_m] in map gravity Z.
+uint32 point_pool_limit
+float64 horizontal_radius_m
+float64 height_m
+bool sole_available
+float64 sole_z_m
+# Source-time pose to which the bounded-age measured foot estimate was applied.
+int64 sole_pose_ns
+uint32 stored_points
+# Geometry-only directory. Slot chunks retain their IDs when points are removed.
+uint32 allocated_slots
+# Last global revision changing XYZ in each allocated 65536-slot chunk, including empty chunks.
+uint64[] chunk_revisions
+# Last deletion revision per chunk, for prompt invalidation of browser history.
+uint64[] chunk_removal_revisions
+uint64 delta_head
+uint32 bucket_cap
+bool truncated
+# Metres in frame, actual representative coordinates grouped as x,y,z triples.
+float32[] xyz

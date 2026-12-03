@@ -1,0 +1,11 @@
+uint64 session
+uint64 id
+uint32 limit
+---
+string status
+uint64 session
+uint64 revision
+bool point_available
+int64 first_ns
+int64 last_direct_ns
+g1_spatial_memory/MemoryEvent[] events

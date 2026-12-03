@@ -3,6 +3,8 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 action="${1:-start}"
 actuate=true
+reuse_owned_lio=false
+localization_arguments=()
 # Locomotion controller the actuator outlet drives, chosen by the operator for
 # the whole run: the custom policy (default) or Unitree's official controller.
 controller=custom
@@ -30,6 +32,8 @@ if [[ "$action" == start || "$action" == restart ]]; then
         mode_given=true
         [[ "$1" != --no-actuate ]] || actuate=false
         shift ;;
+      --reuse-owned-lio)
+        reuse_owned_lio=true; shift ;;
       --no-dry-run)
         no_dry_run=true
         shift ;;
@@ -47,6 +51,10 @@ if [[ "$action" == start || "$action" == restart ]]; then
       *) echo "$usage" >&2; exit 2 ;;
     esac
   done
+  if [[ "$reuse_owned_lio" == true ]]; then
+    [[ "$actuate" == false && "$controller" == custom ]] || { echo "--reuse-owned-lio requires the default read-only observer." >&2; exit 2; }
+    localization_arguments=(localization:=false)
+  fi
   if [[ "$actuate" == false && "$controller" == official ]]; then
     echo "观察模式不启动运控出口，不能选择运控。$usage" >&2; exit 2
   fi
@@ -192,7 +200,11 @@ for process in Path('/proc').iterdir():
 if conflicts:
     raise SystemExit('直控 Astra 仍在运行，请先停止直控任务。PID: '+','.join(conflicts))
 PY
-    python3 "$ROOT/scripts/radar_process_guard.py"
+    if [[ "$reuse_owned_lio" == true ]]; then
+      /usr/bin/python3 "$ROOT/../spatial_memory/scripts/services.py" check-observer
+    else
+      python3 "$ROOT/scripts/radar_process_guard.py"
+    fi
     exec 8>"$shared_locks/control.lock"
     if ! flock -n 8; then
       echo "仍有未能接替的 G1 托管入口占用锁，取消本次启动。" >&2
@@ -202,7 +214,7 @@ PY
     # g1_control. Keep them for this entire owned lifetime, including recovery.
     exec 14>"$shared_locks/localization.lock"
     exec 15>"$shared_locks/navigation.lock"
-    if ! flock -n 14 || ! flock -n 15; then
+    if { [[ "$reuse_owned_lio" == false ]] && ! flock -n 14; } || ! flock -n 15; then
       echo "已有定位或导航入口运行，请先退出原入口。" >&2
       exit 1
     fi
@@ -244,8 +256,13 @@ PY
     if [[ "$actuate" == true || "$controller" == sonic ]]; then
       companion=(--companion "ros2 launch navigation_bridge navigation_bridge.launch.py fusion_mode:=true")
     fi
+    # Only the configured G1 #15 receives this optional spatial side service.
+    if [[ -r /proc/device-tree/serial-number ]] &&
+       [[ "$(tr -d '\0' </proc/device-tree/serial-number)" == 1421426022480 ]]; then
+      /usr/bin/python3 "$ROOT/../spatial_memory/scripts/services.py" ensure
+    fi
     launch=(/usr/bin/python3 "$ROOT/scripts/g1_process_lifecycle.py" --startup-lock-fd 7 "${companion[@]}" --run-owned "$ROOT"
-      -- ros2 launch g1_navigation_bringup fusion.launch.py "actuate:=$actuate" console:=true "${pocket_arguments[@]}")
+      -- ros2 launch g1_navigation_bringup fusion.launch.py "actuate:=$actuate" console:=true "${pocket_arguments[@]}" "${localization_arguments[@]}")
     if (( ${#pockets[@]} )); then
       # Keep the collection transition lock until the selected owner is visible
       # with its camera arguments, including before the ROS launch has children.

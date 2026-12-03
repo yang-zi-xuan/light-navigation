@@ -141,3 +141,9 @@ instinct_onboard/cpp/build-new-machine-verify/g1_four_policies \
 2026-11-05：默认导航配置连续30秒验证，手机普通/高清约1Hz、雷达点云约10Hz、局部/总览图均1Hz。探针接收深度约45Hz、RGB约27Hz，实际共享相机上游为60/30Hz；接收统计不等同于硬件配置频率。所有必需采集流healthy，LIO tracking_valid=true，工具桥取手机图、深度/RGB、两种雷达图和手机地图成功。重复start保持全部PID不变；退出采集时保留独立相机owner已验证。
 
 真实65帧深度与本体状态输入的离线回放通过两个D435策略，深度中位年龄约17ms；没有创建电机命令发布器。CPU负载仍偏高，里程计观测健康偶有新鲜度波动，未放宽阈值，因此不能把本次数据/离线验收等同于实际连续行走验收。内存约9GB以上可用、未使用swap。实机运动、遥控接管和急停响应仍需单独现场验证。
+
+## 三维空间记忆与多位置任务
+
+空间历史点云、机体关节模型默认随既有定位导航入口启动，包括 `robot_stack.sh start`、`fusion_control.sh start` 的定位分支和 `sonic_radar.sh`。同一空间实例通过内部管理器复用，定位终端退出保留点池；`robot_stack.sh stop` 显式结束所属空间服务。状态用 `bash robot_stack.sh spatial-status`，机体反馈独立重载用 `bash robot_stack.sh body-reload`。MCP 注册通过现有 `robot_stack.sh spatial-mcp` 接入安装好的 stdio。工作站图像、模型工具和完整说明见 [空间服务说明](spatial_memory/README.md)。
+
+工作站任务坐标持久化与机器人内存点池分别管理。需要保持现场地图时，仅停止工作站任务入口。空间服务不会请求运动控制权；手机图继续由现有视觉工具提供，供模型辨认目标和结构。完整步骤及缺测、定位会话和图片状态见上述说明。

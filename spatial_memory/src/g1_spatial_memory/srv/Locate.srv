@@ -1,0 +1,15 @@
+uint64 session
+uint64 id
+string frame
+uint64 expected_revision
+---
+# Source of positions for this map session.
+string source_kind
+string cloud_topic
+string status
+string frame
+uint64 session
+uint64 revision
+int64 pose_ns
+bool fresh
+g1_spatial_memory/MemoryPoint point

@@ -1,0 +1,23 @@
+# Fixed 65536-slot window numbered 0 through 127. Valid windows beyond the tail are empty.
+uint32 chunk
+bool include_slot_offsets
+---
+# Source of positions for this map session.
+string source_kind
+string cloud_topic
+# ok or invalid_request. XYZ is always empty for an invalid chunk.
+string status
+string frame
+uint64 session
+uint64 revision
+# Last global revision changing XYZ in this chunk. Exact repeat hits do not change it.
+uint64 chunk_revision
+uint32 chunk
+# Length of the allocated slot span including holes, then count of live points across it.
+uint32 allocated_slots
+uint32 stored_points
+# Metres, measured XYZ triples in ascending live slot order within this revision only.
+float32[] xyz
+# Global mutation cursor captured in the same callback. Offsets index the logical slots of this chunk.
+uint64 delta_head
+uint16[] slot_offsets

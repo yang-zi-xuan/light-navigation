@@ -1,0 +1,770 @@
+"""Persistent task coordinates, frame queries and scan-driven surface anchors.
+
+One TaskMarks instance is the sole writer of its JSON file. Public methods are
+thread-safe; mutations validate the whole batch and publish through atomic file
+replacement before updating memory. All vectors use metres in their named frame.
+The service owns observation provenance: clients cannot submit historical pool
+points through set() as though they were fresh scans.
+"""
+import copy
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+
+import numpy as np
+
+from body_kinematics import transform, quaternion
+from task_surface import SurfaceObservation
+
+
+def file_operation(operation):
+    """Windows readers/antivirus can briefly hold a replaced JSON file open."""
+    for delay in (0, .02, .05, .10):
+        if delay:
+            time.sleep(delay)
+        try:
+            return operation()
+        except PermissionError:
+            if delay == .10:
+                raise
+
+
+def vector(value, name="position_m"):
+    a = np.asarray(value, dtype=float)
+    if a.shape != (3,) or not np.isfinite(a).all() or np.max(abs(a)) > 1e6:
+        raise ValueError("invalid " + name)
+    return a
+
+
+def unit(value):
+    n = vector(value, "normal")
+    length = np.linalg.norm(n)
+    if length < 1e-9:
+        raise ValueError("zero normal")
+    return n / length
+
+
+def label(value, name):
+    if not isinstance(value, str) or not value.strip() or len(value) > 128 or any(ord(c) < 32 for c in value):
+        raise ValueError("invalid " + name)
+    return value
+
+
+def session_id(value):
+    text = str(value)
+    if not text.isascii() or not text.isdecimal() or text != str(int(text)) or not 0 < int(text) < 2**64:
+        raise ValueError("invalid session")
+    return text
+
+
+def rigid_fit(local, measured, previous):
+    """Known correspondences only. Return a gated group pose and diagnostics."""
+    def solve(a, b):
+        ca, cb = a.mean(axis=0), b.mean(axis=0)
+        centered = a - ca
+        spread = np.linalg.eigvalsh(centered.T @ centered / len(a))
+        if spread[1] < .000025:
+            raise ValueError("rigid_correspondences_collinear")
+        u, _, vt = np.linalg.svd(centered.T @ (b - cb))
+        correction = np.diag([1., 1., np.linalg.det(vt.T @ u.T)])
+        matrix = np.eye(4)
+        matrix[:3, :3] = vt.T @ correction @ u.T
+        matrix[:3, 3] = cb - matrix[:3, :3] @ ca
+        return matrix
+    if len(local) < 3:
+        return None, dict(status="rigid_requires_three_correspondences")
+    try:
+        matrix = solve(local, measured)
+        residual = np.linalg.norm(local @ matrix[:3, :3].T + matrix[:3, 3] - measured, axis=1)
+        rms = float(np.sqrt(np.mean(residual ** 2)))
+        if rms > .004 or residual.max() > .008:
+            raise ValueError("rigid_correspondence_conflict")
+        holdout = []
+        if len(local) >= 4:
+            for i in range(len(local)):
+                use = np.arange(len(local)) != i
+                alternate = solve(local[use], measured[use])
+                holdout.append(float(np.linalg.norm(alternate[:3, :3] @ local[i] + alternate[:3, 3] - measured[i])))
+            if max(holdout) > .010:
+                raise ValueError("rigid_holdout_conflict")
+        delta = matrix[:3, :3] @ previous[:3, :3].T
+        angle = math.acos(float(np.clip((np.trace(delta) - 1) / 2, -1, 1)))
+        before = local @ previous[:3, :3].T + previous[:3, 3]
+        if np.max(np.linalg.norm(measured - before, axis=1)) > .5 or angle > math.pi / 3:
+            raise ValueError("rigid_motion_gate")
+        return matrix, dict(status="confirmed", correspondences=len(local), rms_m=rms,
+                            holdout_max_m=max(holdout) if holdout else None,
+                            validation="leave_one_out" if holdout else "minimal_three_point_no_holdout")
+    except ValueError as error:
+        return None, dict(status=str(error))
+
+
+def map_transform(frame, snapshot):
+    """Return T_map_frame using the same bounded snapshot for an entire query."""
+    if not isinstance(frame, str) or not frame:
+        raise ValueError("unsupported_frame")
+    if frame in ("map", snapshot.get("frame")):
+        return np.eye(4)
+    if not snapshot.get("fresh") or snapshot.get("status") != "ok":
+        raise ValueError("stale_map_pose")
+    if frame in ("base", "g1_base_link"):
+        base = snapshot.get("base") or {}
+        return transform(base.get("position"), base.get("orientation"))
+    if not isinstance(frame, str) or not frame.startswith("body/"):
+        raise ValueError("unsupported_frame")
+    body = snapshot.get("body") or {}
+    if (not body.get("fresh") or not body.get("overlay_allowed") or body.get("status") != "ok"
+            or str(body.get("session")) != str(snapshot.get("session")) or body.get("frame") != snapshot.get("frame")):
+        raise ValueError("body_unavailable")
+    try:
+        pose, joint, current = int(body["pose_ns"]), int(body["joint_ns"]), int(snapshot["pose_ns"])
+        age = float(body["joint_age_ms"]) + 1000 * float(body.get("receipt_age_s", 0))
+        age_limit_ms = 650 if snapshot.get("body_time_basis") == "scan_aligned" else 350
+        if min(pose, joint, current) <= 0 or not math.isfinite(age) or not 0 <= age <= age_limit_ms:
+            raise ValueError("stale_joint_sample")
+        if max(abs(pose - current), abs(joint - pose), abs(joint - current)) > 100_000_000:
+            raise ValueError("body_time_unaligned")
+        links = [row for row in body["links"] if row.get("name") == frame[5:]]
+        if len(links) != 1:
+            raise ValueError("link_unavailable")
+        link = links[0]
+        side = link.get("hand_side")
+        if side:
+            hand = body.get("hands", {}).get(side, {})
+            span = float(hand["read_span_ms"]) * 1e6
+            if (not hand.get("fresh") or not hand.get("geometry_available") or not 0 <= span <= 250_000_000
+                    or abs(current - int(hand["sample_ns"])) + span / 2 > 130_000_000):
+                raise ValueError("hand_time_unaligned")
+        return transform(link["xyz"], link["quat_xyzw"])
+    except (KeyError, TypeError, OverflowError) as error:
+        raise ValueError("body_time_unavailable") from error
+
+
+class TaskMarks:
+    MAX_MARKS = 128
+    MAX_BATCH = 32
+    ACTIVE_SURFACES = 4
+    # At the verified 5 Hz or faster observation cadence, a 1.2 s batch can
+    # finish an >=0.8 s scan group. Two batches cover eight anchors while each
+    # waits less than the unchanged 2 s evidence-freshness threshold. More
+    # anchors, slow delivery or failed support correctly degrade to remembered.
+    SURFACE_BATCH_NS = 1_200_000_000
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.lock = threading.RLock()
+        self.runtime = {}
+        self.schedule = dict(session=None, keys=[], until_ns=0, cursor=0)
+        self.last_persist = time.monotonic()
+        self.data = dict(schema=1, revision=0, tasks={}, requests={}, observations={})
+        if self.path.exists():
+            if self.path.stat().st_size > 8 * 1024 * 1024:
+                raise ValueError("task mark file exceeds budget")
+            loaded = json.loads(file_operation(lambda: self.path.read_text(encoding="utf8")), parse_constant=lambda s: (_ for _ in ()).throw(ValueError(s)))
+            if (loaded.get("schema") != 1 or not isinstance(loaded.get("tasks"), dict)
+                    or not isinstance(loaded.get("revision"), int) or loaded["revision"] < 0):
+                raise ValueError("invalid task mark file")
+            self.data = loaded
+
+    def _save(self, data):
+        payload = json.dumps(data, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+        if len(payload.encode("utf8")) > 8 * 1024 * 1024:
+            raise ValueError("task mark storage budget exceeded")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, filename = tempfile.mkstemp(prefix=self.path.name + ".", suffix=".tmp", dir=self.path.parent)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf8") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            file_operation(lambda: os.replace(filename, self.path))
+        finally:
+            if os.path.exists(filename):
+                file_operation(lambda: os.unlink(filename))
+        self.data = data
+        self.last_persist = time.monotonic()
+
+    def _begin(self, args, operation):
+        if not isinstance(args, dict):
+            raise ValueError("arguments must be an object")
+        task = label(args.get("task", "default"), "task")
+        request = args.get("request_id")
+        request_key, digest = None, None
+        if request is not None:
+            request = label(request, "request_id")
+            request_key = task + "\x1f" + request
+            digest = hashlib.sha256(json.dumps([operation, args], sort_keys=True, allow_nan=False).encode()).hexdigest()
+            previous = self.data["requests"].get(request_key)
+            if previous:
+                if previous["digest"] != digest:
+                    raise ValueError("request_id_conflict")
+                return task, request_key, digest, copy.deepcopy(previous["result"])
+        expected = args.get("expected_revision")
+        if expected is not None and str(expected) != str(self.data["revision"]):
+            raise ValueError("revision_conflict")
+        return task, request_key, digest, None
+
+    def _commit(self, draft, task, request, digest, result):
+        draft["revision"] += 1
+        result.update(task=task, revision=str(draft["revision"]))
+        if request:
+            draft["requests"][request] = dict(digest=digest, result=copy.deepcopy(result))
+            while len(draft["requests"]) > 128:
+                del draft["requests"][next(iter(draft["requests"]))]
+        self._save(draft)
+        return result
+
+    @staticmethod
+    def _resolve(name, marks, snapshot, visiting=None):
+        visiting = set() if visiting is None else visiting
+        if name in visiting:
+            raise ValueError("cyclic_mark_dependency")
+        if name not in marks:
+            raise ValueError("parent_unavailable")
+        visiting.add(name)
+        row = marks[name]
+        if str(row["session"]) != str(snapshot.get("session")):
+            raise ValueError("map_session_changed")
+        state, quality = row["state"], row["quality"]
+        normal = np.asarray(row["normal"]) if row.get("normal") else None
+        if row["mode"] == "relative":
+            position, normal, state, quality = TaskMarks._resolve(row["parent"], marks, snapshot, visiting)
+            position = position + vector(row.get("offset_m", [0, 0, 0]))
+            if row.get("normal_offset_m"):
+                if normal is None:
+                    raise ValueError("parent_normal_unavailable")
+                position = position + normal * row["normal_offset_m"]
+        elif row["mode"] in ("attached", "rigid"):
+            matrix = (map_transform(row["parent_frame"], snapshot) if row["mode"] == "attached"
+                      else transform(row["group_pose"]["xyz"], row["group_pose"]["quat_xyzw"]))
+            position = matrix[:3, :3] @ vector(row["local_position_m"]) + matrix[:3, 3]
+            normal = matrix[:3, :3] @ normal if normal is not None else None
+            if row["mode"] == "rigid" and state == "usable":
+                if not snapshot.get("fresh") or int(snapshot.get("pose_ns") or "0") - int(row["confirmed_pose_ns"]) > 2_000_000_000:
+                    state = "remembered"
+        else:
+            position = vector(row["position_m"])
+            if row["mode"] == "surface" and state == "usable":
+                observed = int(row.get("last_observation_ns", "0"))
+                current = int(snapshot.get("pose_ns") or "0")
+                if not observed or not snapshot.get("fresh") or current - observed > 2_000_000_000:
+                    state = "remembered"
+        visiting.remove(name)
+        return position, normal, state, quality
+
+    def _query(self, data, args, snapshot):
+        if not isinstance(args, dict):
+            raise ValueError("arguments must be an object")
+        task = label(args.get("task", "default"), "task")
+        marks = data["tasks"].get(task, {})
+        names = args.get("names") or list(marks)
+        if (not isinstance(names, list) or len(names) > self.MAX_MARKS
+                or any(not isinstance(v, str) for v in names) or len(set(names)) != len(names)):
+            raise ValueError("invalid names")
+        frame = args.get("frame", "map")
+        basis = args.get("body_time_basis", "live")
+        if basis not in ("live", "scan_aligned"):
+            raise ValueError("invalid body_time_basis")
+        snapshot = dict(snapshot, body_time_basis=basis)
+        result = dict(status="ok", task=task, revision=str(data["revision"]), session=snapshot.get("session"), frame=frame, marks=[])
+        body = snapshot.get("body") or {}
+        result["frame_observation"] = dict(body_time_basis=basis, map_pose_ns=snapshot.get("pose_ns"),
+            map_fresh=bool(snapshot.get("fresh")), map_status=snapshot.get("status"),
+            body_pose_ns=body.get("pose_ns"), joint_ns=body.get("joint_ns"))
+        if isinstance(body.get("joint_age_ms"), (int, float)):
+            result["frame_observation"]["joint_age_ms"] = round(
+                body["joint_age_ms"] + 1000 * float(body.get("receipt_age_s", 0)), 2)
+        try:
+            matrix = map_transform(frame, snapshot)
+        except ValueError as error:
+            matrix, frame_error = None, str(error)
+        for name in names:
+            label(name, "name")
+            output = dict(name=name, state="unavailable", quality="unknown", position_m=None)
+            try:
+                if matrix is None:
+                    raise ValueError(frame_error)
+                position, normal, state, quality = self._resolve(name, marks, snapshot)
+                output.update(position_m=(matrix[:3, :3].T @ (position - matrix[:3, 3])).tolist(), state=state, quality=quality)
+                if normal is not None:
+                    output["normal"] = (matrix[:3, :3].T @ normal).tolist()
+                if args.get("diagnostics"):
+                    output["details"] = copy.deepcopy(marks[name])
+            except ValueError as error:
+                output["reason"] = str(error)
+            result["marks"].append(output)
+        pairs = args.get("pairs", [])
+        if not isinstance(pairs, list) or len(pairs) > 32:
+            raise ValueError("invalid pairs")
+        if pairs:
+            result["relations"] = []
+            for pair in pairs:
+                if not isinstance(pair, list) or len(pair) != 2:
+                    raise ValueError("invalid pair")
+                for name in pair:
+                    label(name, "name")
+                relation = dict(names=pair, state="unavailable")
+                try:
+                    a, _, sa, _ = self._resolve(pair[0], marks, snapshot)
+                    b, _, sb, _ = self._resolve(pair[1], marks, snapshot)
+                    if matrix is None:
+                        raise ValueError(frame_error)
+                    delta = matrix[:3, :3].T @ (b - a)
+                    relation.update(vector_m=delta.tolist(), distance_m=float(np.linalg.norm(delta)),
+                                    state="needs_view" if "needs_view" in (sa, sb) else "usable" if sa == sb == "usable" else "remembered")
+                except ValueError as error:
+                    relation["reason"] = str(error)
+                result["relations"].append(relation)
+        return result
+
+    def get(self, args, snapshot):
+        with self.lock:
+            return self._query(self.data, args, snapshot)
+
+    def set(self, args, snapshot, resolve_pixel=None):
+        with self.lock:
+            task, request, digest, previous = self._begin(args, "set")
+            if previous is not None:
+                return previous
+            if set(args) - {"task", "marks", "frame", "output_frame", "session", "request_id", "expected_revision"}:
+                raise ValueError("unsupported set argument")
+            if not snapshot.get("fresh") or snapshot.get("status") != "ok" or int(snapshot.get("pose_ns") or "0") <= 0:
+                raise ValueError("fresh_scene_required")
+            session = session_id(snapshot.get("session"))
+            if args.get("session") is not None and str(args["session"]) != session:
+                raise ValueError("map_session_changed")
+            inputs = args.get("marks")
+            if not isinstance(inputs, list) or not 1 <= len(inputs) <= self.MAX_BATCH:
+                raise ValueError("marks must contain 1..32 entries")
+            draft = copy.deepcopy(self.data)
+            marks = draft["tasks"].setdefault(task, {})
+            changed, rigid_updates = [], {}
+            for value in inputs:
+                if not isinstance(value, dict):
+                    raise ValueError("invalid mark")
+                if "pixel" in value or "view_ref" in value:
+                    if resolve_pixel is None:
+                        raise ValueError("pixel_resolver_required")
+                    value = resolve_pixel(copy.deepcopy(value))
+                    if not isinstance(value, dict):
+                        raise ValueError("invalid resolved mark")
+                allowed = {"name", "mode", "frame", "position_m", "normal", "radius_m", "parent", "offset_m",
+                           "normal_offset_m", "parent_frame", "attachment_confirmed", "group"}
+                if set(value) - allowed:
+                    raise ValueError("unsupported mark argument")
+                name = label(value.get("name"), "name")
+                if name in changed:
+                    raise ValueError("duplicate mark name")
+                mode = value.get("mode", "surface")
+                if mode not in ("surface", "fixed", "relative", "attached", "rigid"):
+                    raise ValueError("unsupported mark mode")
+                mode_fields = dict(surface={"position_m", "normal", "radius_m", "frame"},
+                                   fixed={"position_m", "normal", "frame"},
+                                   relative={"parent", "offset_m", "normal_offset_m"},
+                                   rigid={"position_m", "normal", "frame", "group"},
+                                   attached={"position_m", "normal", "frame", "parent_frame", "attachment_confirmed"})
+                if set(value) - {"name", "mode"} - mode_fields[mode]:
+                    raise ValueError("arguments incompatible with mark mode")
+                row = dict(name=name, mode=mode, session=session, state="usable", quality="coarse")
+                if mode == "relative":
+                    row["parent"] = label(value.get("parent"), "parent")
+                    row["offset_m"] = vector(value.get("offset_m", [0, 0, 0]), "offset_m").tolist()
+                    distance = float(value.get("normal_offset_m", 0))
+                    if not math.isfinite(distance) or abs(distance) > 10:
+                        raise ValueError("invalid normal_offset_m")
+                    row["normal_offset_m"] = distance
+                else:
+                    frame = value.get("frame", args.get("frame", "map"))
+                    matrix = map_transform(frame, snapshot)
+                    position = matrix[:3, :3] @ vector(value.get("position_m")) + matrix[:3, 3]
+                    normal = matrix[:3, :3] @ unit(value["normal"]) if value.get("normal") is not None else None
+                    row["position_m"] = position.tolist()
+                    if normal is not None:
+                        row["normal"] = normal.tolist()
+                    if mode == "surface":
+                        radius = float(value.get("radius_m", .10))
+                        if not math.isfinite(radius) or not .03 <= radius <= .25:
+                            raise ValueError("radius_m must be 0.03..0.25 m")
+                        row.update(state="remembered", last_observation_ns="0", surface=dict(reference_m=position.tolist(), radius_m=radius, groups=[]))
+                    elif mode == "rigid":
+                        group = label(value.get("group"), "group")
+                        members = [m for m in marks.values() if m["mode"] == "rigid" and m["group"] == group]
+                        if any(m["session"] != session for m in members):
+                            raise ValueError("map_session_changed")
+                        if name in marks and marks[name]["mode"] == "rigid" and marks[name]["group"] == group:
+                            rigid_updates.setdefault(group, []).append((name, position, normal))
+                            changed.append(name)
+                            continue
+                        parent_pose = members[0]["group_pose"] if members else dict(xyz=[0, 0, 0], quat_xyzw=[0, 0, 0, 1])
+                        parent_matrix = transform(parent_pose["xyz"], parent_pose["quat_xyzw"])
+                        row.update(group=group, group_pose=copy.deepcopy(parent_pose), confirmed_pose_ns=str(snapshot.get("pose_ns") or "0"),
+                                   local_position_m=(parent_matrix[:3, :3].T @ (position - parent_matrix[:3, 3])).tolist())
+                        if normal is not None:
+                            row["normal"] = (parent_matrix[:3, :3].T @ normal).tolist()
+                    elif mode == "attached":
+                        parent = label(value.get("parent_frame"), "parent_frame")
+                        if not parent.startswith("body/") or value.get("attachment_confirmed") is not True:
+                            raise ValueError("confirmed body attachment required")
+                        parent_matrix = map_transform(parent, snapshot)
+                        row.update(parent_frame=parent, local_position_m=(parent_matrix[:3, :3].T @ (position - parent_matrix[:3, 3])).tolist())
+                        if normal is not None:
+                            row["normal"] = (parent_matrix[:3, :3].T @ normal).tolist()
+                # Reinsertion gives updated anchors the same scheduling priority
+                # as newly selected anchors without changing their task name.
+                marks.pop(name, None)
+                marks[name] = row
+                changed.append(name)
+            group_results = []
+            for group, measurements in rigid_updates.items():
+                local = np.array([marks[name]["local_position_m"] for name, _, _ in measurements])
+                measured = np.array([position for _, position, _ in measurements])
+                pose = marks[measurements[0][0]]["group_pose"]
+                matrix, evidence = rigid_fit(local, measured, transform(pose["xyz"], pose["quat_xyzw"]))
+                if matrix is not None:
+                    for name, _, normal in measurements:
+                        if normal is not None and marks[name].get("normal"):
+                            predicted = matrix[:3, :3] @ np.array(marks[name]["normal"])
+                            if float(predicted @ normal) < math.cos(math.radians(20)):
+                                matrix, evidence = None, dict(status="rigid_normal_conflict")
+                                break
+                if not snapshot.get("fresh"):
+                    matrix, evidence = None, dict(status="stale_confirmation_snapshot")
+                group_results.append(dict(group=group, **evidence))
+                for name, member in marks.items():
+                    if member["mode"] != "rigid" or member["group"] != group:
+                        continue
+                    member["state"] = "usable" if matrix is not None else "needs_view"
+                    member["group_evidence"] = evidence
+                    if matrix is not None:
+                        member.update(group_pose=dict(xyz=matrix[:3, 3].tolist(), quat_xyzw=quaternion(matrix)),
+                                      confirmed_pose_ns=str(snapshot["pose_ns"]), quality="confirmed_rigid")
+                        for measured_name, _, normal in measurements:
+                            if measured_name == name and normal is not None and not member.get("normal"):
+                                member["normal"] = (matrix[:3, :3].T @ normal).tolist()
+                    if name not in changed:
+                        changed.append(name)
+            if sum(len(v) for v in draft["tasks"].values()) > self.MAX_MARKS:
+                raise ValueError("mark budget exceeded")
+            for name in marks:
+                # Dependencies are validated independently of the freshness of
+                # unrelated attached marks; a stale hand cannot hide a cycle.
+                visited, current = set(), name
+                while marks[current]["mode"] == "relative":
+                    if current in visited:
+                        raise ValueError("cyclic_mark_dependency")
+                    visited.add(current)
+                    current = marks[current]["parent"]
+                    if current not in marks:
+                        raise ValueError("parent_unavailable")
+            result = self._query(draft, dict(task=task, names=changed, frame=args.get("output_frame", "map")), snapshot)
+            if group_results:
+                result["groups"] = group_results
+            result = self._commit(draft, task, request, digest, result)
+            for name in changed:
+                self.runtime.pop((task, name), None)
+            return result
+
+    def remove(self, args, snapshot):
+        with self.lock:
+            task, request, digest, previous = self._begin(args, "remove")
+            if previous is not None:
+                return previous
+            names = args.get("names")
+            if not isinstance(names, list) or not 1 <= len(names) <= self.MAX_BATCH:
+                raise ValueError("names must contain 1..32 entries")
+            names = set(label(v, "name") for v in names)
+            draft = copy.deepcopy(self.data)
+            marks = draft["tasks"].get(task, {})
+            affected = set(names)
+            while True:
+                extra = {name for name, row in marks.items() if row["mode"] == "relative" and row["parent"] in affected} - affected
+                if not extra:
+                    break
+                affected.update(extra)
+            dependents = affected - names
+            policy = args.get("dependents", "reject")
+            if policy not in ("reject", "cascade", "freeze"):
+                raise ValueError("invalid dependents policy")
+            if dependents and policy == "reject":
+                return dict(status="dependent_marks", task=task, names=sorted(dependents), revision=str(self.data["revision"]))
+            if policy == "freeze":
+                frozen = {}
+                for name in dependents:
+                    position, normal, state, quality = self._resolve(name, marks, snapshot)
+                    row = dict(name=name, mode="fixed", session=marks[name]["session"], position_m=position.tolist(), state=state, quality=quality)
+                    if normal is not None:
+                        row["normal"] = normal.tolist()
+                    frozen[name] = row
+                marks.update(frozen)
+            removed = affected if policy == "cascade" else names
+            for name in removed:
+                marks.pop(name, None)
+            if not marks:
+                draft["tasks"].pop(task, None)
+            result = self._commit(draft, task, request, digest, dict(status="ok", removed=sorted(removed), frozen=sorted(dependents) if policy == "freeze" else []))
+            for name in affected:
+                self.runtime.pop((task, name), None)
+            return result
+
+    def _regions(self, session, stamp_ns=None):
+        rows = {(task, name): row for task, marks in self.data["tasks"].items() for name, row in marks.items()
+                if row["mode"] == "surface" and row["session"] == str(session)}
+        keys = list(rows)
+        if not keys:
+            return []
+        if self.schedule["session"] != str(session):
+            self.schedule = dict(session=str(session), keys=[], until_ns=0, cursor=0)
+        active = [key for key in self.schedule["keys"] if key in rows]
+        if stamp_ns is not None and (not active or stamp_ns >= self.schedule["until_ns"]):
+            start = self.schedule["cursor"] % len(keys)
+            active = [keys[(start + i) % len(keys)] for i in range(min(self.ACTIVE_SURFACES, len(keys)))]
+            self.schedule.update(keys=active, until_ns=stamp_ns + self.SURFACE_BATCH_NS,
+                                 cursor=(start + len(active)) % len(keys))
+        elif not active:
+            active = keys[:self.ACTIVE_SURFACES]
+        return [dict(task=task, name=name, center_m=rows[task, name]["surface"]["reference_m"],
+                     radius_m=rows[task, name]["surface"]["radius_m"]) for task, name in active]
+
+    def active_regions(self, session):
+        """Current four-anchor, 1.2-second batch; round-robin prevents starvation."""
+        with self.lock:
+            return self._regions(session)
+
+    @staticmethod
+    def _reset_surface_support(data, session):
+        """Retain coordinates, discard support for every anchor in a reset epoch."""
+        changes = 0
+        for marks in data["tasks"].values():
+            for row in marks.values():
+                if row["mode"] != "surface" or row["session"] != session:
+                    continue
+                prior = row["surface"]
+                surface = dict(reference_m=prior["reference_m"], radius_m=prior["radius_m"], groups=[])
+                if prior.get("constraint_axis"):
+                    surface["constraint_axis"] = prior["constraint_axis"]
+                changes += (prior != surface or row["state"] != "remembered" or row["quality"] != "coarse"
+                            or row["last_observation_ns"] != "0")
+                row.update(surface=surface, state="remembered", quality="coarse", last_observation_ns="0")
+        return changes
+
+    def observe(self, session, stamp_ns, points, sensor_origin, source_id="registered", frame="map", reset=False):
+        session = session_id(session)
+        stamp_ns = int(stamp_ns)
+        if stamp_ns <= 0 or frame != "map":
+            raise ValueError("invalid observation frame or timestamp")
+        points = np.asarray(points, dtype=np.float64)
+        if points.ndim != 2 or points.shape[1] != 3 or len(points) > 90000 or not np.isfinite(points).all():
+            raise ValueError("invalid observation points")
+        origin = vector(sensor_origin, "sensor_origin")
+        source_id = label(source_id, "source_id")
+        with self.lock:
+            stream = session + ":" + source_id
+            if stamp_ns <= int(self.data["observations"].get(stream, "0")):
+                changes = 0
+                if reset:
+                    self.runtime.clear()
+                    # After a service restart, its first stream packet can be
+                    # already committed in this store. The scan stays deduped,
+                    # but a real generation reset still invalidates old support.
+                    draft = copy.deepcopy(self.data)
+                    changes = self._reset_surface_support(draft, session)
+                    if changes:
+                        draft["revision"] += 1
+                        self._save(draft)
+                return dict(status="duplicate", updated=int(changes), revision=str(self.data["revision"]))
+            draft = copy.deepcopy(self.data)
+            runtime = {} if reset else copy.deepcopy(self.runtime)
+            changes, significant = 0, False
+            if reset:
+                # Discontinuity applies to every anchor, including those outside
+                # this four-anchor scheduling batch. Keep historical coordinates
+                # but discard all support from the preceding stream generation.
+                changes = self._reset_surface_support(draft, session)
+                significant = bool(changes)
+            for region in self._regions(session, stamp_ns):
+                key = region["task"], region["name"]
+                estimator = runtime.setdefault(key, SurfaceObservation())
+                row = draft["tasks"][key[0]][key[1]]
+                changes += estimator.observe(row, stamp_ns, points, origin, source_id)
+                old = self.data["tasks"][key[0]][key[1]]
+                significant |= (any(row[k] != old[k] for k in ("state", "quality", "position_m"))
+                                or len(row["surface"]["groups"]) != len(old["surface"]["groups"]))
+            draft["observations"][stream] = str(stamp_ns)
+            while len(draft["observations"]) > 16:
+                del draft["observations"][next(iter(draft["observations"]))]
+            if changes:
+                draft["revision"] += 1
+            if significant or time.monotonic() - self.last_persist >= 1.0:
+                self._save(draft)
+            else:
+                # A crash may discard at most this uncommitted scan-summary
+                # interval. Its watermark is discarded with it, so replay cannot
+                # double-count any already persisted accepted group.
+                self.data = draft
+            known = {(task, name) for task, marks in draft["tasks"].items() for name, row in marks.items()
+                     if row["mode"] == "surface" and row["session"] == session}
+            self.runtime = {k: v for k, v in runtime.items() if k in known}
+            return dict(status="ok", updated=int(changes), revision=str(draft["revision"]))
+
+    def rebase(self, args, snapshot):
+        """Apply an externally verified T_new_map_old_map; never infer a reset transform."""
+        with self.lock:
+            task, request, digest, previous = self._begin(args, "rebase")
+            if previous is not None:
+                return previous
+            old = session_id(args.get("from_session"))
+            new = session_id(snapshot.get("session"))
+            if old == new or args.get("alignment_verified") is not True:
+                raise ValueError("verified_new_session_alignment_required")
+            pose = args.get("transform", {})
+            matrix = transform(pose.get("xyz"), pose.get("quat_xyzw"))
+            draft = copy.deepcopy(self.data)
+            marks = draft["tasks"].get(task, {})
+            moved = []
+            for name, row in marks.items():
+                if row["session"] != old:
+                    continue
+                row["session"] = new
+                if row["mode"] not in ("relative", "attached", "rigid"):
+                    row["position_m"] = (matrix[:3, :3] @ vector(row["position_m"]) + matrix[:3, 3]).tolist()
+                    if row.get("normal"):
+                        row["normal"] = (matrix[:3, :3] @ vector(row["normal"])).tolist()
+                    if row.get("surface"):
+                        # Keep the verified migrated estimate, require new source
+                        # groups before refining it in the new localization epoch.
+                        row["surface"] = dict(reference_m=row["position_m"], radius_m=row["surface"]["radius_m"], groups=[])
+                        row.update(state="remembered", quality="coarse", last_observation_ns="0")
+                elif row["mode"] == "relative":
+                    row["offset_m"] = (matrix[:3, :3] @ vector(row["offset_m"])).tolist()
+                elif row["mode"] == "rigid":
+                    old_pose = row["group_pose"]
+                    new_pose = matrix @ transform(old_pose["xyz"], old_pose["quat_xyzw"])
+                    row["group_pose"] = dict(xyz=new_pose[:3, 3].tolist(), quat_xyzw=quaternion(new_pose))
+                    row["state"] = "remembered"
+                moved.append(name)
+            result = self._commit(draft, task, request, digest, dict(status="ok", migrated=moved))
+            for name in moved:
+                self.runtime.pop((task, name), None)
+            return result
+
+    def surface_models(self, session):
+        """Accepted local model descriptors for an explicitly requested refinement view."""
+        with self.lock:
+            models = []
+            for task, marks in self.data["tasks"].items():
+                for name, row in marks.items():
+                    surface = row.get("surface", {})
+                    if (row["session"] == str(session) and row.get("normal") and "accepted_ns" in surface and not surface.get("external_refinement")
+                            and row["state"] != "needs_view"):
+                        models.append(dict(task=task, name=name, reference_m=surface["reference_m"], normal=row["normal"],
+                                           offset_m=surface["offset_m"], radius_m=surface["radius_m"],
+                                           support_band_m=.012, model="normal_only", revision=str(self.data["revision"])))
+            return models
+
+    def refine(self, frozen):
+        """Apply the renderer's immutable validated surface model to task anchors.
+
+        The frozen.constraint contract checks support, layer association and
+        held-out fit quality. This method additionally enforces session/version,
+        the fixed tangent anchor and an 8 mm correction bound. Unsupported areas
+        keep their independent scan-group estimate. Static refinement never
+        touches fixed, rigid or attached marks.
+        """
+        with self.lock:
+            draft = copy.deepcopy(self.data)
+            updates = 0
+            versions = set()
+            for marks in draft["tasks"].values():
+                for row in marks.values():
+                    if row["mode"] != "surface":
+                        continue
+                    surface = row["surface"]
+                    reference = vector(surface["reference_m"])
+                    axis = surface.get("constraint_axis", row.get("normal"))
+                    axis = unit(axis) if axis is not None else None
+                    result = frozen.constraint(reference.tolist(), normal=axis.tolist() if axis is not None else None)
+                    if str(result.get("session")) != row["session"]:
+                        continue
+                    version = result.get("version")
+                    if not isinstance(version, int) or version < 0:
+                        raise ValueError("invalid surface model version")
+                    versions.add(version)
+                    if len(versions) != 1:
+                        raise ValueError("mixed surface model versions")
+                    status = result.get("status")
+                    if status == "unsupported":
+                        # Restore only independently validated recent support.
+                        # A 4 s accepted-estimate horizon covers the 2.4 s
+                        # eight-anchor cycle; actual supporting scans must still
+                        # be within the same 2 s evidence window as queries.
+                        estimate = surface.get("normal_estimate", {})
+                        source = surface.get("source_id")
+                        newest = max((int(stamp) for key, stamp in draft["observations"].items()
+                                      if key.startswith(row["session"] + ":")), default=0)
+                        current = int(draft["observations"].get(row["session"] + ":" + str(source), "0"))
+                        observed = int(row.get("last_observation_ns", "0"))
+                        accepted = int(estimate.get("accepted_ns", "0"))
+                        if (estimate.get("session") == row["session"] and estimate.get("source_id") == source
+                                and newest == current and current > 0 and observed > 0 and accepted > 0
+                                and 0 <= current - observed <= 2_000_000_000
+                                and 0 <= current - accepted <= 4_000_000_000
+                                and surface.get("status") == "supported" and row["state"] != "needs_view"
+                                and not surface.get("conflict_ns")):
+                            changed = (row["position_m"] != estimate["position_m"] or row["normal"] != estimate["normal"]
+                                       or row["quality"] != "refined_normal" or surface.get("external_refinement"))
+                            row.update(position_m=estimate["position_m"].copy(), normal=estimate["normal"].copy(),
+                                       quality="refined_normal", state="usable")
+                            surface.update(offset_m=estimate["offset_m"], accepted_ns=estimate["accepted_ns"], external_refinement=False)
+                            surface.pop("model_version", None)
+                            surface.pop("model_kind", None)
+                            updates += bool(changed)
+                            continue
+                        if surface.get("external_refinement") and surface.get("model_version") != version:
+                            next_state = "needs_view" if row["state"] == "needs_view" else "remembered"
+                            if row["state"] != next_state or row["quality"] != "coarse":
+                                row.update(state=next_state, quality="coarse")
+                                updates += 1
+                        continue
+                    if status == "conflict":
+                        conflict = draft["observations"].get(row["session"] + ":" + str(surface.get("source_id")), "0")
+                        changed = surface.get("conflict_ns") != conflict or "normal_estimate" in surface
+                        surface["conflict_ns"] = conflict
+                        surface.pop("normal_estimate", None)
+                        if row["state"] != "needs_view" or changed:
+                            row.update(state="needs_view", quality="coarse")
+                            updates += 1
+                        continue
+                    if status != "ok":
+                        raise ValueError("invalid surface constraint status")
+                    if surface.get("conflict_ns"):
+                        # A cached external model cannot overturn contradictory
+                        # fresh geometry. The scan estimator owns revalidation.
+                        continue
+                    position, normal = vector(result["position_m"]), unit(result["normal"])
+                    axis = normal if axis is None else axis
+                    delta = position - reference
+                    if (np.linalg.norm(delta) > .0080001 or np.linalg.norm(delta - axis * (delta @ axis)) > 1e-6
+                            or abs(float(axis @ normal)) < .8
+                            or result.get("model_kind") not in ("plane", "quadratic")):
+                        raise ValueError("invalid constrained surface coordinate")
+                    if normal @ axis < 0:
+                        normal = -normal
+                    changed = (surface.get("model_version") != version or row["position_m"] != position.tolist()
+                               or row.get("normal") != normal.tolist() or row["quality"] != "refined_" + result["model_kind"]
+                               or row["state"] == "needs_view")
+                    row.update(position_m=position.tolist(), normal=normal.tolist(), quality="refined_" + result["model_kind"])
+                    if row["state"] == "needs_view":
+                        row["state"] = "remembered"
+                    surface.update(constraint_axis=axis.tolist(), model_version=version, model_kind=result["model_kind"],
+                                   offset_m=float(delta @ axis), external_refinement=True)
+                    updates += changed
+            if updates:
+                draft["revision"] += 1
+                self._save(draft)
+            return dict(status="ok", updated=int(updates), revision=str(self.data["revision"]),
+                        model_version=next(iter(versions)) if versions else None)

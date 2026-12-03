@@ -27,3 +27,13 @@ cwd = "/home/unitree/astra-navigation/vln_demo"
 startup_timeout_sec = 20
 # Leave room for the shared hand service's 90 s completion deadline.
 tool_timeout_sec = 120
+
+# Read-only geometry plus workstation task marks and full scene images.
+[mcp_servers.g1_spatial_memory]
+command = "bash"
+args = ["/home/unitree/astra-navigation/robot_stack.sh", "spatial-mcp"]
+startup_timeout_sec = 20
+tool_timeout_sec = 120
+
+[mcp_servers.g1_spatial_memory.env]
+G1_SPATIAL_TASK_URL = "http://127.0.0.1:9228"

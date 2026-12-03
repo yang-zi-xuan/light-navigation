@@ -1,0 +1,466 @@
+"""Task coordinates, live scan refinement and binary observation regressions."""
+import copy
+import inspect
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from task_marks import TaskMarks
+from task_observations import ObservationQueue, ObservationStream, cloud_xyz
+
+
+def snapshot(stamp=1_000_000_000, session="7"):
+    return dict(status="ok", fresh=True, session=session, frame="map", pose_ns=str(stamp),
+                base=dict(position=[.2, 0, 0], orientation=[0, 0, 0, 1]),
+                body=dict(status="ok", fresh=True, overlay_allowed=True, frame="map", session=session,
+                          pose_ns=str(stamp), joint_ns=str(stamp), joint_age_ms=5, receipt_age_s=.01,
+                          links=[dict(name="R_hand_base_link", xyz=[.7, -.1, .4], quat_xyzw=[0, 0, 0, 1])]))
+
+
+def plane(seed=0, x=1., tilt=0., noise=.003, extent=.065):
+    rng = np.random.default_rng(seed)
+    yz = rng.uniform(-extent, extent, (600, 2))
+    return np.column_stack((x + tilt * yz[:, 0] + rng.normal(0, noise, len(yz)), yz))
+
+
+class MarkTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.path = Path(self.directory.name) / "marks.json"
+        self.store = TaskMarks(self.path)
+        self.snap = snapshot()
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def set_marks(self, marks, **extra):
+        return self.store.set(dict(marks=marks, **extra), self.snap)
+
+    def test_batch_frames_relations_and_moving_robot(self):
+        self.set_marks([dict(name="a", mode="fixed", frame="base", position_m=[.8, 0, 0]),
+                        dict(name="b", mode="fixed", position_m=[1, 1, 0])])
+        data = self.store.get(dict(frame="base", pairs=[["a", "b"]]), self.snap)
+        np.testing.assert_allclose(data["marks"][0]["position_m"], [.8, 0, 0])
+        self.assertAlmostEqual(data["relations"][0]["distance_m"], 1)
+        moved = copy.deepcopy(self.snap)
+        moved["base"] = dict(position=[.5, 0, 0], orientation=[0, 0, np.sqrt(.5), np.sqrt(.5)])
+        a = self.store.get(dict(frame="base", names=["a"]), moved)["marks"][0]
+        np.testing.assert_allclose(a["position_m"], [0, -.5, 0], atol=1e-12)
+
+    def test_body_staleness_attachment_and_finger_gate(self):
+        self.set_marks([dict(name="held", mode="attached", position_m=[.75, -.1, .4],
+                            parent_frame="body/R_hand_base_link", attachment_confirmed=True)])
+        moved = copy.deepcopy(self.snap)
+        moved["body"]["links"][0]["xyz"][1] = .3
+        held = self.store.get({}, moved)["marks"][0]
+        np.testing.assert_allclose(held["position_m"], [.75, .3, .4])
+        moved["body"]["joint_age_ms"] = 400
+        self.assertEqual(self.store.get({}, moved)["marks"][0]["reason"], "stale_joint_sample")
+        previous = self.store.get(dict(body_time_basis="scan_aligned"), moved)
+        np.testing.assert_allclose(previous["marks"][0]["position_m"], [.75, .3, .4])
+        self.assertGreaterEqual(previous["frame_observation"]["joint_age_ms"], 400)
+        moved["body"]["joint_age_ms"] = 651
+        self.assertEqual(self.store.get(dict(body_time_basis="scan_aligned"), moved)["marks"][0]["reason"],
+                         "stale_joint_sample")
+        finger = copy.deepcopy(self.snap)
+        finger["body"]["links"][0]["hand_side"] = "right"
+        finger["body"]["hands"] = dict(right=dict(fresh=True, geometry_available=True, read_span_ms=30, sample_ns="800000000"))
+        self.assertEqual(self.store.get({}, finger)["marks"][0]["reason"], "hand_time_unaligned")
+        with self.assertRaisesRegex(ValueError, "confirmed"):
+            self.set_marks([dict(name="unconfirmed", mode="attached", position_m=[1, 0, 0], parent_frame="body/R_hand_base_link")])
+
+    def test_idempotency_persistence_atomic_failure_and_cycles(self):
+        args = dict(request_id="one", marks=[dict(name="a", mode="fixed", position_m=[1, 0, 0])])
+        first = self.store.set(args, self.snap)
+        self.assertEqual(first, TaskMarks(self.path).set(args, self.snap))
+        with self.assertRaisesRegex(ValueError, "request_id_conflict"):
+            self.store.set(dict(args, marks=[dict(name="b", position_m=[0, 0, 0])]), self.snap)
+        with self.assertRaisesRegex(ValueError, "cyclic"):
+            self.set_marks([dict(name="x", mode="relative", parent="y"), dict(name="y", mode="relative", parent="x")])
+        self.assertEqual(len(self.store.get({}, self.snap)["marks"]), 1)
+        original = self.path.read_bytes()
+        with patch("task_marks.os.replace", side_effect=OSError("disk failure")):
+            with self.assertRaises(OSError):
+                self.set_marks([dict(name="b", mode="fixed", position_m=[2, 0, 0])])
+        self.assertEqual(original, self.path.read_bytes())
+        self.assertEqual(len(self.store.get({}, self.snap)["marks"]), 1)
+
+    def test_relative_delete_and_session_migration(self):
+        self.set_marks([dict(name="contact", mode="fixed", position_m=[1, 0, 0], normal=[-1, 0, 0]),
+                        dict(name="approach", mode="relative", parent="contact", normal_offset_m=.06)])
+        self.assertEqual(self.store.remove(dict(names=["contact"]), self.snap)["status"], "dependent_marks")
+        changed = snapshot(session="8")
+        self.assertEqual(self.store.get({}, changed)["marks"][0]["reason"], "map_session_changed")
+        self.store.rebase(dict(from_session="7", alignment_verified=True,
+                               transform=dict(xyz=[2, 0, 0], quat_xyzw=[0, 0, 0, 1])), changed)
+        positions = self.store.get({}, changed)["marks"]
+        np.testing.assert_allclose(positions[1]["position_m"], [2.94, 0, 0])
+        self.store.remove(dict(names=["contact"], dependents="freeze"), changed)
+        np.testing.assert_allclose(self.store.get({}, changed)["marks"][0]["position_m"], [2.94, 0, 0])
+
+    def refine(self, count=20, start=1_000_000_000, **plane_options):
+        for index in range(count):
+            stamp = start + index * 200_000_000
+            # The sensor approaches and shifts laterally while the registered
+            # world plane stays fixed. All queries retain gravity-map geometry.
+            self.store.observe("7", stamp, plane(index, **plane_options), [.02 * index, .001 * index, 0])
+        return stamp
+
+    def test_normal_refinement_updates_derived_preserves_tangent_and_duplicates(self):
+        self.set_marks([dict(name="contact", position_m=[.995, 0, 0], normal=[-1, 0, 0]),
+                        dict(name="approach", mode="relative", parent="contact", normal_offset_m=.06)])
+        last = self.refine(tilt=.12)
+        rows = self.store.get(dict(diagnostics=True), snapshot(last))["marks"]
+        self.assertEqual(rows[0]["quality"], "refined_normal")
+        self.assertLess(abs(rows[0]["position_m"][0] - 1), .001)
+        np.testing.assert_allclose(rows[0]["position_m"][1:], [0, 0], atol=1e-12)
+        np.testing.assert_allclose(np.array(rows[0]["position_m"]) - rows[1]["position_m"], [.06, 0, 0])
+        before = self.path.read_bytes()
+        self.assertEqual(self.store.observe("7", last, plane(), [0, 0, 0])["status"], "duplicate")
+        self.assertEqual(before, self.path.read_bytes())
+        self.assertEqual(TaskMarks(self.path).observe("7", last, plane(), [0, 0, 0])["status"], "duplicate")
+        self.assertEqual(len(self.store.surface_models("7")), 1)
+
+    def test_six_and_eight_visible_marks_keep_fresh_evidence_and_scan_groups(self):
+        for count in (6, 8):
+            self.store = TaskMarks(Path(self.directory.name) / f"fair-{count}.json")
+            self.set_marks([dict(name=str(i), position_m=[.997, i * .25, 0], normal=[-1, 0, 0]) for i in range(count)])
+            for scan in range(48):
+                stamp = 1_000_000_000 + scan * 200_000_000
+                points = np.concatenate([plane(seed=scan * 11 + i) + [0, i * .25, 0] for i in range(count)])
+                self.store.observe("7", stamp, points, [0, 0, 0])
+                self.assertLessEqual(len(self.store.active_regions("7")), 4)
+                if scan >= 16:
+                    current = self.store.get({}, snapshot(stamp))["marks"]
+                    self.assertTrue(all(row["state"] == "usable" for row in current), (count, scan, current))
+            rows = self.store.get(dict(diagnostics=True), snapshot(stamp))["marks"]
+            for row in rows:
+                self.assertGreaterEqual(len(row["details"]["surface"]["groups"]), 2, row["name"])
+                self.assertLess(abs(row["position_m"][0] - 1), .001)
+            self.assertEqual(len(self.store.runtime), count)
+
+    def test_more_visible_marks_than_freshness_budget_degrade_truthfully(self):
+        count = 12
+        self.set_marks([dict(name=str(i), position_m=[1, i * .25, 0], normal=[-1, 0, 0]) for i in range(count)])
+        remembered = 0
+        for scan in range(48):
+            stamp = 1_000_000_000 + scan * 200_000_000
+            points = np.concatenate([plane(seed=scan * 13 + i) + [0, i * .25, 0] for i in range(count)])
+            self.store.observe("7", stamp, points, [0, 0, 0])
+            if scan >= 24:
+                rows = self.store.get(dict(diagnostics=True), snapshot(stamp))["marks"]
+                for row in rows:
+                    if row["state"] == "remembered":
+                        remembered += 1
+                        self.assertGreater(stamp - int(row["details"]["last_observation_ns"]), 2_000_000_000)
+        self.assertGreater(remembered, 0)
+        self.assertTrue(all(int(row["details"]["last_observation_ns"]) > 0 for row in rows))
+
+    def test_occluded_remembered_and_repeated_free_space_needs_view(self):
+        self.set_marks([dict(name="contact", position_m=[1, 0, 0], normal=[-1, 0, 0])])
+        last = self.refine()
+        before = self.store.get({}, snapshot(last))["marks"][0]["position_m"]
+        self.store.observe("7", last + 200_000_000, plane(x=.6), [0, 0, 0])
+        hidden = self.store.get({}, snapshot(last + 200_000_000))["marks"][0]
+        self.assertEqual(hidden["state"], "remembered")
+        self.assertEqual(hidden["position_m"], before)
+        for index in range(3):
+            self.store.observe("7", last + (index + 2) * 200_000_000, plane(x=1.15), [0, 0, 0])
+        missing = self.store.get({}, snapshot(last + 800_000_000))["marks"][0]
+        self.assertEqual(missing["state"], "needs_view")
+        self.assertEqual(missing["position_m"], before)
+
+    def test_curvature_and_thin_layers_do_not_flatten_or_jump(self):
+        self.set_marks([dict(name="contact", position_m=[1, 0, 0], normal=[-1, 0, 0])])
+        curved = plane(noise=.0002)
+        curved[:, 0] = 1 + .20 - np.sqrt(.20**2 - curved[:, 1]**2)
+        self.store.observe("7", 1_000_000_000, curved, [0, 0, 0])
+        mark = self.store.get(dict(diagnostics=True), self.snap)["marks"][0]
+        self.assertEqual(mark["state"], "needs_view")
+        self.assertEqual(mark["details"]["surface"]["status"], "curved_surface_unsupported")
+        self.assertEqual(mark["position_m"], [1, 0, 0])
+        mixed = np.concatenate((plane(x=.98, noise=.001), plane(seed=2, x=1.02, noise=.001)))
+        self.store.observe("7", 1_200_000_000, mixed, [0, 0, 0])
+        self.assertEqual(self.store.get({}, self.snap)["marks"][0]["state"], "needs_view")
+        self.assertEqual(self.store.surface_models("7"), [])
+
+    def test_fresh_source_needs_new_groups_and_invalid_inputs_are_atomic(self):
+        self.set_marks([dict(name="contact", position_m=[1, 0, 0], normal=[-1, 0, 0])])
+        last = self.refine()
+        self.store.observe("7", last + 200_000_000, plane(), [0, 0, 0], source_id="new", reset=True)
+        mark = self.store.get(dict(diagnostics=True), snapshot(last + 200_000_000))["marks"][0]
+        self.assertEqual(mark["details"]["surface"]["groups"], [])
+        with self.assertRaises(ValueError):
+            self.store.observe("7", last + 400_000_000, [[float("nan"), 0, 0]], [0, 0, 0])
+        with self.assertRaises(ValueError):
+            self.set_marks([dict(name="bad", position_m=[0, 0, float("inf")])])
+        self.assertEqual(len(self.store.get({}, self.snap)["marks"]), 1)
+
+    def test_pixel_retry_precedes_expired_view_resolution(self):
+        args = dict(request_id="pixel", marks=[dict(name="p", mode="fixed", view_ref="view", pixel=[10, 20])])
+        def resolve(value):
+            return dict(name=value["name"], mode="fixed", frame="map", position_m=[1, 2, 3])
+        result = self.store.set(args, self.snap, resolve_pixel=resolve)
+        with patch.object(self, "assertFalse", side_effect=AssertionError("should not resolve")):
+            self.assertEqual(result, self.store.set(args, snapshot(session="8"), resolve_pixel=lambda value: self.assertFalse(True)))
+
+    def test_fresh_scene_required_and_windows_replace_retried(self):
+        stale = dict(self.snap, fresh=False)
+        with self.assertRaisesRegex(ValueError, "fresh_scene_required"):
+            self.store.set(dict(marks=[dict(name="p", mode="fixed", position_m=[1, 0, 0])]), stale)
+        import os
+        actual_replace = os.replace
+        calls = []
+        def transient(a, b):
+            calls.append(1)
+            if len(calls) < 3:
+                raise PermissionError("reader still open")
+            actual_replace(a, b)
+        with patch("task_marks.os.replace", side_effect=transient):
+            self.set_marks([dict(name="p", mode="fixed", position_m=[1, 0, 0])])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(TaskMarks(self.path).get({}, self.snap)["marks"][0]["name"], "p")
+
+    def test_frozen_curved_constraint_keeps_tangent_and_moves_derived_atomically(self):
+        self.set_marks([dict(name="surface", position_m=[1, 0, 0], normal=[-1, 0, 0]),
+                        dict(name="approach", mode="relative", parent="surface", normal_offset_m=.06),
+                        dict(name="fixed", mode="fixed", position_m=[1, 0, 0])])
+        class Frozen:
+            def constraint(self, position_m, normal=None):
+                return dict(status="ok", session="7", version=4, position_m=[1.003, 0, 0],
+                            normal=[-1, 0, 0], model_kind="quadratic", normal_shift_m=-.003)
+        self.store.refine(Frozen())
+        rows = {m["name"]: m for m in self.store.get({}, self.snap)["marks"]}
+        np.testing.assert_allclose(rows["surface"]["position_m"], [1.003, 0, 0])
+        np.testing.assert_allclose(rows["approach"]["position_m"], [.943, 0, 0])
+        self.assertEqual(rows["fixed"]["position_m"], [1, 0, 0])
+        self.assertEqual(rows["surface"]["quality"], "refined_quadratic")
+        revision = self.store.data["revision"]
+        self.assertEqual(self.store.refine(Frozen())["updated"], 0)
+        self.assertEqual(self.store.data["revision"], revision)
+        class InvalidFrozen(Frozen):
+            def constraint(self, position_m, normal=None):
+                result = super().constraint(position_m, normal)
+                result["position_m"][1] += .003
+                return result
+        with self.assertRaisesRegex(ValueError, "invalid constrained"):
+            self.store.refine(InvalidFrozen())
+        self.assertEqual(self.store.data["revision"], revision)
+
+    def test_background_surface_model_and_marks_share_frozen_constraint(self):
+        from task_surface_map import SurfaceMap
+        rng = np.random.default_rng(90)
+        model = SurfaceMap(max_patches=96, patches_per_frame=96, fits_per_frame=16)
+        for index in range(24):
+            points = np.column_stack((1.26 + rng.normal(0, .003, 1400), rng.uniform(.02, .58, 1400), rng.uniform(.02, .58, 1400)))
+            model.observe("7", 1_000_000_000 + index * 600_000_000, points, [0, 0, .3])
+        self.set_marks([dict(name="target", position_m=[1.257, .3, .3], normal=[-1, 0, 0])])
+        frozen = model.freeze("7")
+        expected = frozen.constraint([1.257, .3, .3], normal=[-1, 0, 0])
+        self.assertEqual(expected["status"], "ok")
+        report = self.store.refine(frozen)
+        self.assertEqual(report["model_version"], expected["version"])
+        result = self.store.get({}, self.snap)["marks"][0]
+        np.testing.assert_allclose(result["position_m"], expected["position_m"])
+        np.testing.assert_allclose(result["position_m"][1:], [.3, .3], atol=1e-12)
+
+    def test_unsupported_model_restores_recent_independent_same_source_estimate(self):
+        self.set_marks([dict(name="target", position_m=[.997, 0, 0], normal=[-1, 0, 0]),
+                        dict(name="approach", mode="relative", parent="target", normal_offset_m=.06)])
+        last = self.refine()
+        independent = self.store.get({}, snapshot(last))["marks"][0]["position_m"]
+        model = SimpleNamespace(constraint=lambda *a, **k: dict(status="ok", session="7", version=1,
+            position_m=[1.002, 0, 0], normal=[-1, 0, 0], model_kind="plane"))
+        unsupported = SimpleNamespace(constraint=lambda *a, **k: dict(status="unsupported", session="7", version=2))
+        self.store.refine(model)
+        self.assertEqual(self.store.get({}, snapshot(last))["marks"][0]["position_m"], [1.002, 0, 0])
+        self.store.refine(unsupported)
+        result = self.store.get(dict(diagnostics=True), snapshot(last))["marks"]
+        self.assertEqual(result[0]["quality"], "refined_normal")
+        self.assertEqual(result[0]["state"], "usable")
+        np.testing.assert_array_equal(result[0]["position_m"], independent)
+        np.testing.assert_allclose(np.array(result[0]["position_m"]) - result[1]["position_m"], [.06, 0, 0])
+        self.assertFalse(result[0]["details"]["surface"]["external_refinement"])
+        self.store.refine(model)
+        # Advancing source time while the target is occluded cannot restore it.
+        self.store.observe("7", last + 200_000_000, plane(x=.6), [0, 0, 0])
+        self.store.refine(unsupported)
+        hidden = self.store.get({}, snapshot(last + 200_000_000))["marks"][0]
+        self.assertEqual(hidden["state"], "remembered")
+        self.assertEqual(hidden["quality"], "coarse")
+        self.assertEqual(hidden["position_m"], [1.002, 0, 0])
+        # A newly supported scan does not renew a six-second-old estimate.
+        self.store.observe("7", last + 6_000_000_000, plane(), [0, 0, 0])
+        self.store.refine(unsupported)
+        stale = self.store.get({}, snapshot(last + 6_000_000_000))["marks"][0]
+        self.assertEqual(stale["quality"], "coarse")
+        self.assertEqual(stale["position_m"], [1.002, 0, 0])
+        # One scan from another publisher does not reuse the preceding estimate.
+        self.store.observe("7", last + 6_200_000_000, plane(), [0, 0, 0], source_id="replacement")
+        self.store.refine(unsupported)
+        changed = self.store.get(dict(diagnostics=True), snapshot(last + 6_200_000_000))["marks"][0]
+        self.assertNotEqual(changed["quality"], "refined_normal")
+        self.assertNotIn("normal_estimate", changed["details"]["surface"])
+
+    def test_conflict_and_passed_through_require_two_new_groups_before_recovery(self):
+        self.set_marks([dict(name="target", position_m=[.997, 0, 0], normal=[-1, 0, 0])])
+        last = self.refine(count=23)
+        model = SimpleNamespace(constraint=lambda *a, **k: dict(status="ok", session="7", version=2,
+            position_m=[1.002, 0, 0], normal=[-1, 0, 0], model_kind="plane"))
+        conflict = SimpleNamespace(constraint=lambda *a, **k: dict(status="conflict", session="7", version=1))
+        self.store.refine(conflict)
+        retained = self.store.get({}, snapshot(last))["marks"][0]["position_m"]
+        self.store.refine(model)
+        self.assertEqual(self.store.get({}, snapshot(last))["marks"][0]["state"], "needs_view")
+        self.assertEqual(self.store.get({}, snapshot(last))["marks"][0]["position_m"], retained)
+        for index in range(10):
+            stamp = last + (index + 1) * 200_000_000
+            self.store.observe("7", stamp, plane(index), [0, 0, 0])
+            if index < 9:
+                self.assertEqual(self.store.get({}, snapshot(stamp))["marks"][0]["state"], "needs_view")
+        self.assertEqual(self.store.get({}, snapshot(stamp))["marks"][0]["state"], "usable")
+        for index in range(3):
+            self.store.observe("7", stamp + (index + 1) * 200_000_000, plane(x=1.15), [0, 0, 0])
+        self.store.refine(model)
+        gone = self.store.get({}, snapshot(stamp + 600_000_000))["marks"][0]
+        self.assertEqual(gone["state"], "needs_view")
+        self.assertNotEqual(gone["position_m"], [1.002, 0, 0])
+        self.store.observe("7", stamp + 800_000_000, plane(x=.6), [0, 0, 0])
+        self.assertEqual(self.store.get({}, snapshot(stamp + 800_000_000))["marks"][0]["state"], "needs_view")
+        self.store.observe("7", stamp + 1_000_000_000, np.empty((0, 3)), [0, 0, 0])
+        self.assertEqual(self.store.get({}, snapshot(stamp + 1_000_000_000))["marks"][0]["state"], "needs_view")
+
+    def test_reset_clears_independent_support_for_unscheduled_anchors(self):
+        self.set_marks([dict(name=str(i), position_m=[.997, i * .25, 0], normal=[-1, 0, 0]) for i in range(8)])
+        for scan in range(48):
+            stamp = 1_000_000_000 + scan * 200_000_000
+            points = np.concatenate([plane(seed=scan * 11 + i) + [0, i * .25, 0] for i in range(8)])
+            self.store.observe("7", stamp, points, [0, 0, 0])
+        before = self.store.get(dict(diagnostics=True), snapshot(stamp))["marks"]
+        self.assertTrue(all("normal_estimate" in m["details"]["surface"] for m in before))
+        self.store = TaskMarks(self.path)
+        committed = int(self.store.data["observations"]["7:registered"])
+        reset = self.store.observe("7", committed, points, [0, 0, 0], reset=True)
+        self.assertEqual(reset["status"], "duplicate")
+        self.assertEqual(reset["updated"], 8)
+        discarded = TaskMarks(self.path).get(dict(diagnostics=True), snapshot(stamp))["marks"]
+        self.assertTrue(all(m["details"]["last_observation_ns"] == "0" for m in discarded))
+        self.assertTrue(all(m["details"]["surface"]["groups"] == [] for m in discarded))
+        revision = self.store.data["revision"]
+        self.store.observe("7", committed, points, [0, 0, 0], reset=True)
+        self.assertEqual(self.store.data["revision"], revision)
+        self.store.observe("7", stamp + 200_000_000, points, [0, 0, 0])
+        rows = self.store.get(dict(diagnostics=True), snapshot(stamp + 200_000_000))["marks"]
+        self.assertTrue(all(m["details"]["surface"]["groups"] == [] for m in rows))
+        self.assertTrue(all("normal_estimate" not in m["details"]["surface"] for m in rows))
+        self.assertTrue(all(m["quality"] == "coarse" for m in rows))
+        self.assertEqual(sum(m["details"]["last_observation_ns"] == "0" for m in rows), 4)
+
+    def test_known_rigid_group_rotation_updates_unobserved_members_and_relative(self):
+        coords = [[1, 0, 0], [1, .1, 0], [1, 0, .1], [1, .1, .1], [1, .04, .03]]
+        marks = [dict(name=str(i), mode="rigid", group="door", position_m=p, normal=[-1, 0, 0]) for i, p in enumerate(coords)]
+        marks.append(dict(name="approach", mode="relative", parent="4", normal_offset_m=.06))
+        self.set_marks(marks)
+        angle = .2
+        rotate = np.array([[np.cos(angle), -np.sin(angle), 0], [np.sin(angle), np.cos(angle), 0], [0, 0, 1]])
+        target = np.array(coords) @ rotate.T + [.05, -.05, 0]
+        update = [dict(name=str(i), mode="rigid", group="door", position_m=p.tolist()) for i, p in enumerate(target[:4])]
+        result = self.set_marks(update)
+        self.assertEqual(result["groups"][0]["validation"], "leave_one_out")
+        data = {m["name"]: m for m in self.store.get({}, self.snap)["marks"]}
+        np.testing.assert_allclose(data["4"]["position_m"], target[4], atol=1e-8)
+        np.testing.assert_allclose(data["approach"]["position_m"], target[4] + rotate @ [-.06, 0, 0], atol=1e-8)
+        hidden = {m["name"]: m for m in self.store.get({}, snapshot(4_000_000_000))["marks"]}
+        self.assertEqual(hidden["4"]["state"], "remembered")
+        np.testing.assert_allclose(hidden["4"]["position_m"], target[4], atol=1e-8)
+        update[0]["position_m"][0] += .04
+        rejected = self.set_marks(update)
+        self.assertEqual(rejected["groups"][0]["status"], "rigid_correspondence_conflict")
+        retained = {m["name"]: m for m in self.store.get({}, self.snap)["marks"]}
+        self.assertEqual(retained["4"]["state"], "needs_view")
+        np.testing.assert_allclose(retained["4"]["position_m"], target[4], atol=1e-8)
+
+    def test_collinear_rigid_correspondences_reject(self):
+        marks = [dict(name=str(i), mode="rigid", group="line", position_m=[1, i * .1, 0]) for i in range(3)]
+        self.set_marks(marks)
+        for m in marks:
+            m["position_m"][0] += .05
+        result = self.set_marks(marks)
+        self.assertEqual(result["groups"][0]["status"], "rigid_correspondences_collinear")
+        self.assertTrue(all(m["state"] == "needs_view" for m in result["marks"]))
+
+
+class ObservationTests(unittest.TestCase):
+    def admit(self, q, stamp, session="7", tracking=True):
+        pose = [0, 0, 0, 0, 0, 0, 1]
+        q.add("cloud", stamp, np.array([[1, 2, 3], [4, 5, 6]], dtype="<f4"))
+        q.add("session", stamp, (session, pose))
+        q.add("health", stamp, tracking)
+        q.add("odom", stamp, pose)
+        q.add("lidar", stamp, [.01, .02, .30, 0, 0, 0, 1])
+
+    def test_binary_payload_cursors_gaps_and_restart(self):
+        q = ObservationQueue()
+        self.assertEqual(q.read()[0]["Observation-Status"], "idle")
+        for i in range(10):
+            self.admit(q, i + 1)
+        headers, payload = q.read()
+        self.assertEqual(headers["Observation-Sequence"], "10")
+        np.testing.assert_equal(np.frombuffer(payload, dtype="<f4").reshape(-1, 3), [[1, 2, 3], [4, 5, 6]])
+        self.assertEqual(q.read(1)[0]["Observation-Status"], "gap")
+        self.assertEqual(q.read(10)[0]["Observation-Status"], "idle")
+        generation = q.generation
+        q.reset("restart")
+        self.admit(q, 20)
+        self.assertEqual(q.read(10, generation)[0]["Observation-Status"], "reset")
+        self.assertEqual(q.read(10)[0]["Observation-Status"], "reset")
+
+    def test_join_health_session_and_budget(self):
+        q = ObservationQueue()
+        self.admit(q, 1, tracking=False)
+        self.assertEqual(q.read()[0]["Observation-Status"], "idle")
+        self.admit(q, 2)
+        generation = q.generation
+        self.admit(q, 3, session="8")
+        self.assertNotEqual(generation, q.generation)
+        # Session change clears unmatched old-source components. The next full
+        # aligned tuple provides the first usable scan in the new generation.
+        self.admit(q, 4, session="8")
+        self.assertEqual(q.read()[0]["Session"], "8")
+        for i in range(20):
+            q.add("cloud", 100 + i, np.zeros((90000, 3), dtype="<f4"))
+        self.assertLessEqual(sum(v.get("cloud", np.empty(0)).nbytes for v in q.pending.values()), q.BUDGET)
+
+    def test_cloud_layout_and_foxy_single_argument_callback(self):
+        fields = [SimpleNamespace(name=name, offset=index * 4, datatype=7, count=1) for index, name in enumerate("xyz")]
+        message = SimpleNamespace(height=1, width=2, point_step=16, row_step=32, is_bigendian=False,
+                                  data=np.array([[1, 2, 3, 99], [4, 5, 6, 98]], dtype="<f4").tobytes(), fields=fields)
+        np.testing.assert_equal(cloud_xyz(message), [[1, 2, 3], [4, 5, 6]])
+        message.is_bigendian = True
+        with self.assertRaises(ValueError):
+            cloud_xyz(message)
+        stream = ObservationStream.__new__(ObservationStream)
+        ObservationQueue.__init__(stream)
+        stream.endpoints = None
+        callback = stream._callback("cloud")
+        self.assertEqual(len(inspect.signature(callback).parameters), 1)
+        callback(message)
+        stream.endpoints = {"cloud": "unique"}
+        stream.started = 0
+        stream.node = SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=1_000_000_000)))
+        health = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0), frame_id="map"), tracking_valid=True)
+        stream._callback("health")(health)
+        self.assertIs(stream.pending[1_000_000_000]["health"], True)
+        health.header.frame_id = "wrong"
+        stream._callback("health")(health)
+        self.assertEqual(len(stream.pending), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

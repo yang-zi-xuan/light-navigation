@@ -1,0 +1,176 @@
+"""Independent observation admission must survive stale geometry-directory metadata."""
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock
+from unittest.mock import patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from spatial_task_service import SpatialTasks
+
+
+class ServiceObservationTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.service = SpatialTasks(None, self.directory.name)
+        self.service.marks = Mock()
+        self.service.marks.active_regions.return_value = []
+        self.service.surfaces = Mock()
+        self.service.surfaces.observe.return_value = dict(status='ok', model_count=19)
+        self.scene = dict(session='7', frame='map', fresh=True, directory_age_s=.1, pose_ns='1000000000',
+                          sole_available=True, sole_z_m=-.8, height_m=1.8, horizontal_radius_m=4,
+                          base=dict(position=[0, 0, 0]))
+        self.service.mirror.freeze = lambda: (self.scene, (), 'loading')
+        self.headers = {'X-Spatial-' + k: v for k, v in {
+            'Session': '7', 'Frame': 'map', 'Observation-Points': '3', 'Sensor-Origin': '0,0,.3',
+            'Observation-Stamp-Ns': '1000000000', 'Observation-Source': 'source'}.items()}
+        self.payload = np.array([[1, 0, 0], [9, 0, 0], [1, 0, 3]], dtype='<f4').tobytes()
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def test_directory_fresh_drops_do_not_clear_verified_stream_or_models(self):
+        for index, fresh in enumerate([True, False, False, True, False, True]):
+            self.scene['fresh'] = fresh
+            self.headers['X-Spatial-Observation-Stamp-Ns'] = str(1_000_000_000 + index)
+            self.assertTrue(self.service.accept_observation(self.headers, self.payload, reset=index == 0))
+        calls = self.service.marks.observe.call_args_list
+        self.assertEqual([c.kwargs['reset'] for c in calls], [True, False, False, False, False, False])
+        self.assertEqual(self.service.fusion_resets, 1)
+        self.assertEqual(self.service.observed, 6)
+        self.assertEqual(self.service.surface_models, 19)
+        for call in self.service.surfaces.observe.call_args_list:
+            np.testing.assert_array_equal(call.args[2], [[1, 0, 0]])
+
+    def test_missing_volume_keeps_scans_and_defers_only_surface_reset(self):
+        self.scene['sole_available'] = False
+        self.service.last_surface_observed = 123.
+        self.assertTrue(self.service.accept_observation(self.headers, self.payload, reset=True))
+        self.assertEqual(self.service.last_surface_observed, 0.)
+        self.assertEqual(self.service.surface_volume_skips, 1)
+        self.service.surfaces.observe.assert_not_called()
+        self.assertTrue(self.service.surface_reset_pending)
+        self.scene['sole_available'] = True
+        self.headers['X-Spatial-Observation-Stamp-Ns'] = '1000000001'
+        self.service.accept_observation(self.headers, self.payload)
+        self.assertTrue(self.service.surfaces.observe.call_args.kwargs['reset'])
+        self.assertFalse(self.service.marks.observe.call_args.kwargs['reset'])
+        self.assertFalse(self.service.surface_reset_pending)
+
+    def test_directory_age_and_pose_gap_gate_volume_not_scan_or_reset(self):
+        for key, value in [('directory_age_s', 3.), ('pose_ns', '1')]:
+            self.headers['X-Spatial-Observation-Stamp-Ns'] = str(int(self.headers['X-Spatial-Observation-Stamp-Ns']) + 1)
+            prior = self.scene[key]
+            self.scene[key] = value
+            self.assertTrue(self.service.accept_observation(self.headers, self.payload))
+            self.scene[key] = prior
+        self.assertEqual(self.service.marks.observe.call_count, 2)
+        self.service.surfaces.observe.assert_not_called()
+        self.assertEqual(self.service.fusion_resets, 0)
+
+    def test_session_conflict_defers_without_modifying_estimates(self):
+        self.scene['session'] = '8'
+        self.assertFalse(self.service.accept_observation(self.headers, self.payload))
+        self.service.marks.observe.assert_not_called()
+        self.service.surfaces.observe.assert_not_called()
+        self.assertEqual(self.service.observation_deferred, 1)
+        self.assertEqual(self.service.fusion_resets, 0)
+
+    def test_real_discontinuity_still_resets_both_estimators(self):
+        self.service.accept_observation(self.headers, self.payload, reset=True)
+        self.headers['X-Spatial-Observation-Stamp-Ns'] = '1000000001'
+        self.service.accept_observation(self.headers, self.payload, reset=True)
+        self.assertEqual(self.service.fusion_resets, 2)
+        self.assertTrue(self.service.marks.observe.call_args.kwargs['reset'])
+        self.assertTrue(self.service.surfaces.observe.call_args.kwargs['reset'])
+
+    def test_empty_volume_does_not_refresh_models_or_refine_marks(self):
+        self.service.surfaces.observe.return_value = dict(status='empty_observation', model_count=19)
+        self.service.marks.active_regions.return_value = [dict(name='test')]
+        self.service.last_surface_observed = 123.
+        self.service.accept_observation(self.headers, self.payload)
+        self.assertEqual(self.service.last_surface_observed, 123.)
+        self.service.marks.refine.assert_not_called()
+
+    def test_repeated_and_out_of_order_scans_do_not_refresh_clocks(self):
+        self.service.accept_observation(self.headers, self.payload)
+        times = self.service.last_observed, self.service.last_surface_observed
+        for stamp in ('1000000000', '999999999'):
+            self.headers['X-Spatial-Observation-Stamp-Ns'] = stamp
+            self.assertFalse(self.service.accept_observation(self.headers, self.payload))
+        self.assertEqual(times, (self.service.last_observed, self.service.last_surface_observed))
+        self.assertEqual(self.service.observed, 1)
+        self.assertEqual(self.service.observation_duplicates, 2)
+        self.service.marks.observe.assert_called_once()
+        self.assertFalse(self.service.accept_observation(self.headers, self.payload, reset=True))
+        self.assertTrue(self.service.surface_reset_pending)
+        self.assertEqual(self.service.last_surface_observed, 0.)
+
+    def test_new_write_waits_for_same_session_pose_then_commits_once(self):
+        stale = dict(self.scene, fresh=False, status='stale_pose')
+        ready = dict(self.scene, fresh=True, status='ok')
+        self.service.bridge = Mock()
+        self.service.bridge.snapshot.side_effect = [stale, stale, ready]
+        self.service.mirror.freeze = lambda **_: (dict(stale), (), 'loading')
+        self.service.marks.set.return_value = dict(status='ok')
+        with patch('spatial_task_service.time.sleep'):
+            self.service.call_scene('set_spatial_marks', dict(marks=[]))
+        self.assertEqual(self.service.bridge.snapshot.call_count, 3)
+        self.service.marks.set.assert_called_once()
+        self.assertTrue(self.service.marks.set.call_args.args[1]['fresh'])
+
+    def test_chest_waits_for_aligned_torso_after_map_pose(self):
+        scene = dict(self.scene, fresh=True, status='ok', cloud_complete=True)
+        self.service.mirror.freeze = lambda **_: (dict(scene), (), 'ready')
+        self.service.bridge = Mock()
+        self.service.bridge.snapshot.side_effect = [
+            dict(scene, body={'overlay_allowed': False}), dict(scene, body={'overlay_allowed': True})]
+        self.service.marks.get.return_value = dict(revision='1', marks=[])
+        self.service.views = Mock()
+        self.service.views.render.return_value = (dict(status='ok'), [])
+        with patch('spatial_task_service.time.sleep'):
+            self.service.call_scene('get_spatial_view', dict(view='chest', geometry='raw'))
+        self.assertEqual(self.service.bridge.snapshot.call_count, 2)
+        self.service.views.render.assert_called_once()
+
+    def test_scan_aligned_link_read_waits_until_requested_link_is_valid(self):
+        scene = dict(self.scene, fresh=True, status='ok')
+        self.service.mirror.freeze = lambda **_: (dict(scene), (), 'ready')
+        self.service.bridge = Mock()
+        self.service.bridge.snapshot.return_value = scene
+        self.service.marks.get.return_value = dict(marks=[])
+        with patch('spatial_task_service.time.sleep'), patch('spatial_task_service.map_transform',
+                side_effect=[ValueError('body_unavailable'), np.eye(4)]):
+            self.service.call_scene('get_spatial_marks', dict(frame='body/R_hand_base_link', body_time_basis='scan_aligned'))
+        self.assertEqual(self.service.bridge.snapshot.call_count, 2)
+        self.service.marks.get.assert_called_once()
+
+    def test_epoch_change_during_pose_wait_is_not_rebound(self):
+        changed = dict(self.scene, session='8', fresh=True, status='ok')
+        self.service.bridge = Mock()
+        self.service.bridge.snapshot.return_value = changed
+        self.service.mirror.freeze = lambda **_: (dict(self.scene), (), 'ready')
+        self.service.marks.set.return_value = dict(status='ok')
+        self.service.call_scene('set_spatial_marks', dict(marks=[]))
+        scene = self.service.marks.set.call_args.args[1]
+        self.assertFalse(scene['fresh'])
+        self.assertEqual(scene['status'], 'map_session_changed')
+        self.service.bridge.snapshot.assert_called_once()
+
+    def test_complete_geometry_renders_after_pose_recovers_from_loading(self):
+        scene = dict(self.scene, fresh=False, status='stale_pose', cloud_complete=True)
+        self.service.mirror.freeze = lambda **_: (dict(scene), (), 'loading')
+        self.service.bridge = Mock()
+        self.service.bridge.snapshot.return_value = dict(scene, fresh=True, status='ok')
+        self.service.marks.get.return_value = dict(revision='1', marks=[])
+        self.service.views = Mock()
+        self.service.views.render.return_value = (dict(status='ok'), [])
+        self.service.call_scene('get_spatial_view', dict(geometry='raw'))
+        self.service.views.render.assert_called_once()
+
+
+if __name__ == '__main__':
+    unittest.main()

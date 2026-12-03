@@ -1,0 +1,43 @@
+string frame
+geometry_msgs/Point center
+geometry_msgs/Vector3 half_extent
+uint32 limit
+uint64 expected_session
+uint64 expected_revision
+---
+# Source of positions for this map session.
+string source_kind
+string cloud_topic
+string status
+string frame
+uint64 session
+uint64 revision
+int64 pose_ns
+bool fresh
+bool truncated
+# Scope of the local answer. Unobserved space remains unknown in every state.
+# query_unavailable, no_retained_samples, retained_samples_only, retained_samples_only_truncated.
+string coverage
+# All counts below describe this entire map session, including when a local query fails.
+string counter_scope
+uint32 point_pool_limit
+uint32 bucket_cap
+uint32 stored_points
+uint32 coverage_reserve_slots
+uint64 pool_rejected
+uint64 coverage_reserve_rejected
+uint64 local_detail_replaced
+uint64 new_bucket_replaced
+# Bounded dense-neighbour fallback counters; neighbourhood_replaced includes weak_detail_replaced.
+uint64 neighbourhood_probes
+uint64 neighbourhood_replaced
+uint64 weak_detail_requests
+uint64 weak_detail_replaced
+uint64 measurement_renewed
+# Rejected requests for which the per-frame donor search budget was exhausted.
+uint64 replacement_budget_skipped
+uint64 bucket_rejected
+uint64 index_rejected
+# Input measurements skipped by per-cloud processing budget, before attempting insertion.
+uint64 input_budget_skipped
+g1_spatial_memory/MemoryPoint[] points
