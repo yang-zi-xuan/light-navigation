@@ -30,6 +30,10 @@ INSTALLED_CPU_SCHEDULER = Path('/usr/local/lib/astra-cpu-scheduler/scheduler.py'
 WORKSPACE_CPU_SCHEDULER = Path(__file__).resolve().parent.parent / 'cpu_scheduler/scheduler.py'
 
 
+class CameraBusyError(RuntimeError):
+    """The streamer reported a persistent busy device and completed its cleanup."""
+
+
 def _request(payload, timeout=5):
     context = zmq.Context()
     socket = context.socket(zmq.REQ)
@@ -121,20 +125,37 @@ def _cancel_start(process):
         PID_FILE.unlink(missing_ok=True)
 
 
-def _check_config(status, config):
+def _check_config(status, config, *, skip_existing_conflict=False):
     if config is None:
         return
     sys.path.insert(0, str(ROOT / 'instinct_onboard'))
     from instinct_onboard.policy_config import load_policy_config
     camera = load_policy_config(Path(config))['camera']
-    requested = (int(camera['raw_size'][0]), int(camera['raw_size'][1]), int(camera.get('stream_fps', 60)))
-    depth = next(p for p in status['calibration']['profiles'] if p['stream'] == 'stream.depth')
+    size = camera['raw_size']
+    if not isinstance(size, (list, tuple)) or len(size) != 2:
+        raise ValueError('Camera raw_size must contain width and height')
+    fields = (*size, camera.get('stream_fps', 60))
+    requested = tuple(int(value) for value in fields)
+    if (min(requested) <= 0 or requested[2] % 30
+            or any(isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()) for value in fields)):
+        raise ValueError('Camera dimensions must be positive integers and FPS a positive multiple of 30')
+    depth, = [p for p in status['calibration']['profiles'] if p['stream'] == 'stream.depth']
     actual = (depth['intrinsics']['width'], depth['intrinsics']['height'], depth['fps'])
+    if any(type(value) is not int or value <= 0 for value in actual):
+        raise ValueError('Malformed depth profile in shared camera status')
+    if skip_existing_conflict:
+        owners = status['owners']
+        if (type(status['pid']) is not int or status['pid'] <= 0 or not isinstance(owners, dict)
+                or any(not name or type(pid) is not int or pid <= 0 for name, pid in owners.items())):
+            raise ValueError('Malformed identity in shared camera status')
     if actual != requested:
-        raise RuntimeError('Shared camera depth profile {} differs from requested {}; stop its current users before changing profiles'.format(actual, requested))
+        message = 'Shared camera depth profile {} differs from requested {}'.format(actual, requested)
+        if skip_existing_conflict:
+            raise CameraBusyError(message + '; keeping the existing capture')
+        raise RuntimeError(message + '; stop its current users before changing profiles')
 
 
-def _capture_launch(capture_config):
+def _capture_launch(capture_config, if_free=False):
     """Start the streamer that belongs to this config, including RGB when it supports it."""
     deploy = capture_config.resolve().parents[2]
     script = deploy / 'instinct_onboard/scripts/stream_depth_history.py'
@@ -153,7 +174,12 @@ def _capture_launch(capture_config):
     command = [str(python), '-u', str(script),
                '--config', str(capture_config.resolve()),
                '--raw-bind', 'tcp://127.0.0.1:5556', '--history-bind', 'tcp://127.0.0.1:5557']
-    if '--color-bind' in script.read_text(errors='replace'):
+    source = script.read_text(errors='replace')
+    if if_free:
+        if '--if-free' not in source:
+            raise RuntimeError('Selected camera streamer does not support non-disruptive acquisition: ' + str(script))
+        command.append('--if-free')
+    if '--color-bind' in source:
         command.extend(['--color-bind', color_bind])
     environment = os.environ.copy()
     environment['PYTHONPATH'] = str(deploy / 'instinct_onboard') + os.pathsep + environment.get('PYTHONPATH', '')
@@ -165,7 +191,7 @@ def _capture_launch(capture_config):
     return deploy, command, environment
 
 
-def acquire(owner, pid, config=None):
+def acquire(owner, pid, config=None, *, if_free=False):
     """Register a live owner, starting shared capture only when absent."""
     if not owner or int(pid) <= 0:
         raise ValueError('A nonempty owner and positive PID are required')
@@ -184,13 +210,15 @@ def acquire(owner, pid, config=None):
         if status is not None and status.get('shutting_down'):
             _wait_stopped(status['pid'])
             status = None
-        if status is None:
+        if status is not None:
+            _check_config(status, config, skip_existing_conflict=if_free)
+        else:
             if saved_pid is not None:
                 _wait_stopped(saved_pid)
             LOG_FILE.parent.mkdir(exist_ok=True)
             capture_config = (Path(config).expanduser().resolve() if config is not None
                               else ROOT / 'instinct_onboard/configs/g1_four_policies.yaml')
-            deploy, command, environment = _capture_launch(capture_config)
+            deploy, command, environment = _capture_launch(capture_config, if_free=if_free)
             process = None
             try:
                 with LOG_FILE.open('ab', buffering=0) as log:
@@ -204,20 +232,26 @@ def acquire(owner, pid, config=None):
                     status = _status()
                     if status is not None:
                         break
-                    if process.poll() is not None:
+                    code = process.poll()
+                    if code == os.EX_TEMPFAIL:
+                        raise CameraBusyError('Shared camera is busy.\n' + _log_tail(startup_log_offset))
+                    if code is not None:
                         raise RuntimeError('Shared camera startup failed.\n' + _log_tail(startup_log_offset))
                     time.sleep(0.1)
                 if status is None:
                     raise TimeoutError('Shared camera did not become ready within {} seconds.\n{}'.format(
                         STARTUP_TIMEOUT, _log_tail(startup_log_offset)))
-            except BaseException:
+                # A new child must honor the requested profile in both acquisition modes.
+                _check_config(status, config)
+            except BaseException as failure:
                 if process is not None:
                     try:
                         _cancel_start(process)
                     except Exception as error:
+                        if isinstance(failure, CameraBusyError):
+                            raise RuntimeError('Shared camera startup cleanup failed: {}'.format(error)) from error
                         print('Shared camera startup cleanup: {}'.format(error), file=sys.stderr)
                 raise
-        _check_config(status, config)
         return _request({'op': 'acquire', 'owner': owner, 'pid': int(pid)})
 
 
@@ -248,15 +282,20 @@ def main():
     parser.add_argument('--owner', required=True)
     parser.add_argument('--pid', type=int)
     parser.add_argument('--config', type=Path)
+    parser.add_argument('--if-free', action='store_true', help='Acquire without interrupting native video')
     args = parser.parse_args()
     if args.operation == 'acquire':
         if args.pid is None:
             parser.error('acquire requires --pid')
-        result = acquire(args.owner, args.pid, args.config)
+        try:
+            result = acquire(args.owner, args.pid, args.config, if_free=args.if_free)
+        except CameraBusyError as error:
+            print(error, file=sys.stderr)
+            return os.EX_TEMPFAIL
     else:
         result = release(args.owner)
     print(json.dumps({key: result[key] for key in ('recording', 'owners')}))
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

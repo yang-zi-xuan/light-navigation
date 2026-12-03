@@ -21,6 +21,7 @@ import importlib.metadata
 import json
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -47,6 +48,8 @@ def parse_args():
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--fps", type=int, default=60)
     parser.add_argument("--serial")
+    parser.add_argument("--if-free", action="store_true",
+                        help="Skip an occupied camera without stopping native video or resetting the device")
     parser.add_argument("--frame-id-start", type=int, default=0)
     args = parser.parse_args()
     if not 0 <= args.frame_id_start < 2**63 - 1:
@@ -414,6 +417,10 @@ def camera_occupancy_details(nodes):
     return "; ".join(details)
 
 
+class CameraBusyError(RuntimeError):
+    """Persistent device contention that permits optional collection to skip this camera."""
+
+
 def wait_for_camera_release(nodes, timeout=5):
     """Wait for visible holders to exit; the SDK handles inaccessible/kernel ownership."""
     deadline = time.monotonic() + timeout
@@ -428,7 +435,7 @@ def wait_for_camera_release(nodes, timeout=5):
             print("Waiting for camera device release. " + camera_occupancy_details(nodes), flush=True)
             announced = True
         if time.monotonic() >= deadline:
-            raise RuntimeError("Camera remains in use after %s seconds. " % timeout + camera_occupancy_details(nodes))
+            raise CameraBusyError("Camera remains in use after %s seconds. " % timeout + camera_occupancy_details(nodes))
         time.sleep(0.2)
 
 
@@ -464,13 +471,17 @@ def open_camera_sensors(groups, nodes, cancelled, timeout=5):
                 raise RuntimeError("Camera open failed (%s); cleanup failed: %s" % (error, "; ".join(cleanup_errors))) from error
             if cancelled():
                 raise InterruptedError("Camera startup cancelled") from error
-            busy = (getattr(error, "errno", None) == errno.EBUSY
-                    or "errno=16" in str(error) or "Device or resource busy" in str(error))
+            # pyrealsense2 wraps ioctl failures in RuntimeError and includes errno in its text.
+            sdk_errno = re.search(r"\berrno=(\d+)\b", str(error))
+            code = getattr(error, "errno", None)
+            if code is None and sdk_errno:
+                code = int(sdk_errno.group(1))
+            busy = (code == errno.EBUSY if code is not None else "Device or resource busy" in str(error))
             if not busy:
                 raise
             if time.monotonic() >= deadline:
-                raise RuntimeError("Camera remained busy during %s seconds of open retries. " % timeout
-                                   + camera_occupancy_details(nodes)) from error
+                raise CameraBusyError("Camera remained busy during %s seconds of open retries: %s. " % (timeout, error)
+                                      + camera_occupancy_details(nodes)) from error
             print("Camera device busy; retrying after release. " + camera_occupancy_details(nodes), flush=True)
             time.sleep(0.2)
 
@@ -480,15 +491,23 @@ def capture(args, prepared):
     physical_port = (device.get_info(rs.camera_info.physical_port)
                      if device.supports(rs.camera_info.physical_port) else None)
     video_nodes = camera_video_nodes(device.get_info(rs.camera_info.serial_number), physical_port=physical_port)
+    if args.if_free and video_hub_running(video_nodes=video_nodes):
+        raise CameraBusyError("Native video_hub_pc4 is using the selected camera: " + ", ".join(map(str, video_nodes)))
     wait_for_camera_release(video_nodes)
     calibration = {"name": device.get_info(rs.camera_info.name),
                    "serial": device.get_info(rs.camera_info.serial_number),
                    "firmware": device.get_info(rs.camera_info.firmware_version),
                    "sdk": importlib.metadata.version("pyrealsense2"),
                    "profiles": [], "extrinsics": []}
+    # For opportunistic capture, configure clocks only after acquiring every sensor.
+    # An inaccessible holder may first become visible through an SDK EBUSY.
+    deferred_clock_setup = []
     for sensor, profiles in groups:
         if sensor.supports(rs.option.global_time_enabled):
-            sensor.set_option(rs.option.global_time_enabled, 1)
+            if args.if_free:
+                deferred_clock_setup.append(sensor)
+            else:
+                sensor.set_option(rs.option.global_time_enabled, 1)
         elif sensor.is_depth_sensor():
             raise RuntimeError("Capture-age validation requires RealSense global timestamps")
         if sensor.is_depth_sensor():
@@ -652,6 +671,8 @@ def capture(args, prepared):
     opened, started = [], []
     try:
         opened = open_camera_sensors(groups, video_nodes, lambda: not running)
+        for sensor in deferred_clock_setup:
+            sensor.set_option(rs.option.global_time_enabled, 1)
         for sensor, _ in groups:
             if not running:
                 return
@@ -746,10 +767,9 @@ def capture(args, prepared):
             if isinstance(primary_error, DepthStartupError):
                 primary_error.cleanup_failed = True
             message = "Camera cleanup failed: " + "; ".join(cleanup_errors)
-            if sys.exc_info()[0] is not None:
-                print(message, flush=True)
-            else:
-                raise RuntimeError(message)
+            if primary_error is None or isinstance(primary_error, CameraBusyError):
+                raise RuntimeError(message) from primary_error
+            print(message, flush=True)
 
 
 class DepthStartupError(RuntimeError):
@@ -809,7 +829,7 @@ def capture_with_recovery(args, prepared):
         capture(args, recovered)
 
 
-def video_hub_running(proc_root=Path("/proc")):
+def video_hub_running(proc_root=Path("/proc"), video_nodes=None):
     """Ignore exited video service children that their supervisor has not reaped."""
     for process in proc_root.iterdir():
         if not process.name.isdigit():
@@ -825,8 +845,18 @@ def video_hub_running(proc_root=Path("/proc")):
         fields = fields.split()
         if not separator or not fields:
             raise RuntimeError("Malformed video_hub_pc4 process state")
-        if fields[0] not in {"Z", "X", "x"}:
-            return True
+        if fields[0] in {"Z", "X", "x"}:
+            continue
+        if video_nodes is not None:
+            # The service may drive another camera. Its device argument is visible
+            # even when permissions prevent reading the root process's FD table.
+            try:
+                argv = (process / "cmdline").read_bytes().split(b"\0")
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            if not any(Path(os.fsdecode(arg)) in video_nodes for arg in argv[1:] if arg.startswith(b"/dev/")):
+                continue
+        return True
     return False
 
 
@@ -841,6 +871,11 @@ def main():
     previous_handlers = {sig: signal.signal(sig, cancel_startup) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         prepared = prepare_capture(args)
+        if args.if_free:
+            # Optional capture never interrupts native video or resets a device
+            # which another process could acquire between close and reset.
+            capture(args, prepared)
+            return
         query = subprocess.run(service + ["getservice", "video_hub_pc4"],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5)
         state = query.stdout
@@ -859,7 +894,7 @@ def main():
                 time.sleep(0.1)
         capture_with_recovery(args, prepared)
     finally:
-        primary_failure = sys.exc_info()[0] is not None
+        primary_error = sys.exc_info()[1]
         # Finish restoring the service even if another Ctrl-C arrives during cleanup.
         for sig in previous_handlers:
             signal.signal(sig, signal.SIG_IGN)
@@ -874,14 +909,18 @@ def main():
                         raise RuntimeError("video_hub_pc4 did not restart within 5 seconds")
                     time.sleep(0.1)
         except Exception as error:
-            if primary_failure:
-                print("Camera video service restoration failed: %s" % error, flush=True)
-            else:
+            if primary_error is None or isinstance(primary_error, CameraBusyError):
                 raise
+            print("Camera video service restoration failed: %s" % error, flush=True)
         finally:
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except CameraBusyError as error:
+        # The manager recognizes this status only after sensor and service cleanup.
+        print(error, file=sys.stderr, flush=True)
+        sys.exit(os.EX_TEMPFAIL)

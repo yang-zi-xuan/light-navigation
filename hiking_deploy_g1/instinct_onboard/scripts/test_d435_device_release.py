@@ -4,6 +4,7 @@ import ast
 import errno
 import os
 import queue
+import re
 import sys
 import tempfile
 import threading
@@ -15,6 +16,7 @@ from unittest.mock import Mock, patch
 SCRIPT = Path(__file__).with_name("stream_depth_history.py")
 HELPERS = {
     "camera_video_nodes",
+    "CameraBusyError",
     "camera_device_users",
     "camera_occupancy_details",
     "wait_for_camera_release",
@@ -37,7 +39,7 @@ class Clock:
 def load_api(names=HELPERS, **namespace):
     tree = ast.parse(SCRIPT.read_text())
     tree.body = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
-    api = {"Path": Path, "os": os, "errno": errno, "time": Clock(), "print": Mock()}
+    api = {"Path": Path, "os": os, "errno": errno, "re": re, "time": Clock(), "print": Mock()}
     api.update(namespace)
     exec(compile(tree, str(SCRIPT), "exec"), api)
     return api
@@ -170,7 +172,7 @@ class DeviceOwnershipTests(unittest.TestCase):
     def test_persistent_holder_blocks_startup_with_pid_diagnostic(self):
         api = load_api()
         api["camera_device_users"] = Mock(return_value=([(101, "capture", ["/dev/video0"])], 0))
-        with self.assertRaisesRegex(RuntimeError, "PID 101.*capture"):
+        with self.assertRaisesRegex(api["CameraBusyError"], "PID 101.*capture"):
             api["wait_for_camera_release"]([Path("/dev/video0")], timeout=0.5)
         self.assertLess(api["time"].now, 0.8)
 
@@ -210,10 +212,20 @@ class OpenRetryTests(unittest.TestCase):
         api = self.api()
         sensor = Mock()
         sensor.open.side_effect = RuntimeError("xioctl failed, errno=16")
-        with self.assertRaisesRegex(RuntimeError, "remained busy.*PID 101") as raised:
+        with self.assertRaisesRegex(api["CameraBusyError"], "remained busy.*PID 101") as raised:
             api["open_camera_sensors"]([(sensor, [])], [], lambda: False, timeout=0.5)
         self.assertLessEqual(sensor.open.call_count, 4)
         self.assertIs(raised.exception.__cause__, sensor.open.side_effect)
+
+    def test_other_sdk_errno_is_not_classified_as_busy(self):
+        api = self.api()
+        for text in ("errno=160", "errno=5 Last Error: Device or resource busy"):
+            sensor = Mock()
+            sensor.open.side_effect = RuntimeError(text)
+            with self.subTest(error=text), self.assertRaises(RuntimeError) as caught:
+                api["open_camera_sensors"]([(sensor, [])], [], lambda: False, timeout=0)
+            self.assertIs(caught.exception, sensor.open.side_effect)
+            sensor.open.assert_called_once()
 
     def test_nonbusy_error_does_not_retry_and_releases_partial_open(self):
         api = self.api()
@@ -287,13 +299,14 @@ class CaptureReadinessTests(unittest.TestCase):
         clock = Mock()
         clock.monotonic.side_effect = iter(range(100))
         api = load_api(
-            names={"capture", "DepthStartupError"},
+            names={"capture", "DepthStartupError", "CameraBusyError"},
             rs=rs,
             queue=queue,
             sys=sys,
             importlib=SimpleNamespace(metadata=SimpleNamespace(version=Mock(return_value="test"))),
             time=clock,
             camera_video_nodes=Mock(return_value=[]),
+            video_hub_running=Mock(return_value=False),
             wait_for_camera_release=Mock(),
             open_camera_sensors=Mock(return_value=[depth, color]),
             close_camera_sensors=Mock(return_value=[]),
@@ -303,6 +316,7 @@ class CaptureReadinessTests(unittest.TestCase):
             RecordingServer=Mock(),
         )
         args = SimpleNamespace(
+            if_free=False,
             raw_bind="raw",
             history_bind="history",
             color_bind="color",
@@ -323,6 +337,47 @@ class CaptureReadinessTests(unittest.TestCase):
         api["capture"](args, prepared)
         self.assertEqual(events[0], "ready")
         self.assertTrue(events[1].startswith("Streaming"))
+
+    def test_if_free_preserves_native_capture_and_checks_the_selected_nodes(self):
+        api, args, prepared = self.capture_api()
+        args.if_free = True
+        nodes = [Path("/dev/video4")]
+        api["camera_video_nodes"].return_value = nodes
+        api["video_hub_running"].return_value = True
+        with self.assertRaisesRegex(api["CameraBusyError"], "/dev/video4"):
+            api["capture"](args, prepared)
+        api["video_hub_running"].assert_called_once_with(video_nodes=nodes)
+        api["wait_for_camera_release"].assert_not_called()
+        api["open_camera_sensors"].assert_not_called()
+
+    def test_if_free_with_no_matching_native_user_opens_camera(self):
+        api, args, prepared = self.capture_api()
+        args.if_free = True
+        api["capture"](args, prepared)
+        api["open_camera_sensors"].assert_called_once()
+        api["RecordingServer"].assert_called_once()
+        for sensor, _ in prepared[3]:
+            sensor.set_option.assert_called_once_with("global", 1)
+
+    def test_if_free_leaves_sensor_settings_untouched_on_sdk_contention(self):
+        api, args, prepared = self.capture_api()
+        args.if_free = True
+        api["open_camera_sensors"].side_effect = api["CameraBusyError"]("kernel holder")
+        with self.assertRaises(api["CameraBusyError"]):
+            api["capture"](args, prepared)
+        for sensor, _ in prepared[3]:
+            sensor.set_option.assert_not_called()
+            sensor.start.assert_not_called()
+
+    def test_cleanup_failure_after_busy_open_remains_fatal(self):
+        api, args, prepared = self.capture_api()
+        busy = api["CameraBusyError"]("busy exhausted")
+        api["open_camera_sensors"].side_effect = busy
+        api["close_camera_sensors"].return_value = ["test cleanup failure"]
+        with self.assertRaisesRegex(RuntimeError, "Camera cleanup failed") as raised:
+            api["capture"](args, prepared)
+        self.assertIs(type(raised.exception), RuntimeError)
+        self.assertIs(raised.exception.__cause__, busy)
 
     def test_open_error_never_prints_success_and_still_cleans_up(self):
         api, args, prepared = self.capture_api()

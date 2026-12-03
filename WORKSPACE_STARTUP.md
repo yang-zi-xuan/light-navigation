@@ -70,7 +70,9 @@ bash run_phone_sensors.sh
 bash /home/unitree/astra-navigation/run_phone_sensors.sh --pocket4
 ```
 
-此模式加载 `sensors_phone_pocket4.yaml`，保留相同的旧采集检测与替换流程，不启动 D435 共享采集，也不依赖雷达里程计。完整导航采集配置 `sensors_g1_15_navigation.yaml` 将深度和里程计列为必需数据，启动超时或持续过期会关闭整组采集，因此不用于仅启动手机与 Pocket 4。
+此模式加载 `sensors_phone_pocket4.yaml`，只启动手机与 Pocket 4，沿用现有采集实例的检测和替换流程。
+
+需要同时采集雷达里程计时，使用导航配置和 `run_g1_15_sensors.sh`。D435 已被其他程序独占时，该入口默认移除本次 RealSense 数据流，继续采集手机和里程计。命令末尾加 `--no-depth` 可直接跳过 D435，加 `--require-depth` 可要求相机成功接入。里程计及本次已启用的必需深度流仍受超时检查。完整命令见[日常启动说明](使用说明.md#sonic-planner-实机)。
 
 需要恢复完整联合采集时，退出上述前台采集后再执行 `bash robot_stack.sh start`；若前台雷达运动模式仍在运行，不要执行该联合启动命令，见下文。
 

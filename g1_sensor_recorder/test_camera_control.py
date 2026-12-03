@@ -84,6 +84,26 @@ class CameraLogTests(unittest.TestCase):
                 self.assertNotIn(old.decode("utf-8"), str(caught.exception))
                 self.assertEqual(self.log.read_bytes(), old + current)
 
+    def test_cli_propagates_busy_only_after_successful_child_and_manager_cleanup(self):
+        for code, cleanup_error in ((75, None), (1, None), (75, OSError("PID cleanup failed"))):
+            with self.subTest(code=code, cleanup_error=cleanup_error):
+                child = Mock(pid=1234)
+                child.poll.return_value = code
+                with patch.multiple(camera_control, _status=Mock(return_value=None), _saved_pid=Mock(return_value=None),
+                                    _capture_launch=Mock(return_value=(self.root, ["unused"], {})),
+                                    _cancel_start=Mock(side_effect=cleanup_error)), patch.object(
+                    camera_control.subprocess, "Popen", return_value=child
+                ), patch.object(camera_control.os, "kill"), patch.object(
+                    sys, "argv", ["camera_control.py", "acquire", "--owner", "test", "--pid", "123", "--if-free"]
+                ), patch("builtins.print"):
+                    if code == 75 and cleanup_error is None:
+                        self.assertEqual(camera_control.main(), 75)
+                    else:
+                        with self.assertRaises(RuntimeError) as raised:
+                            camera_control.main()
+                        self.assertIs(type(raised.exception), RuntimeError)
+                    self.assertTrue(camera_control._capture_launch.call_args.kwargs["if_free"])
+
     def test_camera_reset_recovery_can_finish_after_the_previous_startup_limit(self):
         process = Mock(pid=1234)
         process.poll.return_value = None
@@ -134,6 +154,56 @@ class CameraLogTests(unittest.TestCase):
         self.assertEqual(camera_control._saved_pid(), process.pid)
         process.kill.assert_not_called()
 
+    def test_profile_conflict_only_skips_a_healthy_existing_stream(self):
+        profile = {"stream": "stream.depth", "intrinsics": {"width": 848, "height": 480}, "fps": 60}
+        status = {"pid": 234, "owners": {"recording": 1234}, "calibration": {"profiles": [profile]}}
+        config = self.root / "camera.yaml"
+        load = Mock(return_value={"camera": {"raw_size": [640, 480], "stream_fps": 60}})
+        modules = {"instinct_onboard.policy_config": SimpleNamespace(load_policy_config=load)}
+        for if_free in (True, False):
+            for existing in (True, False):
+                with self.subTest(if_free=if_free, existing=existing), patch.dict(sys.modules, modules), patch.multiple(
+                    camera_control, _status=Mock(side_effect=[status] if existing else [None, status]),
+                    _saved_pid=Mock(return_value=None), _save_pid=Mock(), _cancel_start=Mock(), _request=Mock(),
+                    _capture_launch=Mock(return_value=(self.root, ["fake"], {}))
+                ), patch.object(camera_control.os, "kill"), patch.object(camera_control.subprocess, "Popen") as launch:
+                    with self.assertRaisesRegex(RuntimeError, "differs from requested") as raised:
+                        camera_control.acquire("test", 123, config, if_free=if_free)
+                    self.assertIs(type(raised.exception), camera_control.CameraBusyError if if_free and existing else RuntimeError)
+                    camera_control._request.assert_not_called()
+                    self.assertEqual(launch.call_count, int(not existing))
+                    self.assertEqual(camera_control._cancel_start.call_count, int(not existing))
+        self.assertEqual(status["owners"], {"recording": 1234})
+
+    def test_bad_policy_or_status_remains_a_hard_error_with_existing_capture(self):
+        config = self.root / "camera.yaml"
+        # Use the deployment's real YAML/variant loader, leaving device I/O mocked.
+        source = SCRIPT.parent.parent / "hiking_deploy_g1/instinct_onboard/instinct_onboard/policy_config.py"
+        spec = importlib.util.spec_from_file_location("profile_test_policy", source)
+        loader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(loader)
+        good_policy = "policies: {d435_student: {}}\ncamera: {raw_size: [640, 480], stream_fps: 60}\n"
+        profile = {"stream": "stream.depth", "intrinsics": {"width": 848, "height": 480}, "fps": 60}
+        status = {"pid": 234, "owners": {"recording": 1234}, "calibration": {"profiles": [profile]}}
+        for policy_text, state in (
+            ("policies: [", status),
+            (good_policy.replace("[640, 480]", "[-1, 480]"), status),
+            (good_policy.replace("fps: 60", "fps: 31"), status),
+            (good_policy, dict(status, calibration={"profiles": []})),
+            (good_policy, dict(status, calibration={"profiles": [dict(profile, fps="60")]})),
+            (good_policy, dict(status, pid=None)),
+            (good_policy, dict(status, owners={"recording": None})),
+        ):
+            config.write_text(policy_text)
+            with self.subTest(policy=policy_text, status=state), patch.dict(
+                sys.modules, {"instinct_onboard.policy_config": loader}
+            ), patch.object(camera_control, "_status", return_value=state), patch.object(
+                camera_control.os, "kill"
+            ), patch.object(camera_control, "_request") as register:
+                with self.assertRaises((ValueError, loader.yaml.YAMLError)):
+                    camera_control.acquire("test", 123, config, if_free=True)
+                register.assert_not_called()
+
     def test_existing_shared_capture_is_reused_without_spawning_or_cancelling(self):
         status = {"ok": True, "owners": {"recording": 1234}}
         with patch.multiple(camera_control, _status=Mock(return_value=status),
@@ -142,7 +212,8 @@ class CameraLogTests(unittest.TestCase):
         ), patch.object(camera_control.subprocess, "Popen") as launch, patch.object(
             camera_control, "_cancel_start"
         ) as cancel:
-            self.assertEqual(camera_control.acquire("test", 123), status)
+            for if_free in (True, False):
+                self.assertEqual(camera_control.acquire("test", 123, if_free=if_free), status)
         launch.assert_not_called()
         cancel.assert_not_called()
 
@@ -172,6 +243,12 @@ class CameraCpuSchedulingTests(unittest.TestCase):
                     self.assertEqual(command[:5], ['/usr/bin/python3', str(scheduler),
                                                    'run', 'critical-sensors', '--'])
                     self.assertEqual(command[5:8], [str(python), '-u', str(script)])
+                    self.assertNotIn("--if-free", command)
+                    with self.assertRaisesRegex(RuntimeError, "does not support non-disruptive acquisition"):
+                        camera_control._capture_launch(config, if_free=True)
+                    script.write_text('# supports --color-bind and --if-free\n')
+                    self.assertIn("--if-free", camera_control._capture_launch(config, if_free=True)[1])
+                    script.write_text('# supports --color-bind\n')
                     self.assertEqual(command[-2:], ['--color-bind', 'tcp://127.0.0.1:5598'])
                     self.assertEqual(deploy, root)
                     self.assertTrue(environment['PYTHONPATH'].startswith(str(root / 'instinct_onboard')))
