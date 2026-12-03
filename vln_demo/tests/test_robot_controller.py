@@ -155,9 +155,14 @@ class ManualTagTests(unittest.TestCase):
         for text in ('楼梯和坡道没有验证过', '每秒约走 0.5 米', '上限见参数说明'):
             self.assertIn(text, official)
             self.assertNotIn(text, custom)
-        for text in ('双臂仅在官方运控下可用', '雷达负责规划、避障和跟踪'):
-            self.assertIn(text, custom)
-            self.assertIn(text, official)
+        sonic = read_manual('pocket4', 'sonic')
+        for manual in (custom, official, sonic):
+            self.assertIn('雷达负责规划、避障和跟踪', manual)
+            self.assertNotIn('双臂仅在官方运控下可用', manual)
+        self.assertIn('sonic_palm', sonic)
+        self.assertIn('inspire_dfq_move_axis', sonic)
+        self.assertIn('manual_takeover', sonic)
+        self.assertNotIn('robot_arm_step', sonic)
 
     def test_tags_never_reach_the_model_and_the_handoff_holds_every_variant(self):
         source = read_manual_source()
