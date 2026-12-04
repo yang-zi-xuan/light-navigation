@@ -27,6 +27,7 @@ INSTRUCTIONS = read_manual()
 def create_server(runtime):
     session = None
     advertised_controller = None
+    instructions_controller = runtime.controller
 
     async def watch_tools():
         nonlocal advertised_controller
@@ -74,14 +75,24 @@ def create_server(runtime):
         return ListToolsResult(tools=tools)
 
     async def call_tool(ctx, params):
+        nonlocal instructions_controller
         data, images = await runtime.call(params.name, params.arguments or {})
         model_data = compact_codex_result(params.name, data)
+        # MCP initialize is sent once. A tools/list_changed notification alone
+        # cannot replace the previous controller's walking and arm instructions.
+        if instructions_controller != runtime.controller:
+            current = runtime.controller
+            model_data["controller_transition"] = {
+                "previous": instructions_controller, "current": current,
+                "instructions": read_manual(controller=current)}
+            instructions_controller = current
         content = [TextContent(type="text", text=json.dumps(model_data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))]
         content.extend(ImageContent(type="image", data=frame["data"], mimeType=frame["mime_type"])
                        for frame in images)
         return CallToolResult(content=content, isError=not bool(data.get("ok")))
 
-    return Server("longan-robot", version="1.0.0", instructions=read_manual(controller=runtime.controller),
+    return Server("longan-robot", version="1.0.0", instructions=read_manual(controller=runtime.controller)
+                  + "\n会话中运控切换后，按最新工具清单和工具回执 controller_transition.instructions 中的说明操作。",
                   lifespan=lifespan,
                   get_tool_input_schema=lambda name: (getattr(runtime, "tools", None) or TOOLS).get(name, {}).get("inputSchema"),
                   on_list_tools=list_tools, on_call_tool=call_tool)

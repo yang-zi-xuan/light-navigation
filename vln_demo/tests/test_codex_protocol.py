@@ -165,8 +165,14 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                             'segments': [{'forward_m': .3}], 'observation_token': old_token}
                     refused = payload(await client.call_tool('robot_move', args))
                     self.assertEqual(refused['error'], 'observation_controller_changed')
+                    profile = refused['controller_transition']
+                    self.assertEqual((profile['previous'], profile['current']), ('custom', 'official'))
+                    self.assertIn('## 手臂', profile['instructions'])
+                    self.assertNotIn('## SONIC 手臂', profile['instructions'])
                     self.assertFalse(robot.backend.motions())
-                    args['observation_token'] = payload(await client.call_tool('robot_status', {}))['observation_token']
+                    active = payload(await client.call_tool('robot_status', {}))
+                    self.assertNotIn('controller_transition', active)
+                    args['observation_token'] = active['observation_token']
                     self.assertTrue(payload(await client.call_tool('robot_move', args))['accepted'])
                     sent, = robot.backend.motions()
                     self.assertEqual(sent['controller'], 'official')
