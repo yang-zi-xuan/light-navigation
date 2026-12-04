@@ -37,3 +37,9 @@ tool_timeout_sec = 120
 
 [mcp_servers.g1_spatial_memory.env]
 G1_SPATIAL_TASK_URL = "http://127.0.0.1:9228"
+
+[mcp_servers.g1_voice]
+command = "bash"
+args = ["/home/unitree/astra-navigation/vln_demo/run_g1_voice.sh", "mcp"]
+startup_timeout_sec = 10
+tool_timeout_sec = 40

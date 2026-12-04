@@ -280,6 +280,8 @@ LONGAN_POCKET_CAMERA=pocket3 bash /home/unitree/astra-navigation/vln_demo/run_co
 
 该命令由客户端启动，直接在终端运行会等待 MCP 输入。导航模型使用 [CODEX.md](vln_demo/CODEX.md) 与挂载工具，无需重复粘贴启动手册。
 
+G1 的本地中文识别和扬声器播报由独立的 `g1_voice` 提供。启动命令和 USB 麦克风配置见 [G1 语音工具](vln_demo/G1_VOICE.md)。
+
 雷达启动后可查看网页控制台。Windows 另开一个终端建立转发：
 
 ```powershell
