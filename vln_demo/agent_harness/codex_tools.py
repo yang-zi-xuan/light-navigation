@@ -231,6 +231,9 @@ def catalogue(camera=None, controller=None):
             angle: [other for other in angles if other != angle] for angle in angles}
         if controller == "sonic":
             arm_input = tools["robot_arm_move"]["inputSchema"]
+            arm_input["properties"]["wait_timeout_s"] = {
+                "type": "number", "minimum": 0, "maximum": 30, "default": 0,
+                "description": "接纳后等待实测掌位到达的最长秒数。0 立即返回。超时返回实测误差进展；目标仍可查询或释放。"}
             arm_input["properties"]["speed_m_s"].update(
                 maximum=0.6, description="可选，掌心移动速度上限，单位 m/s。省略时采用 SONIC 默认掌速。")
             arm_input["required"].append("reference_point")

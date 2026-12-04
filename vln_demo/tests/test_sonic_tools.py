@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import math
@@ -144,6 +145,94 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reached["completed"])
         self.assertEqual(reached["feedback"]["feedback_source"], "joint_fk")
         self.assertNotIn("arm_submit", [call.get("op") for call in self.bridge_requests])
+
+    async def test_bounded_wait_reports_real_fk_progress_and_does_not_change_identity(self):
+        args = self.args()
+        first = await self.tool("robot_arm_move", args)
+        rid = first["command_id"]
+        hand = self.sonic.hands["left"]
+        hand.update(feedback_sample_tick=10)
+        hand["measured_pose"].update(frame_id="pelvis", reference_point="sonic_palm",
+                                     position_m=[.1, .1, -.1])
+        wait = asyncio.create_task(self.tool("robot_arm_move", {**args, "wait_timeout_s": 2}))
+        for _ in range(100):
+            if self.runtime.records["hand1"]["receipt"].get("position_residual_m"):
+                break
+            await asyncio.sleep(.01)
+        self.assertIn("position_residual_m", self.runtime.records["hand1"]["receipt"])
+        hand["feedback_sample_tick"] = 11
+        hand["measured_pose"]["position_m"] = [.2, .1, -.1]
+        self.sonic.requests[rid].update(status="reached", reason="measured_joint_fk")
+        result = compact_codex_result("robot_arm_move", await asyncio.wait_for(wait, 2.5))
+        self.assertEqual(result["wait_outcome"], "reached", result)
+        self.assertTrue(result["completed"])
+        self.assertTrue(result["replayed"])
+        self.assertEqual(result["wait_progress"]["distinct_joint_samples"], 2)
+        self.assertAlmostEqual(result["wait_progress"]["position_error_reduction_m"], .1)
+        self.assertEqual(sum(c["op"] == "arm_move" for c in self.sonic.calls), 1)
+        self.assertNotIn("wait_timeout_s", next(c for c in self.sonic.calls if c["op"] == "arm_move"))
+
+    async def test_bounded_wait_timeout_and_shadow_never_certify_motion(self):
+        hand = self.sonic.hands["left"]
+        hand.update(feedback_sample_tick=3)
+        hand["measured_pose"].update(frame_id="pelvis", reference_point="sonic_palm")
+        args = self.args()
+        result = await self.tool("robot_arm_move", {**args, "wait_timeout_s": .24})
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["completed"])
+        self.assertEqual(result["wait_outcome"], "timeout")
+        self.assertEqual(result["wait_progress"]["distinct_joint_samples"], 1)
+        self.assertEqual(result["status"], "tracking")
+        self.assertEqual(sum(c["op"] == "arm_move" for c in self.sonic.calls), 1)
+        self.assertFalse(any(c["op"] in ("arm_cancel", "arm_release", "stop") for c in self.sonic.calls))
+        self.sonic.shadow = True
+        preview = await self.tool("robot_arm_move", {**self.args("shadow"), "preview": True, "wait_timeout_s": 2})
+        self.assertEqual(preview["wait_outcome"], "preview_only")
+        self.assertFalse(preview["completed"])
+
+    async def test_bounded_wait_preserves_release_and_emergency_stop(self):
+        wait = asyncio.create_task(self.tool("robot_arm_move", {**self.args(), "wait_timeout_s": 3}))
+        for _ in range(100):
+            if self.sonic.requests:
+                break
+            await asyncio.sleep(.01)
+        self.assertTrue(self.sonic.requests)
+        release = await asyncio.wait_for(self.tool("robot_arm_release", {"request_id": "release", "reason": "test"}), .8)
+        self.assertTrue(release["accepted"])
+        stop = await asyncio.wait_for(self.tool("robot_stop", {"reason": "interrupt"}), .8)
+        self.assertTrue(stop["ok"])
+        result = await asyncio.wait_for(wait, .8)
+        self.assertEqual(result["wait_outcome"], "cancelled")
+        self.assertFalse(result["completed"])
+
+    async def test_bounded_wait_validates_limits_before_motion(self):
+        for invalid in (True, -1, 31, float("nan")):
+            result = await self.tool("robot_arm_move", {**self.args(), "wait_timeout_s": invalid})
+            self.assertFalse(result["ok"])
+        self.assertFalse(self.sonic.calls)
+        _, official = catalogue("none", "official")
+        self.assertNotIn("wait_timeout_s", official["robot_arm_move"]["inputSchema"]["properties"])
+
+    async def test_stop_acknowledged_before_arm_dispatch_reply_remains_terminal(self):
+        dispatched, deliver_ack = asyncio.Event(), asyncio.Event()
+        real_rpc = self.runtime.sonic_rpc
+
+        async def delayed_ack(payload, timeout_ms=800):
+            reply = await real_rpc(payload, timeout_ms)
+            if payload["op"] == "arm_move":
+                dispatched.set()
+                await deliver_ack.wait()
+            return reply
+
+        with patch.object(self.runtime, "sonic_rpc", delayed_ack):
+            wait = asyncio.create_task(self.tool("robot_arm_move", {**self.args(), "wait_timeout_s": 2}))
+            await asyncio.wait_for(dispatched.wait(), .8)
+            stop = await self.tool("robot_stop", {"reason": "during acknowledgement"})
+            deliver_ack.set()
+            result = await asyncio.wait_for(wait, .8)
+        self.assertTrue(stop["ok"])
+        self.assertEqual((result["wait_outcome"], result["status"]), ("cancelled", "cancelled"))
+        self.assertFalse(result["completed"])
 
     async def test_shadow_and_manual_preemption_fail_closed(self):
         self.manual = True

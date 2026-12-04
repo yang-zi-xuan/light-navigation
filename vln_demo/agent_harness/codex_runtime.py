@@ -1752,6 +1752,68 @@ class RobotRuntime:
         return data, images
 
     async def submit_sonic_arm(self, tool, args):
+        # Waiting is a per-call observation preference. It must never change
+        # the stored command signature or send the same relative target twice.
+        args = dict(args)
+        wait_s = args.pop("wait_timeout_s", 0)
+        result = await self.dispatch_sonic_arm(tool, args)
+        if not wait_s or "command_id" not in result:
+            return result
+        if result.get("shadow"):
+            return {**result, "wait_outcome": "preview_only"}
+
+        record = self.records[args["request_id"]]
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        deadline = start + wait_s
+        replayed = result.get("replayed")
+        last_tick = first_error = best_error = latest_error = None
+        samples = 0
+        # Dispatch has released arm_lock. Another task can stop, release, or
+        # replace the target at any time. Only status is polled here.
+        while True:
+            tick = _joint_sample_tick(result.get("feedback"))
+            residual = result.get("position_residual_m")
+            if (tick is not None and residual is not None and
+                    (last_tick is None or 0 < (tick - last_tick) % 2**32 < 2**31)):
+                latest_error = math.hypot(*residual)
+                if samples == 0:
+                    first_error = best_error = latest_error
+                best_error = min(best_error, latest_error)
+                last_tick = tick
+                samples += 1
+            if result.get("completed") and result.get("status") == "reached":
+                outcome = "reached"
+                break
+            if record.get("closed"):
+                result = record["receipt"]
+                outcome = result["status"]
+                break
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                outcome = "timeout"
+                break
+            try:
+                result = await asyncio.wait_for(self.sonic_arm_query(record), timeout=remaining)
+            except asyncio.TimeoutError:
+                outcome = "timeout"
+                break
+            if not record.get("closed") and not result.get("completed"):
+                await asyncio.sleep(min(.1, max(0.0, deadline - loop.time())))
+
+        progress = {"distinct_joint_samples": samples, "elapsed_s": round(loop.time() - start, 3)}
+        if samples:
+            progress.update(first_position_error_m=first_error, last_position_error_m=latest_error,
+                            best_position_error_m=best_error,
+                            position_error_reduction_m=first_error - latest_error)
+        result = {**result, "wait_outcome": outcome, "wait_progress": progress}
+        if replayed:
+            result["replayed"] = True
+        if outcome == "timeout":
+            result.update(ok=False, completed=False, error="sonic_palm_wait_timeout")
+        return result
+
+    async def dispatch_sonic_arm(self, tool, args):
         release = tool == "robot_arm_release"
         preview = args.get("preview") is True
         request_id = args["request_id"]
@@ -1832,6 +1894,10 @@ class RobotRuntime:
             self.records[request_id] = record
             self.save()
             reply = await self.sonic_rpc(payload)
+            if record.get("closed"):
+                # Stop may be acknowledged while the submitted command's reply
+                # is in flight. Its later acknowledgement cannot reopen motion.
+                return record["receipt"]
             accepted = reply.get("ok") is True and reply.get("accepted") is True
             status = ("accepted" if accepted else
                       "outcome_unknown" if reply.get("transport_unknown") else "rejected")
