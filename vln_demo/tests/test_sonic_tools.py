@@ -8,10 +8,33 @@ import os
 import unittest
 from unittest.mock import MagicMock, patch
 
-from agent_harness.codex_runtime import RobotRuntime
+from agent_harness.codex_runtime import RobotRuntime, _PalmSampleWindow
 from agent_harness.codex_tools import catalogue, validate
 from agent_harness.model_projection import compact_codex_result
 from agent_harness.sonic_outlet import request
+
+
+class PalmSampleWindowTests(unittest.TestCase):
+    def test_full_window_gap_bound_and_stale_endpoint(self):
+        window = _PalmSampleWindow()
+        for t in (0, .5, 1., 1.5):
+            window.observe(t, (.2, 0, 0), .02)
+        self.assertEqual(window.report(1.5)["observation"], "insufficient_continuous_feedback")
+        window.observe(2., (.2, 0, 0), .02)
+        self.assertEqual(window.report(2.)["observation"], "sampled_stall")
+        self.assertEqual(window.report(2.501)["observation"], "insufficient_continuous_feedback")
+        window.observe(2.501, (.2, 0, 0), .02)
+        self.assertEqual(window.report(2.501)["window_distinct_samples"], 1)
+
+    def test_xyz_diagonal_and_all_errors_include_excursions(self):
+        for middle, error in (((0., 0., 0.), .005), ((.0007, .0007, .0007), .025)):
+            window = _PalmSampleWindow()
+            for k in range(9):
+                window.observe(k*.25, middle if k == 4 else (0., 0., 0.), error if k == 4 else .03)
+            self.assertEqual(window.report(2.)["observation"], "no_sampled_stall")
+            for k in range(9, 18):
+                window.observe(k*.25, (0., 0., 0.), .03)
+            self.assertEqual(window.report(4.25)["observation"], "sampled_stall")
 
 
 class FakeSonic:
@@ -182,6 +205,7 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["completed"])
         self.assertEqual(result["wait_outcome"], "timeout")
         self.assertEqual(result["wait_progress"]["distinct_joint_samples"], 1)
+        self.assertEqual(result["wait_progress"]["observation"], "insufficient_continuous_feedback")
         self.assertEqual(result["status"], "tracking")
         self.assertEqual(sum(c["op"] == "arm_move" for c in self.sonic.calls), 1)
         self.assertFalse(any(c["op"] in ("arm_cancel", "arm_release", "stop") for c in self.sonic.calls))
@@ -189,6 +213,40 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         preview = await self.tool("robot_arm_move", {**self.args("shadow"), "preview": True, "wait_timeout_s": 2})
         self.assertEqual(preview["wait_outcome"], "preview_only")
         self.assertFalse(preview["completed"])
+
+    async def test_long_queries_and_wait_report_different_observation_coverage(self):
+        hand = self.sonic.hands["left"]
+        hand["measured_pose"].update(frame_id="pelvis", reference_point="sonic_palm")
+        hand["feedback_sample_tick"] = 123
+        args = self.args()
+        first = await self.tool("robot_arm_move", args)
+        self.assertNotIn("wait_progress", first)
+        self.runtime.clock = lambda: 100.
+        await self.tool("robot_query", {"request_id": args["request_id"]})
+        self.runtime.clock = lambda: 111.
+        hand["feedback_sample_tick"] += 1
+        pair = await self.tool("robot_query", {"request_id": args["request_id"]})
+        self.assertEqual(pair["tracking_comparison"]["scope"], "two_observations_only")
+        self.assertEqual(pair["tracking_comparison"]["query_interval_s"], 11.)
+        self.assertNotIn("wait_progress", pair)
+
+        rpc = self.runtime.sonic_rpc
+        async def advancing_status(payload, timeout_ms=800):
+            if payload["op"] == "status":
+                hand["feedback_sample_tick"] += 1
+            return await rpc(payload, timeout_ms)
+        with patch.object(self.runtime, "sonic_rpc", advancing_status):
+            result = await self.tool("robot_arm_move", {**args, "wait_timeout_s": 2.5})
+        progress = result["wait_progress"]
+        self.assertEqual(result["status"], "tracking", result)
+        self.assertFalse(result["completed"])
+        self.assertEqual(result["wait_outcome"], "timeout")
+        self.assertEqual(progress["observation"], "sampled_stall")
+        self.assertGreaterEqual(progress["window_span_s"], 2.)
+        self.assertLessEqual(progress["window_max_gap_s"], .5)
+        self.assertGreater(progress["window_min_position_error_m"], .005)
+        self.assertEqual(progress["position_box_diagonal_m"], 0.)
+        self.assertEqual(sum(c["op"] == "arm_move" for c in self.sonic.calls), 1)
 
     async def test_bounded_wait_preserves_release_and_emergency_stop(self):
         wait = asyncio.create_task(self.tool("robot_arm_move", {**self.args(), "wait_timeout_s": 3}))

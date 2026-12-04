@@ -1,6 +1,6 @@
 """Codex owns decisions; this process only observes, binds and dispatches tools.
 
-No model API, task classifier, automatic observation loop or arrival wait lives here.
+Optional bounded status waits observe already submitted requests.
 All RPCs use one-shot sockets in worker threads. Motion receipts are persisted by
 the CLI before dispatch and never retried implicitly.
 """
@@ -14,6 +14,7 @@ import math
 import os
 import time
 import uuid
+from collections import deque
 from types import SimpleNamespace
 
 from .arm_control import valid_arm_step
@@ -108,6 +109,38 @@ def compact_map_geometry(geometry):
         result["view_transform"] = {key: copy.deepcopy(transform[key]) for key in (
             "mode", "source_size_px", "crop_rect_px", "scale_x", "scale_y") if key in transform}
     return result
+
+
+class _PalmSampleWindow:
+    """Apply the archived 2 s plateau criterion to distinct measured palm samples."""
+
+    def __init__(self):
+        self.samples = deque()
+
+    def observe(self, at, position, error):
+        if self.samples and not 0 < at - self.samples[-1][0] <= .5:
+            self.samples.clear()
+        self.samples.append((at, position, error))
+        # Keep one lower bracket for at-2 s, including nonuniform polling.
+        while len(self.samples) > 1 and at - self.samples[1][0] >= 2:
+            self.samples.popleft()
+
+    def report(self, now):
+        samples = self.samples
+        span = samples[-1][0] - samples[0][0] if samples else 0.
+        result = {"observation": "insufficient_continuous_feedback",
+                  "window_distinct_samples": len(samples), "window_span_s": round(span, 3)}
+        if not samples or now - samples[-1][0] > .5 or span < 2:
+            return result
+        axes = zip(*(position for _, position, _ in samples))
+        diagonal = math.hypot(*(max(axis) - min(axis) for axis in axes))
+        min_error = min(error for _, _, error in samples)
+        times = [sample[0] for sample in samples]
+        result.update(observation="sampled_stall" if diagonal <= .001 and min_error > .005
+                      else "no_sampled_stall",
+                      window_max_gap_s=max(b-a for a, b in zip(times, times[1:])),
+                      position_box_diagonal_m=diagonal, window_min_position_error_m=min_error)
+        return result
 
 
 class RobotRuntime:
@@ -1769,6 +1802,8 @@ class RobotRuntime:
         replayed = result.get("replayed")
         last_tick = first_error = best_error = latest_error = None
         samples = 0
+        window = _PalmSampleWindow()
+        received_at = start
         # Dispatch has released arm_lock. Another task can stop, release, or
         # replace the target at any time. Only status is polled here.
         while True:
@@ -1782,6 +1817,9 @@ class RobotRuntime:
                 best_error = min(best_error, latest_error)
                 last_tick = tick
                 samples += 1
+                window.observe(received_at, result["feedback"]["measured_pose"]["position_m"], latest_error)
+            elif tick is None or residual is None:
+                window.samples.clear()
             if result.get("completed") and result.get("status") == "reached":
                 outcome = "reached"
                 break
@@ -1795,6 +1833,7 @@ class RobotRuntime:
                 break
             try:
                 result = await asyncio.wait_for(self.sonic_arm_query(record), timeout=remaining)
+                received_at = loop.time()
             except asyncio.TimeoutError:
                 outcome = "timeout"
                 break
@@ -1802,6 +1841,7 @@ class RobotRuntime:
                 await asyncio.sleep(min(.1, max(0.0, deadline - loop.time())))
 
         progress = {"distinct_joint_samples": samples, "elapsed_s": round(loop.time() - start, 3)}
+        progress.update(window.report(loop.time()))
         if samples:
             progress.update(first_position_error_m=first_error, last_position_error_m=latest_error,
                             best_position_error_m=best_error,
@@ -2065,6 +2105,7 @@ class RobotRuntime:
             return
         result["feedback_sample_relation"] = "distinct_ticks" if tagged else "tick_unavailable"
         result["tracking_comparison"] = {
+            "scope": "two_observations_only", "sample_count": 2,
             "basis": "distinct_lowstate_ticks" if tagged else "query_receipts_only",
             "query_interval_s": round(observed_at - previous_at, 3),
             "palm_displacement_m": math.dist(position, prior["measured_pose"]["position_m"]),
