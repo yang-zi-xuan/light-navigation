@@ -23,6 +23,7 @@ from scene_data import FEEDBACK_HOLD_S, MAP_POSE_HOLD_S
 from body_kinematics import inverse, pose_json, quaternion, transform
 from dfq_feedback import AXES, MAX_AGE_NS, PAIR_NS, FingerModel
 from task_surface import SurfaceObservation
+from task_tool_api import TRACKING_STEP, validate_value
 
 
 def file_operation(operation):
@@ -290,8 +291,11 @@ def query_contact_point(spec, snapshot, output_matrix, frame_error, frame_observ
     except ValueError as error:
         return dict(output, reason=str(error))
     link_in_output = inverse(output_matrix) @ origin
-    point = link_in_output[:3, :3] @ offset + link_in_output[:3, 3]
+    map_point = origin[:3, :3] @ offset + origin[:3, 3]
+    point = output_matrix[:3, :3].T @ (map_point - output_matrix[:3, 3])
     observation = dict(frame_observation, held=bool(retained), fresh=not retained)
+    if snapshot.get("body_time_basis") == "live_arm_held_shape":
+        observation["arm_fresh"] = True
     if retained:
         observation["retained_links"] = retained
     body = snapshot["body"]
@@ -309,13 +313,104 @@ def query_contact_point(spec, snapshot, output_matrix, frame_error, frame_observ
         observation["hand_shape"] = {key: copy.deepcopy(hand[key]) for key in
                                      ("axis_order", "positions_raw", "source", "mapping") if key in hand}
         if snapshot.get("body_time_basis") == "live_arm_held_shape":
-            observation.update(arm_fresh=True, hand_shape_held="body/" + link in (retained or {}),
+            observation.update(hand_shape_held="body/" + link in (retained or {}),
                                fk_basis="current_palm_measured_hand_shape")
         if "position_basis" in row:
             observation["position_basis"] = row["position_basis"]
     return dict(output, status="remembered" if retained else "observed", fresh=not retained,
-                held=bool(retained), position_m=point.tolist(), link_pose=pose_json(link_in_output),
-                observation=observation)
+                held=bool(retained), position_m=point.tolist(), map_position_m=map_point.tolist(),
+                link_pose=pose_json(link_in_output), observation=observation)
+
+
+def sonic_waypoint_palm(side, contact, snapshot):
+    """Reproduce SonicPlanner::threePoint's pelvis-frame wrist site for these encoders."""
+    wrist = side + "_wrist_yaw_link"
+    hand = ("L_" if side == "left" else "R_") + "hand_base_link"
+    observation = contact["observation"]
+    # Finger links qualify only after current_palm_finger has resolved the
+    # verified DFQ chain. The wrist roll/pitch and elbow are upstream of yaw.
+    if contact["link"] not in (wrist, hand) and not (
+            observation.get("hand_side") == side and observation.get("fk_basis") == "current_palm_measured_hand_shape"):
+        raise ValueError("contact_not_on_selected_hand")
+    pelvis = map_transform("body/pelvis", snapshot)
+    palm = inverse(pelvis) @ map_transform("body/" + wrist, snapshot)
+    # These are SONIC's kOffsets in wrist-yaw axes, not URDF hand-base origins.
+    offset = [.18, -.025 if side == "left" else .025, 0.]
+    position = (palm[:3, 3] + palm[:3, :3] @ offset).tolist()
+    x, y, z, w = quaternion(palm)
+    return position, [w, x, y, z]
+
+
+def waypoint_step(args, result, marks, snapshot):
+    """Bound the pelvis translation to a static waypoint using this single query's FK."""
+    spec = args["tracking_step"]
+    validate_value(TRACKING_STEP, spec, "tracking_step")
+    name = spec["name"]
+    step = dict(status="unavailable", name=name, frame=result["frame"])
+    if result["status"] != "ok":
+        return dict(step, reason=result["status"])
+    if "expected_session" not in args:
+        return dict(step, reason="expected_session_required")
+    if result["frame"] != "body/pelvis" or args.get("body_time_basis") != "live_arm_held_shape":
+        return dict(step, reason="live_pelvis_frame_required")
+    frame = result["frame_observation"]
+    if not result.get("map_frame") or not frame["map_fresh"] or frame["map_status"] != "ok":
+        return dict(step, reason="stale_map_pose")
+    contact = result.get("contact_point", {})
+    observation = contact.get("observation", {})
+    if not observation.get("arm_fresh"):
+        return dict(step, reason=contact.get("reason", "live_contact_point_required"))
+    epoch, tick = observation.get("feedback_epoch"), observation.get("joint_tick")
+    if not isinstance(epoch, str) or not epoch or type(tick) is not int or not 0 <= tick < 2**32:
+        return dict(step, reason="arm_sample_unavailable")
+    step["sample"] = dict(feedback_epoch=epoch, joint_tick=tick)
+    hand_sample = observation.get("hand_sample_ns")
+    if hand_sample is not None:
+        step["hand_sample_ns"] = str(hand_sample)
+    if "min_hand_sample_ns" in spec:
+        if hand_sample is None:
+            return dict(step, reason="hand_sample_unavailable")
+        if int(hand_sample) < int(spec["min_hand_sample_ns"]):
+            return dict(step, reason="new_hand_sample_required")
+    previous = spec.get("after_sample")
+    if previous is not None:
+        if epoch != previous["feedback_epoch"]:
+            return dict(step, reason="feedback_epoch_changed")
+        if not 0 < (tick - previous["joint_tick"]) % 2**32 < 2**31:
+            return dict(step, reason="new_arm_sample_required")
+    target = next((item for item in result["marks"] if item["name"] == name), {})
+    if "from_contact" not in target:
+        return dict(step, reason=target.get("reason", "waypoint_unavailable"))
+    if target.get("map_state") not in ("usable", "remembered"):
+        return dict(step, reason=target.get("map_state", "waypoint_unavailable"))
+    # _resolve has already checked this entire dependency chain, including cycles.
+    root = marks[name]
+    while root["mode"] == "relative":
+        root = marks[root["parent"]]
+    if root["mode"] not in ("fixed", "surface"):
+        return dict(step, reason="static_waypoint_required")
+    residual = target["from_contact"]
+    distance = residual["distance_m"]
+    if not math.isfinite(distance):
+        return dict(step, reason="invalid_waypoint_geometry")
+    step["distance_m"] = distance
+    side = spec.get("sonic_side")
+    if side:
+        try:
+            palm, orientation = sonic_waypoint_palm(side, contact, snapshot)
+        except ValueError as error:
+            return dict(step, reason=str(error))
+        step.update(contact_position_m=contact["position_m"], waypoint_position_m=target["position_m"])
+    if distance <= spec["tolerance_m"]:
+        if side:
+            step["sonic_palm_measurement"] = dict(side=side, position_m=palm, orientation_wxyz=orientation)
+        return dict(step, status="within_tolerance")
+    scale = min(1., spec["max_step_m"] / distance)
+    translation = [axis * scale for axis in residual["delta_m"]]
+    if side:
+        step["sonic_palm_target"] = dict(side=side, position_m=np.add(palm, translation).tolist(),
+            orientation_wxyz=orientation, measured_position_m=palm, measured_orientation_wxyz=orientation.copy())
+    return dict(step, status="advance", translation_m=translation)
 
 
 class TaskMarks:
@@ -449,7 +544,11 @@ class TaskMarks:
         if basis not in ("live", "scan_aligned", "live_arm_held_shape"):
             raise ValueError("invalid body_time_basis")
         snapshot = dict(snapshot, body_time_basis=basis)
-        result = dict(status="ok", task=task, revision=str(data["revision"]), session=snapshot.get("session"), frame=frame, marks=[])
+        result = dict(status="ok", task=task, revision=str(data["revision"]), session=snapshot.get("session"),
+                      frame=frame, map_frame=snapshot.get("frame"), marks=[])
+        if "expected_session" in args and session_id(args["expected_session"]) != str(result["session"]):
+            reason = "map_session_changed" if result["session"] and str(result["session"]) != "0" else "map_session_unavailable"
+            return dict(result, status=reason, expected_session=args["expected_session"])
         body = snapshot.get("body") or {}
         result["frame_observation"] = dict(body_time_basis=basis, map_pose_ns=snapshot.get("pose_ns"),
             map_fresh=bool(snapshot.get("fresh")), map_status=snapshot.get("status"),
@@ -474,10 +573,18 @@ class TaskMarks:
             label(name, "name")
             output = dict(name=name, state="unavailable", quality="unknown", position_m=None)
             try:
+                if matrix is None and contact is None:
+                    raise ValueError(frame_error)
+                retained = {} if allow_held else None
+                position, normal, state, quality = self._resolve(name, marks, snapshot, retained=retained)
+                if contact is not None:
+                    # Mark provenance in map is independent of the output frame's pose.
+                    map_state = "remembered" if retained and state == "usable" else state
+                    output.update(map_position_m=position.tolist(), map_state=map_state, map_quality=quality)
                 if matrix is None:
                     raise ValueError(frame_error)
-                retained = dict(reference) if allow_held else None
-                position, normal, state, quality = self._resolve(name, marks, snapshot, retained=retained)
+                if reference:
+                    retained.update(reference)
                 output.update(position_m=(matrix[:3, :3].T @ (position - matrix[:3, 3])).tolist(), state=state, quality=quality)
                 if retained:
                     output.update(state="needs_view" if state=="needs_view" else "remembered",
@@ -489,6 +596,7 @@ class TaskMarks:
                 if contact is not None and contact["position_m"] is not None:
                     delta = np.subtract(output["position_m"], contact["position_m"])
                     output["from_contact"] = dict(delta_m=delta.tolist(), distance_m=float(np.linalg.norm(delta)),
+                                                  map_delta_m=(position - contact["map_position_m"]).tolist(),
                                                   held=bool(retained) or contact["held"], point_basis=contact["point_basis"],
                                                   target_mode=marks[name]["mode"], target_state=output["state"], target_quality=quality)
                     if normal is not None:
@@ -532,7 +640,11 @@ class TaskMarks:
 
     def get(self, args, snapshot):
         with self.lock:
-            return self._query(self.data, args, snapshot, allow_held=True)
+            result = self._query(self.data, args, snapshot, allow_held=True)
+            if "tracking_step" in args:
+                marks = self.data["tasks"].get(result["task"], {})
+                result["tracking_step"] = waypoint_step(args, result, marks, snapshot)
+            return result
 
     def set(self, args, snapshot, resolve_pixel=None):
         with self.lock:

@@ -5,6 +5,7 @@ import copy
 import json
 import math
 import os
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -35,6 +36,20 @@ class PalmSampleWindowTests(unittest.TestCase):
             for k in range(9, 18):
                 window.observe(k*.25, (0., 0., 0.), .03)
             self.assertEqual(window.report(4.25)["observation"], "sampled_stall")
+
+    def test_remaining_three_centimetres_then_progress_and_plateau(self):
+        window = _PalmSampleWindow()
+        for k in range(9):
+            x = .27 + .002 * k
+            window.observe(.25 * k, (x, .1, -.1), .3 - x)
+        advancing = window.report(2.)
+        self.assertEqual(advancing["observation"], "no_sampled_stall")
+        self.assertAlmostEqual(advancing["window_position_error_reduction_m"], .016)
+        for k in range(9, 17):
+            window.observe(.25 * k, (x, .1, -.1), .3 - x)
+        stalled = window.report(4.)
+        self.assertEqual(stalled["observation"], "sampled_stall")
+        self.assertEqual(stalled["window_position_error_reduction_m"], 0.)
 
 
 class FakeSonic:
@@ -122,6 +137,22 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         return {"request_id": rid, "reason": "test", "side": side, "reference_point": "sonic_palm",
                 "x": .2, "y": .1, "z": -.1}
 
+    def spatial_case(self):
+        spec = dict(task="panel", expected_session="7", name="button", max_step_m=.03,
+                    tolerance_m=.004, contact_point=dict(link="L_index_intermediate", site="model_tip"))
+        args = dict(request_id="button1", reason="advance to marked button", side="left",
+                    reference_point="sonic_palm", spatial_target=spec)
+        self.sonic.capabilities["velocity_requested"] = [0, 0, 0]
+        self.sonic.hands["left"].update(feedback_sample_tick=32,
+            measured_pose=dict(frame_id="pelvis", reference_point="sonic_palm", position_m=[.400, .1, .2],
+                               orientation_wxyz=[1., 0., 0., 0.]))
+        target = dict(side="left", position_m=[.420, .1, .2], orientation_wxyz=[-1., 0., 0., 0.],
+                      measured_position_m=[.400, .1, .2], measured_orientation_wxyz=[1., 0., 0., 0.])
+        step = dict(status="advance", frame="body/pelvis", name="button", sample=dict(feedback_epoch="s1", joint_tick=31),
+                    distance_m=.020, contact_position_m=[.5, .1, .2], waypoint_position_m=[.52, .1, .2],
+                    translation_m=[.020, 0, 0], sonic_palm_target=target)
+        return args, step
+
     async def tool(self, name, args):
         data, _ = await self.runtime.call(name, args)
         return data
@@ -168,6 +199,212 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reached["completed"])
         self.assertEqual(reached["feedback"]["feedback_source"], "joint_fk")
         self.assertNotIn("arm_submit", [call.get("op") for call in self.bridge_requests])
+
+    async def test_spatial_snapshot_is_absolute_and_retry_is_idempotent(self):
+        args, step = self.spatial_case()
+        pose = self.sonic.hands["left"]["measured_pose"]
+        with patch("agent_harness.codex_runtime.read_spatial_target", return_value=step) as read:
+            pose["position_m"][0] = .415
+            drifted = await self.tool("robot_arm_move", args)
+            self.assertEqual(drifted["error"], "spatial_palm_pose_changed", drifted)
+            self.assertFalse(drifted["dispatched"])
+            self.assertEqual(drifted["sonic_palm_observation"]["measured_pose"]["position_m"][0], .415)
+            pose["position_m"][0] = .405
+            moved = await self.tool("robot_arm_move", args)
+            self.assertTrue(moved["accepted"], moved)
+            self.assertEqual(moved["tracking_step"], step)
+            replay = await self.tool("robot_arm_move", args)
+            self.assertTrue(replay["replayed"])
+            self.assertEqual(read.call_count, 2)
+        moves = [c for c in self.sonic.calls if c["op"] == "arm_move"]
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moves[0]["position_m"], [.420, .1, .2])
+        self.assertEqual(moves[0]["orientation_wxyz"], step["sonic_palm_target"]["orientation_wxyz"])
+        self.assertNotIn("spatial_target", moves[0])
+
+    async def test_spatial_tolerance_is_a_durable_noop_and_unavailable_is_retryable(self):
+        args, step = self.spatial_case()
+        inside = {k: v for k, v in step.items() if k not in ("translation_m", "sonic_palm_target")}
+        target = step["sonic_palm_target"]
+        inside.update(status="within_tolerance", distance_m=.003,
+                      waypoint_position_m=[.503, .1, .2],
+                      sonic_palm_measurement=dict(side="left", position_m=target["measured_position_m"],
+                                                  orientation_wxyz=target["measured_orientation_wxyz"]))
+        readings = [dict(status="unavailable", reason="new_arm_sample_required"), *[inside] * 5]
+        with patch("agent_harness.codex_runtime.read_spatial_target", side_effect=readings) as read:
+            lost = await self.tool("robot_arm_move", args)
+            self.assertEqual(lost["reason"], "new_arm_sample_required")
+            self.assertFalse(lost["dispatched"])
+            palm = self.sonic.hands["left"]
+            palm["measured_pose"]["position_m"][0] = .415
+            stale = await self.tool("robot_arm_move", args)
+            self.assertEqual(stale["error"], "spatial_palm_pose_changed")
+            palm["measured_pose"]["position_m"][0] = .408
+            outside = await self.tool("robot_arm_move", args)
+            self.assertEqual(outside["error"], "spatial_contact_outside_tolerance")
+            palm["measured_pose"]["position_m"][0] = .400
+            half_angle = math.radians(2.)
+            palm["measured_pose"]["orientation_wxyz"] = [math.cos(half_angle), 0, 0, math.sin(half_angle)]
+            rotated = await self.tool("robot_arm_move", args)
+            self.assertEqual(rotated["error"], "spatial_contact_outside_tolerance")
+            palm["measured_pose"]["orientation_wxyz"] = [1., 0., 0., 0.]
+            palm["feedback_sample_tick"] = 30
+            behind = await self.tool("robot_arm_move", args)
+            self.assertEqual(behind["error"], "sonic_joint_feedback_behind_spatial_sample")
+            palm["feedback_sample_tick"] = 33
+            within = await self.tool("robot_arm_move", {**args, "wait_timeout_s": 1})
+            self.assertEqual(within["wait_outcome"], "within_tolerance")
+            self.assertTrue(within["ok"])
+            self.assertFalse(within["completed"] or within["dispatched"] or within["accepted"])
+            self.runtime = RobotRuntime(controller="sonic", request=self.bridge, sonic_request=self.sonic.request,
+                                        saved=json.loads(json.dumps(self.runtime.export())))
+            self.assertTrue((await self.tool("robot_arm_move", args))["replayed"])
+            self.assertEqual((await self.tool("robot_query", {"request_id": "button1"}))["status"], "within_tolerance")
+            self.assertEqual(read.call_count, 6)
+        self.assertTrue(all(c["op"] == "status" for c in self.sonic.calls))
+
+    async def test_spatial_clearance_limit_applies_from_latest_palm(self):
+        args, step = self.spatial_case()
+        args["spatial_target"]["max_step_m"] = .02
+        self.sonic.hands["left"]["measured_pose"]["position_m"][0] = .395
+        with patch("agent_harness.codex_runtime.read_spatial_target", return_value=step):
+            result = await self.tool("robot_arm_move", args)
+        self.assertEqual(result["error"], "spatial_step_exceeds_current_clearance")
+        self.assertFalse(result["dispatched"])
+        self.assertTrue(all(c["op"] == "status" for c in self.sonic.calls))
+
+    async def test_spatial_revalidates_epoch_stationarity_and_control_after_query(self):
+        for field, value, error in (("walking", .01, "spatial_base_moving"),
+                                    ("manual", True, "sonic_not_ready"),
+                                    ("epoch", 19, "spatial_sonic_epoch_changed"),
+                                    ("ready", False, "sonic_not_ready"),
+                                    ("boot", "boot-2", "spatial_sonic_epoch_changed")):
+            with self.subTest(field=field):
+                self.sonic.motion_epoch = 4
+                self.sonic.boot_id = self.bridge_boot_id = "sonic-boot-1"
+                self.manual, self.sonic.ready = False, True
+                args, step = self.spatial_case()
+                def change(spec, side):
+                    if field == "walking":
+                        self.sonic.capabilities["velocity_requested"] = [0, 0, value]
+                    elif field == "manual":
+                        self.manual = value
+                    elif field == "epoch":
+                        self.sonic.motion_epoch = value
+                    elif field == "ready":
+                        self.sonic.ready = value
+                    else:
+                        self.sonic.boot_id = self.bridge_boot_id = value
+                    return step
+                with patch("agent_harness.codex_runtime.read_spatial_target", change):
+                    result = await self.tool("robot_arm_move", args)
+                self.assertEqual(result["error"], error, result)
+                self.assertFalse(result["dispatched"])
+        self.assertTrue(all(c["op"] == "status" for c in self.sonic.calls))
+
+    async def test_spatial_move_requires_physical_stationary_outlet(self):
+        args, step = self.spatial_case()
+        with patch("agent_harness.codex_runtime.read_spatial_target", return_value=step) as read:
+            self.sonic.shadow = True
+            shadow = await self.tool("robot_arm_move", {**args, "preview": True})
+            self.assertEqual(shadow["error"], "spatial_target_requires_physical_feedback")
+            self.sonic.shadow = False
+            self.sonic.capabilities["velocity_requested"] = [0., .01, 0.]
+            moving = await self.tool("robot_arm_move", args)
+            self.assertEqual(moving["error"], "spatial_base_moving")
+            del self.sonic.capabilities["velocity_requested"]
+            unknown = await self.tool("robot_arm_move", args)
+            self.assertEqual(unknown["error"], "spatial_base_velocity_unavailable")
+            read.assert_not_called()
+            self.sonic.capabilities["walking_available"] = False
+            moved = await self.tool("robot_arm_move", args)
+            self.assertTrue(moved["accepted"], moved)
+            self.assertEqual(moved["scope"], "stationary_sonic_palm")
+            read.assert_called_once()
+
+    async def test_spatial_rejects_stale_ticks_wrong_frame_orientation_and_target(self):
+        for field, error in (("tick", "sonic_joint_feedback_behind_spatial_sample"),
+                             ("missing_tick", "sonic_joint_feedback_unavailable"),
+                             ("frame", "sonic_joint_feedback_unavailable"),
+                             ("wrist", "spatial_palm_pose_changed"),
+                             ("side", "invalid_spatial_palm_target"),
+                             ("goal", "invalid_spatial_palm_geometry")):
+            with self.subTest(field=field):
+                args, step = self.spatial_case()
+                hand = self.sonic.hands["left"]
+                if field == "tick":
+                    hand["feedback_sample_tick"] = 30
+                elif field == "missing_tick":
+                    hand.pop("feedback_sample_tick")
+                elif field == "frame":
+                    hand["measured_pose"]["reference_point"] = "wrist"
+                elif field == "wrist":
+                    half_angle = math.radians(3.)
+                    hand["measured_pose"]["orientation_wxyz"] = [math.cos(half_angle), math.sin(half_angle), 0, 0]
+                elif field == "side":
+                    step["sonic_palm_target"]["side"] = "right"
+                else:
+                    step["sonic_palm_target"]["position_m"][0] = .435
+                with patch("agent_harness.codex_runtime.read_spatial_target", return_value=step):
+                    result = await self.tool("robot_arm_move", args)
+                self.assertEqual(result["error"], error, result)
+                self.assertFalse(result["dispatched"])
+        self.assertTrue(all(c["op"] == "status" for c in self.sonic.calls))
+
+    async def test_spatial_compares_navigation_poses_without_comparing_spatial_session_id(self):
+        args, step = self.spatial_case()
+        live = self.bridge({"op": "lidar_state"}, 800)
+        first = {**live, "map_session_id": "nav-map", "pose": dict(x=1., y=0., yaw=math.pi)}
+        with patch.object(self.runtime, "state", side_effect=[first, live]), \
+                patch("agent_harness.codex_runtime.read_spatial_target", return_value=step):
+            lost = await self.tool("robot_arm_move", args)
+            self.assertEqual(lost["error"], "spatial_navigation_pose_discontinuous")
+        for field, value in (("x", 1.011), ("yaw", math.pi - math.radians(2.1)), ("yaw", -math.pi)):
+            last = {**first, "pose": {**first["pose"], field: value}}
+            with patch.object(self.runtime, "state", side_effect=[first, last]), \
+                    patch("agent_harness.codex_runtime.read_spatial_target", return_value=step):
+                result = await self.tool("robot_arm_move", args)
+            if value == -math.pi:
+                self.assertTrue(result["accepted"], result)
+            else:
+                self.assertEqual(result["error"], "spatial_base_pose_changed", result)
+                self.assertFalse(result["dispatched"])
+
+    async def test_spatial_input_mode_and_uint32_wrap(self):
+        args, step = self.spatial_case()
+        args["spatial_target"]["after_sample"] = dict(feedback_epoch="s1", joint_tick=2**32 - 1)
+        for field in ("x", "y", "z", "relative", "roll_deg", "pitch_deg", "yaw_deg"):
+            invalid = await self.tool("robot_arm_move", {**args, field: False if field == "relative" else 0})
+            self.assertFalse(invalid["ok"])
+        self.assertFalse(self.sonic.calls)
+        with patch("agent_harness.codex_runtime.read_spatial_target", return_value=step):
+            step["sample"]["joint_tick"] = 2**32 - 1
+            duplicate = await self.tool("robot_arm_move", args)
+            self.assertEqual(duplicate["error"], "new_arm_sample_required")
+            step["sample"]["joint_tick"] = 0
+            self.sonic.hands["left"]["feedback_sample_tick"] = 1
+            wrapped = await self.tool("robot_arm_move", args)
+            self.assertTrue(wrapped["accepted"], wrapped)
+
+    async def test_stop_during_spatial_socket_read_prevents_late_motion(self):
+        args, step = self.spatial_case()
+        reading, finished = threading.Event(), threading.Event()
+        def read(spec, side):
+            reading.set()
+            finished.wait(2)
+            return step
+        with patch("agent_harness.codex_runtime.read_spatial_target", read):
+            pending = asyncio.create_task(self.tool("robot_arm_move", args))
+            try:
+                self.assertTrue(await asyncio.to_thread(reading.wait, 1))
+                stopped = await asyncio.wait_for(self.tool("robot_stop", {"reason": "during spatial read"}), .8)
+                self.assertTrue(stopped["ok"])
+            finally:
+                finished.set()
+            result = await pending
+        self.assertEqual(result["error"], "sonic_arm_cancelled_before_dispatch")
+        self.assertFalse(result["dispatched"])
+        self.assertNotIn("arm_move", [c["op"] for c in self.sonic.calls])
 
     async def test_bounded_wait_reports_real_fk_progress_and_does_not_change_identity(self):
         args = self.args()
@@ -236,7 +473,7 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
                 hand["feedback_sample_tick"] += 1
             return await rpc(payload, timeout_ms)
         with patch.object(self.runtime, "sonic_rpc", advancing_status):
-            result = await self.tool("robot_arm_move", {**args, "wait_timeout_s": 2.5})
+            result = await self.tool("robot_query", {"request_id": args["request_id"], "wait_timeout_s": 2.5})
         progress = result["wait_progress"]
         self.assertEqual(result["status"], "tracking", result)
         self.assertFalse(result["completed"])
@@ -245,8 +482,103 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(progress["window_span_s"], 2.)
         self.assertLessEqual(progress["window_max_gap_s"], .5)
         self.assertGreater(progress["window_min_position_error_m"], .005)
+        self.assertEqual(progress["window_position_error_reduction_m"], 0.)
         self.assertEqual(progress["position_box_diagonal_m"], 0.)
         self.assertEqual(sum(c["op"] == "arm_move" for c in self.sonic.calls), 1)
+
+    async def test_wait_query_observes_drift_after_reach_and_poll_deadline_breaks_continuity(self):
+        lookup = {"request_id": "hand1"}
+        wire = (await self.tool("robot_arm_move", self.args()))["command_id"]
+        hand = self.sonic.hands["left"]
+        hand.update(feedback_sample_tick=34)
+        hand["measured_pose"].update(frame_id="pelvis", reference_point="sonic_palm")
+        self.sonic.requests[wire].update(status="reached", reason="measured_joint_fk")
+        self.assertTrue((await self.tool("robot_query", lookup))["completed"])
+
+        self.sonic.requests[wire].update(status="tracking", reason="tracking")
+        hand.update(feedback_sample_tick=35)
+        rpc = self.runtime.sonic_rpc
+        polls = []
+        async def delayed_status(payload, timeout_ms=800):
+            polls.append(payload["op"])
+            if len(polls) == 2:
+                await asyncio.Event().wait()
+            return await rpc(payload, timeout_ms)
+
+        with patch.object(self.runtime, "sonic_rpc", delayed_status):
+            timed_out = await self.tool("robot_query", {**lookup, "wait_timeout_s": .3})
+        self.assertEqual(polls, ["status", "status"])
+        self.assertEqual(timed_out["wait_outcome"], "timeout", timed_out)
+        self.assertTrue(timed_out["current_status_unknown"])
+        self.assertEqual(timed_out["last_known_status"], "tracking")
+        self.assertEqual(timed_out["query_error"], "sonic_status_poll_timeout")
+        self.assertFalse(timed_out["completed"])
+        self.assertNotIn("position_residual_m", timed_out)
+        self.assertNotIn("feedback", timed_out)
+        self.assertEqual(timed_out["wait_progress"]["distinct_joint_samples"], 1)
+        self.assertEqual(timed_out["wait_progress"]["window_distinct_samples"], 0)
+        self.sonic.requests[wire].update(status="reached", reason="measured_joint_fk")
+        self.assertTrue((await self.tool("robot_query", lookup))["current_status_unknown"])
+        hand["feedback_sample_tick"] += 1
+        reached = await self.tool("robot_query", {**lookup, "wait_timeout_s": 1})
+        self.assertEqual(reached["wait_outcome"], "reached")
+        self.assertTrue(reached["completed"])
+        self.assertEqual(sum(c["op"] == "arm_move" for c in self.sonic.calls), 1)
+
+    async def test_wait_query_allows_stop_and_rejects_other_requests(self):
+        lookup = {"request_id": "hand1", "wait_timeout_s": 3}
+        self.assertEqual((await self.tool("robot_query", lookup))["error"], "request_id_unknown")
+        release = await self.tool("robot_arm_release", {"request_id": "release", "reason": "test"})
+        self.assertTrue(release["accepted"])
+        release_wait = await self.tool("robot_query", {**lookup, "request_id": "release"})
+        self.assertEqual(release_wait["error"], "wait_requires_sonic_palm_move")
+        await self.tool("robot_arm_move", self.args())
+        self.sonic.calls.clear()
+        wait = asyncio.create_task(self.tool("robot_query", lookup))
+        for _ in range(100):
+            if self.sonic.calls:
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual(self.sonic.calls[0]["op"], "status")
+        stop = await asyncio.wait_for(self.tool("robot_stop", {"reason": "interrupt query"}), .8)
+        self.assertTrue(stop["ok"])
+        cancelled = await asyncio.wait_for(wait, .8)
+        self.assertEqual(cancelled["wait_outcome"], "cancelled")
+        self.assertFalse(any(c["op"] in ("arm_move", "arm_release") for c in self.sonic.calls))
+
+    async def test_first_status_after_readiness_loss_omits_stale_residual(self):
+        await self.tool("robot_arm_move", self.args())
+        hand = self.sonic.hands["left"]
+        hand.update(feedback_sample_tick=15)
+        hand["measured_pose"].update(frame_id="pelvis", reference_point="sonic_palm")
+        self.sonic.ready = False
+        unknown = await self.tool("robot_query", {"request_id": "hand1"})
+        self.assertEqual(unknown["query_error"], "sonic_joint_feedback_unavailable")
+        self.assertTrue(unknown["current_status_unknown"])
+        self.assertNotIn("position_residual_m", unknown)
+        self.assertNotIn("feedback", unknown)
+
+    async def test_frozen_tick_on_healthy_socket_loses_its_current_residual(self):
+        now = 100.
+        self.runtime.clock = lambda: now
+        await self.tool("robot_arm_move", self.args())
+        hand = self.sonic.hands["left"]
+        hand["measured_pose"].update(frame_id="pelvis", reference_point="sonic_palm")
+        hand["feedback_sample_tick"] = 20
+        lookup = {"request_id": "hand1"}
+        self.assertIn("position_residual_m", await self.tool("robot_query", lookup))
+        for age in (.2, .5):
+            now = 100. + age
+            self.assertEqual((await self.tool("robot_query", lookup))["feedback_sample_relation"], "same_tick")
+        now = 100.501
+        frozen = await self.tool("robot_query", lookup)
+        self.assertEqual(frozen["query_error"], "sonic_joint_sample_stale")
+        self.assertNotIn("position_residual_m", frozen)
+        self.assertTrue((await self.tool("robot_query", lookup))["current_status_unknown"])
+        hand["feedback_sample_tick"] += 1
+        recovered = await self.tool("robot_query", lookup)
+        self.assertEqual(recovered["feedback_sample_relation"], "first_observation")
+        self.assertIn("position_residual_m", recovered)
 
     async def test_bounded_wait_preserves_release_and_emergency_stop(self):
         wait = asyncio.create_task(self.tool("robot_arm_move", {**self.args(), "wait_timeout_s": 3}))

@@ -58,12 +58,26 @@ AI 在这张图上辨认接触处，把下例中的引用和像素换成本次�
 因时手食指可用下面的模型末端做几何估计，左右手分别选择 `L_index_intermediate` 和 `R_index_intermediate`。模型从对应原厂 Link16 网格取远端 Y 极值处顶点的中点，距指节原点约 45.5 mm。实物指腹标定后，改用该指腹在连杆系中的 `offset_m`。每次查询在 `site` 与 `offset_m` 中选一项。
 
 ```json
-{"task":"door","names":["接触处"],"frame":"body/pelvis","body_time_basis":"live_arm_held_shape","contact_point":{"link":"L_index_intermediate","site":"model_tip"}}
+{"task":"door","expected_session":"7","names":["接触处"],"frame":"body/pelvis","body_time_basis":"live_arm_held_shape","contact_point":{"link":"L_index_intermediate","site":"model_tip"}}
 ```
 
 `contact_point.point_basis` 与每个 `from_contact.point_basis` 标出实际参考点。`model_fingertip` 使用网格末端，`link_origin` 使用连杆原点，`link_offset` 使用调用方指定的非零偏移。`from_contact.target_mode` 和 `target_quality` 保留标记类型与质量。粗略面板参考点到指节原点的距离只适合预接近；要读出按键表面间隙，还需定位对应按键及其朝向。
 
 `contact_point.position_m` 给出该点在输出系中的位置。`link_pose.xyz` 和 `link_pose.quat_xyzw` 给出同一输出系中的连杆原点及朝向。有独立测得的指腹三维坐标时，可用这个位姿将指腹变换回连杆系，检验局部偏移。指骨查询的 `contact_point.observation.hand_shape` 随源数据保留六轴顺序、原始读数、来源和映射方法。`position_basis` 记录指骨位置所用的运动学依据。
+
+持续跟踪时把示例中的 `"7"` 换成建标回执返回的 `session` 字符串。指定 `contact_point` 的同一次查询还会给出标记和指端各自的 `map_position_m`，以及两者之差 `from_contact.map_delta_m`。顶层 `map_frame` 是本次地图坐标系的实际名称。机器人转身或平移后，继续在该地图系比较历次误差，再取当次 `frame="body/pelvis"` 的 `delta_m` 给手臂规划。地图会话暂时缺失时，固定会话的查询返回 `map_session_unavailable`。如果换图则返回 `map_session_changed`，即使新图已有同名标记也要先确认目标。
+
+标记的 `map_state` 和 `map_quality` 描述该点在地图中的来源和质量。例如固定按键被手遮挡，腕臂反馈一时中断，仍可读到原世界坐标。此时等待新的腕臂观测再使用 `from_contact`。若 `map_state=needs_view`，需要重观测并确认几何对应关系。若只是暂时遮挡且世界标记仍有效、手臂反馈已更新，就继续按相应目标点的剩余位移接近。预接近点和按钮表面分开命名，抵达预接近点后切换到表面目标。模型指腹已到预期位置而实物效果未出现时，根据新反馈在可信的几何上重新选点，更新同名标记后继续跟踪，并用独立的按键状态或接触反馈确认结果。
+
+要根据本次测量规划一段直线平移，可在查询内指定 `tracking_step`。如下例，调用方已确认到板前接近点有 12 厘米连续净空，用 5 毫米作为该预接近点的到位容差。
+
+```json
+{"task":"door","expected_session":"7","names":["接近处","接触处"],"frame":"body/pelvis","body_time_basis":"live_arm_held_shape","contact_point":{"link":"L_index_intermediate","site":"model_tip"},"tracking_step":{"name":"接近处","max_step_m":0.12,"tolerance_m":0.005}}
+```
+
+`tracking_step.status=advance` 给出骨盆系 `translation_m`，方向从所选指端指向所选标记，长度为实际余量与 `max_step_m` 中的较小者。`within_tolerance` 表示指端到本阶段标记的几何距离已进入容差。到达板前点后，下一次查询选择具体接触处。关节样本重复、倒退、换代，或坐标、腕臂、目标依据不足时，返回 `unavailable` 及 `reason`。换代后先核实当前腕臂与目标状态，再建立新采样基准。此查询适用于 `fixed`、`surface` 及其派生点。净空与接触效果由现场反馈判断。
+
+SONIC 站定接近时，用 `robot_arm_move.spatial_target` 传入以上同一任务、地图会话、标记名、接触点、步长上限和容差。运控入口重新读取空间快照，按同一快照的虚拟掌点和指端余量生成绝对掌目标，避免旧余量叠加到已移动的手掌。只读预看同样的目标时，在 `tracking_step` 中加 `"sonic_side":"left"` 或 `"right"`。原动作跟踪期间用 `robot_query` 等待；下一段把上次动作回执中的 `tracking_step.sample` 原样传入 `spatial_target.after_sample`。若刚改变手形，先在 `contact_point.observation.hand_shape` 核对六轴读数与新手形一致，将该次 `hand_sample_ns` 作为 `min_hand_sample_ns` 传给下一次 `tracking_step` 或 `spatial_target`。保持同一手形时可以复用该手形的实测值。
 
 每个可解析标记的 `from_contact.delta_m` 等于标记坐标减去所选点坐标，`distance_m` 是两点间距。有单位法向的标记还返回法向有符号投影 `normal_component_m` 和切向距离 `tangent_distance_m`。输出坐标系中的三个轴上，`normal_delta_m` 与 `tangent_delta_m` 相加为原始向量。法向朝向自由空间时，指腹位于板前对应负投影。派生接近点的分量以该派生点为原点。未给法向的按键标记只返回原始向量和距离。
 

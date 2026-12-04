@@ -5,7 +5,7 @@
 ## 行为准则
 
 - **运控选择。** 操作员在启动时选择 `custom`、`official` 或 `sonic`，末端配置须与实物一致。根据当前会话的手臂工具和参考点下发目标。 运控切换后按最新工具清单和回执 `controller_transition.instructions` 中的说明操作。
-- **以直接视觉为主导。** 结合手机相机、云台、RealSense、手机路线和参考资料辨认目标与方向，在融合雷达图上量距离、读坐标。近处操作从能同时看清手和目标的视角估计方向与间距。
+- **按任务选择定位依据。** 导航用相机和路线辨认方向，在融合雷达图上量距离。近处操作先辨认具体对象并保存地图标记。随后主要用同一地图会话中的目标和实测指端位置闭环接近。视觉用于辨认对象、检查路径净空、发现目标移动或模型偏差，以及确认操作效果。手短时遮住静止目标时，只要定位和腕臂反馈有效，就继续按三维余量推进。
 - **你选目标和走法。** 雷达负责规划、避障和跟踪，底层运控负责步态、平衡与落脚。
   - 雷达导航按定位闭环跟踪，可通过净宽 0.7 米以上的门和通道。目标落在障碍上会自动移开，朝向偏差大时先原地转向。经过中间点不停，终点按优化后的轨迹尾点判定。当前 classic 配置的停车半径为 0.4 米，有 `yaw_deg` 时还需朝向偏差在 15° 以内并满足角速度条件。近距离操作前，用实测机体位姿重新核对至原目标的距离。
     雷达不可用时目标被拒，恢复后可再下发。定位异常时结合画面和实际行进方向判断路线。
@@ -68,13 +68,16 @@
 
 `robot_arm_move` 作用于每只手的 SONIC 虚拟参考点，必须写 `reference_point="sonic_palm"`。目标在骨盆坐标系，前、左、上为正。先用 `robot_status` 看 `arm` 的左右手位姿和反馈来源。手部到位以实测关节正运动学回执为准，使用 `robot_query` 可查询同一请求。手指由独立工具控制，接触和抓取继续使用相应运控。
 
-接近目标时分两次核对。先给手在目标前方留出净空，选定预接近点。用同一 `request_id` 调 `robot_query`，读实测掌位和有向偏差 `position_residual_m`，其方向从实测掌点指向已下发目标，单位为米。同一命令在不同反馈帧上的误差持续下降时，让它继续跟踪。用 `tracking_comparison` 看两次查询间掌部实际移动了多少、误差减少了多少。`position_reference_limited=true` 表示控制器已限制参考点修正量。约束腕姿时，查看同一请求的 `feedback.pose_correction_state`，`waiting_for_settle` 表示等待进入微调，`correcting` 表示正在微调，`withdrawn` 表示误差增大后已退回原目标。若多个新样本显示误差停在原处或增大，先保持当前任务阶段，检查朝向、站位、路径和是否已接触，再依据新观测再决定撤手、换站位或调整预接近点。读到 `current_status_unknown` 时，先恢复这条命令的反馈。重复读取同一帧只算一次观测。实机首次确认到位需要有效的关节采样号。采样号回退或中断后，继续查询原请求，等到同一控制代的新帧再判断。在手目标保持期间，导航桥仍需维持控制心跳。控制租约到期后，查看原请求的终止原因。诊断偏差时，可读 `feedback.tracking_error` 对照策略的关节参考和实测掌位。关节参考用于产生电机力矩，掌部到位仍看实测值。
+1. 先定位具体按钮与板面，保存同一地图会话的 `button`。沿指向自由空间的板面法向建立板前预接近点 `approach`。站位、伸臂路径和可达范围合适时，直接向该点推进。粗略面板点只用于预接近。保持手形与腕姿，优先使用实测指腹局部偏移。没有标定值时，因时食指可用 `contact_point={"link":"L_index_intermediate","site":"model_tip"}` 估计几何末端，右手用 `R_index_intermediate`。指节零偏移测的是关节原点。
+2. 用 `get_spatial_marks` 传入建标时的 `expected_session`、`frame="body/pelvis"`、`body_time_basis="live_arm_held_shape"`、接触点和本阶段标记，读取真实工作方向与余量。可选 `tracking_step={name,max_step_m,tolerance_m}` 预看本段平移。步长上限取已确认畅通的路径长度，容差按任务和测量精度选。若距预接近点还有 9 厘米且整段畅通，可一次给足 9 厘米。已对准具体按钮且可靠余量还有 2–3 厘米时，路径允许就沿余量推进。切向偏差超出按钮有效区域时，先在板前对准。法向朝自由空间时，负的 `normal_component_m` 表示指端仍在板前。`normal_delta_m` 与 `tangent_delta_m` 分别给出纵深和板面内的偏差。
+3. 机身站稳、手形保持后，用 `robot_arm_move` 的 `spatial_target` 直接指定世界标记。每个新动作使用新 `request_id`，同一动作重试沿用原 ID。工具在发令时重读标记和指端，从同一快照计算保持腕姿的**骨盆系绝对掌目标**，并核对当前掌位。此模式使用实测关节反馈，省略 `x/y/z`、`relative` 和姿态角。只读预看绝对掌目标时，给空间查询的 `tracking_step` 加 `sonic_side`。下面的会话号和两项距离须替换为本次任务的值。
 
-点按前先定位具体按钮和板面朝向，趁手还未遮挡目标保存同一地图会话中的标记。粗略面板点只用于预接近。用 `get_spatial_marks` 选 `frame="body/pelvis"`、`body_time_basis="live_arm_held_shape"`，指定指节和实测指腹局部偏移。缺少偏移时，因时食指可用 `contact_point={"link":"L_index_intermediate","site":"model_tip"}` 估计末端（右手用 `R_index_intermediate`），再用能分辨间隙的视角核验。零偏移量到的是指节原点。检查返回的手臂采样与手形时刻，手形改变后重新测量。
+   ```json
+   {"request_id":"button-entry-1","reason":"到板前点的伸臂路径畅通","side":"left","reference_point":"sonic_palm","spatial_target":{"task":"panel","expected_session":"7","name":"approach","contact_point":{"link":"L_index_intermediate","site":"model_tip"},"max_step_m":0.09,"tolerance_m":0.005},"wait_timeout_s":3}
+   ```
 
-先在板前留出净空，按按钮有效区域校正切向偏差。对准后，若标记、指端和板前间隙已核实，继续执行点按。法向朝向自由空间时，`normal_component_m` 为负表示指端还在板前，`normal_delta_m` 给出从指端向板面的骨盆系三轴位移。保持手形和腕姿，用新的 `request_id` 将该向量的一小段作为 `relative=true` 的平移，并显式传三个零姿态角。每段不超过本次核实的剩余间隙。重新测量同一指端、同一目标，核对新关节采样、法向余量是否缩小和切向是否仍对准。若只有粗面点、旧腕姿或正面投影重合，换能测出深度的观测；仍缺测时结束这一轮并说明哪项量不到。
-
-精确接近时用 `wait_timeout_s` 等待掌部实测回执。旧客户端缺少该参数时，用原 `request_id` 查询新采样。超时或 `tracking` 时核对实测偏差；`wait_progress.observation=sampled_stall` 表示该窗口掌位停滞。掌位进入容差后仍会保持目标，发下一段前检查是否又偏离。以按钮状态变化、纸面可辨形变或独立接触反馈确认点按并撤手。观察到接触或异常阻力时停止向内推进。报告中分别说明掌部到位、指腹对准和接触结果。收到用户停止或遥控接管时立即中止。
+4. 掌部仍在接近已下发目标时，用原 ID 调 `robot_query(wait_timeout_s=...)` 继续采样。`position_residual_m` 从当前实测掌点指向指令掌目标，`wait_progress.window_position_error_reduction_m` 为窗口内误差减少量，正值表示接近。规划下一段时将**上次动作回执**的 `tracking_step.sample` 放进 `spatial_target.after_sample`，按新的指端位置推进。抵达 `approach` 就切换到 `button`。若持续显示 `tracking`，但多个新样本证明掌已停稳、指端已到预接近点且无受阻迹象，可切换阶段；仍有可靠余量时根据可达性和净空调整下一目标。若手掌停滞或偏离，看 `sampled_stall`、`position_reference_limited` 和 `feedback.pose_correction_state`。反馈未知或关节换代时，先恢复原动作反馈，核实腕姿和手形。若发令时提示掌位变化且未下发，待腕部稳定后按同一标记重测。改变手形后，核对指节观测的六轴读数已反映新手形，把该次 `hand_sample_ns` 作为 `spatial_target.min_hand_sample_ns` 再推进。
+5. `within_tolerance` 只表示所选模型点到达该标记。若此时侧面仍有可见间隙，用有深度的空间图或可量测的独立观测重新定位同一按钮；用原地图 `session`、最新 `expected_revision` 和新的 `request_id` 更新同名标记。若复测表明按钮位置正确而指腹偏移有误，修正接触点。重新量取余量并推进。仅凭正面投影无法量出深度。确认按钮状态变化、目标形变或独立接触信号后按任务收手，遇异常阻力、急停或接管立即停止推进。
 
 左右手可分别提交目标，也可与走行同时执行。伸手时确认手臂经过的位置有足够空间。任务结束、用户要求交还或需要撤手时，用 `robot_arm_release` 交还双手目标。`robot_stop` 同时取消路线、直控和手部目标。手柄接管会取消软件掌部目标。若反馈为 `manual_takeover`，由现场人员将摇杆回中至少 0.5 秒，再按 `L1 + 方向键右` 交回软件控制。重新读取掌部反馈后再发新目标。
 
@@ -121,12 +124,12 @@ y_goal = pose.y + dx*sin(pose.yaw) + dy*cos(pose.yaw)
 | `robot_append_final` | 行进中延伸路线的首选。追加新终点，旧终点转为最后一个中间点，当前执行不中断。 |
 | `robot_add_waypoint` | 在终点前插入中间点，经过时不停。尚无终点时只暂存。 |
 | `robot_remove_waypoints` | 原子删除未完成中间点。删除当前点即转向下一点，终点不可删。 |
-| `robot_query` | 导航请求的执行进度。 |
+| `robot_query` | 读取已有请求的执行进度。 |
 | `robot_stop` | 任务结束、用户要求或需立即停下时，取消本会话的雷达目标、队列和直控。雷达离线也能停直控。核对、轻微纠偏和换点无需先停。接管、急停和暂停仍有效。 |
 | `robot_move` | 开环直控，需本会话的 `observation_token`。每段可组合 `forward_m`（前正，米）、`left_m`（左正，米）、`turn_deg`（左正，度，同 `yaw_deg`）。同段各项同时起止，前进加转向走弧线。1–3 段顺序执行，段间不停，末段停。默认上限为前进 1.0 m/s、后退 0.6、横移 0.5、转向约 90°/s。短距离、小角度降速更准。`plan` 给各段速度、时长和预计位移，雷达在线时 `predicted_end` 给预计停止的 map 位姿。距离越远误差越大，按画面衔接下一段，轻微偏差不影响任务时继续。台阶、坡道中途无安全停点，一次走完到下一处能停的地方。雷达在线时保留队列，直控结束后从当前位置重规划。手柄接管、暂停或运控出口断开会中断（`interrupted`）。观察模式不可用。 | <!--custom-->
 | `robot_move` | 开环直控，需本会话的 `observation_token`。每段可组合 `forward_m`（前正，米）、`left_m`（左正，米）、`turn_deg`（左正，度，同 `yaw_deg`）。同段各项同时起止，前进加转向走弧线。1–3 段顺序执行，段间不停，末段停。默认按各轴上限执行，上限见参数说明。短距离、小角度降速更准。`plan` 给各段速度、时长和预计位移，雷达在线时 `predicted_end` 给预计停止的 map 位姿。距离越远误差越大，按画面衔接下一段，轻微偏差不影响任务时继续。雷达在线时保留队列，直控结束后从当前位置重规划。手柄接管、暂停、官方运控离开行走状态或运控出口断开会中断（`interrupted`）。观察模式不可用。 | <!--official-->
 | `robot_move` | SONIC 模式接受 1–3 段相对目标，需本会话的 `observation_token`。前正、左正、逆时针为正，单位米和度。以新鲜里程计闭环执行，反馈失效时中止。 | <!--sonic-->
-| `robot_arm_move` | `side` 选手，`reference_point` 固定为 `sonic_palm`。`x/y/z` 为骨盆系米制坐标，同时给 `roll_deg/pitch_deg/yaw_deg` 可约束朝向。`relative=true` 以该手最新反馈为起点。点按时设置 `wait_timeout_s` 等待实测掌位，再核对指端到板面的法向余量。预演需 `preview=true`，通过 `robot_query` 查询合成反馈。 | <!--sonic_arm-->
+| `robot_arm_move` | `side` 选手，`reference_point="sonic_palm"`。绝对位置和相对平移均沿骨盆轴，单位米。`relative=true` 以该手最新反馈为起点，三个零姿态角保持朝向。按固定世界标记接近时用 `spatial_target`，发令时重测指端并直接确定绝对掌目标。用 `wait_timeout_s` 等反馈；原请求仍在跟踪时用 `robot_query` 的同名参数继续等待。坐标命令可用 `preview=true` 预演。 | <!--sonic_arm-->
 | `robot_arm_release` | 清除 SONIC 的左右手目标，平滑回到 Planner 的参考姿态。预演需 `preview=true`，交还回执反映模型状态。 | <!--sonic_arm-->
 | `robot_arm_move` | `side` 选手，`x/y/z` 为骨盆机身坐标（米）。同时给 `roll_deg/pitch_deg/yaw_deg` 可约束朝向，省略则只约束位置。`relative=true` 通常以当前手臂指令和实测腰姿算出的掌部位姿为起点，替换正在执行的轨迹时以停稳后的实测掌部位姿为起点。官方 IK 优先走直线，必要时规划绕行。 | <!--arm-->
 | `robot_arm_step` | 官方常规运控接入手臂后，可开环小幅走位。`forward_m`、`left_m`、`turn_deg` 分别以前移、左移、左转为正，可组合，至少一项非零。单次合成平移最多 0.10 米，转向最多 10°；合成线速度上限 0.2 m/s、转向上限 20°/s，一段连续执行后停止。先看清机身和手臂沿途净空，走完用新图核对位置。 | <!--arm-->
@@ -153,5 +156,6 @@ y_goal = pose.y + dx*sin(pose.yaw) + dy*cos(pose.yaw)
 
 - **看图选点。** 用 `robot_observe` 的 `phone` 或 `phone_hd` 画面辨认目标，用 `get_spatial_view` 的 `view="chest"` 看前方点云。对照两幅图里的门框、面板边缘等特征，在空间图上选点。把这张空间图的 `view_ref` 和像素坐标 `pixels=[[u,v]]` 传给 `sample_spatial_view`，即可读取选中表面在 `map` 中的三维坐标，单位为米。
 - **保存任务位置。** 用 `set_spatial_marks` 在同一 `task` 下给位置命名。每个标记可用空间图的 `view_ref` 和 `pixel=[u,v]` 指定，也可直接给 `map` 坐标 `position_m=[x,y,z]`。例如把按钮表面记为 `button`，把手准备停在按钮前方的位置记为 `approach`。
-- **换位后查询。** 用 `get_spatial_marks` 传入同一 `task` 和标记名称 `names`。转身后用 `frame="base"` 看目标在机身哪个方向，伸手时用 `frame="body/R_hand_base_link"` 看目标相对右掌根的位置。手遮住按钮时仍可查询已有标记，再次看清目标后可更新同名标记。
+- **换位后查询。** 用 `get_spatial_marks` 传入同一 `task` 和标记名称 `names`。转身后用 `frame="base"` 看目标在机身哪个方向，伸手时用 `frame="body/R_hand_base_link"` 看目标相对右掌根的位置。带上建标时的 `expected_session`。手遮住静止按钮时，继续跟踪已有标记。仅在取得新定位证据时更新同名标记。
 - **量接触点到目标的偏差。** 在 `get_spatial_marks` 中指定 `frame="body/pelvis"`，并在 `contact_point` 填入所用连杆及局部偏移。例如 `{"link":"R_hand_base_link","offset_m":[0,0,0]}` 量的是右掌根。量指尖时选对应指节和已知接触点，偏移以米计，沿连杆局部轴。在 `marks[].from_contact.delta_m` 读取从接触点指向标记的向量，`distance_m` 为间距。核对地图 `session`、接触点观测的关节或手指采样时刻，以及标记自身的 `state` 和 `quality`。留存姿态可用于恢复上下文。手在运动时使用新的臂腕实测样本。指形保持期间可用当前腕姿和留存的手形重算指腹位置。粗略面板标记适合选接近方向，对准具体按钮还需确认按钮的位置。
+- **沿世界标记闭环。** 在同一快照对照指端和目标的 `map_position_m`，用 `from_contact.map_delta_m` 跨站位看余量变化。发令使用当前骨盆轴下的位移。对固定目标、表面及其派生点，`tracking_step` 的 `advance` 给出本次可用平移量，`within_tolerance` 后按任务切换目标或确认效果，`unavailable` 时按原因恢复观测。

@@ -42,6 +42,11 @@ VEC = array(number(), 3, 3)
 PIX = array(number(0, 1023, 'integer'), 2, 2)
 NAME = string()
 BOOL = dict(type='boolean')
+ARM_SAMPLE = obj(dict(feedback_epoch=NAME, joint_tick=number(0, 2**32-1, 'integer')), ['feedback_epoch','joint_tick'])
+TRACKING_STEP = obj(dict(name=NAME, max_step_m=dict(type='number', exclusiveMinimum=0),
+                         tolerance_m=number(0), after_sample=ARM_SAMPLE,
+                         min_hand_sample_ns=dict(string(20), pattern='^[1-9][0-9]{0,19}$', format='positive-uint64-decimal'),
+                         sonic_side=choices('left','right')), ['name','max_step_m','tolerance_m'])
 TASK = dict(task=NAME)
 WRITE = dict(**TASK, request_id=string(128), expected_revision=dict(anyOf=[string(20),number(0,None,'integer')]))
 MARK = obj(dict(name=NAME, mode=choices('surface','fixed','relative','attached','rigid'), frame=NAME,
@@ -67,11 +72,19 @@ SCENE_TOOLS = [
     descriptor('set_spatial_marks','Create/update named task positions atomically. A surface mark refines with new observations. '
                'Specify position_m in frame or view_ref and pixel. Relative marks accept parent and normal_offset_m or offset_m. '
                'For retryable writes reuse request_id.',obj(dict(**WRITE, marks=array(MARK,1,32),frame=NAME,session=NAME,output_frame=NAME),['marks'])),
-    descriptor('get_spatial_marks','Read named task positions together in map, base, or body/<official link>. '
+    descriptor('get_spatial_marks','Track a named world target through occlusion. Pin its map session with expected_session. '
+               'For close approach query frame="body/pelvis" with body_time_basis="live_arm_held_shape" and contact_point. '
                'contact_point={link,offset_m} locates a link-local point; offset [0,0,0] measures from the joint origin. '
                'For an estimated index fingertip use {link:"L_index_intermediate" or "R_index_intermediate",site:"model_tip"} '
                'or supply the measured pad offset. from_contact.delta_m is the mark minus the selected point in the output frame. '
-               'point_basis identifies the reference; target_mode and target_quality identify the mark. '
+               'Compare map_position_m on the mark and contact point and from_contact.map_delta_m across fresh samples. '
+               'For a fixed-world waypoint request tracking_step={name,max_step_m,tolerance_m,after_sample?} with expected_session. '
+               'advance returns a pelvis translation bounded by the remaining distance and max_step_m. Pass its sample as after_sample '
+               'after moving. When changing finger shape, set min_hand_sample_ns to the confirmed new hand measurement. '
+               'Add sonic_side=left or right for a contact point on that hand; advance then includes '
+               'sonic_palm_target with the absolute pelvis-frame SONIC position_m and orientation_wxyz plus the measured pose '
+               'from those same encoders. within_tolerance reports sonic_palm_measurement for the selected side and geometric '
+               'arrival only. map_state and map_quality describe the target in map. '
                'link_pose and finger hand_shape describe the same FK sample; a mark with a normal reports '
                'signed normal_component_m and normal_delta_m + tangent_delta_m = delta_m in the output frame. '
                'Optionally request pairs for relative vectors in metres. For historical coordinates at the scan time '
@@ -80,12 +93,12 @@ SCENE_TOOLS = [
                '(up to 24 h). Inspect arm_fresh, hand_shape_held and hand_age_ms. A default read can return a remembered link measurement for up to '
                '24 h with held=true and fresh=false while valid map poses continue. Cached map poses expire after '
                '10 s. Inspect retained_links for timestamps and age.',
-               obj(dict(**TASK,names=array(NAME,0,128),frame=NAME,pairs=array(array(NAME,2,2),0,32),diagnostics=BOOL,
+               obj(dict(**TASK,names=array(NAME,0,128),frame=NAME,expected_session=string(20),pairs=array(array(NAME,2,2),0,32),diagnostics=BOOL,
                         contact_point=dict(anyOf=[obj(dict(link=NAME,offset_m=VEC),['link','offset_m']),
                                                   obj(dict(link=choices('L_index_intermediate','R_index_intermediate',
                                                                         'body/L_index_intermediate','body/R_index_intermediate'),
                                                            site=choices('model_tip')),['link','site'])]),
-                        body_time_basis=choices('live','scan_aligned','live_arm_held_shape')))),
+                        tracking_step=TRACKING_STEP,body_time_basis=choices('live','scan_aligned','live_arm_held_shape')))),
     descriptor('remove_spatial_marks','Remove named marks in this task. A mark with dependent children must be removed together with them or retained.',
                obj(dict(**WRITE,names=array(NAME,1,32),dependents=choices('reject','cascade','freeze')),['names'])),
 ]
@@ -118,10 +131,14 @@ def validate_value(schema, value, field='arguments'):
         valid = isinstance(value,str) and schema.get('minLength',1) <= len(value) <= schema.get('maxLength',120)
         if valid and 'enum' in schema:
             valid = value in schema['enum']
+        if valid and schema.get('format') == 'positive-uint64-decimal':
+            valid = re.fullmatch(schema['pattern'], value) is not None and int(value) < 2**64
     else:
         valid = type(value) in ((int,) if kind == 'integer' else (int,float)) and math.isfinite(value)
         if valid:
             valid = schema.get('minimum',-math.inf) <= value <= schema.get('maximum',math.inf)
+            if 'exclusiveMinimum' in schema:
+                valid = valid and value > schema['exclusiveMinimum']
     if not valid:
         raise ValueError('invalid ' + field)
 
@@ -166,7 +183,7 @@ def task_endpoint():
     return url, nonce
 
 
-def call_task(name, args):
+def call_task(name, args, *, timeout_s=45):
     validate_value(SCENE_SCHEMAS[name], args)
     url, nonce = task_endpoint()
     payload = json.dumps(dict(name=name,arguments=args),allow_nan=False).encode()
@@ -175,7 +192,7 @@ def call_task(name, args):
         headers['X-Spatial-Instance'] = nonce
     req = Request(url+'/tools/call', data=payload, headers=headers)
     try:
-        with build_opener(ProxyHandler({})).open(req,timeout=45) as stream:
+        with build_opener(ProxyHandler({})).open(req,timeout=timeout_s) as stream:
             if nonce is not None and stream.headers.get('X-Spatial-Instance') != nonce:
                 raise ValueError('task_instance_changed')
             result = json.load(stream)

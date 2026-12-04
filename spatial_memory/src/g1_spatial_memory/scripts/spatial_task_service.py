@@ -337,12 +337,14 @@ class SpatialTasks:
                     now = {}
                 aligned = now.get('session') == scene.get('session') and now.get('frame') == scene.get('frame')
                 if aligned:
-                    # A newer directory may have no body sample. Never combine
-                    # its map pose with a link left over from the earlier reply.
+                    # The newest directory is one pose/body sample. Missing fields
+                    # must not inherit geometry or freshness from the earlier reply.
                     scene['body'] = now.get('body') or {}
                     for key in ('fresh','base','pose_ns','sole_z_m','sole_available','status'):
                         if key in now:
                             scene[key] = now[key]
+                        else:
+                            scene.pop(key, None)
                     if (now.get('fresh') and now.get('status') == 'ok' and
                             (not needs_torso or (now.get('body') or {}).get('overlay_allowed'))):
                         try:

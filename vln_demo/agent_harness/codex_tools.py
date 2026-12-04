@@ -230,13 +230,23 @@ def catalogue(camera=None, controller=None):
         tools["robot_arm_move"]["inputSchema"]["dependentRequired"] = {
             angle: [other for other in angles if other != angle] for angle in angles}
         if controller == "sonic":
+            from .spatial_waypoint import spatial_target_schema
             arm_input = tools["robot_arm_move"]["inputSchema"]
+            arm_input["required"] = ["request_id", "reason", "side", "reference_point"]
+            arm_input["properties"]["spatial_target"] = described(spatial_target_schema(),
+                "按地图标记接近。发令时重测同侧指端，根据本次空间快照生成骨盆系绝对掌目标，并保持腕姿。")
+            arm_input["if"] = {"required": ["spatial_target"]}
+            arm_input["then"] = {"not": {"anyOf": [
+                {"required": [field]} for field in ("x", "y", "z", "relative", *angles)]}}
+            arm_input["else"] = {"required": ["x", "y", "z"]}
+            tools["robot_query"]["inputSchema"]["properties"]["wait_timeout_s"] = {
+                "type": "number", "minimum": 0, "maximum": 30, "default": 0,
+                "description": "只读等待已有 SONIC 掌部请求的新反馈，单位秒。0 立即查询。等待期间沿用原目标。"}
             arm_input["properties"]["wait_timeout_s"] = {
                 "type": "number", "minimum": 0, "maximum": 30, "default": 0,
                 "description": "接纳后等待实测掌位到达的最长秒数。0 立即返回。超时返回实测误差进展；目标仍可查询或释放。"}
             arm_input["properties"]["speed_m_s"].update(
                 maximum=0.6, description="可选，掌心移动速度上限，单位 m/s。省略时采用 SONIC 默认掌速。")
-            arm_input["required"].append("reference_point")
             arm_input["properties"]["reference_point"] = {
                 "type": "string", "enum": ["sonic_palm"], "description": "SONIC 在腕部定义的虚拟参考点。"}
             arm_input["properties"]["relative"]["description"] = (

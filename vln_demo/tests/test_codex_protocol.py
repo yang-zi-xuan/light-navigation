@@ -538,13 +538,14 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             async with stdio_client(parameters) as (read, write):
                 async with ClientSession(read, write) as client:
                     initialized = await client.initialize()
-                    self.assertIn('结合手机相机', initialized.instructions)
+                    self.assertIn('导航用相机和路线辨认方向', initialized.instructions)
                     self.assertIn('Pocket 4', initialized.instructions)
                     self.assertNotIn('Pocket 3', initialized.instructions)
                     self.assertIn('正值向左', initialized.instructions)
                     self.assertIn('最远的可靠目标', initialized.instructions)
                     self.assertIn('1.05 米', initialized.instructions)
-                    self.assertIn('以直接视觉为主导', initialized.instructions)
+                    self.assertIn('同一地图会话中的目标和实测指端位置闭环接近', initialized.instructions)
+                    self.assertIn('tracking_step', initialized.instructions)
                     self.assertIn('玻璃、细杆、栏杆', initialized.instructions)
                     self.assertIn('雷达负责规划、避障和跟踪', initialized.instructions)
                     self.assertIn('净宽 0.7 米以上', initialized.instructions)

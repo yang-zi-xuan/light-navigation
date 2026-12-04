@@ -175,6 +175,67 @@ class MarkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_value(SCENE_SCHEMAS["get_spatial_marks"], dict(args, contact_point=spec))
 
+    def test_world_residual_survives_pelvis_motion_and_uses_reselected_target(self):
+        target = dict(name="button", mode="fixed", position_m=[1., .12, .4])
+        self.set_marks([target])
+        args = dict(names=["button"], expected_session="7", frame="body/pelvis",
+                    body_time_basis="live_arm_held_shape",
+                    contact_point=dict(link="R_hand_base_link", offset_m=[.04, 0, 0]))
+        validate_value(SCENE_SCHEMAS["get_spatial_marks"], args)
+        self.snap["body"]["links"].append(dict(name="pelvis", xyz=[0, 0, 0], quat_xyzw=[0, 0, 0, 1]))
+        self.snap["body"]["joint_tick"] = 3
+        first = self.store.get(args, self.snap)
+        self.assertEqual(first["map_frame"], "map")
+        np.testing.assert_allclose(first["contact_point"]["map_position_m"], [.74, -.1, .4])
+        np.testing.assert_allclose(first["marks"][0]["from_contact"]["map_delta_m"], [.26, .22, 0])
+
+        scene = copy.deepcopy(self.snap)
+        body = scene["body"]
+        scene["pose_ns"] = body["pose_ns"] = body["joint_ns"] = "1150000000"
+        body["joint_tick"] = 4
+        yaw90 = [0, 0, np.sqrt(.5), np.sqrt(.5)]
+        body["links"][0].update(xyz=[.8, .01, .4], quat_xyzw=yaw90)
+        body["links"][1].update(xyz=[.1, .02, 0], quat_xyzw=yaw90)
+        turned = self.store.get(args, scene)
+        point, mark = turned["contact_point"], turned["marks"][0]
+        self.assertTrue(point["observation"]["arm_fresh"])
+        self.assertEqual(point["observation"]["joint_tick"], 4)
+        self.assertEqual((mark["map_state"], mark["map_quality"]), ("usable", "coarse"))
+        np.testing.assert_allclose(point["map_position_m"], [.8, .05, .4])
+        np.testing.assert_allclose(mark["map_position_m"], target["position_m"])
+        np.testing.assert_allclose(mark["from_contact"]["map_delta_m"], [.2, .07, 0])
+        np.testing.assert_allclose(mark["from_contact"]["delta_m"], [.07, -.2, 0])
+
+        revised = dict(target, position_m=[1.03, .13, .4])
+        self.store.set(dict(session="7", marks=[revised]), scene)
+        mark = self.store.get(args, scene)["marks"][0]
+        np.testing.assert_allclose(mark["from_contact"]["map_delta_m"], [.23, .08, 0])
+        np.testing.assert_allclose(mark["from_contact"]["delta_m"], [.08, -.23, 0])
+        body["joint_age_ms"] = 401
+        stale = self.store.get(args, scene)
+        mark = stale["marks"][0]
+        self.assertEqual(stale["contact_point"]["reason"], "stale_joint_sample")
+        self.assertEqual((mark["map_state"], mark["map_position_m"]), ("usable", revised["position_m"]))
+        self.assertIsNone(mark["position_m"])
+        self.assertNotIn("from_contact", mark)
+
+    def test_pinned_query_rejects_same_named_target_in_new_map(self):
+        target = dict(name="button", mode="fixed", position_m=[1., 0, .4])
+        self.set_marks([target])
+        args = dict(expected_session="7", names=["button"], pairs=[["button", "button"]],
+                    contact_point=dict(link="R_hand_base_link", offset_m=[0, 0, 0]))
+        changed = snapshot(session="8")
+        self.store.set(dict(session="8", marks=[dict(target, position_m=[2., 0, .5])]), changed)
+        for scene, reason in [(changed, "map_session_changed"), ({}, "map_session_unavailable")]:
+            with self.subTest(reason=reason):
+                result = self.store.get(args, scene)
+                self.assertEqual((result["status"], result["expected_session"], result["marks"]), (reason, "7", []))
+                self.assertNotIn("contact_point", result)
+                self.assertNotIn("relations", result)
+        current = self.store.get(dict(args, expected_session="8"), changed)
+        self.assertEqual(current["session"], "8")
+        self.assertEqual(current["marks"][0]["map_position_m"], [2., 0, .5])
+
     def test_held_finger_contact_expiry_and_missing_link_preserve_marks(self):
         self.set_marks([dict(name="target", position_m=[1, 0, 0])])
         args = dict(names=["target","absent"], contact_point=dict(link="body/finger", offset_m=[0, 0, 0]))
@@ -202,6 +263,8 @@ class MarkTests(unittest.TestCase):
         self.assertNotIn("from_contact", strict["marks"][0])
         self.assertNotIn("from_contact", res["marks"][1])
         expected = self.store.get(dict(names=args["names"]), self.snap)["marks"]
+        expected[0].update(map_position_m=[1, 0, 0], map_state=expected[0]["state"],
+                           map_quality=expected[0]["quality"])
         for cmd in [dict(args, body_time_basis="scan_aligned"),
                     dict(args, contact_point=dict(link="missing", offset_m=[0,0,0]))]:
             result = self.store.get(cmd, self.snap)

@@ -247,6 +247,23 @@ class ServiceObservationTest(unittest.TestCase):
         self.service.call_scene('get_spatial_marks',dict(frame='body/R_hand_base_link'))
         self.assertEqual(self.service.marks.get.call_args.args[1]['body'],{})
 
+    def test_partial_directory_keeps_world_mark_without_reusing_previous_base(self):
+        scene = dict(self.scene, status='ok', base=dict(position=[.25, 0, 0], orientation=[0, 0, 0, 1]))
+        self.service.mirror.freeze = lambda **_: (dict(scene), (), 'ready')
+        self.service.bridge = Mock()
+        self.service.bridge.snapshot.return_value = dict(session='7', frame='map')
+        self.service.marks = TaskMarks(Path(self.directory.name) / 'marks.json')
+        self.service.marks.set(dict(marks=[dict(name='button', mode='fixed', position_m=[.8, 0, .4])]), scene)
+        reply = self.service.call('get_spatial_marks', dict(expected_session='7', names=['button'], frame='base',
+                                  contact_point=dict(link='R_hand_base_link', offset_m=[0, 0, 0])))
+        result = json.loads(reply['content'][0]['text'])
+        self.assertFalse(result['frame_observation']['map_fresh'])
+        self.assertIsNone(result['frame_observation']['map_pose_ns'])
+        mark = result['marks'][0]
+        self.assertEqual((mark['map_state'], mark['map_position_m']), ('usable', [.8, 0, .4]))
+        self.assertEqual((mark['position_m'], mark['reason']), (None, 'stale_map_pose'))
+        self.assertNotIn('from_contact', mark)
+
     def test_transport_gap_uses_only_same_session_read_only_held_transform(self):
         body=dict(session='7',frame='map',status='ok',fresh=True,held=False,overlay_allowed=True,
                   display_allowed=True,receipt_age_s=.1,joint_age_ms=20.,pose_source_age_ms=5.,

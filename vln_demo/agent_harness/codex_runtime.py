@@ -23,7 +23,8 @@ from .codex_tools import ACTIVE_CONTROLLER, ACTIVE_POCKET_CAMERA, ARM_DEFAULT_SP
 from .motion_plan import MovePlanError, plan_move
 from .robot_controller import CONTROLLERS, active_end_effector, active_selection, arm_enabled
 from .decision_journal import DecisionJournal, safe_emit
-from .sonic_outlet import hand_target, request as sonic_transport
+from .sonic_outlet import hand_target, spatial_hand_target, request as sonic_transport
+from .spatial_waypoint import read_spatial_target
 
 
 # robot_arm_move waits for the arm this long at most, well inside the client's tool
@@ -32,6 +33,7 @@ ARM_MODE_RPC_MS = 15000
 _ARM_RPY_FIELDS = ("roll_deg", "pitch_deg", "yaw_deg")
 _SONIC_OBSERVATION_FIELDS = ("feedback", "tracking_comparison", "position_residual_m",
                              "feedback_sample_relation", "since_submission_s", "position_reference_limited")
+_PALM_SAMPLE_MAX_GAP_S = .5
 
 
 def _degrees(radians):
@@ -118,7 +120,7 @@ class _PalmSampleWindow:
         self.samples = deque()
 
     def observe(self, at, position, error):
-        if self.samples and not 0 < at - self.samples[-1][0] <= .5:
+        if self.samples and not 0 < at - self.samples[-1][0] <= _PALM_SAMPLE_MAX_GAP_S:
             self.samples.clear()
         self.samples.append((at, position, error))
         # Keep one lower bracket for at-2 s, including nonuniform polling.
@@ -130,7 +132,7 @@ class _PalmSampleWindow:
         span = samples[-1][0] - samples[0][0] if samples else 0.
         result = {"observation": "insufficient_continuous_feedback",
                   "window_distinct_samples": len(samples), "window_span_s": round(span, 3)}
-        if not samples or now - samples[-1][0] > .5 or span < 2:
+        if not samples or now - samples[-1][0] > _PALM_SAMPLE_MAX_GAP_S or span < 2:
             return result
         axes = zip(*(position for _, position, _ in samples))
         diagonal = math.hypot(*(max(axis) - min(axis) for axis in axes))
@@ -139,7 +141,8 @@ class _PalmSampleWindow:
         result.update(observation="sampled_stall" if diagonal <= .001 and min_error > .005
                       else "no_sampled_stall",
                       window_max_gap_s=max(b-a for a, b in zip(times, times[1:])),
-                      position_box_diagonal_m=diagonal, window_min_position_error_m=min_error)
+                      position_box_diagonal_m=diagonal, window_min_position_error_m=min_error,
+                      window_position_error_reduction_m=samples[0][2] - samples[-1][2])
         return result
 
 
@@ -1758,8 +1761,12 @@ class RobotRuntime:
                           "robot_add_waypoint", "robot_remove_waypoints"):
                 data, images = await self.motion(name, args, self.controller), []
             elif name == "robot_query":
-                async with self.lock:
-                    data, images = await self.query(**args), []
+                if args.get("wait_timeout_s"):
+                    data = await self.wait_sonic_palm(args["request_id"], args["wait_timeout_s"])
+                else:
+                    async with self.lock:
+                        data = await self.query(args["request_id"])
+                images = []
             elif name == "robot_stop":
                 if self.controller == "sonic":
                     data, images = await self.stop_sonic(args["reason"]), []
@@ -1792,10 +1799,18 @@ class RobotRuntime:
         result = await self.dispatch_sonic_arm(tool, args)
         if not wait_s or "command_id" not in result:
             return result
-        if result.get("shadow"):
-            return {**result, "wait_outcome": "preview_only"}
+        return await self.wait_sonic_palm(args["request_id"], wait_s, result)
 
-        record = self.records[args["request_id"]]
+    async def wait_sonic_palm(self, request_id, wait_s, result=None):
+        record = self.records.get(request_id)
+        if record is None:
+            return failure("request_id_unknown")
+        if record["backend"] != "sonic_arm":
+            return failure("wait_requires_sonic_palm_move")
+        # A prior reached/feedback receipt is reversible. A read-only wait must
+        # begin with a new status RPC, even if a previous call observed reach.
+        if result is None:
+            result = {}
         loop = asyncio.get_running_loop()
         start = loop.time()
         deadline = start + wait_s
@@ -1807,6 +1822,12 @@ class RobotRuntime:
         # Dispatch has released arm_lock. Another task can stop, release, or
         # replace the target at any time. Only status is polled here.
         while True:
+            if record.get("closed"):
+                result = record["receipt"]
+                outcome = result["status"]
+                break
+            if result.get("shadow"):
+                return {**result, "wait_outcome": "preview_only"}
             tick = _joint_sample_tick(result.get("feedback"))
             residual = result.get("position_residual_m")
             if (tick is not None and residual is not None and
@@ -1823,18 +1844,22 @@ class RobotRuntime:
             if result.get("completed") and result.get("status") == "reached":
                 outcome = "reached"
                 break
-            if record.get("closed"):
-                result = record["receipt"]
-                outcome = result["status"]
-                break
             remaining = deadline - loop.time()
             if remaining <= 0:
+                if not result:
+                    result = self.unknown_sonic_status(record, "sonic_status_poll_timeout")
                 outcome = "timeout"
                 break
             try:
                 result = await asyncio.wait_for(self.sonic_arm_query(record), timeout=remaining)
                 received_at = loop.time()
             except asyncio.TimeoutError:
+                if record.get("closed"):
+                    result = record["receipt"]
+                    outcome = result["status"]
+                    break
+                result = self.unknown_sonic_status(record, "sonic_status_poll_timeout")
+                window.samples.clear()
                 outcome = "timeout"
                 break
             if not record.get("closed") and not result.get("completed"):
@@ -1852,6 +1877,59 @@ class RobotRuntime:
         if outcome == "timeout":
             result.update(ok=False, completed=False, error="sonic_palm_wait_timeout")
         return result
+
+    def sonic_dispatch_problem(self, state, outlet, fence, release, preview):
+        if fence != self.arm_stop_generation:
+            return failure("sonic_arm_cancelled_before_dispatch", dispatched=False)
+        if not outlet.get("ok"):
+            return failure(outlet.get("error", "sonic_unavailable"), dispatched=False)
+        shadow = outlet.get("shadow")
+        if type(shadow) is not bool:
+            return failure("sonic_output_mode_unknown", dispatched=False)
+        if shadow != preview:
+            return failure("sonic_shadow_requires_preview" if shadow else "sonic_preview_requires_shadow",
+                           dispatched=False, shadow=shadow)
+        if not release or preview:
+            control = state.get("control") or {}
+            if preview and (control.get("shadow") is not True or
+                            control.get("boot_id") != outlet.get("boot_id") or
+                            type(control.get("motion_epoch")) is not int or
+                            control["motion_epoch"] != outlet.get("motion_epoch")):
+                return failure("sonic_shadow_bridge_mismatch", dispatched=False)
+            if (control.get("controller") != "sonic" or control.get("arm_available", control.get("available")) is not True or
+                    any(state.get(key) for key in ("manual_latched", "remote_active", "operator_paused")) or
+                    any(outlet.get(key) for key in ("manual_latched", "remote_active")) or
+                    outlet.get("ready") is not True or
+                    control.get("boot_id", outlet.get("boot_id")) != outlet.get("boot_id") or
+                    control.get("motion_epoch", outlet.get("motion_epoch")) != outlet.get("motion_epoch") or
+                    control.get("shadow", outlet.get("shadow")) != outlet.get("shadow")):
+                return failure("sonic_not_ready", dispatched=False,
+                               detail=outlet.get("reason") or control.get("reason"))
+        boot_id = outlet.get("boot_id")
+        if type(outlet.get("motion_epoch")) is not int or not isinstance(boot_id, str) or not boot_id:
+            return failure("sonic_motion_epoch_unavailable", dispatched=False)
+        return None
+
+    def spatial_stationary_problem(self, state, outlet):
+        control = state.get("control") or {}
+        if (control.get("boot_id") != outlet["boot_id"] or type(control.get("motion_epoch")) is not int
+                or control["motion_epoch"] != outlet["motion_epoch"] or control.get("shadow") is not False):
+            return "spatial_sonic_bridge_epoch_unconfirmed"
+        velocity = outlet.get("velocity_requested")
+        if velocity is None and outlet.get("walking_available") is False:
+            return None
+        if not isinstance(velocity, list) or len(velocity) != 3 or not all(map(self.pose_number, velocity)):
+            return "spatial_base_velocity_unavailable"
+        if any(velocity):
+            return "spatial_base_moving"
+        return None
+
+    def spatial_navigation_pose(self, state):
+        pose = state.get("pose") or {}
+        if (self.backend == "lidar" and state.get("ok") and state.get("fresh", True)
+                and state.get("lidar_available", True) and state.get("frame_id", "map") == "map"
+                and state.get("map_session_id") and all(self.pose_number(pose.get(k)) for k in ("x", "y", "yaw"))):
+            return state["map_session_id"], (pose["x"], pose["y"]), pose["yaw"]
 
     async def dispatch_sonic_arm(self, tool, args):
         release = tool == "robot_arm_release"
@@ -1872,52 +1950,80 @@ class RobotRuntime:
                     and not record.get("closed") and record["receipt"].get("command_outcome_unknown")
                     for record in self.records.values()):
                 return failure("unresolved_sonic_arm_motion: query or stop before a new command", dispatched=False)
+            state = {}
             if release and not preview:
                 outlet = await self.sonic_rpc({"op": "status"})
             else:
                 state, outlet = await asyncio.gather(self.state(), self.sonic_rpc({"op": "status"}))
-            if fence != self.arm_stop_generation:
-                return failure("sonic_arm_cancelled_before_dispatch", dispatched=False)
-            if not outlet.get("ok"):
-                return failure(outlet.get("error", "sonic_unavailable"), dispatched=False)
-            shadow = outlet.get("shadow")
-            if type(shadow) is not bool:
-                return failure("sonic_output_mode_unknown", dispatched=False)
-            if shadow != preview:
-                return failure("sonic_shadow_requires_preview" if shadow else "sonic_preview_requires_shadow",
-                               dispatched=False, shadow=shadow)
-            if not release or preview:
-                control = state.get("control") or {}
-                if preview and (control.get("shadow") is not True or
-                                control.get("boot_id") != outlet.get("boot_id") or
-                                type(control.get("motion_epoch")) is not int or
-                                control["motion_epoch"] != outlet.get("motion_epoch")):
-                    return failure("sonic_shadow_bridge_mismatch", dispatched=False)
-                if (control.get("controller") != "sonic" or control.get("arm_available", control.get("available")) is not True or
-                        any(state.get(key) for key in ("manual_latched", "remote_active", "operator_paused")) or
-                        any(outlet.get(key) for key in ("manual_latched", "remote_active")) or
-                        outlet.get("ready") is not True or
-                        control.get("boot_id", outlet.get("boot_id")) != outlet.get("boot_id") or
-                        control.get("motion_epoch", outlet.get("motion_epoch")) != outlet.get("motion_epoch") or
-                        control.get("shadow", outlet.get("shadow")) != outlet.get("shadow")):
-                    return failure("sonic_not_ready", dispatched=False,
-                                   detail=outlet.get("reason") or control.get("reason"))
-            boot_id = outlet.get("boot_id")
-            if type(outlet.get("motion_epoch")) is not int or not isinstance(boot_id, str) or not boot_id:
-                return failure("sonic_motion_epoch_unavailable", dispatched=False)
+            problem = self.sonic_dispatch_problem(state, outlet, fence, release, preview)
+            if problem:
+                return problem
+            boot_id = outlet["boot_id"]
+            step = None
+            if "spatial_target" in args:
+                if preview or outlet["shadow"]:
+                    return failure("spatial_target_requires_physical_feedback", dispatched=False)
+                problem = self.spatial_stationary_problem(state, outlet)
+                if problem:
+                    return failure(problem, dispatched=False)
+                epoch = outlet["motion_epoch"]
+                baseline = self.spatial_navigation_pose(state)
+                try:
+                    step = await asyncio.to_thread(read_spatial_target, args["spatial_target"], args["side"])
+                except Exception as exc:
+                    return failure("spatial_query_failed", detail=str(exc), dispatched=False)
+                state, outlet = await asyncio.gather(self.state(), self.sonic_rpc({"op": "status"}))
+                problem = self.sonic_dispatch_problem(state, outlet, fence, release, preview)
+                if problem:
+                    return problem
+                if outlet["boot_id"] != boot_id or outlet["motion_epoch"] != epoch:
+                    return failure("spatial_sonic_epoch_changed", dispatched=False)
+                problem = self.spatial_stationary_problem(state, outlet)
+                if problem:
+                    return failure(problem, dispatched=False)
+                current = self.spatial_navigation_pose(state)
+                if (baseline is None) != (current is None):
+                    return failure("spatial_navigation_pose_discontinuous", dispatched=False)
+                if current is not None:
+                    if current[0] != baseline[0]:
+                        return failure("spatial_navigation_session_changed", dispatched=False)
+                    if (math.dist(current[1], baseline[1]) > .01
+                            or abs(math.remainder(current[2] - baseline[2], math.tau)) > math.radians(2)):
+                        return failure("spatial_base_pose_changed", dispatched=False)
+                if step.get("status") == "unavailable":
+                    return failure("spatial_target_unavailable", reason=step.get("reason"), tracking_step=step,
+                                   dispatched=False)
+                try:
+                    data = spatial_hand_target(args, step, outlet)
+                except ValueError as exc:
+                    hand = (outlet.get("hands") or {}).get(args["side"]) or {}
+                    observation = {k: hand[k] for k in ("feedback_sample_tick", "feedback_source", "measured_pose")
+                                   if k in hand}
+                    return failure(str(exc), tracking_step=step, sonic_palm_observation=observation, dispatched=False)
+            else:
+                data = {} if release else hand_target(args, outlet)
             wire_id = hashlib.sha256((self.owner + ":" + request_id).encode()).hexdigest()[:32]
-            data = {} if release else hand_target(args, outlet)
+            shadow = outlet["shadow"]
             envelope = outlet.get("standing_envelope")
-            if not release and "speed_m_s" not in data and isinstance(envelope, dict):
+            if data is not None and not release and "speed_m_s" not in data and isinstance(envelope, dict):
                 limit = envelope.get("speed_m_s")
                 if not self.pose_number(limit) or limit <= 0:
                     return failure("sonic_standing_speed_unavailable", dispatched=False)
                 data["speed_m_s"] = min(ARM_DEFAULT_SPEED_M_S, limit)
-            payload = {"op": "arm_release" if release else "arm_move", "request_id": wire_id,
-                       "boot_id": boot_id, "motion_epoch": outlet["motion_epoch"], **data}
             metadata = {"request_id": request_id, "command_id": wire_id, "completed": False,
                         "controller": "sonic", "frame": "pelvis", "reference_point": "sonic_palm",
                         "shadow": shadow}
+            if step is not None:
+                metadata.update(side=args["side"], tracking_step=step)
+            if data is None:
+                receipt = {**metadata, "ok": True, "accepted": False, "dispatched": False,
+                           "status": "within_tolerance", "command_outcome_unknown": False}
+                self.records[request_id] = {"signature": signature, "backend": "sonic_arm", "owner": self.owner,
+                                            "wire_id": wire_id, "closed": True, "receipt": receipt}
+                self.save()
+                return receipt
+            payload = {"op": "arm_release" if release else "arm_move", "request_id": wire_id,
+                       "boot_id": boot_id, "motion_epoch": outlet["motion_epoch"], **data}
             if preview:
                 payload["preview"] = True
                 metadata.update(preview=True, motor_output=False, feedback_source="synthetic")
@@ -1989,11 +2095,12 @@ class RobotRuntime:
         physical_arm = record["backend"] == "sonic_arm" and receipt["shadow"] is False
         prior_tick = _joint_sample_tick(receipt.get("feedback"))
         tick = _joint_sample_tick(measured)
+        observed_at = self.clock()
         query_error = reply.get("error") or "sonic_request_not_observed"
-        if ((status == "reached" or status == "tracking" and receipt.get("feedback"))
-                and record["backend"] == "sonic_arm" and not receipt["shadow"]
+        require_fk = status == "reached" or measured is not None or receipt.get("feedback")
+        if (physical_arm and status in ("tracking", "reached")
                 and (not physical_feedback or reply.get("ready") is not True
-                     or (measured or {}).get("feedback_source") != "joint_fk")):
+                     or require_fk and (measured or {}).get("feedback_source") != "joint_fk")):
             remotely_tracked = None
             query_error = "sonic_joint_feedback_unavailable"
         if remotely_tracked is not None and physical_arm and status in ("tracking", "reached"):
@@ -2007,12 +2114,13 @@ class RobotRuntime:
                 if delta >= 2**31 or (delta == 0 and status == "reached" and not receipt.get("completed")):
                     remotely_tracked = None
                     query_error = "awaiting_new_joint_feedback"
+                elif (delta == 0 and "tracking_observed_at" in record
+                      and observed_at - record["tracking_observed_at"] > _PALM_SAMPLE_MAX_GAP_S):
+                    remotely_tracked = None
+                    query_error = "sonic_joint_sample_stale"
         save_gap = False
-        if remotely_tracked is None and physical_arm:
-            if "resume_after_tick" not in record:
-                record["resume_after_tick"] = prior_tick
-                save_gap = True
-        elif "resume_after_tick" in record and status in ("accepted", "tracking", "reached"):
+        if (remotely_tracked is not None and "resume_after_tick" in record
+                and status in ("accepted", "tracking", "reached")):
             # A status socket can recover before a joint sample does. Keep the
             # request alive, but do not certify the last sample twice. LowState
             # tick is uint32; half-range ordering permits a normal wrap.
@@ -2029,17 +2137,7 @@ class RobotRuntime:
                 remotely_tracked = None
                 query_error = "awaiting_new_joint_feedback"
         if remotely_tracked is None:
-            # The previous poll may have seen the palm reach the target. This
-            # status is reversible; a lost observation cannot confirm it now.
-            result = {**receipt, "ok": False, "current_status_unknown": True,
-                      "last_known_status": receipt.get("status", "outcome_unknown"),
-                      "status": "unknown", "completed": False,
-                      "query_error": query_error}
-            for key in _SONIC_OBSERVATION_FIELDS:
-                result.pop(key, None)
-            if record.pop("tracking_observed_at", None) is not None or save_gap:
-                self.save()
-            return result
+            return self.unknown_sonic_status(record, query_error, save_gap)
         completed = (status == "reached" and physical_feedback and
                      remotely_tracked.get("reason") == "measured_joint_fk" and
                      (measured or {}).get("feedback_source") == "joint_fk")
@@ -2058,7 +2156,6 @@ class RobotRuntime:
                 result.pop(key, None)
         for key in _SONIC_OBSERVATION_FIELDS:
             result.pop(key, None)
-        observed_at = self.clock()
         if same_boot and "submitted_at" in record:
             result["since_submission_s"] = round(observed_at - record["submitted_at"], 3)
         if measured is not None:
@@ -2076,6 +2173,20 @@ class RobotRuntime:
             record["closed"] = True
         self.save()
         return record["receipt"]
+
+    def unknown_sonic_status(self, record, error, save_gap=False):
+        # Reach is reversible. Both a failed status reply and a local polling
+        # deadline open a gap in the sequence of observed hardware ticks.
+        receipt = record["receipt"]
+        if record["backend"] == "sonic_arm" and receipt["shadow"] is False and "resume_after_tick" not in record:
+            record["resume_after_tick"] = _joint_sample_tick(receipt.get("feedback"))
+            save_gap = True
+        if record.pop("tracking_observed_at", None) is not None or save_gap:
+            self.save()
+        return {**{key: value for key, value in receipt.items() if key not in _SONIC_OBSERVATION_FIELDS},
+                "ok": False, "current_status_unknown": True, "query_error": error,
+                "last_known_status": receipt.get("status", "outcome_unknown"),
+                "status": "unknown", "completed": False}
 
     def sonic_palm_observation(self, record, result, previous_at, observed_at):
         measured = result["feedback"]

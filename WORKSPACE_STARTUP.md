@@ -377,4 +377,4 @@ sudo nmcli --ask device wifi connect "<Wi-Fi名称>" ifname wlan0
 
 15 号机的 `robot_stack.sh start`、`fusion_control.sh start` 定位分支和 `sonic_radar.sh` 都会准备历史点云、机体关节反馈和本机查询服务。启动时按查询代码和指腹模型的版本复用或重载查询进程。运行中单独应用查询更新用 `bash robot_stack.sh spatial-query-start`。重载后重新取图获得新的 `view_ref`。状态用 `bash robot_stack.sh spatial-status`，机体反馈独立重载用 `bash robot_stack.sh body-reload`。
 
-退出定位终端后，点池和查询进程继续保留。用 `bash robot_stack.sh stop` 结束所属空间服务。G1 本机命名位置保存在 `~/.local/share/g1-spatial-tasks`。Windows 可运行独立查询端，使用自己的标记文件。模型通过 `robot_stack.sh spatial-mcp` 连接，工具参数更新后重新连接客户端。详见[空间服务说明](spatial_memory/README.md)。
+退出定位终端后，点池和查询进程继续保留。用 `bash robot_stack.sh stop` 结束所属空间服务。G1 本机命名位置保存在 `~/.local/share/g1-spatial-tasks`。Windows 可运行独立查询端，使用自己的标记文件。模型通过 `robot_stack.sh spatial-mcp` 连接。更新工具后，在已有的 g1codex 会话中重连空间和导航两个 MCP，或重新打开会话。空间查询参数应有 `tracking_step`，启用 SONIC 手臂时 `robot_arm_move` 参数应有 `spatial_target`。详见[空间服务说明](spatial_memory/README.md)。
