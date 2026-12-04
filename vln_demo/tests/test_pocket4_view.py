@@ -184,91 +184,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.tool_patch.start()
         self.addCleanup(self.tool_patch.stop)
 
-    async def test_view_tool_returns_only_a_frame_taken_after_the_move(self):
-        backend = Backend()
-        runtime = RobotRuntime("lidar", request=backend.request)
-        data, images = await runtime.pocket4_view({"request_id": "look-left", "pan_deg": 30})
-        self.assertTrue(data["accepted"] and data["arrived"], data)
-        self.assertTrue(data["image"]["taken_after_move"])
-        self.assertEqual(len(images), 1)
-        self.assertEqual(images[0]["source"], "pocket4")
-        self.assertEqual(base64.b64decode(images[0]["data"]), b"frame2")
-        sent = next(call for call in backend.calls if isinstance(call, dict) and call.get("op") == "pocket4_view")
-        self.assertEqual(sent, {"op": "pocket4_view", "pan_deg": 30})
-        replay, replay_images = await runtime.pocket4_view({"request_id": "look-left", "pan_deg": 30})
-        self.assertTrue(replay["replayed"])
-        self.assertEqual(replay_images, [])
-        conflict, _ = await runtime.pocket4_view({"request_id": "look-left", "pan_deg": 31})
-        self.assertEqual(conflict["error"], "request_id_conflict")
-        self.assertEqual(sum(isinstance(c, dict) and c.get("op") == "pocket4_view" for c in backend.calls), 1)
 
-    async def test_unreached_target_does_not_return_an_image(self):
-        backend = Backend()
-        runtime = RobotRuntime("lidar", request=backend.request)
-        runtime.rpc = AsyncMock(return_value={"ok": True, "accepted": True, "arrived": False,
-                                              "unreached": ["pan_deg"]})
-        data, images = await runtime.pocket4_view({"request_id": "stuck", "pan_deg": 30})
-        self.assertFalse(data["arrived"])
-        self.assertEqual(images, [])
-        runtime.rpc.assert_awaited_once()
 
-    async def test_cached_frame_before_arrival_is_not_returned_on_timeout(self):
-        backend = Backend()
-        runtime = RobotRuntime("lidar", request=backend.request)
-        runtime.clock = iter([0.0, 3.0]).__next__
-        data, images = await runtime.pocket4_view({"request_id": "old-frame", "pan_deg": 30})
-        self.assertFalse(data["image"]["taken_after_move"])
-        self.assertFalse(data["image"]["ok"])
-        self.assertEqual(images, [])
-        self.assertEqual(backend.frames, 1)
 
-    async def test_hd_none_and_invalid_requests(self):
-        backend = Backend()
-        runtime = RobotRuntime("lidar", request=backend.request)
-        data, images = await runtime.pocket4_view({"request_id": "zoom", "zoom": 2, "relative": True, "image": "none"})
-        self.assertTrue(data["accepted"])
-        self.assertEqual(images, [])
-        self.assertNotIn("image", data)
-        with self.assertRaisesRegex(ValueError, "at least one"):
-            await runtime.pocket4_view({"request_id": "nothing"})
 
     async def test_observe_sources_return_image_and_gimbal(self):
         backend = Backend()
-        runtime = RobotRuntime("lidar", request=backend.request)
+        runtime = RobotRuntime(request=backend.request)
         observation, images = await runtime.observation("pocket4_hd")
         self.assertEqual(observation["source"], "pocket4_hd")
         self.assertEqual(observation["gimbal"]["pan_deg"], 30.0)
         self.assertEqual(images[0]["source"], "pocket4_hd")
         self.assertTrue({"pocket4", "pocket4_hd"} <= set(self.sources))
 
-    async def test_model_calls_and_camera_state_use_pocket4(self):
-        backend = Backend()
-        runtime = RobotRuntime("lidar", request=backend.request)
-        state, _ = await runtime.call("robot_observe", {"sources": ["camera_state"]})
-        self.assertEqual(state["observations"][0]["sensor"], "pocket4_state")
-        self.assertIn("pocket4_state", backend.calls)
-        self.assertNotIn("pocket3_state", backend.calls)
-        data, images = await runtime.call("set_pocket4_view", {"request_id": "model-left", "pan_deg": 30})
-        self.assertTrue(data["arrived"])
-        self.assertEqual(images[0]["source"], "pocket4")
-        before = len(backend.calls)
-        for name, args in (("set_pocket3_control", {"request_id": "disabled", "control": "pan_deg", "value": 0}),
-                           ("robot_camera", {"request_id": "disabled", "pan_deg": 0, "tilt_deg": 0, "resolution": "low"}),
-                           ("robot_observe", {"sources": ["pocket3"]})):
-            result, images = await runtime.call(name, args)
-            self.assertFalse(result["ok"])
-            self.assertEqual(images, [])
-        self.assertEqual(len(backend.calls), before)
 
-    def test_tool_is_available_with_validated_schema(self):
-        self.assertIn("set_pocket4_view", self.tools)
-        validate("set_pocket4_view", {"request_id": "a", "pan_deg": 1})
-        for args in ({"request_id": "a"}, {"request_id": "a", "zoom": 0},
-                     {"request_id": "a", "pan_deg": 1, "image": "both"}):
-            with self.subTest(args=args), self.assertRaises(Exception):
-                validate("set_pocket4_view", args)
-        result = compact_codex_result("set_pocket4_view", {"ok": True, "state": {"pan_deg": 3}})
-        self.assertEqual(result["state"]["pan_deg"], 3)
 
 
 if __name__ == "__main__":

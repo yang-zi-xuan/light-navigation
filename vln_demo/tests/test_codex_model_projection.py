@@ -113,23 +113,6 @@ class NativeModelProjectionTests(unittest.TestCase):
     def project(self, data=None):
         return compact_codex_result("robot_observe", result() if data is None else data)
 
-    def test_keeps_current_native_geometry_and_token_with_identical_pixel_conversion(self):
-        original = result()
-        shown = self.project(original)["observations"][0]
-        source = original["observations"][0]
-        self.assertEqual(shown["observation_token"], source["observation_token"])
-        self.assertEqual(shown["snapshot_id"], source["snapshot_id"])
-        self.assertEqual(shown["map_session_id"], source["map_session_id"])
-        fields = ("xmin", "xmax", "ymin", "ymax", "width", "height", "plot_rect",
-                  "pixels_per_metre", "resolution_m", "x_right", "y_up", "pixel_reference",
-                  "crop_applied", "resampling_applied", "view_shape")
-        for key in fields:
-            self.assertEqual(shown["geometry"][key], source["geometry"][key], key)
-        original_binding = {"view": "fused", "snapshot_id": "frame-one", "geometry": source["geometry"]}
-        shown_binding = {**original_binding, "geometry": shown["geometry"]}
-        for pixel in ((0, 0), (449, 499), (169.5, 219.5)):
-            self.assertEqual(RobotRuntime.pixel(shown_binding, *pixel),
-                             RobotRuntime.pixel(original_binding, *pixel))
 
     def test_removes_known_diagnostics_and_preserves_one_legend_and_robot_pixel(self):
         shown = self.project()["observations"][0]

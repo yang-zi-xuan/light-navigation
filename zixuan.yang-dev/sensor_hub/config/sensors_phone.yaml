@@ -44,7 +44,7 @@ phone_camera:
   capture_width: 1280
   capture_height: 720
   fps: 30
-  read_fps: 1
+  read_fps: 10
   frame_id: phone_camera_optical_frame
   reconnect_seconds: 5.0
   startup_timeout_sec: 15.0

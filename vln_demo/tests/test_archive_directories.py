@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_harness import archive_directories as module
-from agent_harness.lidar_goal_archive import _atomic_write
+from agent_harness.archive_directories import _atomic_write
 
 
 # 2026-11-05 00:00:00 UTC, with a fractional second that must not enter the name.

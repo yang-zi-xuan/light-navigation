@@ -19,6 +19,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/SubmitNavigationGoal.srv"
   "srv/QueryNavigationGoal.srv"
   "srv/CancelNavigationGoal.srv"
+  "srv/CancelLightNavTracking.srv"
   "msg/MincoTrajectory.msg"
   "msg/NavigationWaypoint.msg"
   "msg/NavigationProgress.msg"

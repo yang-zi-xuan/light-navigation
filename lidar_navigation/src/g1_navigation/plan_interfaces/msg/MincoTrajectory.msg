@@ -46,3 +46,7 @@ int32[] cross_hole_black_pixel_counts
 # Queue command identity; empty session and generation zero retain standalone legacy mode.
 string navigation_session
 uint64 navigation_generation
+
+# Optional world-frame yaw at the head, every interior point, and the tail.
+# The waypoint tracker uses these knots directly with the corresponding segment times.
+float64[] waypoint_yaws

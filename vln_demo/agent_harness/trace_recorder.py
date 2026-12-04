@@ -2487,9 +2487,8 @@ def _wrap_run(original, recorder: TraceRecorder):
                 round_context.trace_total_s = time.perf_counter() - round_context.trace_origin_perf
                 recorder.event("round_timing", cycle=round_context.cycle, total_s=round_context.trace_total_s,
                                timings=[vars(item) for item in accumulated])
-                from .lidar_client import transient_api_error
                 retry_pending = (getattr(round_context, "motion_backend", "direct") == "lidar"
-                                 and error is not None and transient_api_error(error))
+                                 and error is not None and _transient_api_error(error))
                 if getattr(round_context, "terminal_result", None) or (error is not None and not retry_pending):
                     store = getattr(round_context, "store", None)
                     if store is not None and not getattr(round_context, "trace_timing_archived", False):
@@ -2562,21 +2561,15 @@ def install(recorder: TraceRecorder, runner_cls=None) -> None:
     runner_cls.run = classmethod(_wrap_run(runner_cls.run.__func__, recorder))
 
 
-def main() -> None:
-    recorder = TraceRecorder.open()
-    atexit.register(recorder.close)
-    try:
-        if recorder.enabled:
-            try:
-                install(recorder)
-            except Exception as exc:
-                print(f"trace recorder hook failed: {exc}", file=sys.stderr, flush=True)
-                recorder.close()
-        from .agent import main as agent_main
-        agent_main()
-    finally:
-        recorder.close()
-
-
-if __name__ == "__main__":
-    main()
+def _transient_api_error(exc):
+    # Reference initialization wraps SDK failures with its own public error.
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        name = type(exc).__name__
+        status = getattr(exc, "status_code", None)
+        if (name in {"APIConnectionError", "APITimeoutError", "RateLimitError", "ConnectError", "ReadTimeout", "ConnectTimeout"}
+                or status in {408, 409, 429} or isinstance(status, int) and status >= 500):
+            return True
+        exc = getattr(exc, "__cause__", None)
+    return False

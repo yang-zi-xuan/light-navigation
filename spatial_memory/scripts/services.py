@@ -22,11 +22,10 @@ UNITS = {'memory': 'astra-spatial-memory', 'body': 'astra-spatial-body',
          'query': 'astra-spatial-query',
          'lio': 'astra-spatial-lio', 'mid360s': 'astra-mid360s',
          'tools': 'robot-navigation-bridge'}
-# These units are already installed on G1 #15. Only their exact sensing and
-# lidar-backend commands are eligible for a split-radar start.
+# Only the exact sensing and LightNav bridge commands can be reused.
 INSTALLED_COMMANDS = {
     'mid360s': ('lidar_navigation/scripts/start_g1_15_mid360s.sh',),
-    'tools': ('vln_demo/run_codex.sh', '--backend', 'lidar', '--bridge-only'),
+    'tools': ('vln_demo/run_codex.sh', '--backend', 'lightnav', '--bridge-only'),
 }
 PROCESSES = {'memory': {'spatial_memory_node', 'spatial_scene_bridge', 'spatial_scene_bridge.py'},
              'query': {'spatial_task_service', 'spatial_task_service.py'},

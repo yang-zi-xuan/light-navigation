@@ -6,8 +6,10 @@ assignment before saving images, so a bridge restart can resume the same task.
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 import threading
 import time
 
@@ -22,6 +24,30 @@ def _safe_name(value):
     original = str(value)
     readable = re.sub(r"[^\w.-]+", "_", original, flags=re.UNICODE).strip("._")[:64] or "task"
     return readable + "-" + hashlib.sha256(original.encode("utf-8")).hexdigest()[:10]
+
+
+def default_archive_dir():
+    configured = os.getenv("LONGAN_NAVIGATION_ARCHIVE_DIR")
+    if configured:
+        return Path(configured).expanduser()
+    checkout = Path(__file__).resolve().parents[2]
+    if (checkout / "VERSIONING.md").is_file():
+        return checkout / ".runtime" / "navigation_maps"
+    return Path(os.getenv("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))) / "longan" / "navigation_maps"
+
+
+def _atomic_write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor, temporary = tempfile.mkstemp(prefix=".archive-", dir=str(path.parent))
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, str(path))
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def _task_key(task_id):

@@ -15,9 +15,11 @@ from agent_harness import codex_bridge_service as service
 
 
 class ManagedBridgeTests(unittest.TestCase):
-    def test_unit_only_runs_lidar_subscription_bridge_and_checks_rpc(self):
+    def test_unit_runs_lightnav_bridge_and_reads_user_configuration(self):
         unit = service.render_unit("/tmp/test checkout", "/tmp/test python", service.DEFAULT_ENDPOINT, "0")
-        self.assertIn('"/tmp/test checkout/run_codex.sh" --backend lidar --bridge-only', unit)
+        invocation = service.quote_unit(Path("/tmp/test checkout").resolve() / "run_codex.sh", command=True)
+        self.assertIn(invocation + " --backend lightnav --bridge-only", unit)
+        self.assertIn("EnvironmentFile=-%h/.config/astra/lightnav.env", unit)
         self.assertIn("wait-ready --timeout 20", unit)
         self.assertIn("Restart=always", unit)
         self.assertIn("RestartPreventExitStatus=73", unit)
@@ -57,7 +59,7 @@ class ManagedBridgeTests(unittest.TestCase):
                 try:
                     sock.bind(endpoint)
                     ready.set()
-                    for backend in ("lidar", "direct"):
+                    for backend in ("lightnav", "lidar"):
                         received.append(sock.recv_json())
                         sock.send_json({"ok": True, "motion_backend": backend})
                 finally:
@@ -67,13 +69,32 @@ class ManagedBridgeTests(unittest.TestCase):
             worker.start()
             try:
                 self.assertTrue(ready.wait(2))
-                self.assertEqual(service.wait_ready(endpoint, 1)["motion_backend"], "lidar")
+                self.assertEqual(service.wait_ready(endpoint, 1)["motion_backend"], "lightnav")
                 with self.assertRaisesRegex(RuntimeError, "different backend"):
                     service.wait_ready(endpoint, 1)
             finally:
                 worker.join(4)
             self.assertFalse(worker.is_alive())
             self.assertEqual(received, [{"op": "capabilities"}] * 2)
+
+    def test_upgrade_restarts_only_the_matching_old_managed_unit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            original = service.render_unit("/tmp/vln", sys.executable, service.DEFAULT_ENDPOINT, "0")
+            old = original.replace("--backend lightnav", "--backend lidar").replace(
+                "EnvironmentFile=-%h/.config/astra/lightnav.env\n", "")
+            unit_path = Path(directory) / "systemd/user" / service.UNIT
+            unit_path.parent.mkdir(parents=True)
+            unit_path.write_text(old, encoding="utf-8")
+            with (
+                patch.object(service.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)),
+                patch.object(service, "systemctl") as control,
+                patch.object(service, "wait_ready") as ready,
+            ):
+                service.install("/tmp/vln", sys.executable, service.DEFAULT_ENDPOINT, "0", directory)
+            self.assertEqual(unit_path.read_text(encoding="utf-8"), original)
+            self.assertEqual([call.args for call in control.call_args_list],
+                             [("daemon-reload",), ("enable", service.UNIT), ("restart", service.UNIT)])
+            ready.assert_called_once_with(service.DEFAULT_ENDPOINT, 20)
 
     def test_install_refuses_to_replace_an_existing_unmanaged_bridge(self):
         with tempfile.TemporaryDirectory() as directory:

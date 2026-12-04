@@ -82,52 +82,6 @@ The build for ASTRA navigation must regenerate `plan_interfaces` and rebuild
 its dependents, including `navigation_bridge` and `mpc_tracking`, together.
 Use the repository's ordinary navigation build entry.
 
-## Controller profiles
+## Standalone controller
 
-`fusion_control.sh start --controller sonic --no-actuate` launches the
-navigation-to-SONIC adapter and a model-inference process with synthetic joint
-feedback and no DDS motor output. Use `G1_SONIC_BACKEND=tensorrt` to select
-TensorRT when the matching engines are provisioned. Default fusion startup
-continues to select the existing custom controller.
-
-The shadow plant advances the floating-base G1 with gravity, two-foot contact
-and torque-limited PD actuation in MuJoCo. The hand point is fixed to each
-wrist yaw link. The encoder consumes two palm poses and a head reference. The
-decoder produces 29 motor targets. See the [operator example](../WORKSPACE_STARTUP.md#用-sonic-planner-预演手掌目标).
-Simulation receipts identify synthetic feedback and motor output as disabled.
-
-### Hardware control
-
-Support G1 #15 on its hoist, release the handheld buttons and center the sticks.
-Start the motion controller in its own terminal.
-
-```bash
-G1_SONIC_BACKEND=tensorrt bash /home/unitree/astra-navigation/lidar_navigation/scripts/fusion_control.sh start --controller sonic --actuate
-```
-
-The launcher selects the installed `inspire_dfq` hand. An explicit hardware
-start requests release of the official motion service and verifies the handoff.
-Append `--no-dry-run` to skip the synthetic test of the first plan, palm
-tracking and release. The controller still loads its models.
-At `State: passive`, press and release `Start`. During `preparing`, SONIC
-uses the custom controller's timed return to its `hiking_stand` pose, with the
-same joint gains and torque limits. When the interpolation ends, it holds
-the reference and displays `State: ready`. Confirm the robot has reached
-the posture, then press `L1 + D-pad Left` to enter
-`sonic_planner`. If you held the combination early, release it and press it
-again. Press `F1` for damping.
-
-Run radar localization in a separate terminal for navigation and odometry-based moves.
-
-```bash
-bash /home/unitree/astra-navigation/lidar_navigation/scripts/sonic_radar.sh
-```
-
-The sticks control walking and turning. Center them for 0.5 seconds and press
-`L1 + Y` to toggle the left palm preset. Each hand can receive its own
-`sonic_palm` target through the navigation tools while walking. A physical stick
-input takes over from software commands. After centering the sticks for at
-least 0.5 seconds, press `L1 + D-pad Right` to return control to the tools.
-
-The controller uses the desktop SONIC policy's 29 position targets for joint
-PD control. Keep one active motor controller on `rt/lowcmd` at a time.
+This directory retains the independent SONIC controller and its verification tools. The LightNav navigation startup selects the existing custom locomotion controller. See the native executable's help and the build section above for SONIC options.

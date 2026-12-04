@@ -6,56 +6,39 @@ from pathlib import Path
 import sys
 
 
-def requirements(actuate, controller='custom', radar_only=False):
-    """Packages and files used by the default Codex navigation launch."""
-    if actuate and controller == 'sonic':
-        return {'launch': ((), ()), 'launch_ros': ((), ()),
-                'navigation_bridge': (('navigation_bridge_node',), ('navigation_bridge.launch.py',))}
+def requirements(actuate):
+    """Executables and launches used by the selected LightNav bringup mode."""
     packages = {
         'launch': ((), ()),
         'launch_ros': ((), ()),
         'g1_navigation_bringup': (('navigation_diagnostics.py',),
-                                  ('fusion.launch.py', 'localization.launch.py', 'navigation.launch.py')),
+                                  ('fusion.launch.py', 'localization.launch.py')),
         'point_lio_enhance': (('point_lio_enhance_node',), ()),
-        'rclcpp_components': (('component_container_mt',), ()),
-        'rog_map': ((), ()),
-        'map_bridge': ((), ()),
-        'gcopter': (('global_planning',), ()),
-        'mpc_tracking': (('forward_path_tracking',), ()),
-        'navigation_bridge': (('waypoint_queue', 'relative_goal_bridge'), ()),
-        'lidar_fusion': (('navigation_manager',), ()),
     }
-    if actuate or (controller == 'sonic' and not radar_only):
-        executables, _ = packages['navigation_bridge']
-        packages['navigation_bridge'] = (
-            executables + ('navigation_bridge_node',) +
-            (('navigation_bridge_sdk_node',) if controller != 'sonic' else ()) +
-            (('g1_arm_sdk_node',) if controller == 'official' else ()),
-            ('navigation_bridge.launch.py',))
+    if actuate:
+        packages['mpc_tracking'] = (('forward_path_tracking',), ())
+        packages['navigation_bridge'] = (('navigation_bridge_node', 'navigation_bridge_sdk_node'),
+                                         ('navigation_bridge.launch.py',))
     return packages
 
 
-def configuration(actuate, controller='custom'):
-    """Parameter files the selected controller needs, per package."""
-    if controller == 'sonic' and actuate:
-        return {'navigation_bridge': ('navigation_bridge.yaml', 'g1_arm_model.json')}
-    if controller == 'sonic':
-        return {'mpc_tracking': ('forward_tracking_sonic.yaml',)}
-    if actuate and controller == 'official':
-        return {'navigation_bridge': ('navigation_bridge_official.yaml', 'g1_arm_model.json'),
-                'mpc_tracking': ('forward_tracking_official.yaml',)}
-    return {}
+def configuration(actuate):
+    files = {'point_lio_enhance': ('g1_lio.yaml', 'lifecycle_restart.yaml')}
+    if actuate:
+        files.update({'navigation_bridge': ('navigation_bridge.yaml',),
+                      'mpc_tracking': ('forward_tracking.yaml',)})
+    return files
 
 
-def check_install(actuate, get_prefix, expected_install=None, controller='custom', radar_only=False):
+def check_install(actuate, get_prefix, expected_install=None):
     problems = []
-    for package, (executables, launches) in requirements(actuate, controller, radar_only).items():
+    for package, (executables, launches) in requirements(actuate).items():
         try:
             prefix = Path(get_prefix(package))
         except LookupError:
             problems.append('缺少 ROS 包：' + package)
             continue
-        if expected_install is not None and package not in {'launch', 'launch_ros', 'rclcpp_components'}:
+        if expected_install is not None and package not in {'launch', 'launch_ros'}:
             expected_prefix = Path(expected_install) / package
             if prefix.resolve() != expected_prefix.resolve():
                 problems.append('ROS 包 ' + package + ' 解析到其他安装：' + str(prefix) +
@@ -71,7 +54,7 @@ def check_install(actuate, get_prefix, expected_install=None, controller='custom
             path = prefix / 'share' / package / 'launch' / launch
             if not path.is_file():
                 problems.append('缺少 launch 文件：' + str(path))
-        for name in configuration(actuate, controller).get(package, ()):
+        for name in configuration(actuate).get(package, ()):
             path = prefix / 'share' / package / 'config' / name
             if not path.is_file():
                 problems.append('缺少配置文件：' + str(path))
@@ -81,19 +64,14 @@ def check_install(actuate, get_prefix, expected_install=None, controller='custom
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--actuate', choices=('true', 'false'), required=True)
-    parser.add_argument('--controller', choices=('custom', 'official', 'sonic'), default='custom')
-    parser.add_argument('--radar-only', action='store_true')
     args = parser.parse_args(argv)
-    if args.radar_only and (args.actuate != 'false' or args.controller != 'sonic'):
-        parser.error('--radar-only requires --actuate false --controller sonic')
     root = Path(__file__).resolve().parents[1]
     try:
         from ament_index_python.packages import get_package_prefix
     except ImportError:
         problems = ['缺少 ament_index_python；当前环境未加载完整 ROS 安装']
     else:
-        problems = check_install(args.actuate == 'true', get_package_prefix, root / 'install',
-                                 args.controller, args.radar_only)
+        problems = check_install(args.actuate == 'true', get_package_prefix, root / 'install')
     if problems:
         print('启动所需的 ROS 安装检查失败：', file=sys.stderr)
         for problem in problems:

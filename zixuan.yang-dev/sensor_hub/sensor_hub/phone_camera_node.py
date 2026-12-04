@@ -34,7 +34,7 @@ class PhoneCameraNode(Node):
         self.hd_height = int(self.settings.get("hd_height", 720))
         self.reader_width = self.hd_width if self.hd_enabled else self.width
         self.reader_height = self.hd_height if self.hd_enabled else self.height
-        cv2.setNumThreads(1)  # Do not fan out CPU workers for a 1 Hz resize.
+        cv2.setNumThreads(1)  # Keep phone image resizing on one worker.
         self.capture_width = int(self.settings.get("capture_width", self.width))
         self.capture_height = int(self.settings.get("capture_height", self.height))
         self.fps = int(self.settings.get("fps", 30))

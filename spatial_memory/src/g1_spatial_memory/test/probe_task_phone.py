@@ -39,7 +39,14 @@ async def read(session, name, args):
 async def fresh_phone(vision, tool):
     deadline = time.monotonic() + 18
     while time.monotonic() < deadline:
-        meta, blocks, interval = await read(vision, tool, {})
+        arguments = {"sources": ["phone"]} if tool == "robot_observe" else {}
+        try:
+            meta, blocks, interval = await read(vision, tool, arguments)
+        except RuntimeError:
+            await asyncio.sleep(.25)
+            continue
+        if tool == "robot_observe":
+            meta = next((item for item in meta.get("observations", []) if item.get("source") == "phone"), {})
         if meta.get('ok') and len(blocks) == 1 and blocks[0].type == 'image':
             block = blocks[0]
             mime = getattr(block, 'mime_type', None) or getattr(block, 'mimeType', None)
@@ -67,24 +74,24 @@ async def probe(args):
     if args.endpoint:
         env['VLN_SENSOR_BRIDGE_ENDPOINT'] = args.endpoint
     env['D435_AUTO_ACQUIRE'] = '0'
-    tool = 'get_task_phone_image' if args.task_mcp else 'observe_phone_image'
+    tool = 'get_task_phone_image' if args.task_mcp else 'robot_observe'
     result = dict(passed=False, ros_domain_id=env.get('ROS_DOMAIN_ID', '0'),
                   phone_tool=tool, association='unresolved', regions=[])
     try:
         async with AsyncExitStack() as stack:
-            # The ROS executable requires system Python; the official navigation server uses its own venv.
+            # The ROS executable requires system Python; the Astra navigation server uses its own venv.
             spatial = await connect(stack, StdioServerParameters(command=str(args.spatial_mcp.resolve()), env=env))
             if args.task_mcp:
                 vision = await connect(stack, StdioServerParameters(command=str(args.task_mcp.resolve()), env=env))
             else:
                 vision = await connect(stack, StdioServerParameters(command=sys.executable,
-                    args=['-m', 'agent_harness.mcp_server'], cwd=args.harness_dir, env=env))
+                    args=['-m', 'agent_harness.codex_mcp'], cwd=args.harness_dir, env=env))
             names = {t.name for t in (await vision.list_tools()).tools}
             if args.task_mcp and names != {tool}:
                 raise RuntimeError('independent server must expose only its image tool')
-            if not args.task_mcp and not {'observe_phone_image', 'observe_phone_image_hd'} <= names:
+            if not args.task_mcp and tool not in names:
                 raise RuntimeError('expected phone tools missing')
-            result['phone_tools_present'] = sorted(names & {tool, 'observe_phone_image_hd'})
+            result['phone_tools_present'] = sorted(names & {tool})
             if args.task_mcp:
                 result['camera_idle_before_call'] = android_camera_idle()
                 if not result['camera_idle_before_call']:

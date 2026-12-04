@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Longan complete lidar/navigation entry, including the installed jiarun console.
+# Compatibility entry for Point-LIO and custom LightNav startup.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 action=${1:-start}

@@ -1,7 +1,7 @@
-"""Manage the lidar subscription bridge independently of terminal/chat lifetime.
+"""Manage the LightNav navigation bridge independently of terminal/chat lifetime.
 
-This service never starts navigation, sensors, SDK output or a model loop.
-Clients keep their existing endpoint and receipt ledger. No motion is replayed.
+This service attaches to the sensor and tracking processes and serves navigation requests.
+It does not start sensors or the actuator outlet. Motion is not replayed on restart.
 """
 from __future__ import annotations
 
@@ -46,8 +46,9 @@ def render_unit(vln, python, endpoint, domain):
         "Environment=" + quote_unit("VLN_SENSOR_BRIDGE_ENDPOINT=" + endpoint),
         "Environment=" + quote_unit("ROS_DOMAIN_ID=" + str(domain)),
         "Environment=" + quote_unit("VLN_CODEX_PYTHON=" + str(python)),
+        "EnvironmentFile=-%h/.config/astra/lightnav.env",
         "ExecStart=/usr/bin/bash " + quote_unit(vln / "run_codex.sh", command=True)
-        + " --backend lidar --bridge-only",
+        + " --backend lightnav --bridge-only",
         "ExecStartPost=" + quote_unit(python, command=True)
         + " -m agent_harness.codex_bridge_service wait-ready --timeout 20",
         "Restart=always", "RestartSec=2", "RestartPreventExitStatus=73",
@@ -80,7 +81,7 @@ def wait_ready(endpoint, timeout):
     while True:
         reply = probe(endpoint)
         if reply and reply.get("ok"):
-            if reply.get("motion_backend") != "lidar":
+            if reply.get("motion_backend") != "lightnav":
                 raise RuntimeError("endpoint belongs to a different backend")
             return reply
         if time.monotonic() >= deadline:
@@ -95,18 +96,27 @@ def systemctl(*args, check=True):
 def install(vln, python, endpoint, domain, config_home):
     unit_path = Path(config_home) / "systemd/user" / UNIT
     content = render_unit(vln, python, endpoint, domain)
-    if unit_path.exists() and unit_path.read_text() != content:
+    previous = unit_path.read_text(encoding="utf-8") if unit_path.exists() else None
+    old_managed_unit = content.replace(
+        " --backend lightnav --bridge-only", " --backend lidar --bridge-only"
+    ).replace("EnvironmentFile=-%h/.config/astra/lightnav.env\n", "")
+    upgrading = previous == old_managed_unit
+    if previous is not None and previous != content and not upgrading:
         raise RuntimeError("existing unit differs; use --bridge-service uninstall before changing its checkout or endpoint")
     active = subprocess.run(["systemctl", "--user", "is-active", "--quiet", UNIT]).returncode == 0
     if not active and probe(endpoint) is not None:
         raise RuntimeError("endpoint already has a bridge; stop its own launcher before installing the managed service")
     unit_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = unit_path.with_suffix(".service.tmp")
-    temporary.write_text(content)
+    temporary.write_text(content, encoding="utf-8")
     temporary.chmod(0o600)
     temporary.replace(unit_path)
     systemctl("daemon-reload")
-    systemctl("enable", "--now", UNIT)
+    if upgrading and active:
+        systemctl("enable", UNIT)
+        systemctl("restart", UNIT)
+    else:
+        systemctl("enable", "--now", UNIT)
     wait_ready(endpoint, 20)
     return unit_path
 

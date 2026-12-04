@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 import tempfile
 import unittest
 
@@ -39,23 +40,19 @@ class ControllerSelectionTests(unittest.TestCase):
         (self.proc / 'self').mkdir()
         self.assertEqual(selection.custom_controller_pids(self.proc, self_pid=0), [10, 12])
         self.assertEqual(selection.check('custom', self.proc), [])
-        problems = selection.check('official', self.proc)
+        problems = selection.check('sonic', self.proc)
         self.assertEqual(len(problems), 1)
         self.assertIn('10,12', problems[0])
-        self.assertIn('自研运控仍在运行', problems[0])
 
-    def test_official_selection_passes_when_no_custom_controller_runs(self):
-        self.process(11, ['/ws/build/g1_four_policies', '--root', '/ws'])
-        self.assertEqual(selection.check('official', self.proc), [])
 
     def test_selection_is_tied_to_its_owner_process(self):
         self.process(77, ['/usr/bin/python3', 'g1_process_lifecycle.py', '--run-owned', '/ws'], start_time=4242)
         original = selection.process_start_time
         selection.process_start_time = lambda pid, proc=self.proc: original(pid, self.proc)
         self.addCleanup(setattr, selection, 'process_start_time', original)
-        written = selection.write(self.root, 'official', 'dex3', True, owner_pid=77)
+        written = selection.write(self.root, 'sonic', 'dex3', True, owner_pid=77)
         self.assertEqual((written['controller'], written['end_effector'], written['actuate']),
-                         ('official', 'dex3', True))
+                         ('sonic', 'dex3', True))
         self.assertEqual((written['owner_pid'], written['owner_start_time']), (77, 4242))
         stored = json.loads(selection.selection_path(self.root).read_text(encoding='utf-8'))
         self.assertEqual(stored, written)
@@ -88,10 +85,10 @@ class ControllerSelectionTests(unittest.TestCase):
 
     def test_command_line_actions(self):
         root = ['--root', str(self.root)]
-        self.assertEqual(selection.main(['write', *root, '--controller', 'official', '--end-effector', 'dex3']), 0)
+        self.assertEqual(selection.main(['write', *root, '--controller', 'sonic', '--end-effector', 'dex3']), 0)
         stored = json.loads(selection.selection_path(self.root).read_text(encoding='utf-8'))
         self.assertEqual((stored['controller'], stored['end_effector'], stored['owner_pid']),
-                         ('official', 'dex3', os.getppid()))
+                         ('sonic', 'dex3', os.getppid()))
         self.assertEqual(selection.main(['clear', *root]), 0)
         self.assertFalse(selection.selection_path(self.root).exists())
         with self.assertRaises(SystemExit):
@@ -99,11 +96,12 @@ class ControllerSelectionTests(unittest.TestCase):
 
     def test_inspire_dfq_selection_is_preserved_without_changing_the_default(self):
         root = ['--root', str(self.root)]
-        self.assertEqual(selection.main(['write', *root, '--controller', 'official',
-                                        '--end-effector', 'inspire_dfq']), 0)
-        self.assertEqual(selection.read(self.root)['end_effector'], 'inspire_dfq')
-        self.assertEqual(selection.main(['write', *root]), 0)
-        self.assertEqual(selection.read(self.root)['end_effector'], 'rubber_hand')
+        with patch.object(selection, 'process_start_time', return_value=42):
+            self.assertEqual(selection.main(['write', *root, '--controller', 'sonic',
+                                            '--end-effector', 'inspire_dfq']), 0)
+            self.assertEqual(selection.read(self.root)['end_effector'], 'inspire_dfq')
+            self.assertEqual(selection.main(['write', *root]), 0)
+            self.assertEqual(selection.read(self.root)['end_effector'], 'rubber_hand')
 
 
 if __name__ == '__main__':

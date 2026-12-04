@@ -49,7 +49,7 @@ def bridge_modules():
 class BridgePython38Tests(unittest.TestCase):
     def test_every_module_the_bridge_can_import_parses_as_python_38(self):
         modules = bridge_modules()
-        for required in ('lidar_ros', 'navigation_manual', 'robot_controller', 'motion_plan'):
+        for required in ('lightnav', 'lightnav_ros', 'ros_subscribers', 'information_archive'):
             self.assertIn(required, modules)
         for name, path in modules.items():
             with self.subTest(module=name):

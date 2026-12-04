@@ -1,5 +1,4 @@
 """Real local RPC exchanges with fake handlers; no ROS nodes or hardware."""
-import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
@@ -11,7 +10,6 @@ from unittest.mock import Mock
 
 import zmq
 
-from agent_harness.codex_runtime import RobotRuntime
 from agent_harness.ros_sensor_bridge import serve_requests
 
 
@@ -21,6 +19,8 @@ def bridge(node=None, lidar=None, executor_thread=None):
     stopped = threading.Event()
     failures = []
     node = node or SimpleNamespace()
+    if lidar is not None and not hasattr(lidar, "bind_frame"):
+        lidar.bind_frame = lambda frame: frame
     executor_thread = executor_thread or SimpleNamespace(is_alive=lambda: True)
 
     def worker():
@@ -31,7 +31,7 @@ def bridge(node=None, lidar=None, executor_thread=None):
             port = socket.bind_to_random_port("tcp://127.0.0.1")
             ready.put("tcp://127.0.0.1:" + str(port))
             serve_requests(socket, executor_thread, node, lidar, object(),
-                           SimpleNamespace(motion_backend="lidar"),
+                           SimpleNamespace(motion_backend="lightnav"),
                            lambda: not stopped.is_set())
         except Exception as exc:
             failures.append(exc)
@@ -119,7 +119,7 @@ class BridgeResilienceTests(unittest.TestCase):
 
         def handle(payload):
             calls.append(payload["op"])
-            if payload["op"] == "set_lidar_goal":
+            if payload["op"] == "lightnav_navigate":
                 started.set()
                 if not release.wait(3):
                     raise RuntimeError("test did not release motion handler")
@@ -130,15 +130,15 @@ class BridgeResilienceTests(unittest.TestCase):
         with bridge(node=node, lidar=SimpleNamespace(request=handle)) as request:
             try:
                 with self.assertRaises(zmq.Again):
-                    request({"op": "set_lidar_goal", "goal_id": "lost-reply"}, 300)
+                    request({"op": "lightnav_navigate", "goal_id": "lost-reply"}, 300)
                 self.assertTrue(started.is_set())
                 self.assertTrue(request("phone_image", 800)["ok"])
             finally:
                 release.set()
-            recovered = request({"op": "query_lidar_goal", "goal_id": "lost-reply"})
+            recovered = request({"op": "lightnav_query", "goal_id": "lost-reply"})
             self.assertTrue(recovered["found"])
             self.assertTrue(request({"op": "capabilities"})["ok"])
-        self.assertEqual(calls, ["set_lidar_goal", "query_lidar_goal"])
+        self.assertEqual(calls, ["lightnav_navigate", "lightnav_query"])
 
     def test_motion_failures_remain_unknown_and_are_not_redispatched(self):
         for failure_kind in ("handler", "encoding"):
@@ -148,41 +148,31 @@ class BridgeResilienceTests(unittest.TestCase):
 
                 def handle(payload):
                     calls.append(dict(payload))
-                    if payload["op"] == "set_lidar_goal":
+                    if payload["op"] == "lightnav_navigate":
                         receipts[payload["goal_id"]] = {
                             "ok": True, "accepted": True, "status": "executing"}
                         if failure_kind == "handler":
                             raise RuntimeError("reply failed after dispatch")
                         return {**receipts[payload["goal_id"]], "invalid": float("inf")}
-                    if payload["op"] == "query_lidar_goal":
+                    if payload["op"] == "lightnav_query":
                         return {**receipts[payload["goal_id"]], "found": True}
                     raise AssertionError("unexpected operation")
 
-                async def check(request):
-                    runtime = RobotRuntime(request=request)
-                    args = {"request_id": "one", "reason": "offline test", "x": 2, "y": 1}
-                    failed, _ = await runtime.call("robot_goal", args)
+                with bridge(lidar=SimpleNamespace(request=handle)) as request:
+                    failed = request({"op": "lightnav_navigate", "goal_id": "one"})
                     self.assertFalse(failed["ok"])
                     self.assertTrue(failed["command_outcome_unknown"])
                     self.assertNotIn("accepted", failed)
-                    replay, _ = await runtime.call("robot_goal", args)
-                    self.assertTrue(replay["replayed"])
-                    blocked, _ = await runtime.call("robot_goal", {**args, "request_id": "two"})
-                    self.assertIn("unresolved_motion", blocked["error"])
-                    queried, _ = await runtime.call("robot_query", {"request_id": "one"})
+                    queried = request({"op": "lightnav_query", "goal_id": "one"})
                     self.assertTrue(queried["accepted"])
-                    self.assertFalse(queried["command_outcome_unknown"])
-
-                with bridge(lidar=SimpleNamespace(request=handle)) as request:
-                    asyncio.run(check(request))
                     self.assertTrue(request({"op": "capabilities"})["ok"])
                 self.assertEqual([call["op"] for call in calls],
-                                 ["set_lidar_goal", "query_lidar_goal"])
+                                 ["lightnav_navigate", "lightnav_query"])
 
     def test_failed_cancel_does_not_claim_motion_stopped(self):
         lidar = SimpleNamespace(request=Mock(side_effect=RuntimeError("cancel reply lost")))
         with bridge(lidar=lidar) as request:
-            response = request({"op": "cancel_lidar_goal", "goal_id": "known-request"})
+            response = request({"op": "lightnav_stop", "goal_id": "known-request"})
             self.assertFalse(response["ok"])
             self.assertTrue(response["command_outcome_unknown"])
             self.assertNotIn("accepted", response)
@@ -190,38 +180,38 @@ class BridgeResilienceTests(unittest.TestCase):
             self.assertTrue(request({"op": "capabilities"})["ok"])
         self.assertEqual(lidar.request.call_count, 1)
 
-    def test_slow_motion_does_not_block_phone_or_lidar_state(self):
+    def test_slow_motion_does_not_block_phone_or_lightnav_status(self):
         started = threading.Event()
         release = threading.Event()
         calls = []
 
         def handle(payload):
             calls.append(payload["op"])
-            if payload["op"] == "set_lidar_goal":
+            if payload["op"] == "lightnav_navigate":
                 started.set()
                 if not release.wait(3):
                     raise RuntimeError("test did not release motion handler")
                 return {"ok": True, "accepted": True}
-            if payload["op"] == "lidar_state":
+            if payload["op"] == "lightnav_status":
                 return {"ok": True, "pose": {"x": 1, "y": 2}}
             raise AssertionError("unexpected operation")
 
         node = SimpleNamespace(phone_frame=lambda: {"ok": True, "fresh": True})
         with bridge(node=node, lidar=SimpleNamespace(request=handle)) as request:
             with ThreadPoolExecutor(max_workers=1) as clients:
-                motion = clients.submit(request, {"op": "set_lidar_goal", "goal_id": "slow"}, 4000)
+                motion = clients.submit(request, {"op": "lightnav_navigate", "goal_id": "slow"}, 4000)
                 try:
                     self.assertTrue(started.wait(1))
                     self.assertTrue(request("phone_image", 800)["ok"])
-                    self.assertEqual(request({"op": "lidar_state"}, 800)["pose"]["x"], 1)
+                    self.assertEqual(request({"op": "lightnav_status"}, 800)["pose"]["x"], 1)
                     self.assertFalse(motion.done())
                 finally:
                     release.set()
                 self.assertTrue(motion.result(timeout=2)["accepted"])
-        self.assertEqual(calls, ["set_lidar_goal", "lidar_state"])
+        self.assertEqual(calls, ["lightnav_navigate", "lightnav_status"])
 
     def test_motion_queue_and_cancel_requests_keep_receive_order(self):
-        for next_op in ("set_lidar_goal", "manage_lidar_queue_v2", "cancel_lidar_goal"):
+        for next_op in ("lightnav_navigate", "lightnav_stop"):
             with self.subTest(next_op=next_op):
                 first_started = threading.Event()
                 second_started = threading.Event()
@@ -250,7 +240,7 @@ class BridgeResilienceTests(unittest.TestCase):
                         # One pipe gives an exact receive order; the empty
                         # delimiter preserves the ordinary REQ wire envelope.
                         socket.send_multipart([b"", json.dumps({
-                            "op": "set_lidar_goal", "number": 1}).encode()])
+                            "op": "lightnav_navigate", "number": 1}).encode()])
                         self.assertTrue(first_started.wait(1))
                         socket.send_multipart([b"", json.dumps({
                             "op": next_op, "number": 2}).encode()])

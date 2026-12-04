@@ -15,10 +15,9 @@ from PIL import Image
 
 from agent_harness import information_archive as module
 from agent_harness.information_archive import InformationArchive
-from agent_harness.lidar_goal_archive import LidarGoalArchive
 
 
-def image_bytes(kind="PNG"):
+def image_bytes(kind="JPEG"):
     stream = io.BytesIO()
     Image.new("RGB", (17, 11), (42, 89, 121)).save(stream, format=kind)
     return stream.getvalue()
@@ -31,7 +30,7 @@ def payload(identifier="observation-one", task="任务/../../doors", sources=("p
             "result": {"ok": True, "observations": [
                 {"source": source, "stamp_ns": 900000000, "image_indices": [index + 1], "fresh": True}
                 for index, source in enumerate(sources)]},
-            "images": [{"source": source, "image_index": index + 1, "mime_type": "image/png",
+            "images": [{"source": source, "image_index": index + 1, "mime_type": "image/jpeg",
                         "data": base64.b64encode(image_bytes()).decode("ascii")}
                        for index, source in enumerate(sources)]}
 
@@ -54,11 +53,10 @@ class InformationArchiveTests(unittest.TestCase):
         self.fail("worker did not finish")
 
     def record(self, description):
-        return json.loads(Path(description["record_path"]).read_text())
+        return json.loads(Path(description["record_path"]).read_text(encoding="utf-8"))
 
     def test_preserves_original_bytes_dimensions_source_indices_and_times(self):
-        value = payload(sources=("phone", "phone_hd", "route_map", "route_screen", "map_fused"))
-        # The tools may return either PNG screenshots or JPEG camera frames.
+        value = payload(sources=("phone", "phone_hd", "pocket4", "pocket4_hd"))
         value["images"][0].update(mime_type="image/jpeg", data=base64.b64encode(image_bytes("JPEG")).decode("ascii"))
         before = copy.deepcopy(value)
         description = self.archive.enqueue(value)
@@ -75,37 +73,10 @@ class InformationArchiveTests(unittest.TestCase):
             self.assertEqual((metadata["width"], metadata["height"]), (17, 11))
             self.assertEqual(metadata["source"], frame["source"])
             self.assertEqual(metadata["image_index"], frame["image_index"])
-        self.assertNotIn('"data":', Path(saved["record_path"]).read_text())
+        self.assertNotIn('"data":', Path(saved["record_path"]).read_text(encoding="utf-8"))
         self.assertEqual(value, before)
 
-    def test_mixed_request_saves_fused_and_phone_but_never_disabled_grid(self):
-        value = payload(sources=("map_grid", "phone", "map_fused", "map_overview"))
-        # Excluded frames must not be decoded or prevent the useful images saving.
-        value["images"][0]["data"] = "not base64"
-        value["images"][3]["data"] = "not base64"
-        before = copy.deepcopy(value)
-        self.assertEqual(self.archive.enqueue(value)["status"], "queued")
-        saved = self.completed()
-        self.assertEqual(saved["status"], "saved")
-        self.assertEqual([(image["source"], image["image_index"]) for image in saved["images"]],
-                         [("phone", 2), ("map_fused", 3)])
-        for frame, image in zip(value["images"][1:3], saved["images"]):
-            self.assertEqual(Path(image["path"]).read_bytes(), base64.b64decode(frame["data"]))
-        self.assertEqual(self.record(saved)["result"], value["result"])
-        self.assertEqual(len(list(Path(self.temp.name).rglob("*.png"))), 2)
-        self.assertFalse(list(Path(self.temp.name).rglob("*map_overview*")))
-        self.assertFalse(list(Path(self.temp.name).rglob("*map_grid*")))
-        self.assertEqual(value, before)
 
-    def test_disabled_or_retired_map_only_request_writes_nothing(self):
-        for source in ("map_grid", "map_overview", "map_local"):
-            result = self.archive.enqueue(payload(sources=(source,)))
-            self.assertEqual(result["status"], "skipped")
-            self.assertEqual(result["reason"], "retired_map_not_archived")
-        self.assertIsNone(self.archive.lookup("observation-one"))
-        self.assertEqual(self.archive._active_count, 0)
-        self.assertEqual(self.archive._active_bytes, 0)
-        self.assertEqual(list(Path(self.temp.name).rglob("*")), [])
 
     def test_each_call_records_identical_bytes_separately_without_overwrite(self):
         first = payload()
@@ -177,7 +148,7 @@ class InformationArchiveTests(unittest.TestCase):
         self.assertFalse((Path(self.temp.name) / "small").exists())
 
     def test_invalid_image_keeps_failure_record_and_other_image(self):
-        value = payload(sources=("phone", "route_screen"))
+        value = payload(sources=("phone", "pocket4"))
         value["images"][0]["data"] = "not base64"
         self.archive.enqueue(value)
         saved = self.completed()
@@ -191,37 +162,13 @@ class InformationArchiveTests(unittest.TestCase):
 
     def test_mime_mismatch_is_recorded_not_reencoded(self):
         value = payload()
-        value["images"][0]["mime_type"] = "image/jpeg"
+        value["images"][0]["data"] = base64.b64encode(image_bytes("PNG")).decode("ascii")
         self.archive.enqueue(value)
         saved = self.completed()
         self.assertEqual(saved["status"], "error")
         self.assertFalse(Path(saved["images"][0]["path"]).exists())
 
-    def test_invalid_full_source_is_partial_and_preserves_model_pixels(self):
-        value = payload(sources=("map_fused",))
-        value["full_source_images"] = [{"source": "map_fused", "image_index": 1,
-            "status": "available", "data": "not base64", "mime_type": "image/png",
-            "source_snapshot_id": "map-one:110", "map_session_id": "map-one", "geometry": {"xmin": -10}}]
-        self.archive.enqueue(value)
-        saved = self.completed()
-        self.assertEqual(saved["status"], "partial")
-        self.assertEqual(saved["images"][0]["status"], "saved")
-        self.assertEqual(Path(saved["images"][0]["path"]).read_bytes(), base64.b64decode(value["images"][0]["data"]))
-        self.assertEqual(saved["full_source_images"][0]["error"], "full_source_image_write_failed")
-        self.assertNotIn("geometry", saved["full_source_images"][0])
-        self.assertEqual(self.record(saved)["full_source_images"][0]["geometry"], {"xmin": -10})
 
-    def test_full_source_bytes_participate_in_queue_budget(self):
-        value = payload(sources=("map_fused",))
-        value["full_source_images"] = [{"source": "map_fused", "image_index": 1,
-            "status": "available", "data": "A" * 100000, "mime_type": "image/png",
-            "source_snapshot_id": "map-one:110", "map_session_id": "map-one", "geometry": {}}]
-        archive = InformationArchive(Path(self.temp.name) / "source-budget", max_bytes=10000)
-        self.addCleanup(archive.close)
-        result = archive.enqueue(value)
-        self.assertEqual((result["status"], result["error"]), ("dropped", "archive_queue_full"))
-        self.assertIsNone(archive.lookup("observation-one"))
-        self.assertFalse((Path(self.temp.name) / "source-budget").exists())
 
     def test_disk_failure_cannot_kill_worker_or_escape_to_observation(self):
         with patch.object(module, "_atomic_write", side_effect=OSError("disk full")):
@@ -232,18 +179,6 @@ class InformationArchiveTests(unittest.TestCase):
         self.archive.enqueue(payload(identifier="next"))
         self.assertEqual(self.completed("next")["status"], "saved")
 
-    def test_information_and_decision_use_separate_directories_same_task(self):
-        info = self.archive.enqueue(payload(task="../../task"))
-        radar = LidarGoalArchive(self.temp.name)
-        self.addCleanup(radar.close)
-        decision = radar.enqueue({"goal_id": "goal", "x": 1, "y": 2,
-                                  "archive_context": {"task_id": "../../task"}}, {"accepted": True},
-                                 submitted_ns=1, map_session_id="map")
-        self.assertEqual(Path(info["directory"]).name, "提取信息")
-        self.assertEqual(Path(decision["directory"]).name, "决策")
-        self.assertEqual(Path(info["directory"]).parent, Path(decision["directory"]).parent)
-        self.assertEqual(Path(info["directory"]).parent.parent, Path(self.temp.name))
-        self.assertEqual(self.completed()["status"], "saved")
 
     def test_shutdown_is_bounded_and_new_jobs_are_rejected(self):
         entered, release = threading.Event(), threading.Event()

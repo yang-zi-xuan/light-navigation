@@ -10,15 +10,11 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>rclcpp</depend>
   <depend>plan_interfaces</depend>
-  <depend>point_lio_enhance</depend>
   <depend>diagnostic_msgs</depend>
-  <depend>geometry_msgs</depend>
   <depend>nav_msgs</depend>
-  <depend>rcl_interfaces</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
   <depend>libjsoncpp-dev</depend>
-  <depend>urdfdom</depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <test_depend>ament_cmake_gtest</test_depend>

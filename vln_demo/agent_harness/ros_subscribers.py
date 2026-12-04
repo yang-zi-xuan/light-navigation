@@ -293,7 +293,8 @@ def _encode_bgr_jpeg(image, max_width: int, quality: int) -> tuple[bytes, int, i
 
 
 class RosSensorNode(Node if ROS_AVAILABLE else object):
-    def __init__(self, cloud_topic: str, imu_topic: str, joystick_topic: str, color_topic: str = "/sensors/realsense/color/image_raw", color_max_width: int = 640, color_jpeg_quality: int = 80, phone_topic: str = "/sensors/phone/image_raw", phone_freshness_ms: float = 2500.0, color_zmq_addr: str = "tcp://127.0.0.1:5558", phone_image_hd_topic: str = "/sensors/phone/image_hd_raw", phone_image_hd_max_width: int = 0, phone_image_hd_jpeg_quality: int = 95, phone_image_hd_freshness_ms: float = 2500.0, phone_gps_topic: str = "/sensors/phone/gps/fix", phone_gps_freshness_ms: float = 5000.0, phone_navigation_topic: str = "/sensors/phone/navigation", phone_navigation_freshness_ms: float = 5000.0, pocket3_image_topic: str = "/sensors/pocket3/image_low_raw", pocket3_image_max_width: int = 0, pocket3_image_jpeg_quality: int = 90, pocket3_image_freshness_ms: float = 2500.0, pocket3_image_hd_topic: str = "/sensors/pocket3/image_hd_raw", pocket3_image_hd_max_width: int = 0, pocket3_image_hd_jpeg_quality: int = 95, pocket3_image_hd_freshness_ms: float = 2500.0, pocket4_image_topic: str = "/sensors/pocket4/image_low_raw", pocket4_image_jpeg_quality: int = 85, pocket4_image_freshness_ms: float = 2500.0, pocket4_image_hd_topic: str = "/sensors/pocket4/image_hd_raw", pocket4_image_hd_jpeg_quality: int = 90, pocket4_image_hd_freshness_ms: float = 3000.0):
+    def __init__(self, cloud_topic: str, imu_topic: str, joystick_topic: str, color_topic: str = "/sensors/realsense/color/image_raw", color_max_width: int = 640, color_jpeg_quality: int = 80, phone_topic: str = "/sensors/phone/image_raw", phone_freshness_ms: float = 2500.0, color_zmq_addr: str = "tcp://127.0.0.1:5558", phone_image_hd_topic: str = "/sensors/phone/image_hd_raw", phone_image_hd_max_width: int = 0, phone_image_hd_jpeg_quality: int = 95, phone_image_hd_freshness_ms: float = 2500.0, phone_gps_topic: str = "/sensors/phone/gps/fix", phone_gps_freshness_ms: float = 5000.0, phone_navigation_topic: str = "/sensors/phone/navigation", phone_navigation_freshness_ms: float = 5000.0, pocket3_image_topic: str = "/sensors/pocket3/image_low_raw", pocket3_image_max_width: int = 0, pocket3_image_jpeg_quality: int = 90, pocket3_image_freshness_ms: float = 2500.0, pocket3_image_hd_topic: str = "/sensors/pocket3/image_hd_raw", pocket3_image_hd_max_width: int = 0, pocket3_image_hd_jpeg_quality: int = 95, pocket3_image_hd_freshness_ms: float = 2500.0, pocket4_image_topic: str = "/sensors/pocket4/image_low_raw", pocket4_image_jpeg_quality: int = 85, pocket4_image_freshness_ms: float = 2500.0, pocket4_image_hd_topic: str = "/sensors/pocket4/image_hd_raw", pocket4_image_hd_jpeg_quality: int = 90, pocket4_image_hd_freshness_ms: float = 3000.0,
+                 *, navigation_observation_only=False):
         if not ROS_AVAILABLE:
             raise RuntimeError("ROS2 dependencies unavailable; source the hiking_deploy_g1 ROS setup first")
         super().__init__("vln_sensor_bridge")
@@ -326,8 +327,6 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
         self.color_max_width = color_max_width
         self.color_jpeg_quality = color_jpeg_quality
         self._lock = threading.Lock()
-        self._control_lock = threading.RLock()
-        self._direct_control = None
         self._color_jpeg: bytes | None = None
         self._phone_jpeg: bytes | None = None
         self._phone_hd_jpeg: bytes | None = None
@@ -348,9 +347,6 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
             history=HistoryPolicy.KEEP_LAST, depth=1,
             reliability=ReliabilityPolicy.RELIABLE)
         self._subscriptions = [
-            self.create_subscription(PointCloud2, cloud_topic, self._cloud_cb, qos_profile_sensor_data),
-            self.create_subscription(Imu, imu_topic, self._imu_cb, qos_profile_sensor_data),
-            self.create_subscription(WirelessController, joystick_topic, self._joy_cb, 10),
             self.create_subscription(Image, color_topic, self._color_cb, qos_profile_sensor_data),
             self.create_subscription(Image, phone_topic, self._phone_cb, phone_image_qos),
             self.create_subscription(Image, phone_image_hd_topic, self._phone_hd_cb, phone_image_qos),
@@ -358,37 +354,13 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
             self.create_subscription(Image, pocket3_image_hd_topic, self._pocket3_hd_cb, camera_image_qos),
             self.create_subscription(Image, pocket4_image_topic, self._pocket4_cb, camera_image_qos),
             self.create_subscription(Image, pocket4_image_hd_topic, self._pocket4_hd_cb, camera_image_qos),
-            self.create_subscription(NavSatFix, phone_gps_topic, self._gps_cb, qos_profile_sensor_data),
-            self.create_subscription(String, phone_navigation_topic, self._phone_navigation_cb, 10),
         ]
-        self._gate = None
-        self._stick_lock_fd = None
-        self._output_lock_fd = None
-        if os.getenv("VLN_MOTION_BACKEND", "lidar") == "direct":
-            from .vln_stick import StickGate, claim_stick_publisher
-            from .output_ownership import claim_output
-            self.command_topic = os.getenv("VLN_COMMAND_TOPIC", "/vln/command")
-            self.stick_topic = os.getenv("VLN_STICK_TOPIC", "/vln/stick")
-            self._command_seq = 0
-            self._output_lock_fd = claim_output()
-            try:
-                self._stick_lock_fd = claim_stick_publisher()
-                self._command_pub = self.create_publisher(String, self.command_topic, 10)
-                self._stick_pub = self.create_publisher(WirelessController, self.stick_topic, 10)
-                self._subscriptions.append(self.create_subscription(String, self.command_topic, self._command_cb, 10))
-                self._gate = StickGate(self._publish_stick, period_s=0.02)
-                from .direct_control import DirectControl
-                self._direct_control = DirectControl(
-                    self.apply_vln, self._stop_vln_output, self._gate.status,
-                    lock=self._control_lock)
-                self._gate.start()
-            except Exception:
-                if self._stick_lock_fd is not None:
-                    os.close(self._stick_lock_fd)
-                self._stick_lock_fd = None
-                os.close(self._output_lock_fd)
-                self._output_lock_fd = None
-                raise
+        if not navigation_observation_only:
+            self._subscriptions.append(self.create_subscription(PointCloud2, cloud_topic, self._cloud_cb, qos_profile_sensor_data))
+            self._subscriptions.append(self.create_subscription(Imu, imu_topic, self._imu_cb, qos_profile_sensor_data))
+            self._subscriptions.append(self.create_subscription(WirelessController, joystick_topic, self._joy_cb, 10))
+            self._subscriptions.append(self.create_subscription(NavSatFix, phone_gps_topic, self._gps_cb, qos_profile_sensor_data))
+            self._subscriptions.append(self.create_subscription(String, phone_navigation_topic, self._phone_navigation_cb, 10))
         self._rgb = RgbZmqSubscriber(color_zmq_addr)
 
     def _cloud_cb(self, msg):
@@ -420,9 +392,6 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
                   "age_ms": age_ms(now)}
         with self._lock:
             self._sensors["joystick"] = record
-        if self._direct_control is not None:
-            from .vln_stick import remote_blocks
-            self._direct_control.set_manual(remote_blocks(record))
 
     def _gps_cb(self, msg):
         record = gps_record_from_message(msg, self.phone_gps_topic)
@@ -468,6 +437,10 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
                 if pocket3:
                     setattr(self, jpeg_attr, None)
             return
+        if sensor_key == "phone_image":
+            lightnav_frame = getattr(self, "lightnav_frame", None)
+            if lightnav_frame is not None:
+                lightnav_frame(record["stamp_ns"], jpeg)
         with self._lock:
             self._sensors[sensor_key] = record
             setattr(self, jpeg_attr, jpeg)
@@ -635,123 +608,3 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
             if key in data:
                 data[key] = _pocket4_image_observation(data[key], key, topic, freshness, cached)
         return {"ok": True, "receive_time_ns": now, "sensors": data}
-
-    def _publish_stick(self, lx, ly, rx):
-        """Controller-facing sample: joystick axes only, no duration."""
-        with self._control_lock:
-            # The gate may have sampled immediately before a concurrent stop.
-            # Read its latest latch while serialized with takeover and dispatch.
-            if any((lx, ly, rx)) and self._gate is not None:
-                current = self._gate.status()
-                lx, ly, rx = current["lx"], current["ly"], current["rx"]
-            if self._direct_control is not None and self._direct_control.manual:
-                lx = ly = rx = 0.0
-            message = WirelessController()
-            message.lx = float(lx)
-            message.ly = float(ly)
-            message.rx = float(rx)
-            message.ry = 0.0
-            message.keys = 0
-            self._stick_pub.publish(message)
-
-    def _command_cb(self, msg):
-        with self._control_lock:
-            if self._direct_control is None or not self._direct_control.manual:
-                self._gate.handle_text(msg.data)
-
-    def _publish_command(self, lx, ly, rx, duration_s) -> str:
-        from .vln_stick import command_json
-        self._command_seq = max(self._command_seq, self._gate.status()["seq"]) + 1
-        body = command_json(self._command_seq, lx, ly, rx, duration_s)
-        message = String()
-        message.data = body
-        self._gate.handle_text(body)
-        self._command_pub.publish(message)
-        return body
-
-    def apply_vln(self, payload: dict, duration_min=1.0, duration_max=60.0) -> dict:
-        if self._gate is None:
-            return {"ok": False, "accepted": False, "error": "direct_control_disabled"}
-        from .vln_stick import accept_step
-        sensors = self.snapshot()["sensors"]
-        visual = sensors.get("phone_image")
-        pocket = sensors.get("pocket3_image")
-        if isinstance(pocket, dict) and pocket.get("ok") and pocket.get("fresh"):
-            # Pocket observations already check both reception and source age.
-            if not isinstance(visual, dict) or "error" in visual or pocket["age_ms"] < visual.get("age_ms", float("inf")):
-                visual = pocket
-        phone_limit = max(self.phone_freshness_ms, float(os.getenv("VLN_STEP_PHONE_FRESHNESS_MS", "12000")))
-        color_limit = max(500.0, float(os.getenv("VLN_STEP_COLOR_FRESHNESS_MS", os.getenv("VLN_STEP_PHONE_FRESHNESS_MS", "12000"))))
-        result = accept_step(
-            payload.get("lx"), payload.get("ly"), payload.get("rx"), payload.get("duration_s"),
-            sensors.get("joystick"), visual, sensors.get("livox_cloud"),
-            phone_limit, color=sensors.get("realsense_color"), color_limit_ms=color_limit,
-            duration_min=duration_min, duration_max=duration_max,
-        )
-        if not result.get("ok"):
-            return result
-        self._publish_command(result["lx"], result["ly"], result["rx"], result["duration_s"])
-        result["deadline_monotonic_s"] = self._gate.status()["deadline_monotonic_s"]
-        result["command_topic"] = self.command_topic
-        result["stick_topic"] = self.stick_topic
-        return result
-
-    def _stop_vln_output(self) -> dict:
-        if self._gate is None:
-            return {"ok": False, "error": "direct_control_disabled"}
-        self._publish_command(0.0, 0.0, 0.0, 0.0)
-        self._publish_stick(0.0, 0.0, 0.0)
-        return {"ok": True, "accepted": False, "stopped": True, "command_topic": self.command_topic, "stick_topic": self.stick_topic}
-
-    def stop_vln(self) -> dict:
-        if self._direct_control is None:
-            return {"ok": False, "error": "direct_control_disabled"}
-        return self._direct_control.interrupt()
-
-    def legacy_step(self, payload):
-        if self._direct_control is None:
-            return {"ok": False, "accepted": False, "error": "direct_control_disabled"}
-        with self._control_lock:
-            if self._direct_control.state().get("active_request_id"):
-                return {"ok": False, "accepted": False, "error": "owner_conflict"}
-            return self.apply_vln(payload)
-
-    def direct_request(self, payload):
-        if self._direct_control is None:
-            return {"ok": False, "accepted": False, "error": "direct_control_disabled"}
-        handlers = {"direct_step": self._direct_control.submit,
-                    "direct_query": self._direct_control.query,
-                    "direct_cancel": self._direct_control.cancel}
-        return handlers[payload["op"]](payload)
-
-    def vln_status(self) -> dict:
-        if self._gate is None:
-            return {"ok": False, "error": "direct_control_disabled"}
-        status = self._direct_control.state()
-        status.update({"ok": True, "command_topic": self.command_topic, "stick_topic": self.stick_topic})
-        return status
-
-    def shutdown_gate(self) -> None:
-        if self._gate is None:
-            self._rgb.close()
-            return
-        self._gate.close()
-        self._gate.join(timeout=1.0)
-        try:
-            self._publish_stick(0.0, 0.0, 0.0)
-        except Exception:
-            pass
-        publisher = getattr(self, "_stick_pub", None)
-        if publisher is not None:
-            self.destroy_publisher(publisher)
-            self._stick_pub = None
-        fd = getattr(self, "_stick_lock_fd", None)
-        if fd is not None:
-            os.close(fd)
-            self._stick_lock_fd = None
-        output_fd = getattr(self, "_output_lock_fd", None)
-        if output_fd is not None:
-            os.close(output_fd)
-            self._output_lock_fd = None
-        if self._rgb is not None:
-            self._rgb.close()

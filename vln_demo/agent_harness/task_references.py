@@ -258,6 +258,24 @@ def _initialization_error(exc):
     return "参考图片预理解失败：" + type(exc).__name__ + suffix
 
 
+def plain(value):
+    """Preserve public structured values without repr/truncation or hidden reasoning."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if hasattr(value, "model_dump"):
+        return plain(value.model_dump(mode="json", by_alias=True))
+    if isinstance(value, dict):
+        if value.get("type") == "reasoning":
+            return {"type": "reasoning", "summary": plain(value.get("summary", []))}
+        return {str(key): plain(child) for key, child in value.items()
+                if key not in {"encrypted_content", "reasoning_content"}}
+    if isinstance(value, (list, tuple)):
+        return [plain(child) for child in value]
+    if hasattr(value, "__dict__"):
+        return plain(vars(value))
+    raise TypeError("Unsupported public record value: " + type(value).__name__)
+
+
 async def understand_references(store, refs, prompt, model, model_settings, deadline) -> None:
     """One isolated, tool-free SDK run; failure never silently drops an image."""
     if not refs:
@@ -267,7 +285,6 @@ async def understand_references(store, refs, prompt, model, model_settings, dead
     try:
         from agents import Agent, ModelSettings, RunConfig, RunHooks, Runner
         from pydantic import BaseModel, ConfigDict, field_validator
-        from .autonomous import plain
 
         class ReferenceDescription(BaseModel):
             # Keep the advertised wire schema strict, but tolerate provider-added

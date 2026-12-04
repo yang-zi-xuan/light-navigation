@@ -47,7 +47,7 @@ case "$ACT" in
   /usr/bin/python3 "$ROOT/spatial_memory/scripts/services.py" ensure
   # Existing MCP sensor service: read-only until an explicit tool command.
   systemctl --user start robot-navigation-bridge.service
-  echo "已启动采集与雷达定位（actuate=false）。正在初始化；用 status / logs 查看。"
+  echo "已启动采集与 Point-LIO 定位。正在初始化；用 status / logs 查看。"
   ;;
  stop)
   /usr/bin/python3 "$ROOT/spatial_memory/scripts/services.py" stop

@@ -13,13 +13,13 @@ bash robot_stack.sh spatial-status
 bash robot_stack.sh logs
 ```
 
-`robot_stack.sh start` 经 `start_g1_15_observe.sh` 进入 `fusion_control.sh start --no-actuate`，默认准备空间地图和机体反馈。直接使用 `fusion_control.sh` 的定位导航模式以及 `sonic_radar.sh` 时也默认准备相同空间实例。迁移现场已有自有纯 LIO 时，观察入口使用经过身份和 ROS 域核验的复用分支，原规划、观察节点和 console 照常启动，`localization:=false` 保留既有 LIO。该分支只检查其他冲突，不执行雷达接替清理。退出观察组保留 LIO，`robot_stack.sh stop` 才结束这两个所属单元。只启动 SONIC 运控的分支不启动空间或定位。直接调用 `fusion_control.sh start` 仍保留原先的运动输出默认值，操作方式见主启动手册。
+`robot_stack.sh start` 经 `start_g1_15_observe.sh` 进入 `fusion_control.sh start --no-actuate`，默认准备空间地图和机体反馈。`fusion_control.sh` 的 LightNav 运动模式继续使用同一空间实例。迁移现场已有自有纯 LIO 时，观察入口核验身份和 ROS 域，通过 `localization:=false` 复用既有定位。显式结束所属空间服务用 `robot_stack.sh stop`。
 
 空间进程由 `spatial_memory/scripts/services.py` 管理。板卡必须匹配 15 号机序列号。管理器用文件锁串行检查机体、地图和本机查询三个角色，复用同一工作区的现有单元。发现单元所有权冲突时拒绝重复启动。启动失败时，管理器回收本次新建的单元，保留此前已运行的实例。
 
 雷达入口和 `robot_stack.sh spatial-query-start` 会核对本机查询进程已加载的代码及指腹模型版本。版本匹配时保留查询进程和已有视图。版本变更时重启 `astra-spatial-query`，重新取图可生成新的 `view_ref`。在 `robot_stack.sh spatial-status` 的查询单元中，`source_revision_current` 表示运行版本与磁盘版本是否一致。
 
-从全停状态使用 SONIC 时，先启动实机运控，再执行 `bash lidar_navigation/scripts/sonic_radar.sh`。在 15 号机上，第二条命令准备 Mid360s、任务工具桥、点池、机体反馈与本机查询服务，随后由导航的 `localization.launch.py` 启动一份 `point_lio_enhance_node`。空间地图等待这个定位节点的 `/cloud_registered`、`/Odometry_to_base_link` 与 `/point_lio_enhance/lio_info`。机体反馈读取器不提供 LIO。更换定位会话后，已有任务标记需在新地图中复核。
+空间地图等待 `point_lio_enhance_node` 发布 `/cloud_registered`、`/Odometry_to_base_link` 与 `/point_lio_enhance/lio_info`。更换定位会话后，已有任务标记需在新地图中复核。设备启动见 [G1 启动手册](../WORKSPACE_STARTUP.md)。
 
 退出雷达终端时保留空间点池和本机查询服务。定位会话和数据新鲜度决定旧坐标能否继续使用。可在机器人工作区运行 `bash robot_stack.sh spatial-query-stop` 单独停止本机查询，再用 `bash robot_stack.sh spatial-query-start` 恢复。显式结束整套采集使用以下命令。
 

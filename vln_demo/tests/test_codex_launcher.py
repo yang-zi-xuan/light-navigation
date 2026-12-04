@@ -43,6 +43,7 @@ print(json.dumps({"protocol":"only", "kind":kind,
 '''
 
 
+@unittest.skipUnless(Path("/proc/self/stat").exists() and shutil.which("bash"), "requires Linux and bash")
 class CodexLauncherTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -98,13 +99,13 @@ class CodexLauncherTests(unittest.TestCase):
         self.assertNotIn("SECRET", result.stdout + result.stderr)
 
     def test_cli_default_attaches_and_passes_arguments(self):
-        result = self.run_script("--backend", "direct", "--cli", "status")
+        result = self.run_script("--backend", "lightnav", "--cli", "robot_status")
         self.assertEqual(result.returncode, 0, result.stderr)
         event = self.events()[-1]
         self.assertEqual(event["kind"], "codex_cli")
         self.assertEqual(event["endpoint"], "ipc:///tmp/longan_codex_bridge.sock")
-        self.assertEqual(event["args"][-1], "status")
-        self.assertEqual(event["backend"], "direct")
+        self.assertEqual(event["args"][-1], "robot_status")
+        self.assertEqual(event["backend"], "lightnav")
         self.assertEqual(event["acquire"], "0")
 
     def test_owned_bridge_is_cleaned_up_and_stdout_is_protocol_only(self):
@@ -195,7 +196,7 @@ class CodexLauncherTests(unittest.TestCase):
         self.assertFalse((self.root / "persistent.sock").exists())
         self.assertFalse(self.log.exists())
 
-    def test_managed_service_cannot_acquire_direct_output(self):
+    def test_managed_service_rejects_the_retired_direct_backend(self):
         result = self.run_script("--backend", "direct", "--bridge-service", "install")
         self.assertEqual(result.returncode, 2)
         self.assertFalse(self.log.exists())

@@ -18,7 +18,6 @@ from PIL import Image, ImageChops, ImageFilter, ImageOps
 from .lidar_grid import InvalidGrid, read_grid, robot_pixel
 from .lidar_robot_marker import draw_robot_marker
 from .lidar_viewport import adaptive_view
-from .navigation_manual import section
 
 
 ESDF_TOPIC = "/esdf_map"
@@ -37,7 +36,7 @@ WALL_MIN_CELLS = 6  # local-grid occupied clusters smaller than this are treated
 MAX_OBSTACLE_POINTS = 500000
 MAX_OBSTACLE_BYTES = 64 * 1024 * 1024
 MAX_POINT_STEP = 1024
-SELECTION_GUIDANCE = section("雷达图说明")
+SELECTION_GUIDANCE = "历史导航地图的栅格图例。"
 
 
 class InvalidFusedMap(ValueError):

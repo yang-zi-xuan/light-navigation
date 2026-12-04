@@ -12,11 +12,8 @@ legacy = ["openai-agents", "socksio>=1.0,<2"]
 longan-codex = "agent_harness.codex_cli:main"
 longan-codex-mcp = "agent_harness.codex_mcp:main"
 longan-inspire-hand-mcp = "agent_harness.inspire_hand_mcp:main"
-vln-agent = "agent_harness.agent:main"
 vln-sensor-bridge = "agent_harness.ros_sensor_bridge:main"
-vln-sensors-mcp = "agent_harness.mcp_server:main"
 vln-memory-mcp = "agent_harness.memory_mcp:main"
-vln-lidar-mcp = "agent_harness.lidar_mcp:main"
 
 [build-system]
 requires = ["setuptools>=61", "wheel"]

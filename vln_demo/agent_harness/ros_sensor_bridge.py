@@ -6,30 +6,21 @@ import threading
 import time
 import uuid
 import zmq
-from .arm_control import ARM_OPS, ARM_STEP_OPS, ARM_WRITES, ArmOutletClient
-from .arm_mode import ArmModeBridge
-from .arm_submission import ArmSubmission
 from .config import Settings
 from .decision_journal import safe_emit
 from .pocket3_control import Pocket3Controller
 from .pocket4_control import Pocket4Controller
 from .ros_subscribers import RosSensorNode, ROS_AVAILABLE, SingleThreadedExecutor, rclpy
 
-ENDPOINT = os.getenv("VLN_SENSOR_BRIDGE_ENDPOINT", "ipc:///tmp/vln_sensor_bridge.sock")
+ENDPOINT = os.getenv("VLN_SENSOR_BRIDGE_ENDPOINT", "ipc:///tmp/longan_codex_bridge.sock")
 
-MOTION_WRITES = frozenset({
-    "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2", "cancel_lidar_goal",
-    "manual_step", "cancel_manual_step", "step", "direct_step", "direct_cancel", "stop",
-}) | ARM_WRITES | {"arm_submit"}
+MOTION_WRITES = frozenset({"lightnav_navigate", "lightnav_stop"})
 CACHE_READS = frozenset({
-    "snapshot", "realsense_color", "phone_image", "phone_image_hd", "pocket3_image",
-    "pocket3_image_hd", "pocket3_state", "phone_gps", "phone_navigation",
+    "snapshot", "realsense_color", "phone_image", "phone_image_hd",
+    "pocket3_image", "pocket3_image_hd", "pocket3_state",
     "pocket4_image", "pocket4_image_hd", "pocket4_state",
 })
-# Arm preparation uses a dedicated ROS client, independent of the serial route lane.
-CACHE_READ_OPS = frozenset({"capabilities", "lidar_state", "observe_lidar", "status", "archive_information",
-                            "arm_submission_query"}) | ARM_OPS
-
+CACHE_READ_OPS = frozenset({"capabilities", "lightnav_status", "archive_information"})
 
 def journal_status(node):
     """Logging availability is diagnostic metadata, never a bridge failure."""
@@ -79,75 +70,22 @@ def _log_rpc(journal, event, call_id, request, **fields):
         pass
 
 
-def _with_full_map_sources(payload, lidar):
-    """Attach source PNGs on the server; never send their base64 to the model.
-
-    Only the exact observed snapshot, session, model pixels and geometry can
-    supply an attachment. Client-provided source attachments are not trusted.
-    """
-    from .lidar_goal_archive import requires_full_source
-    value = {key: item for key, item in payload.items() if key != "full_source_images"}
-    frames = value.get("images")
-    observations = value.get("result", {}).get("observations", []) if isinstance(value.get("result"), dict) else []
-    if not isinstance(frames, list) or not isinstance(observations, list):
-        return value
-    attachments = []
-    lookup = getattr(getattr(lidar, "archive", None), "snapshot_full_image", None)
-    for frame in frames:
-        if not isinstance(frame, dict) or frame.get("source") != "map_fused":
-            continue
-        index = frame.get("image_index")
-        candidates = [item for item in observations if isinstance(item, dict)
-                      and item.get("source") == "map_fused"
-                      and isinstance(item.get("image_indices"), list) and index in item["image_indices"]]
-        if len(candidates) != 1:
-            # No complete modern observation identity means there is no safe
-            # source to attach. Legacy observations keep their old contract.
-            if any(isinstance(item, dict) and item.get("source") == "map_fused"
-                   and requires_full_source(item.get("geometry")) for item in observations):
-                attachments.append({"source": "map_fused", "image_index": index,
-                                    "status": "error", "error": "full_source_observation_ambiguous"})
-            continue
-        observed = candidates[0]
-        required = requires_full_source(observed.get("geometry"))
-        full = None
-        if callable(lookup):
-            try:
-                full = lookup(observed.get("snapshot_id"), observed.get("map_session_id"),
-                              model_image=frame.get("data"), model_geometry=observed.get("geometry"))
-            except Exception as exc:
-                full = {"status": "error", "error": "full_source_lookup_failed", "exception": type(exc).__name__}
-        if not isinstance(full, dict):
-            full = {"status": "error", "error": "full_source_cache_unavailable"}
-        if full.get("status") == "available" or required:
-            attachments.append({"source": "map_fused", "image_index": index, **full})
-    if attachments:
-        value["full_source_images"] = attachments
-    return value
-
-
 def _wrap_deg(angle):
     return (angle + 180.0) % 360.0 - 180.0
 
 
-def with_robot_pose(frame, lidar, pocket3=None, host_video_ingest=False):
-    """Tag a camera frame with where the robot stood and which way it looked.
-
-    Pictures give direction; distances come from the radar map, so a picture
-    without its pose cannot be turned into a target. Phone frames look straight
-    ahead; Pocket 3 frames carry the gimbal angles, and ``view_heading`` is the
-    picture centre's bearing in the body frame and on the map.
-    """
+def with_robot_pose(frame, navigation, pocket3=None, host_video_ingest=False):
+    """Attach the robot pose corresponding to the image timestamp."""
     stamp = frame.get("stamp_ns") if isinstance(frame, dict) else None
     if not frame.get("ok") or isinstance(stamp, bool) or not isinstance(stamp, int) or stamp <= 0:
         return frame  # Nothing to locate without a capture time.
     if host_video_ingest:
         frame["stamp_basis"] = "host_video_ingest"
-    if lidar is None:
-        pose = {"available": False, "reason": "lidar_backend_disabled"}
+    if navigation is None:
+        pose = {"available": False, "reason": "lightnav_unavailable"}
     else:
         try:
-            pose = lidar.pose_at(stamp)
+            pose = navigation.pose_at(stamp)
         except Exception as exc:
             pose = {"available": False, "reason": "pose_lookup_failed", "exception": type(exc).__name__}
     frame["robot_pose"] = pose
@@ -173,7 +111,7 @@ def with_robot_pose(frame, lidar, pocket3=None, host_video_ingest=False):
     return frame
 
 
-def dispatch_request(request, node, lidar, pocket3, cfg):
+def dispatch_request(request, node, navigation, pocket3, cfg):
     if request == "snapshot":
         response = node.snapshot()
         response["sensors"]["pocket3_state"] = pocket3.state()
@@ -181,18 +119,19 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
     if request == "realsense_color":
         return node.color_frame()
     if request == "phone_image":
-        return with_robot_pose(node.phone_frame(), lidar, host_video_ingest=True)
+        frame = with_robot_pose(node.phone_frame(), navigation, host_video_ingest=True)
+        return navigation.bind_frame(frame) if navigation is not None else frame
     if request == "phone_image_hd":
-        return with_robot_pose(node.phone_hd_frame(), lidar, host_video_ingest=True)
+        return with_robot_pose(node.phone_hd_frame(), navigation, host_video_ingest=True)
     if request == "pocket3_image":
-        return with_robot_pose(node.pocket3_frame(), lidar, pocket3)
+        return with_robot_pose(node.pocket3_frame(), navigation, pocket3)
     if request == "pocket3_image_hd":
-        return with_robot_pose(node.pocket3_hd_frame(), lidar, pocket3)
+        return with_robot_pose(node.pocket3_hd_frame(), navigation, pocket3)
     if request == "pocket3_state":
         return pocket3.state()
     if request in ("pocket4_image", "pocket4_image_hd"):
         frame = node.pocket4_frame() if request == "pocket4_image" else node.pocket4_hd_frame()
-        frame = with_robot_pose(frame, lidar, host_video_ingest=True)
+        frame = with_robot_pose(frame, navigation, host_video_ingest=True)
         frame.pop("view_heading", None)  # Pocket 4 pan is relative to the body and left-positive.
         pocket4 = getattr(node, "pocket4", None)
         if pocket4 is not None:
@@ -208,10 +147,6 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
     if request == "pocket4_state":
         pocket4 = getattr(node, "pocket4", None)
         return pocket4.state() if pocket4 is not None else {"ok": False, "error": "pocket4_unavailable"}
-    if request == "phone_gps":
-        return node.gps_fix()
-    if request == "phone_navigation":
-        return node.phone_navigation()
     if request.startswith("{"):
         try:
             payload = json.loads(request)
@@ -219,17 +154,11 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
             payload = {}
         op = payload.get("op") if isinstance(payload, dict) else None
         if op == "capabilities":
-            return {"ok": True, "protocol_version": 2,
-                    "motion_backend": cfg.motion_backend,
-                    "lidar_goal_archive": getattr(lidar, "archive", None) is not None,
+            return {"ok": True, "protocol_version": 3, "motion_backend": "lightnav",
                     "information_archive": getattr(node, "information_archive", None) is not None,
-                    "decision_journal": journal_status(node),
-                    "direct_protocol": 1 if lidar is None else None,
-                    "direct_duration_min_s": 0.1,
-                    "direct_duration_max_s": 3600.0,
-                    "manual_step": lidar is not None,
-                    "arm": getattr(node, "arm", None) is not None,
-                    "deferred_writes": getattr(lidar, "deferred", None) is not None}
+                    "decision_journal": journal_status(node)}
+        if op in {"lightnav_status", "lightnav_navigate", "lightnav_query", "lightnav_stop"}:
+            return navigation.request(payload) if navigation else {"ok": False, "error": "lightnav_unavailable"}
         if op == "archive_information":
             archive = getattr(node, "information_archive", None)
             if archive is None:
@@ -238,53 +167,16 @@ def dispatch_request(request, node, lidar, pocket3, cfg):
                     description["exception"] = node.information_archive_error
             else:
                 try:
-                    description = archive.enqueue(_with_full_map_sources(payload, lidar))
+                    description = archive.enqueue(payload)
                 except Exception as exc:
                     description = {"status": "error", "error": "information_archive_enqueue_failed",
                                    "exception": type(exc).__name__}
             return {"ok": description.get("status") in {"queued", "saved", "skipped"},
                     "information_archive": description}
-        if op in {"lidar_state", "observe_lidar", "set_lidar_goal", "manage_lidar_queue", "manage_lidar_queue_v2",
-                  "query_lidar_goal", "cancel_lidar_goal", "manual_step", "query_manual_step",
-                  "cancel_manual_step"}:
-            return lidar.request(payload) if lidar else {"ok": False, "error": "lidar_backend_disabled"}
-        if op in {"arm_submit", "arm_submission_query"}:
-            submission = getattr(node, "arm_submission", None)
-            if submission is None:
-                return {"ok": False, "error": "arm_dispatch_unavailable"}
-            return submission.submit(payload) if op == "arm_submit" else submission.query(payload)
-        if op in ARM_OPS:
-            if "arm_worker_generation" in payload:
-                submission = getattr(node, "arm_submission", None)
-                if (submission is None or submission.closed or
-                        submission.generation != payload["arm_worker_generation"]):
-                    return {"ok": False, "accepted": False, "error": "stale_arm_worker", "dispatched": False}
-            arm = getattr(node, "arm_mode", None)
-            if arm is None and op in ARM_STEP_OPS:
-                return {"ok": False, "accepted": False, "error": "arm_step_unavailable", "dispatched": False}
-            arm = arm or getattr(node, "arm", None)
-            if arm is None:
-                return {"ok": False, "accepted": False, "error": "arm_outlet_unavailable", "dispatched": False}
-            return arm.request(payload)
-        if op == "pocket4_view":
-            pocket4 = getattr(node, "pocket4", None)
-            if pocket4 is None:
-                return {"ok": False, "accepted": False, "error": "pocket4_unavailable", "outcome": "not_sent"}
-            return pocket4.set_view({key: value for key, value in payload.items() if key != "op"})
-        if op == "pocket3_control":
-            return pocket3.set_control({key: value for key, value in payload.items() if key != "op"})
-        if op == "step":
-            return node.legacy_step(payload)
-        if op in {"direct_step", "direct_query", "direct_cancel"}:
-            return node.direct_request(payload)
-        if op == "stop":
-            return node.stop_vln()
-        if op == "status":
-            return node.vln_status()
     return {"ok": False, "error": "unknown request"}
 
 
-def encode_response(request, node, lidar, pocket3, cfg, received_ns=None):
+def encode_response(request, node, navigation, pocket3, cfg, received_ns=None):
     """Dispatch once; a bad sample or handler must not break the RPC exchange."""
     journal = getattr(node, "decision_journal", None)
     call_id = uuid.uuid4().hex
@@ -296,7 +188,7 @@ def encode_response(request, node, lidar, pocket3, cfg, received_ns=None):
     try:
         if isinstance(request, bytes):
             request = request.decode("utf-8")
-        response = dispatch_request(request, node, lidar, pocket3, cfg)
+        response = dispatch_request(request, node, navigation, pocket3, cfg)
         encoded = json.dumps(response, separators=(",", ":"), allow_nan=False)
     except Exception as exc:
         response = {"ok": False, "error": "bridge_request_failed",
@@ -332,24 +224,12 @@ def is_cache_read(request):
         return False
 
 
-def is_arm_cancel(request):
-    try:
-        payload = json.loads(request)
-    except (TypeError, ValueError):
-        return False
-    return isinstance(payload, dict) and payload.get("op") in ("arm_cancel", "arm_step_cancel")
-
-
-def serve_requests(socket, executor_thread, node, lidar, pocket3, cfg, ros_ok):
+def serve_requests(socket, executor_thread, node, navigation, pocket3, cfg, ros_ok):
     # ROS caches return locked snapshots. Keep all service calls (including
     # queries) and writes in one FIFO lane; no new rclpy Client concurrency.
     readers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bridge-read")
     commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-command")
-    arm_stops = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-arm-stop")
-    arm_submissions = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-arm-submit")
     pending = {}
-    replay = None
-    last_replay = 0.0
     try:
         while ros_ok():
             if not executor_thread.is_alive():
@@ -366,42 +246,18 @@ def serve_requests(socket, executor_thread, node, lidar, pocket3, cfg, ros_ok):
                         # A timed-out/slow client must not block observations.
                         # Its motion outcome remains unknown; never redispatch.
                         pass
-            # Writes held during a navigation restart replay on the same serial
-            # command lane as live writes, so ordering with new requests holds.
-            if replay is not None and replay.done():
-                replay = None
-            if (replay is None and lidar is not None and getattr(lidar, "has_deferred", None)
-                    and lidar.has_deferred() and time.monotonic() - last_replay >= 0.5):
-                last_replay = time.monotonic()
-                replay = commands.submit(lidar.replay)
             if socket.poll(20 if pending else 250, zmq.POLLIN):
                 frames = socket.recv_multipart()
                 received_ns = time.monotonic_ns()
                 request = frames[-1]
-                try:
-                    payload = json.loads(request)
-                except (TypeError, ValueError):
-                    payload = None
-                if isinstance(payload, dict) and payload.get("op") == "arm_submit":
-                    pool = arm_submissions
-                else:
-                    pool = arm_stops if is_arm_cancel(request) else readers if is_cache_read(request) else commands
-                future = pool.submit(encode_response, request, node, lidar, pocket3, cfg, received_ns)
+                pool = readers if is_cache_read(request) else commands
+                future = pool.submit(encode_response, request, node, navigation, pocket3, cfg, received_ns)
                 # Preserve the REQ identity/delimiter (and optional request ID).
                 # Only this thread touches the ZeroMQ socket.
                 pending[future] = frames[:-1]
     finally:
-        # Do not start queued writes after ROS failure or bridge shutdown.
-        submission = getattr(node, "arm_submission", None)
-        if submission is not None:
-            submission.close()
         for future in pending:
             future.cancel()
-        arm_mode = getattr(node, "arm_mode", None)
-        if arm_mode is not None:
-            arm_mode.cancel_transitions()
-        arm_stops.shutdown(wait=True)
-        arm_submissions.shutdown(wait=True)
         readers.shutdown(wait=True)
         commands.shutdown(wait=True)
 
@@ -410,6 +266,8 @@ def main():
     if not ROS_AVAILABLE:
         raise SystemExit("ROS2 Python modules not found. Run this with hiking_deploy_g1/setup_g1_foxy.sh sourced.")
     cfg = Settings()
+    if cfg.motion_backend != "lightnav":
+        raise SystemExit("VLN_MOTION_BACKEND must be lightnav")
     os.environ["ROS_DOMAIN_ID"] = cfg.ros_domain_id
     rclpy.init()
     node = RosSensorNode(
@@ -438,6 +296,7 @@ def main():
         pocket4_image_hd_topic=cfg.pocket4_image_hd_topic,
         pocket4_image_hd_jpeg_quality=cfg.pocket4_image_hd_jpeg_quality,
         pocket4_image_hd_freshness_ms=cfg.pocket4_image_hd_freshness_ms,
+        navigation_observation_only=True,
     )
     # Separate from the motion backend so direct-mode observations are also
     # archived. Initialization failure affects only archive metadata.
@@ -456,16 +315,11 @@ def main():
     except Exception as exc:
         node.decision_journal_error = type(exc).__name__
     safe_emit(node.decision_journal, "bridge.started", motion_backend=cfg.motion_backend)
-    lidar = None
-    if cfg.motion_backend == "lidar":
-        from .lidar_ros import LidarRosBridge
-        lidar = LidarRosBridge(node)
+    from .lightnav_ros import LightNavRosBridge
+    navigation = LightNavRosBridge(node)
+    node.lightnav_frame = navigation.add_frame
     pocket3 = Pocket3Controller(node, cfg)
     node.pocket4 = Pocket4Controller(node, cfg)
-    # A socket client only: it works whether or not an arm outlet is running.
-    node.arm = ArmOutletClient()
-    node.arm_mode = ArmModeBridge(node.arm, lidar)
-    node.arm_submission = ArmSubmission(ENDPOINT)
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     spin_thread = threading.Thread(target=executor.spin, daemon=True)
@@ -476,18 +330,14 @@ def main():
     socket.bind(ENDPOINT)
     print("VLN ROS sensor bridge ready", flush=True)
     try:
-        serve_requests(socket, spin_thread, node, lidar, pocket3, cfg, rclpy.ok)
+        serve_requests(socket, spin_thread, node, navigation, pocket3, cfg, rclpy.ok)
     except KeyboardInterrupt:
         pass
     finally:
-        node.arm_submission.close()
-        node.arm_mode.release_on_shutdown("arm_shared_" + node.arm_submission.generation)
+        navigation.close()
         socket.close(0)
-        if lidar is not None:
-            lidar.close()
         if node.information_archive is not None:
             node.information_archive.close()
-        node.shutdown_gate()
         executor.shutdown(timeout_sec=2.0)
         node.destroy_node()
         rclpy.shutdown()

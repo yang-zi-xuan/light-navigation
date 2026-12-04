@@ -1,0 +1,7 @@
+# Cancel paths from this publisher through the given publication generation.
+string session_id
+uint64 through_generation
+---
+# The cancelled generations cannot run. A newer generation may still be active.
+bool stopped
+string reason

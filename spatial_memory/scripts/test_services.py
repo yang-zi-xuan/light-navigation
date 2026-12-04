@@ -25,9 +25,9 @@ class ServicesTest(unittest.TestCase):
                 services.ensure(radar=True)
         stop.assert_called_once_with('tools')
 
-    def test_bridge_reuse_checks_lidar_backend_checkout_and_domain(self):
+    def test_bridge_reuse_checks_lightnav_backend_checkout_and_domain(self):
         script = str(services.ROOT / 'vln_demo/run_codex.sh')
-        command = '/usr/bin/bash ' + script + ' --backend lidar --bridge-only'
+        command = '/usr/bin/bash ' + script + ' --backend lightnav --bridge-only'
         props = {'ExecStart': '{ path=/usr/bin/bash ; argv[]=' + command + ' ; ignore_errors=no }',
                  'ActiveState': 'active', 'LoadState': 'loaded', 'Environment': 'ROS_DOMAIN_ID=0'}
         with patch.object(services, 'unit_properties', return_value=props), patch.object(services, 'call') as call:
@@ -38,7 +38,7 @@ class ServicesTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'ROS_DOMAIN_ID'):
                     services.preflight('tools')
             saved = props['ExecStart']
-            for mismatch in (saved.replace('lidar --bridge-only', 'direct --bridge-only'),
+            for mismatch in (saved.replace('lightnav --bridge-only', 'lidar --bridge-only'),
                              saved.replace(script, '/other/checkout/vln_demo/run_codex.sh'), ''):
                 props['ExecStart'] = mismatch
                 with self.assertRaisesRegex(RuntimeError, 'unit command'):

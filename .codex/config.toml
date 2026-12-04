@@ -4,29 +4,9 @@
 # Load tools and instructions from this workspace's current checkout.
 [mcp_servers.longan_robot]
 command = "bash"
-args = ["/home/unitree/astra-navigation/vln_demo/run_codex.sh", "--backend", "lidar", "--attach", "ipc:///tmp/longan_codex_bridge.sock"]
+args = ["/home/unitree/astra-navigation/vln_demo/run_codex.sh", "--backend", "lightnav", "--attach", "ipc:///tmp/longan_codex_bridge.sock"]
 startup_timeout_sec = 20
-# Arm completion can take 185 s plus planning and bridge overhead.
 tool_timeout_sec = 240
-
-[mcp_servers.longan_robot.env]
-LONGAN_POCKET_CAMERA = "pocket3"
-
-# The integrated FTDI board uses if01 for the right hand and if02 for the left.
-# The operator confirmed the right side during a one-finger movement test.
-[mcp_servers.inspire_dfq]
-command = "/home/unitree/astra-navigation/vln_demo/.venv-codex/bin/python"
-args = [
-    "-m", "agent_harness.inspire_dfq_mcp",
-    "--left-port", "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBJJUCX-if02-port0",
-    "--right-port", "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBJJUCX-if01-port0",
-    "--finger-force", "500",
-    "--actuate",
-]
-cwd = "/home/unitree/astra-navigation/vln_demo"
-startup_timeout_sec = 20
-# Leave room for the shared hand service's 90 s completion deadline.
-tool_timeout_sec = 120
 
 # Read-only geometry plus workstation task marks and full scene images.
 [mcp_servers.g1_spatial_memory]

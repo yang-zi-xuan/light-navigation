@@ -206,36 +206,6 @@ class CoarseControlsTests(unittest.TestCase):
         self.assertEqual(calls[2][0][-2:], ["coarse_action", "reload"])
         self.assertNotIn("navigation_action", repr(calls))
 
-    def test_mcp_module_toggle_and_read_only_bridge_command(self):
-        from agent_harness.legacy_api_contract import tool_description
-        source = VLN / "agent_harness/mcp_server.py"
-        tree = ast.parse(source.read_text(encoding="utf-8"))
-        tree.body = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in {"list_tools", "call_tool", "_dispatch_tool"}]
-        calls = []
-        frame = {"ok": False, "coarse_location": coarse.sanitize_snapshot(fixture(), 101)}
-        async def phone_context():
-            calls.append("phone_navigation")
-            return frame
-        env = dict(tool_description=tool_description, os=SimpleNamespace(getenv=lambda key: None),
-                   ListToolsResult=lambda **kwargs: SimpleNamespace(**kwargs), Tool=lambda **kwargs: SimpleNamespace(**kwargs),
-                   CallToolResult=lambda **kwargs: SimpleNamespace(**kwargs), TextContent=lambda **kwargs: SimpleNamespace(**kwargs),
-                   cfg=SimpleNamespace(phone_coarse_location_enabled=True, phone_navigation_target_enabled=False), coarse_location=coarse, time=time, json=json,
-                   _bridge_request=lambda command: calls.append(command) or frame, _phone_context=phone_context)
-        exec(compile(tree, str(source), "exec"), env)
-        import asyncio
-        names = {tool.name for tool in asyncio.run(env["list_tools"](None, None)).tools}
-        self.assertIn("observe_phone_coarse_location", names)
-        result = asyncio.run(env["call_tool"](None, SimpleNamespace(name="observe_phone_coarse_location", arguments={})))
-        self.assertEqual(calls, ["phone_navigation"])
-        self.assertTrue(json.loads(result.content[0].text)["ok"])
-        env["cfg"].phone_coarse_location_enabled = False
-        names = {tool.name for tool in asyncio.run(env["list_tools"](None, None)).tools}
-        self.assertNotIn("observe_phone_coarse_location", names)
-        self.assertIn("observe_phone_navigation", names)
-        calls.clear()
-        result = asyncio.run(env["call_tool"](None, SimpleNamespace(name="observe_phone_coarse_location", arguments={})))
-        self.assertEqual(calls, [])
-        self.assertEqual(json.loads(result.content[0].text)["state"], "disabled")
 
 
 if __name__ == "__main__":

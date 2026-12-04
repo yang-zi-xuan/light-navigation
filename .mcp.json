@@ -6,31 +6,10 @@
       "args": [
         "/home/unitree/astra-navigation/vln_demo/run_codex.sh",
         "--backend",
-        "lidar",
+        "lightnav",
         "--attach",
         "ipc:///tmp/longan_codex_bridge.sock"
-      ],
-      "env": {
-        "LONGAN_POCKET_CAMERA": "pocket3"
-      }
-    },
-    "inspire_dfq": {
-      "type": "stdio",
-      "command": "/home/unitree/astra-navigation/vln_demo/.venv-codex/bin/python",
-      "args": [
-        "-m",
-        "agent_harness.inspire_dfq_mcp",
-        "--left-port",
-        "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBJJUCX-if02-port0",
-        "--right-port",
-        "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBJJUCX-if01-port0",
-        "--finger-force",
-        "500",
-        "--actuate"
-      ],
-      "env": {
-        "PYTHONPATH": "/home/unitree/astra-navigation/vln_demo"
-      }
+      ]
     },
     "g1_spatial_memory": {
       "type": "stdio",

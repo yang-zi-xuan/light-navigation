@@ -5,7 +5,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent_harness import mcp_server
 from agent_harness.navigation import NavigationSession
 from agent_harness.ros_subscribers import RosSensorNode, gps_record_from_message
 from agent_harness.trace_recorder import build_frame
@@ -108,10 +107,6 @@ class PhoneGpsTests(unittest.TestCase):
             self.assertFalse(fix["ok"])
             self.assertIsNone(fix["latitude"])
 
-    def test_navigation_does_not_offer_direct_gps_reads(self):
-        prompt = NavigationSession(goal="前往门口").prompt()
-        self.assertNotIn("observe_phone_gps", prompt)
-        self.assertIn("经纬度经常会飘", prompt)
 
     def test_trace_keeps_gps_in_the_text_results(self):
         record = gps_record_from_message(gps_message(), self.buffer.phone_gps_topic)
@@ -123,34 +118,6 @@ class PhoneGpsTests(unittest.TestCase):
         gps = next(s for s in frame.texts if s.name == "observe_phone_gps")
         self.assertEqual(gps.label, "手机 GPS")
         self.assertIn('"latitude"', gps.text)
-
-
-class PhoneGpsMcpTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        phone = patch.object(mcp_server, "_phone_context", return_value={})
-        phone.start()
-        self.addCleanup(phone.stop)
-
-    async def test_direct_gps_tool_is_hidden_and_rejected_without_bridge_access(self):
-        tools = {t.name for t in (await mcp_server.list_tools(None, None)).tools}
-        self.assertNotIn("observe_phone_gps", tools)
-        with patch.object(mcp_server, "_bridge_request") as request, \
-                patch.object(mcp_server, "_bridge_snapshot") as snapshot:
-            result = await mcp_server.call_tool(None, SimpleNamespace(name="observe_phone_gps", arguments={}))
-        request.assert_not_called()
-        snapshot.assert_not_called()
-        self.assertTrue(result.model_dump(by_alias=True)["isError"])
-        self.assertEqual(json.loads(result.content[0].text), {
-            "ok": False, "error": "tool_disabled", "tool": "observe_phone_gps"})
-
-    async def test_sensor_health_distinguishes_stream_from_usable_fix(self):
-        buffer = GpsBuffer()
-        buffer._gps_cb(gps_message(status=-1, stamp_ns=0))
-        with patch.object(mcp_server, "_bridge_snapshot", return_value=buffer.snapshot()):
-            result = await mcp_server.call_tool(None, SimpleNamespace(name="sensor_health", arguments={}))
-        gps = json.loads(result.content[0].text)["phone_gps"]
-        self.assertTrue(gps["available"])
-        self.assertFalse(gps["ok"] or gps["has_fix"])
 
 
 if __name__ == "__main__":

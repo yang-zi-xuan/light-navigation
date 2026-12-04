@@ -194,23 +194,6 @@ class PhoneReaderTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ReaderFailure, "reader_timeout"):
                 await self.reader._execute("python", self.reader_path)
 
-    async def test_mcp_phone_tools_share_reader_and_propagate_transport(self):
-        source = Path(phone_reader.__file__).with_name("mcp_server.py")
-        tree = ast.parse(source.read_text(encoding="utf-8"))
-        tree.body = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in {"_phone_context", "call_tool", "_dispatch_tool"}]
-        self.settings.phone_coarse_location_enabled = True
-        frame = payload(); frame["coarse_location"] = coarse()
-        env = dict(os=SimpleNamespace(getenv=lambda key: None),
-                   phone_context_reader=self.reader, _bridge_request=Mock(return_value={"available": False}),
-                   BRIDGE_ENDPOINT="tcp://bridge", cfg=self.settings, coarse_location=coarse_location,
-                   CallToolResult=lambda **kwargs: SimpleNamespace(**kwargs), TextContent=lambda **kwargs: SimpleNamespace(**kwargs), json=json)
-        exec(compile(tree, str(source), "exec"), env)
-        with patch.object(self.reader, "_execute", AsyncMock(return_value=json.dumps(frame))) as execute:
-            strict = await env["call_tool"](None, SimpleNamespace(name="observe_phone_navigation", arguments={}))
-            rough = await env["call_tool"](None, SimpleNamespace(name="observe_phone_coarse_location", arguments={}))
-        self.assertEqual(execute.await_count, 1)
-        for result in [strict, rough]:
-            self.assertEqual(json.loads(result.content[0].text)["transport_source"], "adb_readonly")
 
 
 if __name__ == "__main__":

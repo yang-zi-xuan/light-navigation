@@ -4,15 +4,15 @@ set -euo pipefail
 
 CODEX_VLN_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CODEX_WORKSPACE="$(cd -- "$CODEX_VLN_DIR/.." && pwd)"
-backend="lidar"
+backend="lightnav"
 mode="mcp"
 attach_endpoint=""
 service_action=""
 usage() {
   cat <<'USAGE'
-Usage: run_codex.sh [--backend lidar|direct] [--attach ENDPOINT]
-       run_codex.sh [--backend lidar|direct] --cli [CLI arguments...]
-       run_codex.sh [--backend lidar|direct] --bridge-only
+Usage: run_codex.sh [--backend lightnav] [--attach ENDPOINT]
+       run_codex.sh [--backend lightnav] --cli [CLI arguments...]
+       run_codex.sh [--backend lightnav] --bridge-only
        run_codex.sh --bridge-service install|start|stop|status|uninstall
 
 MCP starts its own ROS subscription bridge unless --attach is supplied.
@@ -30,7 +30,7 @@ USAGE
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --backend)
-      [[ $# -ge 2 ]] || { echo "--backend requires lidar or direct" >&2; exit 2; }
+      [[ $# -ge 2 ]] || { echo "--backend requires lightnav" >&2; exit 2; }
       backend="$2"; shift 2 ;;
     --attach)
       [[ $# -ge 2 && -n "$2" ]] || { echo "--attach requires an endpoint" >&2; exit 2; }
@@ -47,13 +47,13 @@ while [[ $# -gt 0 ]]; do
       echo "Unknown launcher argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
-case "$backend" in lidar|direct) ;; *) echo "--backend must be lidar or direct" >&2; exit 2 ;; esac
+case "$backend" in lightnav) ;; *) echo "--backend must be lightnav" >&2; exit 2 ;; esac
 if [[ "$mode" == "bridge" && -n "$attach_endpoint" ]]; then
   echo "--bridge-only cannot attach to another bridge" >&2
   exit 2
 fi
-if [[ "$mode" == "service" && ( "$backend" != "lidar" || -n "$attach_endpoint" ) ]]; then
-  echo "The managed subscription bridge supports lidar only and cannot use --attach." >&2
+if [[ "$mode" == "service" && ( "$backend" != "lightnav" || -n "$attach_endpoint" ) ]]; then
+  echo "The managed subscription bridge supports LightNav only and cannot use --attach." >&2
   exit 2
 fi
 if [[ "$mode" != "cli" && $# -gt 0 ]]; then
@@ -62,9 +62,7 @@ if [[ "$mode" != "cli" && $# -gt 0 ]]; then
 fi
 export VLN_MOTION_BACKEND="$backend"
 export PYTHONPATH="$CODEX_VLN_DIR${PYTHONPATH:+:$PYTHONPATH}"
-# The lidar start entry records the locomotion controller it was started with.
-# The tool set, walking calibration and manual of this connection follow it.
-export LONGAN_CONTROLLER_FILE="${LONGAN_CONTROLLER_FILE:-$CODEX_WORKSPACE/lidar_navigation/runtime/controller.json}"
+export LONGAN_CONTROLLER=custom
 # Neither environment/profile files nor the API harness are loaded here.
 export D435_AUTO_ACQUIRE=0
 
@@ -95,7 +93,7 @@ fi
 CODEX_DEPLOY_ROOT="$CODEX_WORKSPACE/hiking_deploy_g1"
 CODEX_ROS_PYTHON="${HIKING_ROS_PYTHON:-$CODEX_DEPLOY_ROOT/.venv/bin/python}"
 CODEX_SENSOR_SETUP="$CODEX_WORKSPACE/zixuan.yang-dev/install/local_setup.bash"
-CODEX_LIDAR_SETUP="$CODEX_WORKSPACE/lidar_navigation/install/local_setup.bash"
+CODEX_ROS_OVERLAY="$CODEX_WORKSPACE/lidar_navigation/install/local_setup.bash"
 for required_path in "$CODEX_DEPLOY_ROOT/setup_g1_foxy.sh" "$CODEX_SENSOR_SETUP"; do
   if [[ ! -f "$required_path" ]]; then
     echo "Missing local setup: $required_path; build this workspace first, or use --attach." >&2
@@ -106,15 +104,15 @@ if [[ ! -x "$CODEX_ROS_PYTHON" ]]; then
   echo "ROS Foxy Python not found: $CODEX_ROS_PYTHON" >&2
   exit 1
 fi
-if [[ "$backend" == "lidar" && ! -f "$CODEX_LIDAR_SETUP" ]]; then
-  echo "Missing local lidar overlay: $CODEX_LIDAR_SETUP; build lidar_navigation first." >&2
+if [[ "$backend" == "lightnav" && ! -f "$CODEX_ROS_OVERLAY" ]]; then
+  echo "Missing local navigation overlay: $CODEX_ROS_OVERLAY; build lidar_navigation first." >&2
   exit 1
 fi
 # setup_g1_foxy.sh uses ROOT internally. Our paths are deliberately distinct.
 set +u
 source "$CODEX_DEPLOY_ROOT/setup_g1_foxy.sh" >&2
 source "$CODEX_SENSOR_SETUP" >&2
-if [[ "$backend" == "lidar" ]]; then source "$CODEX_LIDAR_SETUP" >&2; fi
+if [[ "$backend" == "lightnav" ]]; then source "$CODEX_ROS_OVERLAY" >&2; fi
 set -u
 export PYTHONPATH="$CODEX_VLN_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export HIKING_DEPLOY_ROOT="$CODEX_DEPLOY_ROOT"

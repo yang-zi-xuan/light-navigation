@@ -16,7 +16,7 @@ drivers:
     startup_timeout_sec: 20
   realsense:
     enabled: true
-    required: true
+    required: false
     command: []
     startup_timeout_sec: 20
   phone:
@@ -105,7 +105,7 @@ phone_camera:
   capture_width: 1280
   capture_height: 720
   fps: 30
-  read_fps: 1
+  read_fps: 10
   frame_id: phone_camera_optical_frame
   reconnect_seconds: 5.0
   startup_timeout_sec: 15.0
@@ -331,7 +331,7 @@ streams:
     input_topic: /sensors/depth/image_raw
     message_type: sensor_msgs/msg/Image
     timestamp_source: header
-    required: true
+    required: false
     buffer:
       capacity: 8
       sample_hz: 15.0

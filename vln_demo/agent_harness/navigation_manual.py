@@ -3,13 +3,9 @@
 Tool schemas and live task data remain code-owned. Static descriptions are
 selected from this document so native MCP and handoffs agree.
 
-Text that only holds for one configuration carries a trailing tag comment:
-``<!--pocket3-->`` or ``<!--pocket4-->`` for the selected camera, ``<!--custom-->`` or
-``<!--official-->`` or ``<!--sonic-->`` for the active locomotion controller, and
-``<!--arm-->`` or ``<!--sonic_arm-->`` for the selected arm-tool profile. A tagged table row
-or line is dropped, and a tagged section is hidden up to the next section,
-unless its tag is active. The tags themselves never reach the model. CODEX.md
-links to the shared source, which holds every variant.
+The camera rows carry a trailing tag for Pocket 3 or Pocket 4. Those tags
+select the observations available on this installation and never reach the
+model.
 
 Python 3.8 compatible: the ROS bridge reads one section of this manual.
 
@@ -32,7 +28,7 @@ MANUAL_PATH = Path(__file__).with_name("navigation_instructions.md")
 _TOOL_SECTIONS = {"原生工具"}
 _TAG = re.compile(r"\s*<!--\s*([a-z0-9_]+)\s*-->\s*$")
 CAMERAS = ("pocket3", "pocket4", "none")
-KNOWN_TAGS = frozenset({"pocket3", "pocket4", "custom", "official", "arm", "sonic", "sonic_arm"})
+KNOWN_TAGS = frozenset({"pocket3", "pocket4"})
 
 
 def _sibling(name: str):
@@ -58,14 +54,11 @@ def read_manual_source() -> str:
 
 
 def active_tags(camera: str | None = None, controller: str | None = None) -> tuple:
-    """Tags switched on for one Pocket camera setting and one controller."""
+    """Tags switched on for the selected Pocket camera."""
     camera = camera or _sibling("pocket_camera").active_pocket_camera()
     if camera not in CAMERAS:
         raise ValueError("unknown Pocket camera: " + str(camera))
-    tags = set(_sibling("robot_controller").features(controller))
-    if camera != "none":
-        tags.add(camera)
-    return tuple(sorted(tags))
+    return (camera,) if camera != "none" else ()
 
 
 @lru_cache(maxsize=32)

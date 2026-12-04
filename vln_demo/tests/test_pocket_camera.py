@@ -97,18 +97,17 @@ class PocketCameraTests(unittest.TestCase):
         self.assertFalse({'robot_camera', 'set_pocket3_control', 'set_pocket4_view'} & set(tools))
         self.assertEqual(tools['robot_observe']['inputSchema']['properties']['sources']['items']['enum'], sources)
         self.assertIn('phone', sources)
-        self.assertIn('map_fused', sources)
-        self.assertIn('robot_set_final', tools)
+        self.assertNotIn('map_fused', sources)
+        self.assertIn('robot_navigate', tools)
 
     def test_pocket4_catalogue_has_only_selected_camera(self):
         sources, tools = catalogue('pocket4')
         self.assertTrue({'pocket4', 'pocket4_hd', 'camera_state'} <= set(sources))
         self.assertFalse({'pocket3', 'pocket3_hd'} & set(sources))
-        self.assertIn('set_pocket4_view', tools)
+        self.assertNotIn('set_pocket4_view', tools)
         self.assertFalse({'robot_camera', 'set_pocket3_control'} & set(tools))
         manual = read_manual('pocket4')
         self.assertIn('Pocket 4', manual)
-        self.assertIn('正值向左', manual)
         self.assertNotIn('Pocket 3', manual)
         self.assertNotIn('pocket3', manual)
 
@@ -116,12 +115,11 @@ class PocketCameraTests(unittest.TestCase):
         sources, tools = catalogue('pocket3')
         self.assertTrue({'pocket3', 'pocket3_hd', 'camera_state'} <= set(sources))
         self.assertFalse({'pocket4', 'pocket4_hd'} & set(sources))
-        self.assertTrue({'robot_camera', 'set_pocket3_control'} <= set(tools))
+        self.assertFalse({'robot_camera', 'set_pocket3_control'} & set(tools))
         self.assertNotIn('set_pocket4_view', tools)
         self.assertEqual(tools['robot_observe']['inputSchema']['properties']['sources']['items']['enum'], sources)
         manual = read_manual('pocket3')
         self.assertIn('Pocket 3', manual)
-        self.assertIn('正值向右', manual)
         self.assertNotIn('Pocket 4', manual)
         self.assertNotIn('pocket4', manual)
 
@@ -142,7 +140,7 @@ class PocketCameraTests(unittest.TestCase):
                      'set_pocket3_control', 'Pocket 4', 'pocket4', 'set_pocket4_view'):
             with self.subTest(text=text):
                 self.assertNotIn(text, manual)
-        self.assertIn('## 雷达图说明', manual)
+        self.assertIn('## 导航执行', manual)
         self.assertIn('`robot_observe`', manual)
         with self.assertRaises(ValueError):
             read_manual('pocket5')

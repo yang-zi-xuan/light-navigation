@@ -77,13 +77,13 @@ cd /home/unitree/astra-navigation/lidar_navigation
 G1_DDS_CONFIG="$PWD/config/g1_15_cyclonedds.xml" bash scripts/fusion_control.sh start --actuate
 ```
 
-Mid360s驱动与导航采集保持运行。不要在前台 `--actuate` 正运行时再次执行 `robot_stack.sh start`；结束该前台雷达后才能重新启动只观测模式。工具桥已有 `lidar` 配置，连接入口：
+保持 Mid360s 驱动与导航采集运行。退出前台运动导航后再启动观察模式。工具桥通过 LightNav 后端连接：
 ```bash
 cd /home/unitree/astra-navigation/vln_demo
-bash run_codex.sh --attach ipc:///tmp/longan_codex_bridge.sock
+bash run_codex.sh --backend lightnav --attach ipc:///tmp/longan_codex_bridge.sock
 ```
 
-上面是自研策略运控的入口。改用宇树官方运控（模型可以使用手臂）时不启动终端一，终端二加 `--controller official`；部署、启动和首次上机验证见[使用官方运控与手臂](WORKSPACE_STARTUP.md#使用官方运控与手臂)。
+LightNav 推理服务及工具桥的配置见 [工作区启动指南](WORKSPACE_STARTUP.md#推理服务)。
 
 明确暂停/恢复命令（不等同于退出全部采集）：
 ```bash
@@ -144,6 +144,6 @@ instinct_onboard/cpp/build-new-machine-verify/g1_four_policies \
 
 ## 三维空间记忆与多位置任务
 
-15 号机的 `robot_stack.sh start`、`fusion_control.sh start` 定位分支和 `sonic_radar.sh` 都会准备历史点云、机体关节反馈和本机查询服务。启动时按查询代码和指腹模型的版本复用或重载查询进程。运行中单独应用查询更新用 `bash robot_stack.sh spatial-query-start`。重载后重新取图获得新的 `view_ref`。状态用 `bash robot_stack.sh spatial-status`，机体反馈独立重载用 `bash robot_stack.sh body-reload`。
+15 号机的 `robot_stack.sh start` 和 `fusion_control.sh start` 定位分支会准备历史点云、机体关节反馈和本机查询服务。运行中单独应用查询更新用 `bash robot_stack.sh spatial-query-start`。重载后重新取图获得新的 `view_ref`。用 `bash robot_stack.sh spatial-status` 查看状态，或用 `bash robot_stack.sh body-reload` 独立重载机体反馈。
 
 退出定位终端后，点池和查询进程继续保留。用 `bash robot_stack.sh stop` 结束所属空间服务。G1 本机命名位置保存在 `~/.local/share/g1-spatial-tasks`。Windows 可运行独立查询端，使用自己的标记文件。模型通过 `robot_stack.sh spatial-mcp` 连接，工具参数更新后重新连接客户端。详见[空间服务说明](spatial_memory/README.md)。

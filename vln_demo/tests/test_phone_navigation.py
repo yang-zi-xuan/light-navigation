@@ -6,7 +6,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from agent_harness import mcp_server
 from agent_harness.phone_navigation import navigation_observation, navigation_record_from_message
 from agent_harness.ros_subscribers import RosSensorNode
 
@@ -130,26 +129,6 @@ class PhoneNavigationTests(unittest.TestCase):
         result = navigation_observation(item, TOPIC)
         self.assertFalse(result["ok"])
         self.assertNotIn("credential body", json.dumps(result))
-
-
-class PhoneNavigationMcpTests(unittest.IsolatedAsyncioTestCase):
-    async def test_discovery_and_read_only_navigation_tool(self):
-        tools = await mcp_server.list_tools(None, None)
-        self.assertIn("observe_phone_navigation", {tool.name for tool in tools.tools})
-        value = navigation_observation(record(), TOPIC)
-        with patch.object(mcp_server, "BRIDGE_ENDPOINT", "tcp://test"), patch.object(mcp_server, "_bridge_request", return_value=value) as request:
-            result = await mcp_server.call_tool(None, SimpleNamespace(name="observe_phone_navigation", arguments={}))
-        request.assert_called_once_with("phone_navigation")
-        self.assertTrue(json.loads(result.content[0].text)["ok"])
-
-    async def test_bridge_failure_and_health(self):
-        with patch.object(mcp_server, "_bridge_request", return_value={"ok": False, "error": "bridge unavailable"}):
-            result = await mcp_server.call_tool(None, SimpleNamespace(name="observe_phone_navigation", arguments={}))
-        self.assertIsNone(json.loads(result.content[0].text)["navigation"])
-        with patch.object(mcp_server, "_bridge_snapshot", return_value={"ok": True, "sensors": {"phone_navigation": navigation_observation(record(), TOPIC)}}), \
-             patch.object(mcp_server, "_phone_context", AsyncMock(return_value=navigation_observation(record(), TOPIC))):
-            result = await mcp_server.call_tool(None, SimpleNamespace(name="sensor_health", arguments={}))
-        self.assertTrue(json.loads(result.content[0].text)["phone_navigation"]["ok"])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ if "api.openai.com" not in os.environ["OPENAI_BASE_URL"]:
 
 @dataclass(frozen=True)
 class Settings:
-    motion_backend: str = os.getenv("VLN_MOTION_BACKEND", "lidar")
+    motion_backend: str = os.getenv("VLN_MOTION_BACKEND", "lightnav")
     base_url: str = os.getenv("OPENAI_BASE_URL", DEFAULT_BASE_URL)
     model: str = os.getenv("OPENAI_MODEL", "gpt-6-astra")
     service_tier: str | None = os.getenv("OPENAI_SERVICE_TIER") or None

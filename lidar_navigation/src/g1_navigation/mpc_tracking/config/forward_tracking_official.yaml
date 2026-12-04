@@ -1,7 +1,0 @@
-# 官方运控模式下对 forward_tracking.yaml 的覆盖，只列出不同的键。
-# 跟踪请求不超过 navigation_bridge_official.yaml 里摇杆满幅对应的速度；数值为保守初值，未实测。
-/**:
-  ros__parameters:
-    forward:
-      cruise_speed_m_s: 0.5 # 误差不超过 full_speed_angle_deg 时的前向请求，m/s；官方模式前向上限 0.6
-      turn_speed_m_s: 0.3 # 误差达到 rotate_exit_angle_deg 时的前向请求，m/s
