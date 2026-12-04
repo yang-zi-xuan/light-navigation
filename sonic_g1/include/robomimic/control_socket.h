@@ -32,7 +32,9 @@ class ControlSocket {
     struct Hand {
         std::string requestId;
         std::string status = "released";
+        double acceptedAt = 0;
         double inToleranceSince = 0;
+        double lastSampleTime = 0;
     };
 
     const std::string path_;
@@ -56,6 +58,7 @@ class ControlSocket {
     std::array<Hand, 2> hands_;
     std::optional<ThreePoint> measured_;
     std::optional<std::uint32_t> feedbackTick_;
+    std::optional<std::uint32_t> latestMeasuredTick_;
     std::optional<Joints> q_;
     std::optional<ArmTrackingTrace> armTrace_;
     std::optional<PlannerCommand> applied_;

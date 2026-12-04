@@ -164,6 +164,10 @@ void liveSocket(const std::string& path) {
     check(status()["hands"]["right"]["feedback_sample_tick"]==57 &&
           status()["hands"]["right"]["feedback_sample_tick"]==57,"status did not preserve source tick");
     outlet.feedback(&measured, &q, nullptr, false, reachedAt+.31);
+    check(status().at("hands").at("left").at("status") == "tracking",
+          "missing tick completed dwell on a cached pose");
+    for (int i=0; i<=16; ++i)
+        outlet.feedback(&measured, &q, nullptr, false, reachedAt+.33+.02*i, 58+i);
     auto hands = status().at("hands");
     check(hands.at("left").at("status") == "reached" && hands.at("right").at("status") == "tracking",
           "arrival requires matching feedback for the requested hand");
@@ -203,6 +207,80 @@ void liveSocket(const std::string& path) {
     check(!input.targets.has[1] && status().at("hands").at("right").at("reason") == "motion_lease_expired",
           "unidentified heartbeat renewed a hand target");
 }
+
+void arrivalEvidence(const std::string& path) {
+    ControlSocket outlet(path, false);
+    auto sample = [&] { return outlet.sample(true, "sonic_planner", "", now()); };
+    sample();
+    auto status = [&] { return request(path, {{"op","status"}}); };
+    const auto identity = status();
+    auto arm = [&](const std::string& id) {
+        sample();
+        const auto reply = request(path, {{"op","arm_move"},{"request_id",id},{"side","left"},
+                                   {"position_m",{.3,.2,.1}},{"boot_id",identity.at("boot_id")},
+                                   {"motion_epoch",identity.at("motion_epoch")}});
+        check(reply.value("accepted",false), "fixture rejected "+id);
+        return sample();
+    };
+    auto active = arm("first");
+    ThreePoint measured = active.targets.target;
+    Joints joints{};
+    double stamp = now();
+    std::uint32_t tick = 0xfffffff0u;
+    auto send = [&](std::optional<std::uint32_t> source, const ArmTrackingTrace* trace=nullptr) {
+        outlet.feedback(&measured,&joints,nullptr,false,stamp,source,trace);
+        stamp += .02;
+    };
+    auto is = [&](const char* value, const char* message) {
+        check(status().at("hands").at("left").at("status")==value, message);
+    };
+    send(tick);
+    for (int i=0;i<20;++i) send(tick);
+    is("tracking", "duplicate ticks completed a hold");
+    for (int i=0;i<8;++i) send(++tick);
+    send(std::nullopt);
+    for (int i=0;i<9;++i) send(++tick);  // Cross UINT32_MAX without breaking sequence.
+    is("tracking", "missing tick failed to break an incomplete dwell");
+    for (int i=0;i<8;++i) send(++tick);
+    is("reached", "forward ticks spanning wrap did not complete a clean hold");
+    const auto previous = active;
+    active = arm("replacement");
+    State state;
+    ArmTrackingTrace trace{previous.epoch, previous.handRequestIds, previous.targets, measured,
+                           state, Output{}, {}, measured, std::nullopt};
+    for (int i=0;i<19;++i) {
+        trace.measured.feedbackTime=stamp;
+        trace.measured.feedbackTick=++tick;
+        send(tick,&trace);
+    }
+    is("tracking", "old request trace qualified a replacement target");
+    for (int i=0;i<12;++i) send(++tick);
+    for (int i=0;i<18;++i) send(tick-2+(i%3));
+    is("tracking", "regressions lowered the accepted tick watermark");
+    for (int i=0;i<12;++i) send(++tick);
+    stamp+=.5;
+    send(++tick);
+    is("tracking", "first sample after a gap completed the old dwell");
+    trace.epoch=active.epoch;
+    trace.requests=active.handRequestIds;
+    trace.requested=active.targets;
+    for (int i=0;i<11;++i) {
+        trace.measured.feedbackTime=stamp-.25;
+        trace.measured.feedbackTick=++tick;
+        send(tick,&trace);
+    }
+    is("tracking", "stale hardware receipt times renewed a dwell");
+    measured.p[0].x()=std::numeric_limits<double>::quiet_NaN();
+    for (int i=0;i<17;++i) send(++tick);
+    is("tracking", "nonfinite palm appeared to be in tolerance");
+    measured=active.targets.target;
+    for (int i=0;i<17;++i) {
+        trace.measured.feedbackTime=stamp;
+        trace.measured.feedbackTick=++tick;
+        send(tick,&trace);
+    }
+    is("reached", "replacement did not recover on its own forward traced samples");
+}
 } // namespace
 
 int main() {
@@ -212,6 +290,7 @@ int main() {
     try {
         checkPalmReference();
         liveSocket(std::string(root) + "/test.sock");
+        arrivalEvidence(std::string(root) + "/evidence.sock");
     } catch (const std::exception& e) {
         std::cerr << e.what() << std::endl;
         result = 1;

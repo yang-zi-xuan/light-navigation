@@ -348,7 +348,7 @@ Json ControlSocket::request(const Json& message, double time) {
     const auto previous = hands_[side].status;
     if (previous == "tracking" || previous == "reached" || previous == "releasing")
         setHandStatus(side, "aborted", "superseded");
-    hands_[side] = Hand{id, "tracking", 0};
+    hands_[side] = Hand{id, "tracking", time};
     targets.target.p[side] = goal;
     targets.target.q[side] = orientation;
     targets.has[side] = true;
@@ -402,27 +402,62 @@ void ControlSocket::feedback(const ThreePoint* measured, const Joints* q, const 
     std::lock_guard<std::mutex> lock(mutex_);
     if(trace) armTrace_=*trace; else armTrace_.reset();
     feedbackTick_ = feedbackTick;
+    // Unsigned subtraction recognises wrap. A delayed packet cannot lower the
+    // watermark, including across replacement of a request on either hand.
+    bool forward = false;
+    bool regressed = false;
+    if (measured && feedbackTick) {
+        const auto delta = *feedbackTick - latestMeasuredTick_.value_or(*feedbackTick);
+        regressed = delta >= (std::uint32_t{1} << 31);
+        forward = !latestMeasuredTick_ || (delta != 0 && !regressed);
+        if (forward) latestMeasuredTick_ = feedbackTick;
+        if (regressed) feedbackTick_.reset();
+    }
     measured_ = measured ? std::optional<ThreePoint>(*measured) : std::nullopt;
     q_ = q ? std::optional<Joints>(*q) : std::nullopt;
     applied_ = applied ? std::optional<PlannerCommand>(*applied) : std::nullopt;
     for (int side = 0; side < 2; ++side) {
         auto& hand = hands_[side];
         if (hand.status == "releasing" && released) setHandStatus(side, "released", "planner_reference");
-        if (!measured || !input_.targets.has[side] ||
+        if (!input_.targets.has[side] ||
             (hand.status != "tracking" && hand.status != "reached")) continue;
+        const bool linked = !trace || (trace->epoch == epoch_ && trace->requested.has[side] &&
+                                       trace->requests[side] == hand.requestId &&
+                                       trace->measured.feedbackTick == feedbackTick);
+        // With a hardware trace use the LowState receipt time. Without the
+        // optional trace, time is the sampling instant supplied by the caller.
+        const double stamp = trace ? trace->measured.feedbackTime : time;
+        const bool timely = std::isfinite(time) && std::isfinite(stamp) && stamp >= hand.acceptedAt &&
+                            stamp >= hand.lastSampleTime && std::abs(time-stamp) <= controlTimeout;
+        const bool stalled = !forward && time-hand.lastSampleTime > controlTimeout;
+        if (!shadow_ && (!measured || !feedbackTick || regressed || !linked || !timely || stalled)) {
+            hand.inToleranceSince = 0;
+            if (hand.status == "reached") setHandStatus(side, "tracking", "awaiting_fresh_feedback");
+            continue;
+        }
+        if (!measured || (!shadow_ && (!forward || stamp == hand.lastSampleTime))) continue;
+        if (stamp-hand.lastSampleTime > controlTimeout) {
+            hand.inToleranceSince = 0;
+            if (hand.status == "reached") setHandStatus(side, "tracking", "awaiting_fresh_feedback");
+        }
+        hand.lastSampleTime = stamp;
         const double distance = (input_.targets.target.p[side]-measured->p[side]).norm();
         const double angle = input_.targets.hasRot[side] ?
             measured->q[side].angularDistance(input_.targets.target.q[side]) : 0;
         auto& record = records_.at(hand.requestId);
+        if (feedbackTick) record["feedback_sample_tick"] = *feedbackTick;
         record["position_error_m"] = distance;
         record["position_reference_limited"] = trace && trace->requests[side]==hand.requestId && trace->referenceLimited[side];
         if (input_.targets.hasRot[side]) record["orientation_error_rad"] = angle;
-        if (shadow_ || distance > poseDistanceTolerance || angle > poseAngleTolerance) {
+        if (shadow_ || !std::isfinite(distance) || !std::isfinite(angle) ||
+            (input_.targets.hasRot[side] && (!measured->q[side].coeffs().allFinite() ||
+                                              !(measured->q[side].squaredNorm() > 0))) ||
+            distance > poseDistanceTolerance || angle > poseAngleTolerance) {
             hand.inToleranceSince = 0;
             if (hand.status == "reached") setHandStatus(side, "tracking", "outside_measured_tolerance");
         } else if (hand.inToleranceSince == 0) {
-            hand.inToleranceSince = time;
-        } else if (time-hand.inToleranceSince >= poseDwellTime) {
+            hand.inToleranceSince = stamp;
+        } else if (stamp-hand.inToleranceSince >= poseDwellTime) {
             setHandStatus(side, "reached", "measured_joint_fk");
         }
     }
