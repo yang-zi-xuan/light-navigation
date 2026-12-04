@@ -37,6 +37,7 @@ class ManagedBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "custom endpoint"):
             service.render_unit("/tmp/test", sys.executable, "ipc:///tmp/another.sock", "0")
 
+    @unittest.skipUnless(os.name == "posix" and hasattr(socket, "AF_UNIX"), "requires Unix sockets")
     def test_stale_socket_is_not_ready(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "stale.sock")
@@ -46,6 +47,7 @@ class ManagedBridgeTests(unittest.TestCase):
             self.assertTrue(Path(path).exists())
             self.assertIsNone(service.probe("ipc://" + path, timeout_ms=30))
 
+    @unittest.skipUnless(zmq.has("ipc"), "requires ZeroMQ IPC")
     def test_readiness_uses_real_rpc_and_rejects_wrong_backend(self):
         with tempfile.TemporaryDirectory() as directory:
             endpoint = "ipc://" + str(Path(directory) / "bridge.sock")
@@ -112,7 +114,8 @@ class ManagedBridgeTests(unittest.TestCase):
                     patch.object(service, "wait_ready") as ready:
                 path = service.install("/tmp/vln", sys.executable, service.DEFAULT_ENDPOINT, "0", directory)
                 self.assertTrue(path.is_file())
-                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                if os.name == "posix":
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(control.call_args_list[0].args, ("daemon-reload",))
                 self.assertEqual(control.call_args_list[1].args, ("enable", "--now", service.UNIT))
                 ready.assert_called_once_with(service.DEFAULT_ENDPOINT, 20)
