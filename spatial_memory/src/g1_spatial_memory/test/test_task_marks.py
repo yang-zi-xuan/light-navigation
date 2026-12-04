@@ -98,7 +98,7 @@ class MarkTests(unittest.TestCase):
             result = self.store.get(cmd, self.snap)
             self.assertEqual(result["contact_point"]["status"], "unavailable")
             self.assertEqual(result["marks"], expected)
-        hand["age_ms"] = 10001.
+        hand["age_ms"] = 86_400_001.
         res = self.store.get(args, self.snap)
         self.assertEqual(res["contact_point"]["status"], "unavailable")
         self.assertEqual(res["marks"], expected)
@@ -134,14 +134,20 @@ class MarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.set(dict(marks=[dict(name="bad",mode="attached",position_m=[1,0,0],
                 parent_frame=args["frame"],attachment_confirmed=True)]),held)
-        for key,value in (("receipt_age_s",10.),("session","8"),("display_allowed",False)):
+        for key,value in (("receipt_age_s",10.01),("session","8"),("display_allowed",False)):
             invalid=dict(held,body=dict(held["body"],**{key:value}))
             self.assertIsNone(self.store.get(args,invalid)["marks"][0]["position_m"])
         newer_base=dict(held,body=dict(held["body"],pose_ns=held["pose_ns"],status="held_joints"))
         merged=self.store.get(args,newer_base)["marks"][0]
         self.assertEqual(merged["state"],"remembered")
         self.assertEqual(merged["retained_links"][args["frame"]]["pose_minus_joint_ms"],3000.)
-        newer_base["body"]["pose_ns"]="11000000001"
+        newer_base["body"].update(pose_ns=str(1_000_000_000 + 12 * 3600_000_000_000), joint_age_ms=12*3600_000.)
+        newer_base["pose_ns"]=newer_base["body"]["pose_ns"]
+        long_hold=self.store.get(args,newer_base)["marks"][0]
+        self.assertTrue(long_hold["held"])
+        self.assertEqual(long_hold["retained_links"][args["frame"]]["pose_minus_joint_ms"],12*3600_000.)
+        self.assertIsNone(self.store.get(dict(args,body_time_basis="scan_aligned"),newer_base)["marks"][0]["position_m"])
+        newer_base["body"]["pose_ns"]=str(1_000_000_000 + 24 * 3600_000_000_000 + 1)
         self.assertIsNone(self.store.get(args,newer_base)["marks"][0]["position_m"])
 
     def test_finger_age_and_live_parent_are_checked_separately(self):
@@ -156,7 +162,7 @@ class MarkTests(unittest.TestCase):
         row=self.store.get(args,now)["marks"][0]
         self.assertEqual(row["state"],"remembered")
         self.assertEqual(row["retained_links"][args["frame"]]["hand_age_ms"],905.)
-        for key,value in (("age_ms",10001.),("held",False)):
+        for key,value in (("age_ms",86_400_001.),("held",False)):
             body["hands"]["right"]=dict(hand,**{key:value})
             self.assertIsNone(self.store.get(args,now)["marks"][0]["position_m"])
         body["hands"]["right"]=hand

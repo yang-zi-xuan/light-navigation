@@ -17,7 +17,7 @@ import threading
 import time
 
 import numpy as np
-from scene_data import FEEDBACK_HOLD_S
+from scene_data import FEEDBACK_HOLD_S, MAP_POSE_HOLD_S
 
 from body_kinematics import transform, quaternion
 from task_surface import SurfaceObservation
@@ -173,7 +173,7 @@ def read_transform(frame, snapshot, retained):
         # encoders. Preserve both times; it cannot satisfy a scan-aligned query.
         skew_limit_ns = FEEDBACK_HOLD_S * 1e9 if body.get("held") and body.get("status") == "held_joints" else 200_000_000
         if (min(pose, joint) <= 0 or abs(pose-joint) > skew_limit_ns or
-                not 0 <= age <= FEEDBACK_HOLD_S*1000 or not 0 <= pose_age <= FEEDBACK_HOLD_S*1000):
+                not 0 <= age <= FEEDBACK_HOLD_S*1000 or not 0 <= pose_age <= MAP_POSE_HOLD_S*1000):
             raise ValueError("retained_body_expired_or_unaligned")
         if not body.get("held"):
             # The bridge may still have a valid display overlay after the stricter
@@ -186,6 +186,13 @@ def read_transform(frame, snapshot, retained):
         evidence = dict(body_pose_ns=str(pose), pose_age_ms=round(pose_age, 2),
                         joint_ns=str(joint), joint_age_ms=round(age, 2),
                         pose_minus_joint_ms=round((pose-joint)*1e-6, 2))
+        for field in ("feedback_epoch", "joint_tick"):
+            if body.get(field) is not None:
+                evidence[field] = body[field]
+        for field in ("joint_topic", "joint_writer_gid"):
+            source = body.get("sources", {}).get(field)
+            if source:
+                evidence[field] = source
         if side:
             stamp, hand_age = int(hand["sample_ns"]), float(hand["age_ms"])
             span_ms = float(hand["read_span_ms"])

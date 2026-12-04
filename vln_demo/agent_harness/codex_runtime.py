@@ -1848,6 +1848,8 @@ class RobotRuntime:
         elif receipt.get("preview") and (reply.get("shadow") is not True or
                                          not same_epoch):
             remotely_tracked = {"status": "aborted", "reason": "sonic_preview_session_changed"}
+        elif not same_epoch and (remotely_tracked or {}).get("status") in ("accepted", "tracking", "reached"):
+            remotely_tracked = {"status": "aborted", "reason": "motion_epoch_changed"}
         elif remotely_tracked is None:
             if not same_epoch:
                 remotely_tracked = {"status": "aborted", "reason": "motion_epoch_changed"}
@@ -1857,25 +1859,55 @@ class RobotRuntime:
                     remotely_tracked = {"status": "released"}
                 elif all(state in ("releasing", "released") for state in states):
                     remotely_tracked = {"status": "releasing"}
-        if remotely_tracked is None:
-            # The previous poll may have seen the palm reach the target. This
-            # status is reversible; a lost observation cannot confirm it now.
-            result = {**receipt, "ok": False, "current_status_unknown": True,
-                      "last_known_status": receipt.get("status", "outcome_unknown"),
-                      "status": "unknown", "completed": False,
-                      "query_error": reply.get("error") or "sonic_request_not_observed"}
-            for key in _SONIC_OBSERVATION_FIELDS:
-                result.pop(key, None)
-            if record.pop("tracking_observed_at", None) is not None:
-                self.save()
-            return result
-        status = remotely_tracked.get("status")
+        status = (remotely_tracked or {}).get("status")
         side = receipt.get("side")
         measured = hands.get(side) if side else None
         if (not same_boot or not same_epoch or not isinstance(measured, dict)
                 or measured.get("request_id") != record["wire_id"]):
             measured = None
         physical_feedback = reply.get("shadow") is False and receipt["shadow"] is False
+        query_error = reply.get("error") or "sonic_request_not_observed"
+        if ((status == "reached" or status == "tracking" and receipt.get("feedback"))
+                and record["backend"] == "sonic_arm" and not receipt["shadow"]
+                and (not physical_feedback or reply.get("ready") is not True
+                     or (measured or {}).get("feedback_source") != "joint_fk")):
+            remotely_tracked = None
+            query_error = "sonic_joint_feedback_unavailable"
+        save_gap = False
+        if remotely_tracked is None and record["backend"] == "sonic_arm" and receipt["shadow"] is False:
+            if "resume_after_tick" not in record:
+                prior = (receipt.get("feedback") or {}).get("feedback_sample_tick")
+                record["resume_after_tick"] = prior if type(prior) is int and 0 <= prior < 2**32 else None
+                save_gap = True
+        elif "resume_after_tick" in record and status in ("accepted", "tracking", "reached"):
+            # A status socket can recover before a joint sample does. Keep the
+            # request alive, but do not certify the last sample twice. LowState
+            # tick is uint32; half-range ordering permits a normal wrap.
+            anchor = record["resume_after_tick"]
+            tick = (measured or {}).get("feedback_sample_tick")
+            usable = (physical_feedback and reply.get("ready") is True
+                      and (measured or {}).get("feedback_source") == "joint_fk"
+                      and type(tick) is int and 0 <= tick < 2**32)
+            if usable and anchor is not None and 0 < (tick - anchor) % 2**32 < 2**31:
+                del record["resume_after_tick"]
+            else:
+                if usable and anchor is None:
+                    record["resume_after_tick"] = tick
+                    save_gap = True
+                remotely_tracked = None
+                query_error = "awaiting_new_joint_feedback"
+        if remotely_tracked is None:
+            # The previous poll may have seen the palm reach the target. This
+            # status is reversible; a lost observation cannot confirm it now.
+            result = {**receipt, "ok": False, "current_status_unknown": True,
+                      "last_known_status": receipt.get("status", "outcome_unknown"),
+                      "status": "unknown", "completed": False,
+                      "query_error": query_error}
+            for key in _SONIC_OBSERVATION_FIELDS:
+                result.pop(key, None)
+            if record.pop("tracking_observed_at", None) is not None or save_gap:
+                self.save()
+            return result
         completed = (status == "reached" and physical_feedback and
                      remotely_tracked.get("reason") == "measured_joint_fk" and
                      (measured or {}).get("feedback_source") == "joint_fk")

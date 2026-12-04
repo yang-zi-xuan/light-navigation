@@ -8,6 +8,7 @@ import time
 
 from body_kinematics import G1Model, transform
 from dfq_feedback import FEEDBACK_HOLD_NS, FingerModel, HandFeedback, HandObserver
+from joint_feedback_input import JointInput, NativeJointReader, input_topics
 
 
 def xyz(v):
@@ -58,7 +59,16 @@ class BodyState:
         if stamp<=0 or not session:
             self.pose=None
             return False
-        if self.session is not None and self.session!=session:
+        if self.session is None:
+            # Before the first map there is no session evidence for long-held
+            # joints. Preserve only the active scan-pairing window at startup.
+            self.samples = deque((s for s in self.samples if
+                                  0 <= received-s[1] <= self.pose_history and
+                                  abs(stamp-s[0]) <= self.pose_history), maxlen=self.samples.maxlen)
+            self.epoch += 1  # The hand observer must also leave the unbound epoch.
+            if not self.samples and self.issue is None:
+                self.issue='waiting_for_joints'
+        elif self.session!=session:
             self.reset('waiting_for_joints')
         self.session=session
         if self.pose and stamp<=self.pose[0]:
@@ -122,6 +132,8 @@ class BodyState:
         row.update(joint_ns=str(sample[0]),joint_tick=sample[2],
                    joint_age_ms=round(age(sample)/1e6,3),mode_pr=0,mode_machine=sample[4],
                    **self.model.geometry(sample[3],reference))
+        if held:
+            row['sole_z_m'] = None
         return row
 
 
@@ -163,15 +175,29 @@ def main():
             self.tf=Buffer()
             self.listener=TransformListener(self.tf,self)
             self.out=self.create_publisher(String,'/spatial_memory/body',1)
-            self.joint_topic=self.declare_parameter('joint_topic','/lf/lowstate').value
-            self.create_subscription(LowState,self.joint_topic,self.on_joints,qos)
+            requested=input_topics(self.declare_parameter('joint_topic','auto').value)
+            topics=[]
+            for name in requested:
+                # Foxy exposes a resolved/remapped topic name on the subscription handle.
+                # Resolve before opening the native reader; these handles are never spun.
+                temporary=self.create_subscription(LowState,name,lambda _:None,qos,raw=True)
+                resolved=temporary.topic_name
+                self.destroy_subscription(temporary)
+                if resolved not in topics:
+                    topics.append(resolved)
+            self.joint_input=JointInput(self.state)
+            from ament_index_python.packages import get_package_prefix
+            library=os.path.join(get_package_prefix('g1_spatial_memory'),'lib','g1_spatial_memory',
+                                 'libg1_joint_reader.so')
+            self.joint_reader=NativeJointReader(topics,self.state.joint_age,library)
+            # Keep at most 100 actual samples/s in the 512-entry pose-pairing history.
+            # The native subscriber timestamps and deduplicates each actual writer before this poll.
+            self.create_timer(.01,self.read_joints)
             self.create_subscription(MemoryPose,'/spatial_memory/pose',self.on_pose,qos)
             self.create_timer(1./hz,self.publish_body)
 
-        def on_joints(self,msg):
-            angles=[m.q for m in msg.motor_state[:29]]
-            self.state.joints(self.get_clock().now().nanoseconds,time.monotonic_ns(),
-                              msg.tick,msg.mode_pr,msg.mode_machine,angles)
+        def read_joints(self):
+            self.joint_input.update(self.joint_reader.read())
 
         def on_pose(self,msg):
             if msg.header.frame_id!='map':
@@ -197,13 +223,12 @@ def main():
                     mount=transform(xyz(t.translation),quat(t.rotation))
                 except (ValueError,TransformException):
                     pass
-            row=self.state.snapshot(self.get_clock().now().nanoseconds,time.monotonic_ns(),mount,
-                                    self.count_publishers(self.joint_topic)>1)
+            row=self.state.snapshot(self.get_clock().now().nanoseconds,time.monotonic_ns(),mount)
             if self.hand_epoch!=self.state.epoch:
                 self.hands.reset(time.monotonic_ns())
                 self.hand_epoch=self.state.epoch
             self.hands.attach(row,self.fingers,self.get_clock().now().nanoseconds,time.monotonic_ns())
-            row['sources'].update(joint_topic=self.joint_topic,base_frame=self.base,lidar_frame=self.lidar)
+            row['sources'].update(self.joint_input.provenance(),base_frame=self.base,lidar_frame=self.lidar)
             self.out.publish(String(data=json.dumps(row,separators=(',',':'),allow_nan=False)))
     rclpy.init()
     node=Publisher()
@@ -212,6 +237,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        node.joint_reader.close()
         node.observer.close()
         node.destroy_node()
         if rclpy.ok():

@@ -5,7 +5,7 @@ import time
 from urllib.request import ProxyHandler, build_opener
 
 import numpy as np
-from scene_data import FEEDBACK_HOLD_S
+from scene_data import FEEDBACK_HOLD_S, MAP_POSE_HOLD_S
 
 
 CHUNK = 65536
@@ -23,14 +23,19 @@ def aged_body(scene, elapsed):
     pose_age = receipt + float(body.get('pose_source_age_ms', 0.)) / 1000.
     within_hold = (matching and body.get('display_allowed') and body.get('links') and
                    body.get('status') in ('ok','held_joints') and
-                   0 <= joint_age <= FEEDBACK_HOLD_S and 0 <= pose_age <= FEEDBACK_HOLD_S)
+                   0 <= joint_age <= FEEDBACK_HOLD_S and 0 <= pose_age <= MAP_POSE_HOLD_S)
     fresh = bool(matching and scene.get('fresh') and body.get('fresh') and
                  not body.get('held') and body.get('overlay_allowed') and 0 <= receipt <= .8 and
-                 0 <= joint_age <= FEEDBACK_HOLD_S and 0 <= pose_age <= FEEDBACK_HOLD_S)
+                 0 <= joint_age <= .65 and 0 <= pose_age <= MAP_POSE_HOLD_S)
     if not fresh:
-        body.update(fresh=False, overlay_allowed=False, held=bool(within_hold), display_allowed=bool(within_hold))
+        body.update(fresh=False, overlay_allowed=False, held=bool(within_hold),
+                    display_allowed=bool(within_hold), sole_z_m=None)
         if not within_hold:
-            body.update(links=[], segments=[], sensors=[], joints_rad={})
+            body.update(links=[], segments=[], sensors=[])
+            if matching and 0 <= joint_age <= FEEDBACK_HOLD_S and body.get('joints_rad'):
+                body['held'] = True
+            else:
+                body['joints_rad'] = {}
     if 'hands' in body:
         hands = {side:dict(row) for side,row in body['hands'].items()}
         for hand in hands.values():
@@ -42,8 +47,11 @@ def aged_body(scene, elapsed):
             if isinstance(age_ms,(int,float)):
                 age_ms += elapsed * 1000
                 hand['age_ms'] = age_ms
-            if (not body.get('links') or not isinstance(age_ms,(int,float)) or not 0 <= age_ms <= FEEDBACK_HOLD_S*1000):
+            if (not matching or not isinstance(age_ms,(int,float)) or not 0 <= age_ms <= FEEDBACK_HOLD_S*1000):
                 hand.update(fresh=False, held=False, geometry_available=False, positions_raw=None, model_joints_rad={})
+            elif not body.get('links'):
+                hand.update(status='palm_unavailable',fresh=False,held=bool(hand.get('positions_raw')),
+                            geometry_available=False)
             elif age_ms > 500 or not fresh:
                 hand.update(fresh=False, held=bool(hand.get('geometry_available') and body.get('display_allowed')))
                 hand['geometry_available'] = hand['held']

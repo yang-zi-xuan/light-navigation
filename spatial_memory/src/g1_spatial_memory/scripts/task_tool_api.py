@@ -70,7 +70,8 @@ SCENE_TOOLS = [
                'each mark minus that point as from_contact.delta_m in the output frame. Use [0,0,0] for the link origin. '
                'Optionally request pairs for relative vectors in metres. For historical coordinates at the scan time '
                'use body_time_basis=scan_aligned. A default read can return a remembered link measurement for up to '
-               '10 s with held=true and fresh=false. Inspect retained_links for timestamps and age.',
+               '24 h with held=true and fresh=false while valid map poses continue. Cached map poses expire after '
+               '10 s. Inspect retained_links for timestamps and age.',
                obj(dict(**TASK,names=array(NAME,0,128),frame=NAME,pairs=array(array(NAME,2,2),0,32),diagnostics=BOOL,
                         contact_point=obj(dict(link=NAME,offset_m=VEC),['link','offset_m']),
                         body_time_basis=choices('live','scan_aligned')))),

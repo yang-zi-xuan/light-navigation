@@ -21,6 +21,7 @@ from unitree_hg.msg import LowState
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 from body_kinematics import G1Model,transform
 from g1_body_model import quat,xyz
+from joint_feedback_input import input_topics
 
 
 def distribution(values):
@@ -33,6 +34,7 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('output',type=Path)
     parser.add_argument('--seconds',type=float,default=6)
+    parser.add_argument('--joint-topic',default='auto',help='Match the body node joint_topic parameter')
     args=parser.parse_args()
     model=G1Model(Path(__file__).resolve().parents[1]/'config/g1_body_29dof.json')
     rclpy.init()
@@ -40,8 +42,19 @@ def main():
     tf=Buffer()
     listener=TransformListener(tf,node)
     joints,rows={},[]
-    node.create_subscription(LowState,'/lf/lowstate',lambda m:joints.update({m.tick:[v.q for v in m.motor_state[:29]]}),
-                             qos_profile_sensor_data)
+    def record(topic):
+        def receive(msg):
+            key=(topic,msg.tick)
+            angles=[motor.q for motor in msg.motor_state[:29]]
+            if key not in joints:
+                joints[key]=angles
+            elif joints[key]!=angles:
+                joints[key]=None
+        return receive
+    for topic in input_topics(args.joint_topic):
+        # Label samples with the effective topic, including namespaces or remappings.
+        sub=node.create_subscription(LowState,topic,record(topic),qos_profile_sensor_data)
+        sub.callback=record(sub.topic_name)
     node.create_subscription(String,'/spatial_memory/body',
                              lambda m:rows.append((time.monotonic(),json.loads(m.data),len(m.data))),qos_profile_sensor_data)
     started=time.monotonic()
@@ -53,9 +66,10 @@ def main():
     last_details={}
     for _,row,_ in aligned:
         tick=row['joint_tick']
-        if tick in joints:
+        measured=joints.get((row['sources']['joint_topic'],tick))
+        if measured is not None:
             q=[row['joints_rad'][name] for name in model.names]
-            tick_errors.append(float(np.max(np.abs(np.array(q)-joints[tick]))))
+            tick_errors.append(float(np.max(np.abs(np.array(q)-measured))))
         source=row['sources']
         try:
             ref=tf.lookup_transform('map',source['lidar_frame'],Time(nanoseconds=int(row['pose_ns']))).transform

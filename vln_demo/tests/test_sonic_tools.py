@@ -265,6 +265,8 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         accepted = await self.tool("robot_arm_move", self.args())
         wire = accepted["command_id"]
         self.sonic.requests[wire].update(status="reached", reason="measured_joint_fk")
+        hand = self.sonic.hands["left"]
+        hand["feedback_sample_tick"] = 2**32-2
         lookup = {"request_id": "hand1"}
         reached = await self.tool("robot_query", lookup)
         self.assertTrue(reached["completed"])
@@ -275,11 +277,62 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lost["last_known_status"], "reached")
         self.assertTrue(lost["current_status_unknown"])
         self.assertNotIn("feedback", lost)
-        self.assertTrue((await self.tool("robot_query", lookup))["completed"])
+        # Restore the persisted request as a new tool client would after a gap.
+        self.runtime = RobotRuntime(controller="sonic", request=self.bridge, sonic_request=self.sonic.request,
+                                    saved=json.loads(json.dumps(self.runtime.export())))
+        for tick in (2**32-2, 2**32-3, None):
+            hand["feedback_sample_tick"] = tick
+            same = await self.tool("robot_query", lookup)
+            self.assertFalse(same["completed"])
+            self.assertTrue(same["current_status_unknown"])
+            self.assertNotIn("feedback", same)
+        hand["feedback_sample_tick"] = 0
+        self.sonic.ready = False
+        self.assertFalse((await self.tool("robot_query", lookup))["completed"])
+        self.sonic.ready = True
+        recovered = await self.tool("robot_query", lookup)
+        self.assertTrue(recovered["completed"])
+        self.assertEqual(recovered["command_id"], wire)
+        self.assertEqual(sum(row["op"] == "arm_move" for row in self.sonic.calls), 1)
         self.sonic.boot_id = "restarted-with-old-hand-state"
         restarted = await self.tool("robot_query", lookup)
         self.assertEqual(restarted["status"], "aborted")
         self.assertNotIn("feedback", restarted)
+
+    async def test_recovery_without_a_prior_tick_requires_two_distinct_samples(self):
+        args = self.args()
+        accepted = await self.tool("robot_arm_move", args)
+        wire = accepted["command_id"]
+        lookup = {"request_id": args["request_id"]}
+        with patch.object(self.runtime, "sonic_request", return_value={"ok":False, "error":"timeout"}):
+            self.assertTrue((await self.tool("robot_query", lookup))["current_status_unknown"])
+        self.sonic.hands["left"].update(feedback_sample_tick=10)
+        self.sonic.requests[wire].update(status="reached", reason="measured_joint_fk")
+        for _ in range(2):
+            self.assertFalse((await self.tool("robot_query", lookup))["completed"])
+        self.sonic.hands["left"]["feedback_sample_tick"] = 11
+        self.assertTrue((await self.tool("robot_query", lookup))["completed"])
+
+    async def test_ready_loss_preserves_request_until_new_tick_or_epoch_change(self):
+        args = self.args()
+        wire = (await self.tool("robot_arm_move", args))["command_id"]
+        lookup = {"request_id": args["request_id"]}
+        self.sonic.hands["left"]["feedback_sample_tick"] = 7
+        self.sonic.requests[wire].update(status="reached", reason="measured_joint_fk")
+        self.assertTrue((await self.tool("robot_query", lookup))["completed"])
+        self.sonic.ready = False
+        paused = await self.tool("robot_query", lookup)
+        self.assertTrue(paused["current_status_unknown"])
+        self.assertFalse(paused["completed"])
+        self.sonic.ready = True
+        same = await self.tool("robot_query", lookup)
+        self.assertFalse(same["completed"])
+        self.assertEqual(same["query_error"], "awaiting_new_joint_feedback")
+        self.sonic.motion_epoch += 1
+        self.sonic.hands["left"]["feedback_sample_tick"] = 8
+        changed = await self.tool("robot_query", lookup)
+        self.assertEqual(changed["status"], "aborted")
+        self.assertEqual(changed["reason"], "motion_epoch_changed")
 
     async def test_acknowledgement_lost_then_resolved_only_by_matching_remote_record(self):
         self.sonic.drop_reply = True

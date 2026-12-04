@@ -30,16 +30,16 @@ class MirrorTest(unittest.TestCase):
         self.m.caught_up_at = time.monotonic()
 
     def test_reading_cached_hands_never_extends_measured_age(self):
-        hands=dict(right=dict(age_ms=9750.,held=True,fresh=False,geometry_available=True))
+        hands=dict(right=dict(age_ms=86_399_750.,held=True,fresh=False,geometry_available=True))
         self.m.directory.update(frame='map',body=dict(hands=hands,receipt_age_s=.1,frame='map',session='9',
             status='ok',fresh=True,overlay_allowed=True,display_allowed=True,links=[dict(name='wrist')]))
         with patch("task_scene_cache.time.monotonic",return_value=self.m.received+.1):
             body=self.m.freeze()[0]["body"]
-            self.assertAlmostEqual(body["hands"]["right"]["age_ms"],9850.,places=2)
+            self.assertAlmostEqual(body["hands"]["right"]["age_ms"],86_399_850.,places=2)
             self.assertTrue(body["hands"]["right"]["held"])
         with patch("task_scene_cache.time.monotonic",return_value=self.m.received+.3):
             self.assertFalse(self.m.freeze()[0]["body"]["hands"]["right"]["geometry_available"])
-        self.assertEqual(hands["right"]["age_ms"],9750.)
+        self.assertEqual(hands["right"]["age_ms"],86_399_750.)
 
     def test_fresh_directory_ages_to_held_then_expires_without_new_packets(self):
         body=dict(session='9',frame='map',status='ok',fresh=True,held=False,display_allowed=True,
@@ -61,10 +61,7 @@ class MirrorTest(unittest.TestCase):
         self.assertFalse(cached['fresh'] or cached['overlay_allowed'])
         self.assertEqual(cached['joint_ns'],'90000000')
         self.assertEqual(cached['hands']['right']['sample_ns'],'80000000')
-        finger_expired=read(9.6)
-        self.assertTrue(finger_expired['held'])
-        self.assertFalse(finger_expired['hands']['right']['geometry_available'])
-        self.assertEqual(finger_expired['links'],[dict(name='wrist')])
+        self.assertTrue(read(9.6)['hands']['right']['held'])
         expired=read(10.1)
         self.assertFalse(expired['held'] or expired['display_allowed'])
         self.assertEqual(expired['links'],[])

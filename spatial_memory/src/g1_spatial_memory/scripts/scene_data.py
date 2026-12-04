@@ -5,7 +5,10 @@ import time
 from collections import deque
 
 
-FEEDBACK_HOLD_S = 10.0
+# Histories are count-bounded. Extend only the lifetime of an actual measured
+# joint/hand sample. A cached map pose keeps its independent ten-second limit.
+FEEDBACK_HOLD_S = 24 * 60 * 60
+MAP_POSE_HOLD_S = 10.0
 
 
 class BodyCache:
@@ -71,7 +74,10 @@ class BodyCache:
         body=sample.copy()
         age = max(0., now-received)
         body['receipt_age_s'] = round(age,3)
-        body['fresh'] = not fallback and age <= .8 and body.get('fresh') is True
+        joint_age = age + body.get('joint_age_ms', 0.) / 1000.
+        pose_age = age + body.get('pose_source_age_ms', 0.) / 1000.
+        body['fresh'] = (not fallback and age <= .8 and body.get('fresh') is True
+                         and 0 <= joint_age <= .65)
         try:
             pose_delta = abs(int(scene['pose_ns'])-int(body['pose_ns'])) if scene else None
         except (KeyError, TypeError, ValueError):
@@ -80,29 +86,36 @@ class BodyCache:
                     body.get('session') is not None and str(body['session']) == str(scene.get('session')))
         body['overlay_allowed'] = bool(same_map and body['fresh'] and scene.get('fresh') and
             body.get('status')=='ok' and pose_delta is not None and pose_delta<=200000000)
-        joint_age = age + body.get('joint_age_ms', 0.) / 1000.
-        pose_age = age + body.get('pose_source_age_ms', 0.) / 1000.
         body['display_allowed'] = bool(body['overlay_allowed'] or (same_map and body.get('links') and
-            body.get('status') in ('ok','held_joints') and max(joint_age,pose_age)<=FEEDBACK_HOLD_S and
-            pose_delta is not None and pose_delta<=FEEDBACK_HOLD_S*1e9))
+            body.get('status') in ('ok','held_joints') and 0<=joint_age<=FEEDBACK_HOLD_S and
+            0<=pose_age<=MAP_POSE_HOLD_S and pose_delta is not None and pose_delta<=MAP_POSE_HOLD_S*1e9))
         body['held'] = bool(body.get('held') or body.get('status')=='held_joints' or
                             (body['display_allowed'] and not body['overlay_allowed']) or
                             (scene is None and not body['fresh'] and body.get('links') and joint_age<=FEEDBACK_HOLD_S))
         if body['held']:
             body['fresh'] = False
-        if joint_age > FEEDBACK_HOLD_S or (fallback and not body['display_allowed']):
+        if not body['fresh']:
+            body['sole_z_m'] = None
+        if joint_age > FEEDBACK_HOLD_S:
             body.update(held=False,fresh=False,overlay_allowed=False,display_allowed=False,
-                        status='stale_joints' if joint_age > FEEDBACK_HOLD_S else 'stale_pose',
-                        joints_rad={},links=[],segments=[],sensors=[])
+                        status='stale_joints',joints_rad={},links=[],segments=[],sensors=[])
+        elif (body.get('frame')=='map' and pose_age>MAP_POSE_HOLD_S) or (fallback and not body['display_allowed']):
+            # The last angles can still be reported independently. A stale map
+            # pose cannot supply a hand/wrist XYZ even to a standalone reader.
+            body.update(held=bool(body.get('joints_rad')),fresh=False,overlay_allowed=False,display_allowed=False,
+                        status='stale_pose',links=[],segments=[],sensors=[])
         if 'hands' in body:
             # A cached body heartbeat must not extend the independent encoder sample lifetime.
             hands = {side:dict(row) for side,row in body['hands'].items()}
             for row in hands.values():
                 if row.get('fresh') or row.get('held'):
                     row['age_ms'] = round(row['age_ms']+age*1000,2)
-                    if row['age_ms']>FEEDBACK_HOLD_S*1000 or not body.get('links'):
+                    if row['age_ms']>FEEDBACK_HOLD_S*1000:
                         row.update(status='stale_feedback',fresh=False,held=False,geometry_available=False,
                                    positions_raw=None,model_joints_rad={})
+                    elif not body.get('links'):
+                        row.update(status='palm_unavailable',fresh=False,held=bool(row.get('positions_raw')),
+                                   geometry_available=False)
                     elif row.get('geometry_available') and (row['age_ms']>500 or not body['fresh']):
                         row.update(fresh=False,held=True)
                     elif row['age_ms']>500:

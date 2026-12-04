@@ -76,12 +76,12 @@ class BodyTests(unittest.TestCase):
         self.assertTrue(newer['hands']['right']['geometry_available'])
         self.assertEqual(sum(x.get('hand_side')=='left' for x in newer['links']),12)
         self.assertTrue(snapshot(now+200_000_000)['hands']['right']['held'])
-        held=snapshot(now+9_000_000_000)['hands']['right']
+        held=snapshot(now+12*3600_000_000_000)['hands']['right']
         self.assertEqual(held['positions_raw'],[1000]*6)
-        self.assertEqual(held['age_ms'],9005)
+        self.assertEqual(held['age_ms'],12*3600_000+5)
         self.assertFalse(held['fresh'])
         self.assertTrue(held['geometry_available'])
-        self.assertEqual(snapshot(now+10_000_000_001)['hands']['right']['status'],'stale_feedback')
+        self.assertEqual(snapshot(now+24*3600_000_000_000+1)['hands']['right']['status'],'stale_feedback')
         feedback.observe('left','dfq_fc03_1546',dict(positions=[1001]*6),now,now,now)
         self.assertEqual(snapshot(now)['hands']['left']['status'],'invalid_feedback')
         feedback.observe('left','dfq_feedback',dict(status='serial_busy'),now,now,now)
@@ -167,6 +167,7 @@ class BodyTests(unittest.TestCase):
         self.assertEqual(state.snapshot(3011,3011,self.mount)['status'],'stale_joints')
 
     def test_held_joints_follow_current_base_and_recover_from_dropout(self):
+        # These time units are intentionally scaled down to test the exact cutoff.
         state=BodyState(self.model,350,350,100,hold_ns=10000)
         state.joints(100,100,5,0,1,[.2]*29)
         state.accept_pose(100,100,7,np.eye(4))
@@ -192,6 +193,12 @@ class BodyTests(unittest.TestCase):
         self.assertFalse(state.snapshot(10202,10202,self.mount)['links'])
 
     def test_new_pose_publication_and_delayed_lio_pair(self):
+        pending=BodyState(self.model,350,350,100,pose_history_ns=650,hold_ns=10000)
+        pending.joints(100,100,1,0,5,[.1]*29)
+        unbound_epoch=pending.epoch
+        pending.accept_pose(2500,2500,7,np.eye(4))
+        self.assertFalse(pending.snapshot(2500,2500,self.mount)['links'])
+        self.assertNotEqual(unbound_epoch,pending.epoch)
         state=BodyState(self.model,350,350,100)
         for t in range(800,1251,25):
             state.joints(t,t,t,0,5,[0.]*29)

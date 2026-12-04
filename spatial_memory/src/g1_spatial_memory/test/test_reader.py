@@ -157,7 +157,7 @@ class ReaderTests(unittest.TestCase):
         clock=100.
         hand=dict(status='ok',fresh=True,geometry_available=True,age_ms=450.,positions_raw=[0]*6,
                   model_joints_rad={'L_index_proximal_joint':1.7})
-        with patch('scene_data.time.monotonic',side_effect=[clock,clock+.1,clock+9.6]):
+        with patch('scene_data.time.monotonic',side_effect=[clock,clock+.1,clock+86_399.6]):
             self.reader.body.update(NS(data=json.dumps(dict(schema_version=1,status='ok',fresh=True,
                 session='1',frame='map',pose_ns='2',hands={'left':hand},
                 links=[dict(name='L_index_proximal',hand_side='left'),dict(name='L_hand_base_link')]))))
@@ -169,7 +169,22 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(result['hands']['left']['positions_raw'],[0]*6)
         self.assertEqual(len(result['links']),2)
         self.assertEqual(expired['hands']['left']['status'],'stale_feedback')
-        self.assertEqual(expired['links'],[dict(name='L_hand_base_link')])
+        self.assertEqual(expired['links'],[])  # A cached map pose also expired.
+
+    def test_lost_map_pose_keeps_raw_measurements_without_map_links(self):
+        cache = self.reader.body
+        row=dict(schema_version=1,status='ok',fresh=True,session='7',frame='map',pose_ns='1000',
+                 joint_ns='1000',joint_tick=17,joint_age_ms=2.,joints_rad={'j':.17},links=[dict(name='wrist')],
+                 hands={'left':dict(fresh=True,held=False,age_ms=3.,positions_raw=[0]*6,geometry_available=True)})
+        with patch('scene_data.time.monotonic',side_effect=[100.,100.+12*3600]):
+            cache.update(NS(data=json.dumps(row)))
+            held=cache.view()
+        self.assertEqual((held['joint_tick'],held['joints_rad']), (17,{'j':.17}))
+        self.assertTrue(held['held'])
+        self.assertFalse(held['fresh'] or held['display_allowed'] or held['links'])
+        self.assertTrue(held['hands']['left']['held'])
+        self.assertEqual(held['hands']['left']['positions_raw'],[0]*6)
+        self.assertFalse(held['hands']['left']['geometry_available'])
 
     def test_map_hold_tracks_source_age_session_and_recovery(self):
         cache = self.reader.body
@@ -189,7 +204,7 @@ class ReaderTests(unittest.TestCase):
             self.assertTrue(retained['held'] and retained['display_allowed'])
             self.assertFalse(retained['fresh'] or retained['overlay_allowed'])
             self.assertFalse(cache.view(dict(scene,session='5'))['display_allowed'])
-            clock.return_value=14.92
+            clock.return_value=15.01
             cache.update(NS(data=json.dumps(gap)))
             self.assertFalse(cache.view(scene)['display_allowed'])
             cache.update(NS(data=json.dumps(dict(good,joint_tick=13))))

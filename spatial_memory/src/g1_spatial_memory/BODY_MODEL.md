@@ -1,6 +1,6 @@
 # 三维视图与 AI 共用的 G1 机体几何
 
-`g1_body_model` 消费实机 G1 的低频电机反馈、空间记忆节点接受的定位姿态和 LIO 的刚体外参。默认以 10 Hz 向 `/spatial_memory/body` 发布 `std_msgs/msg/String`，每条消息内含一个 JSON 快照。坐标单位为 m，关节角为 rad，四元数按 x、y、z、w 排列。实现只进行正运动学、矩阵乘法和线段端点换算，适用于网页渲染与模型查询。[实现](scripts/g1_body_model.py) · [运动学](scripts/body_kinematics.py)
+`g1_body_model` 消费实机 G1 的电机关节反馈、空间记忆节点接受的定位姿态和 LIO 的刚体外参。默认以 10 Hz 向 `/spatial_memory/body` 发布 `std_msgs/msg/String`，每条消息内含一个 JSON 快照。坐标单位为 m，关节角为 rad，四元数按 x、y、z、w 排列。实现只进行正运动学、矩阵乘法和线段端点换算，适用于网页渲染与模型查询。[实现](scripts/g1_body_model.py) · [运动学](scripts/body_kinematics.py)
 
 ## 模型及配置依据
 
@@ -16,11 +16,17 @@ T_map_link = T_map_base × T_base_lidar × inverse(T_pelvis_mid360) × T_pelvis_
 
 ## 时间、坐标和返回状态
 
-关节来自 `/lf/lowstate` 的单一发布者，15 号机当前读取到约 20 Hz。消息包含设备 tick，缺少与 LIO 同域的 ROS 采样时戳。节点记录每次接收的机器人 ROS 时间和单调时间，在最多 512 份反馈中选出最接近当前定位源时刻的一份，保留原始角度和 tick。实时配对差上限为 100 ms，本体反馈的新鲜度门限为 350 ms。短时缺包可沿用最近实测的角度，最多 10 s。定位仍更新时，用当前接受的定位姿态重新解算各连杆位置。重复 tick 保留原始采样时间。时钟回退、机型变化和定位会话切换清空留存。所报时差包含传输与接收延迟，关节实际采样时刻仍需独立核验。
+默认同时观察高频 `/lowstate` 和低频 `/lf/lowstate`，优先采用高频。原生订阅回调按每个样本的 DDS writer GID 区分发布者，观察窗为 350 ms。每路首次使用时要求实际收到前进的设备 tick、PR 模式及 29 个有限角度。
+
+高频话题只有一名实际送样者时，节点可独立使用该来源。该发送者的设备 tick 和完整角度用于更新机体，两个话题在相同 tick 采到的角度差异只参与多发送者仲裁。当多名高频发布者同时送样时，节点以唯一、新鲜的低频发布者作对照。每名高频发布者须与低频在最近 1 s 内至少三个不同设备 tick 上吻合，每次核对机型、模式和全部 29 个角度。相同 tick 下与低频矛盾的发布者退出候选，等待 350 ms 后重新积累匹配证据。按最近八个 50 ms 时间桶内的实际前进样本数选出一名合格发布者。现任候选继续合格时，更换要求另一名候选的前进样本数至少多 50%，且至少多五个样本。高频话题订阅队列的深度为 8，可暂存相邻发布者的同时刻数据。实测与低频对照者仍分别受 350 ms 新鲜度检查约束。实际关节始终取自选中的一份完整数据包。每个话题至多追踪四名实收发布者，每名保留 512 个按 tick 索引的短时槽位，达到容量后标记该路身份歧义。
+
+没有合格高频来源时，节点采用满足新鲜度和单一实收来源要求的低频数据。高频恢复并符合所需证据条件时重新取得优先级。显式指定单个 `joint_topic` 时仅检查该话题；遇到同时送样的多个 GID 时报告来源歧义。切换话题、实收发布者或设备计数器代际时清空旧的姿态配对历史，更新 `feedback_epoch`。[原生订阅](src/joint_reader.cpp) · [来源比对](src/joint_source_tracking.hpp) · [机体输入选择](scripts/joint_feedback_input.py)
+
+节点在同一进程的原生接收回调内保存机器人 ROS 时间、主机单调时间、DDS 源时戳及设备 tick。每 10 ms 将各路最新候选交给机体模型，多次读取同一 tick 保留首次接收时刻。姿态历史最多保留 512 份关节反馈，根据回调接收的 ROS 时间与 LIO 位姿配对，实时配对差上限为 100 ms。控制板设备 tick 与 LIO 位姿使用不同时间域。所报配对差包含 DDS 传输和回调延迟。反馈中断后，最近实测角度在同一身份和会话下最多保留 24 小时。定位仍更新时，用当前接受的定位姿态重新解算各连杆位置。有效期与估计状态见下表。
 
 | 字段 | 语义 |
 | --- | --- |
-| `frame`、`fresh`、`status` | `ok` 表示位姿、关节与雷达外参均可用于地图系换算。关节有效而定位或外参缺失时，返回 `pelvis` 坐标并给出降级原因。沿用实测关节时返回 `status=held_joints`、`fresh=false`。超过 10 s、数据无效或输入多源时返回空几何。 |
+| `frame`、`fresh`、`status` | `ok` 表示位姿、关节与雷达外参均可用于地图系换算。关节有效而定位或外参缺失时，返回 `pelvis` 坐标并给出降级原因。沿用实测关节时返回 `status=held_joints`、`fresh=false`。关节测量超过 24 小时、数据无效或来源冲突时返回空几何。地图位姿缓存另设 10 s 限期，留存角度只供显示和历史查询。 |
 | `session`、`pose_ns`、`joint_ns`、`joint_offset_ms`、`joint_tick` | 地图会话、定位源时间、所选关节包的机器人接收时间、两者的有符号毫秒差及设备 tick。纳秒和会话按十进制字符串传输。 |
 | `feedback_epoch` | 机体反馈历史的标识。进程启动、历史清空时更新。读取方可用它隔离前后两段反馈。 |
 | `links`、`joints_rad` | 按名称给出连杆原点、朝向和 29 轴的关节角。所有连杆姿态均已表达在本条消息的 `frame` 中。 |
@@ -37,7 +43,7 @@ T_map_link = T_map_base × T_base_lidar × inverse(T_pelvis_mid360) × T_pelvis_
 
 `hands.left` 和 `hands.right` 各自输出 `status`、`fresh`、`geometry_available`、`positions_raw` 和 `model_joints_rad`。独立线程先向已经运行的共享服务发状态查询。服务报告忙、返回缓存或发生短时断流时，各侧可沿用最近一次实测指位。现场可选的空闲串口模式只读取位置寄存器，沿用实机协议的设备互斥锁，每帧读完释放，有持有者时返回 `serial_busy`。共享服务能返回完整诊断时一并给出相应原始字段。来源 `dfq_fc03_1546` 表示空闲串口读取，`dfq_broker_state` 表示共享服务读取。[反馈实现](scripts/dfq_feedback.py) · [串口交还验证](../../docs/local_spatial_memory/evidence/scene21/dfq-port-handoff.json)
 
-主机记录一次读取的开始和结束时间，用中点作为 `sample_ns`，同时提供 `read_span_ms`。每侧保存最近 16 份实测。在 500 ms 内，测量区间两端与本体参考时间的偏差都在 130 ms 内时，该侧按实时反馈输出 12 个指骨。短时断流或配对超时时，节点最多沿用 10 s 内的实测指位，以本条快照的掌根重新计算指骨，标为 `held=true`、`fresh=false`。原始 `sample_ns` 和读取来源保留，`age_ms` 随时间增长。新实测按配对时刻重新参与解算。四指的掌指关节将原始值从 1000 至 0 线性换算成 0 至 1.7 rad，拇指屈伸为 0 至 0.5 rad，侧摆为 −0.1 至 1.3 rad。其余角度按 URDF mimic 与关节限位计算。每个指骨返回 `position_basis=uncalibrated_encoder_fk`。AI 通过 `get_body_model` 查询六轴读数与模型角度，通过 `locate` 的 `body/<link>` 查询目标的指骨系位置。指骨系查询额外检查手数据与选定地图位姿的时差。[宇树仿真角度换算](https://github.com/unitreerobotics/unitree_sim_isaaclab/blob/main/dds/inspire_dds.py#L93-L103)
+主机记录一次读取的开始和结束时间，用中点作为 `sample_ns`，同时提供 `read_span_ms`。每侧保存最近 16 份实测。在 500 ms 内，测量区间两端与本体参考时间的偏差都在 130 ms 内时，该侧按实时反馈输出 12 个指骨。短时断流或配对超时时，节点最多沿用 24 小时内的实测指位，以本条快照的掌根重新计算指骨，标为 `held=true`、`fresh=false`。原始 `sample_ns` 和读取来源保留，`age_ms` 随时间增长。新实测按配对时刻重新参与解算。四指的掌指关节将原始值从 1000 至 0 线性换算成 0 至 1.7 rad，拇指屈伸为 0 至 0.5 rad，侧摆为 −0.1 至 1.3 rad。其余角度按 URDF mimic 与关节限位计算。每个指骨返回 `position_basis=uncalibrated_encoder_fk`。AI 通过 `get_body_model` 查询六轴读数与模型角度，通过 `locate` 的 `body/<link>` 查询目标的指骨系位置。指骨系查询额外检查手数据与选定地图位姿的时差。[宇树仿真角度换算](https://github.com/unitreerobotics/unitree_sim_isaaclab/blob/main/dds/inspire_dds.py#L93-L103)
 
 12 秒实机影子验证中，双手各读取 71 次，两侧采样间隔中位数均约 171 ms。135 条机体状态有 19 条新鲜地图姿态，其余 116 条标为 `stale_pose`。19 条均成功对齐双手，逐指骨与机上独立 DFQ 规划器换算比对，最大连杆原点偏差 0.79 微米。两者使用相同的名义运动学模型；实机手指与外部量具之间的精度尚未标定。[双手逐帧数据及运动学核对](../../docs/local_spatial_memory/evidence/scene21/dfq-live-fk.json) · [复测程序](test/probe_dfq_feedback.py)
 
@@ -59,14 +65,16 @@ T_map_link = T_map_base × T_base_lidar × inverse(T_pelvis_mid360) × T_pelvis_
 | --- | --- | --- |
 | `model_file` | 包内 `config/g1_body_29dof.json` | 从 URDF 提取的机体模型和索引。 |
 | `body_hz` | 10.0 | 输出频率，单位 Hz，支持大于零且至多 30。 |
-| `joint_topic` | `/lf/lowstate` | G1 的 PR 关节反馈。 |
+| `joint_topic` | `auto` | 自动优先高频 `/lowstate`，其次为 `/lf/lowstate`。指定任一实际 ROS 话题名时，仅从该话题接收 `unitree_hg/msg/LowState`。 |
 | `base_frame`、`lidar_frame` | `g1_base_link`、`livox_frame` | 两个帧必须与当前 LIO 使用的基座及注册雷达一致。 |
 
 ```bash
 ros2 run g1_spatial_memory g1_body_model
 ```
 
-在已加载环境的另一个终端执行现场交叉核验，节点须已有有效 LIO 位姿。探针将模型输出与另一个独立订阅者收到的原始关节包以及 TF 的地图到雷达变换对照，并写出刷新间隔、大小、配对误差和状态统计。
+若要只使用低频关节流，可给同一入口设置 `--ros-args -p joint_topic:=/lf/lowstate`。节点的 `sources.joint_topic`、`sources.joint_writer_gid` 显示选中的话题和实收发布者；`sources.joint_inputs` 给出每条候选来源的状态。`sources.joint_selection` 列出实收发布者数、与低频匹配的近期 tick 数、近期实际前进样本数及低频对照者 GID。顶层 `joint_tick` 和 `joint_ns` 属于本次姿态选用的样本，`sources.last_input_tick` 和 `sources.last_input_dds_source_ns` 属于最近纳入历史的输入样本。
+
+在已加载环境的另一个终端执行现场交叉核验，节点须已有有效 LIO 位姿。探针默认独立订阅两个关节话题，按输出注明的话题与设备 tick 比较 29 轴，同时按位姿源时间核验 TF。机体节点指定自定义话题时，探针传入相同的 `--joint-topic`。
 
 ```bash
 python3 src/g1_spatial_memory/test/probe_body_stream.py /tmp/g1-body.json --seconds 6
