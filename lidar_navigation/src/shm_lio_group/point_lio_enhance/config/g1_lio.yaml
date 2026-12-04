@@ -98,7 +98,7 @@
     odometry:
       publish_odometry_without_downsample: false # 每帧末发布里程计。
     publish:
-      path_en: true # 默认关闭不断增长的 Path 输出。
+      path_en: false # 默认关闭不断增长的 Path 输出。
       scan_publish_en: true # 每帧发布注册点云。
       accumulate_publish_en: true # 每 100 ms 发布本周期新增点云，发布后清空。
       extrinsic_log_enable: true # 启动时打印解析后的坐标关系。
