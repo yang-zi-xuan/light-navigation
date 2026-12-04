@@ -19,6 +19,23 @@ import numpy as np
 from stable_surface import Grid, compatible, local_plane
 
 
+def _support_polygon(tangent):
+    # Extreme measured points in cyclic order define an inscribed polygon.
+    # Eight fixed directions bound storage and the cost of testing a rendered
+    # chunk. Unobserved corners outside the polygon keep their raw geometry.
+    directions = np.array([[1, 0], [1, 1], [0, 1], [-1, 1],
+                           [-1, 0], [-1, -1], [0, -1], [1, -1]])
+    vertices = tangent[np.argmax(tangent @ directions.T, axis=0)]
+    edges = np.roll(vertices, -1, axis=0) - vertices
+    outward = np.column_stack((edges[:, 1], -edges[:, 0]))
+    return np.column_stack((outward, np.sum(outward * vertices, axis=1)))
+
+
+def _inside_polygon(tangent, planes):
+    projections = np.einsum('...ij,...j->...i', planes[..., :2], tangent)
+    return (projections <= planes[..., 2] + 1e-12).all(axis=-1)
+
+
 def _features(tangent):
     u, v = (tangent/.1).T
     return np.column_stack((np.ones(len(u)), u, v, u*u, u*v, v*v))
@@ -87,6 +104,7 @@ class _Frozen:
         self.normals = np.array([models[k]['normal'] for k in self.keys], dtype=float).reshape(-1, 3)
         self.tangents = np.array([models[k]['tangents'] for k in self.keys], dtype=float).reshape(-1, 3, 2)
         self.bounds = np.array([models[k]['bounds'] for k in self.keys], dtype=float).reshape(-1, 2, 2)
+        self.polygons = np.array([models[k]['polygon'] for k in self.keys], dtype=float).reshape(-1, 8, 3)
         self.coefficients = np.array([models[k].get('coefficients', np.zeros(6)) for k in self.keys], dtype=float).reshape(-1, 6)
         self.kinds = [models[k].get('kind', 'plane') for k in self.keys]
 
@@ -117,6 +135,8 @@ class _Frozen:
                     residual -= np.einsum('ij,ij->i', _features(tangent), self.coefficients[at])
                     supported = ((tangent >= self.bounds[at, 0]).all(axis=1) &
                                  (tangent <= self.bounds[at, 1]).all(axis=1) & (np.abs(residual) <= .020))
+                    candidates = np.flatnonzero(supported)
+                    supported[candidates] = _inside_polygon(tangent[candidates], self.polygons[at[candidates]])
                     rows, at, residual = rows[supported], at[supported], residual[supported]
                     shift = np.clip(residual, -self.max_correction_m, self.max_correction_m)
                     result[rows] = raw[rows]-shift[:, None]*self.normals[at]
@@ -145,7 +165,8 @@ class _Frozen:
         direction = direction/np.linalg.norm(direction)
         delta = point-self.centers[index]
         uv = delta @ tangents
-        if (uv < self.bounds[index, 0]).any() or (uv > self.bounds[index, 1]).any():
+        if ((uv < self.bounds[index, 0]).any() or (uv > self.bounds[index, 1]).any()
+                or not _inside_polygon(uv, self.polygons[index])):
             return response
         u, v = uv/.1
         du, dv = direction @ tangents/.1
@@ -165,7 +186,8 @@ class _Frozen:
                 continue
             position = point+shift*direction
             local = (position-self.centers[index]) @ tangents
-            if (local < self.bounds[index, 0]).any() or (local > self.bounds[index, 1]).any():
+            if ((local < self.bounds[index, 0]).any() or (local > self.bounds[index, 1]).any()
+                    or not _inside_polygon(local, self.polygons[index])):
                 continue
             u, v = local/.1
             gradient = np.array([c[1]+2*c[3]*u+c[4]*v, c[2]+c[4]*u+2*c[5]*v])/.1
@@ -366,6 +388,7 @@ class SurfaceMap:
         coordinates = (training-center) @ tangents
         bounds = np.percentile(coordinates, [3, 97], axis=0)
         return dict(kind='plane', center=center.copy(), normal=normal.copy(), tangents=tangents.copy(), bounds=bounds,
+                    polygon=_support_polygon(coordinates),
                     group_count=9, heldout_offset_m=float(np.max(abs(heldout))))
 
     def _fit_quadratic(self, patch, current_epoch):
@@ -414,7 +437,7 @@ class SurfaceMap:
         if error > .8*baseline or baseline-error < .0007:
             return None
         return dict(kind='quadratic', center=center, normal=normal, tangents=tangents,
-                    coefficients=coefficients, bounds=bounds, group_count=9,
+                    coefficients=coefficients, bounds=bounds, polygon=_support_polygon(np.concatenate(local[:2])), group_count=9,
                     heldout_offset_m=float(abs(np.median(residuals[2]))),
                     heldout_rmse_m=float(error), curvature_max_per_m=float(curvature))
 

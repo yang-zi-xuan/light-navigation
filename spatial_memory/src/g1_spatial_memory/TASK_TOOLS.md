@@ -53,7 +53,11 @@ AI 在这张图上辨认接触处，把下例中的引用和像素换成本次�
 {"task":"door","names":["接触处","接近处"],"frame":"body/pelvis","contact_point":{"link":"R_hand_base_link","offset_m":[0,0,0]}}
 ```
 
-`contact_point.position_m` 给出该点在输出系中的位置。每个可解析标记的 `from_contact.delta_m` 等于标记坐标减去该点坐标，`distance_m` 是两点间距。手形与腕部朝向保持时，可用这个向量判断手掌还需向哪个方向平移。姿态变化后重新查询。向量结果的 `target_state`、`target_quality` 保留标记的观测状态和质量。`held` 反映坐标换算是否用了留存的连杆观测。`contact_point.observation` 给出关节及适用的手指采样时刻。连续查询时，可用已有的 `feedback_epoch`、`joint_tick` 识别是否读到同一帧关节反馈，手指另看 `hand_sample_ns`。连杆暂缺时，`contact_point.reason` 给出原因，已有标记照常返回。接触结果由现场反馈确认。
+`contact_point.position_m` 给出该点在输出系中的位置。`link_pose.xyz` 和 `link_pose.quat_xyzw` 给出同一输出系中的连杆原点及朝向。有独立测得的指腹三维坐标时，可用这个位姿将指腹变换回连杆系，检验局部偏移。指骨查询的 `contact_point.observation.hand_shape` 随源数据保留六轴顺序、原始读数、来源和映射方法。`position_basis` 记录指骨位置所用的运动学依据。
+
+每个可解析标记的 `from_contact.delta_m` 等于标记坐标减去所选点坐标，`distance_m` 是两点间距。有单位法向的标记还返回 `normal_component_m` 和 `tangent_distance_m`。前者是 `delta_m` 在该标记法向上的有符号投影，后者是沿切平面的剩余距离。法向朝向自由空间时，指腹位于板前对应负投影。派生接近点的分量以该派生点为原点。未给法向的按键标记只返回原始向量和距离。
+
+手形与腕部朝向保持时，可用这个向量判断手掌还需向哪个方向平移。姿态变化后重新查询。向量结果的 `target_state`、`target_quality` 保留标记的观测状态和质量。`held` 反映坐标换算是否用了留存的连杆观测。`contact_point.observation` 给出关节及适用的手指采样时刻。连续查询时，可用已有的 `feedback_epoch`、`joint_tick` 识别是否读到同一帧关节反馈，手指另看 `hand_sample_ns`。连杆暂缺时，`contact_point.reason` 给出原因，已有标记照常返回。接触结果由现场反馈确认。
 
 `surface` 使用重复观测修正可约束的分量，`fixed` 保存任务指定的世界位置，`relative` 随父标记变化。`attached` 需要指定 `parent_frame` 和 `attachment_confirmed=true`，用于已确认随该连杆运动的物体。`rigid` 的成员使用同一 `group`，需要重新确认同名位置的对应关系才能更新整体位姿。设置时可在 `get_spatial_marks` 开启 `diagnostics` 查看支持条件。
 
@@ -69,5 +73,5 @@ AI 在这张图上辨认接触处，把下例中的引用和像素换成本次�
 
 `get_spatial_marks` 默认使用 `body_time_basis=live`。实时机体变换要求关节样本年龄在 350 ms 内。若桥明确保留了同一地图会话内最近一次实测姿态，默认读查询还可使用年龄不超过 24 小时的关节和手形留存值。地图系换算另需当前可用的地图姿态或 10 s 内的同会话位姿缓存。结果中的 `position_m` 表示相对该实测连杆姿态的位置；标记与向量会给出 `held=true`、`fresh=false` 和 `remembered` 或 `needs_view`。在 `retained_links` 可查机体姿态、关节时间与年龄，手指另有自己的采样时间和年龄。手腕与手指的测量时刻可以不同。留存坐标用于任务记忆与复查，创建或附着标记时仍要求有效的新变换。
 
-要回答扫描发生时目标相对掌根在哪里，可指定 `body_time_basis=scan_aligned`，接受最大年龄 650 ms 的严格时间配对。返回的 `frame_observation` 包含地图位姿、机体位姿和关节时间以及关节样本年龄。地图会话变化或超过有效期时查询返回不可用。请求胸高视图时，服务会等待同一地图会话中可用于叠加的躯干姿态。以 `scan_aligned` 查询掌根等机体连杆时，服务会等候对应连杆。两类请求的重试窗口均为 1.2 秒。
+要回答扫描发生时目标相对掌根在哪里，可指定 `body_time_basis=scan_aligned`，接受最大年龄 650 ms 的严格时间配对。返回的 `frame_observation` 包含地图位姿、机体位姿和关节时间以及关节样本年龄。地图会话变化或超过有效期时查询返回不可用。请求胸高视图时，服务会等待同一地图会话中可用于叠加的躯干姿态。以 `scan_aligned` 查询机体连杆或接触点时，服务会在同一快照中检查输出坐标系与所选接触点连杆，手指还要满足手形的配对条件。两类请求的重试窗口均为 1.2 秒。
 

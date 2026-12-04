@@ -1,15 +1,20 @@
 """Compare two timestamped, registered observations in their common map, without re-aligning."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 from scipy.spatial import cKDTree
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from repeat_view import archive_digest, frame_evidence, require_common_frame
+
 
 def read_window(path):
+    sha256 = archive_digest(path)
     with np.load(path,allow_pickle=False) as d:
+        provenance = frame_evidence(path, d, archive_sha256=sha256)
         stamps=d['stamp_ns']
         bounds=d['offsets']
         xyz=d['xyz']
@@ -22,7 +27,7 @@ def read_window(path):
             points=xyz[bounds[frames[0]]:bounds[frames[-1]+1],:3]
             points=points[np.isfinite(points).all(axis=1)]
             windows.append(cKDTree(points))
-        return stamps,windows
+        return stamps,windows,provenance,sha256
 
 
 def profile(tree,center,n):
@@ -79,8 +84,9 @@ def transform_check(rows):
 
 
 def audit(a,b,base,sole):
-    a_stamps,early=read_window(a)
-    b_stamps,late=read_window(b)
+    a_stamps,early,first_frame,ha=read_window(a)
+    b_stamps,late,second_frame,hb=read_window(b)
+    basis, evidence = require_common_frame(first_frame, second_frame)
     if a_stamps[-1]>=b_stamps[0]:
         raise ValueError('recordings must be sequential non-overlapping intervals')
     geom=early[0]
@@ -135,9 +141,8 @@ def audit(a,b,base,sole):
                            magnitude_mm=round(float(np.linalg.norm(relative)),3),
                            residual_p90_mm=round(float(np.percentile(abs(ns@relative-shifts),90)),3)))
     offsets=np.abs([r[2] for r in rows]); widths=[r[4] for r in rows]
-    with a.open('rb') as f: ha=hashlib.file_digest(f,'sha256').hexdigest()
-    with b.open('rb') as f: hb=hashlib.file_digest(f,'sha256').hexdigest()
     return dict(files=[a.name,b.name],sha256=[ha,hb],gap_between_starts_s=(int(b_stamps[0])-int(a_stamps[0]))*1e-9,
+                frame_evidence=evidence,comparison_basis=basis,
                 counts=counts,local_base_xy_m=base,sole_z_m=sole,
                 held_out_rigid_check=transform_check(rows),
                 quantile_order=[10,50,90,95],abs_normal_offset_mm=quant(offsets),

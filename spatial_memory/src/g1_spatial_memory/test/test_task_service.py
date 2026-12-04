@@ -1,4 +1,5 @@
 """Independent observation admission must survive stale geometry-directory metadata."""
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from spatial_task_service import SpatialTasks
+from task_marks import TaskMarks
 
 
 class SessionCacheLifecycleTest(unittest.TestCase):
@@ -187,6 +189,31 @@ class ServiceObservationTest(unittest.TestCase):
             self.service.call_scene('get_spatial_marks', dict(frame='body/R_hand_base_link', body_time_basis='scan_aligned'))
         self.assertEqual(self.service.bridge.snapshot.call_count, 2)
         self.service.marks.get.assert_called_once()
+
+    def test_scan_aligned_contact_waits_for_finger_in_same_snapshot(self):
+        stamp = self.scene['pose_ns']
+        body = dict(session='7', frame='map', fresh=True, overlay_allowed=True, status='ok',
+                    pose_ns=stamp, joint_ns=stamp, joint_age_ms=7.,
+                    links=[dict(name='pelvis', xyz=[.4, 0, 0], quat_xyzw=[0, 0, 0, 1]),
+                           dict(name='finger', xyz=[.7, 0, 0], quat_xyzw=[0, 0, 0, 1], hand_side='left')])
+        self.service.marks = TaskMarks(Path(self.directory.name) / 'marks.json')
+        for frame, link, expected_x in [('body/pelvis', 'finger', .3), ('map', 'body/finger', .7)]:
+            with self.subTest(frame=frame):
+                scene = dict(self.scene, status='ok')
+                self.service.mirror.freeze = lambda **_: (dict(scene), (), 'ready')
+                hand = dict(fresh=True, held=False, geometry_available=True, read_span_ms=1., sample_ns=stamp)
+                self.service.bridge = Mock()
+                self.service.bridge.snapshot.side_effect = [
+                    dict(scene, body=dict(body, joint_tick=1, hands={'left': dict(hand, held=True, fresh=False)})),
+                    dict(scene, body=dict(body, joint_tick=2, hands={'left': hand}))]
+                with patch('spatial_task_service.time.sleep'):
+                    reply = self.service.call('get_spatial_marks', dict(
+                        frame=frame, body_time_basis='scan_aligned', contact_point=dict(link=link, offset_m=[0, 0, 0])))
+                point = json.loads(reply['content'][0]['text'])['contact_point']
+                self.assertEqual(point['status'], 'observed')
+                self.assertEqual(point['observation']['joint_tick'], 2)
+                self.assertAlmostEqual(point['position_m'][0], expected_x)
+                self.assertEqual(self.service.bridge.snapshot.call_count, 2)
 
     def test_epoch_change_during_pose_wait_is_not_rebound(self):
         changed = dict(self.scene, session='8', fresh=True, status='ok')

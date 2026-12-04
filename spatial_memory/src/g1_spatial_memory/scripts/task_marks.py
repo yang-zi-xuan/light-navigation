@@ -19,7 +19,7 @@ import time
 import numpy as np
 from scene_data import FEEDBACK_HOLD_S, MAP_POSE_HOLD_S
 
-from body_kinematics import transform, quaternion
+from body_kinematics import inverse, pose_json, quaternion, transform
 from task_surface import SurfaceObservation
 
 
@@ -226,8 +226,8 @@ def query_contact_point(spec, snapshot, output_matrix, frame_error, frame_observ
         origin = read_transform("body/" + link, snapshot, retained)
     except ValueError as error:
         return dict(output, reason=str(error))
-    world = origin[:3, :3] @ offset + origin[:3, 3]
-    point = output_matrix[:3, :3].T @ (world - output_matrix[:3, 3])
+    link_in_output = inverse(output_matrix) @ origin
+    point = link_in_output[:3, :3] @ offset + link_in_output[:3, 3]
     observation = dict(frame_observation, held=bool(retained), fresh=not retained)
     if retained:
         observation["retained_links"] = retained
@@ -241,8 +241,15 @@ def query_contact_point(spec, snapshot, output_matrix, frame_error, frame_observ
         hand = body["hands"][side]
         observation.update(hand_side=side, hand_sample_ns=hand["sample_ns"],
                            hand_read_span_ms=hand["read_span_ms"], hand_age_ms=hand.get("age_ms"))
+        # Keep the shape and its FK basis with this sample. A later hand read
+        # can refer to a different shape even if the wrist tick is unchanged.
+        observation["hand_shape"] = {key: copy.deepcopy(hand[key]) for key in
+                                     ("axis_order", "positions_raw", "source", "mapping") if key in hand}
+        if "position_basis" in row:
+            observation["position_basis"] = row["position_basis"]
     return dict(output, status="remembered" if retained else "observed", fresh=not retained,
-                held=bool(retained), position_m=point.tolist(), observation=observation)
+                held=bool(retained), position_m=point.tolist(), link_pose=pose_json(link_in_output),
+                observation=observation)
 
 
 class TaskMarks:
@@ -418,6 +425,11 @@ class TaskMarks:
                     output["from_contact"] = dict(delta_m=delta.tolist(), distance_m=float(np.linalg.norm(delta)),
                                                   held=bool(retained) or contact["held"],
                                                   target_state=output["state"], target_quality=quality)
+                    if normal is not None:
+                        axis = np.asarray(output["normal"])
+                        along = float(delta @ axis)
+                        output["from_contact"].update(normal_component_m=along,
+                                                      tangent_distance_m=float(np.linalg.norm(delta - along * axis)))
             except ValueError as error:
                 output["reason"] = str(error)
             result["marks"].append(output)

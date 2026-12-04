@@ -8,6 +8,7 @@ import numpy as np
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE/'scripts'))
 from task_surface_map import SurfaceMap
+from task_surface import fit_patch
 from task_views import TaskViews
 
 
@@ -24,6 +25,35 @@ def observe(model, producer, frames=24):
 
 
 class SurfaceMapTests(unittest.TestCase):
+    def test_oblique_single_sided_scan_does_not_refine_missing_anchor(self):
+        rng = np.random.default_rng(17)
+        yz = rng.uniform([-.065, -.015], [.065, .015], (800, 2))
+        yz = yz[yz[:, 1] + .3 * yz[:, 0] > .001]
+        xyz = np.column_stack((np.ones(len(yz)), yz))
+        axis = np.array([-1., 0., 0.])
+        fit, status = fit_patch(xyz, np.array([1., 0., 0.]), axis, .075)
+        self.assertIsNone(fit)
+        self.assertEqual(status, 'target_outside_support')
+        self.assertEqual(fit_patch(xyz, np.median(xyz, axis=0), axis, .075)[1], 'supported')
+
+    def test_round_observed_patch_keeps_unobserved_corners_raw(self):
+        rng = np.random.default_rng(177)
+        model = SurfaceMap(max_patches=10, patches_per_frame=10, fits_per_frame=4)
+        def disk(_):
+            yz = rng.uniform(-.052, .052, (1600, 2))
+            yz = yz[np.linalg.norm(yz, axis=1) < .052] + .06
+            return np.column_stack((1.26 + rng.normal(0, .0007, len(yz)), yz)).astype(np.float32)
+        observe(model, disk)
+        frozen = model.freeze('test')
+        self.assertEqual(frozen.constraint([1.261, .06, .06])['status'], 'ok')
+        theta = np.linspace(0, 2*np.pi, 128, endpoint=False)
+        yz = .06 + .054 * np.column_stack((np.cos(theta), np.sin(theta)))
+        outside = np.column_stack((np.full(len(yz), 1.261), yz))
+        self.assertTrue(all(frozen.constraint(p)['status'] == 'unsupported' for p in outside))
+        raw, changed = next(frozen([outside]))
+        self.assertFalse(changed.any())
+        np.testing.assert_array_equal(raw, outside)
+
     def test_unmarked_plane_improves_heldout_points_without_changing_count(self):
         rng = np.random.default_rng(13)
         model = SurfaceMap(max_patches=96, patches_per_frame=96, fits_per_frame=16)

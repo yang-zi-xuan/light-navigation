@@ -46,7 +46,7 @@ class MarkTests(unittest.TestCase):
         return self.store.set(dict(marks=marks, **extra), self.snap)
 
     def test_contact_point_offsets_and_deltas_in_pelvis_frame(self):
-        self.set_marks([dict(name="target", position_m=[1, .2, .4])])
+        self.set_marks([dict(name="target", position_m=[1, .2, .4], normal=[-1, 0, 0])])
         q = [0, 0, np.sqrt(.5), np.sqrt(.5)]
         links = self.snap["body"]["links"]
         self.snap["body"].update(feedback_epoch="boot-2", joint_tick=0)
@@ -59,8 +59,12 @@ class MarkTests(unittest.TestCase):
         result = self.store.get(args, self.snap)
         contact, mark = result["contact_point"], result["marks"][0]
         np.testing.assert_allclose(contact["position_m"], [-.1, -.6, .4], atol=1e-10)
+        np.testing.assert_allclose(contact["link_pose"]["xyz"], [-.2, -.6, .4], atol=1e-10)
+        np.testing.assert_allclose(contact["link_pose"]["quat_xyzw"], [0, 0, 0, 1], atol=1e-10)
         np.testing.assert_allclose(mark["from_contact"]["delta_m"], [.2, -.3, 0], atol=1e-10)
         self.assertAlmostEqual(mark["from_contact"]["distance_m"], np.hypot(.2, .3))
+        self.assertAlmostEqual(mark["from_contact"]["normal_component_m"], -.3)
+        self.assertAlmostEqual(mark["from_contact"]["tangent_distance_m"], .2)
         self.assertEqual(mark["quality"], "coarse")
         self.assertEqual(mark["from_contact"]["target_quality"], mark["quality"])
         self.assertEqual(mark["from_contact"]["target_state"], mark["state"])
@@ -76,9 +80,10 @@ class MarkTests(unittest.TestCase):
         args = dict(names=["target","absent"], contact_point=dict(link="body/finger", offset_m=[0, 0, 0]))
         body = self.snap["body"]
         body["display_allowed"] = True
-        body["links"][0].update(name="finger", hand_side="right")
+        body["links"][0].update(name="finger", hand_side="right", position_basis="uncalibrated_encoder_fk")
         hand = dict(fresh=False, held=True, geometry_available=True, sample_ns="100000000",
-                    age_ms=905., read_span_ms=8.)
+                    age_ms=905., read_span_ms=8., positions_raw=[1000, 998, 999, 106, 960, 971],
+                    mapping="unitree_sim_uncalibrated")
         body["hands"] = {"right": hand}
         res = self.store.get(args, self.snap)
         contact = res["contact_point"]
@@ -86,6 +91,10 @@ class MarkTests(unittest.TestCase):
         self.assertTrue(contact["held"])
         self.assertFalse(contact["fresh"])
         self.assertEqual(contact["observation"]["hand_sample_ns"], "100000000")
+        self.assertEqual(contact["observation"]["position_basis"], "uncalibrated_encoder_fk")
+        self.assertEqual(contact["observation"]["hand_shape"], dict(
+            positions_raw=hand["positions_raw"], mapping=hand["mapping"]))
+        self.assertNotIn("normal_component_m", res["marks"][0]["from_contact"])
         self.assertTrue(res["marks"][0]["from_contact"]["held"])
         self.assertNotIn("joint_tick", contact["observation"])
         strict = self.store._query(self.store.data, args, self.snap, allow_held=False)

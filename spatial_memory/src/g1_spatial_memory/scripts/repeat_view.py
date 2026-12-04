@@ -17,7 +17,15 @@ def ordered_median_indices(group, value):
     return groups,order[first+(count-1)//2],count
 
 
-def frame_evidence(path, recording):
+def archive_digest(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def frame_evidence(path, recording, *, archive_sha256=None):
     # Current ROI recordings embed the memory session. Earlier synchronized
     # field archives carry the map frame and publisher in a hash-bound sidecar.
     if 'session' in recording:
@@ -29,16 +37,52 @@ def frame_evidence(path, recording):
     if not sidecar.exists():
         return {}
     report = json.loads(sidecar.read_text(encoding='utf-8'))
-    source = report.get('sources', {}).get('reg', {})
-    if not source.get('gid') or source.get('topic') != '/cloud_registered':
+    sources = report.get('sources', {})
+    if 'reg' in sources:
+        source = sources['reg']
+        if source.get('topic') != '/cloud_registered' or report.get('layout', {}).get('reg', {}).get('frame') != 'map':
+            raise ValueError('archive does not match registered map metadata')
+        gid = source.get('gid')
+    elif '/cloud_registered' in sources:
+        # Earlier field recordings identify the registered stream by topic key.
+        entry = sources['/cloud_registered']
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise ValueError('invalid registered publisher metadata')
+        gid = entry[1]
+    else:
         return {}
-    digest = hashlib.sha256()
-    with path.open('rb') as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(block)
-    if digest.hexdigest() != report.get('sha256') or report.get('layout', {}).get('reg', {}).get('frame') != 'map':
+    if (not isinstance(gid, str) or len(gid) not in (32, 48)
+            or any(c not in '0123456789abcdefABCDEF' for c in gid) or not any(bytes.fromhex(gid))):
+        raise ValueError('invalid registered publisher GID')
+    if archive_sha256 is None:
+        archive_sha256 = archive_digest(path)
+    if archive_sha256 != report.get('sha256'):
         raise ValueError('archive does not match registered map metadata')
-    return {'registered_publisher_gid': source['gid']}
+    result = {'registered_publisher_gid': gid.lower()}
+    # Some earlier recordings also saved body replies tied to scan source
+    # timestamps. Discarding a known session here could hide an epoch change.
+    if report.get('body_series'):
+        stamps = set(recording['stamp_ns'].astype(str))
+        sessions = {str(row['session']) for row in report['body_series']
+                    if row.get('frame') == 'map' and row.get('status') == 'ok' and str(row.get('pose_ns')) in stamps}
+        if len(sessions) > 1:
+            raise ValueError('map session changed within recording')
+        if sessions:
+            session = sessions.pop()
+            if not session.isdecimal() or not 0 < int(session) < 2**64:
+                raise ValueError('invalid map session in recording')
+            result['session'] = session
+    return result
+
+
+def require_common_frame(first, second):
+    shared = first.keys() & second.keys()
+    if not shared or any(first[key] != second[key] for key in shared):
+        raise ValueError('shared map session or registered publisher evidence required')
+    # A running registered-cloud publisher can outlive a memory session reset.
+    # Preserve legacy replay, explicitly distinguishing its weaker evidence.
+    basis = 'recorded_session_match' if 'session' in shared else 'publisher_match_only'
+    return basis, {key: first[key] for key in sorted(shared)}
 
 
 def load_scan(path):
@@ -163,9 +207,9 @@ if __name__=='__main__':
         late=reconstruct(opt.later,opt.sole_z,np.array(result['summary']['origin_map_m']))
         if late['start_ns']<=result['end_ns']:
             raise ValueError('later capture must begin after reference ends')
-        if not result['provenance'] or result['provenance'] != late['provenance']:
-            raise ValueError('shared map session or registered publisher evidence required')
-        report.update(later=late['summary'],independent=compare(result,late),frame_evidence=result['provenance'])
+        basis, evidence = require_common_frame(result['provenance'], late['provenance'])
+        report.update(later=late['summary'],independent=compare(result,late),
+                      frame_evidence=evidence, comparison_basis=basis)
     opt.prefix.parent.mkdir(parents=True,exist_ok=True)
     export(opt.prefix.with_suffix('.pcd'),result)
     if opt.later:

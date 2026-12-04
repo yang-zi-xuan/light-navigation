@@ -50,6 +50,16 @@ def fit_patch(points, reference, normal, radius):
     tangent = use @ tangents
     if np.any(np.min(tangent, axis=0) > -.005) or np.any(np.max(tangent, axis=0) < .005):
         return None, "target_outside_support"
+    # Test the actual intersection, including a supplied axis inclined to the
+    # fitted normal. A one-sided diagonal patch can span both PCA axes while
+    # every return still lies on one side of the target. Bearings surround the
+    # intersection exactly when no empty angular gap reaches a half-turn.
+    offset = float(np.median(use @ n) / (n @ axis))
+    relative = tangent - offset * (axis @ tangents)
+    relative = relative[np.any(relative != 0, axis=1)]
+    angles = np.sort(np.arctan2(relative[:, 1], relative[:, 0]))
+    if not len(angles) or np.diff(angles, append=angles[0] + 2 * np.pi).max() >= np.pi:
+        return None, "target_outside_support"
     # Detect resolved curvature before a planar estimate can flatten it. The
     # first task estimator deliberately reports unsupported curved support;
     # the workstation's separate multi-model layer owns curved reconstruction.
@@ -76,7 +86,6 @@ def fit_patch(points, reference, normal, radius):
             return None, "curved_surface_unsupported"
     # Intersect the fitted plane with the fixed tangent coordinate. This avoids
     # a changing lateral hit density moving an anchor on an inclined plane.
-    offset = float(np.median(use @ n) / (n @ axis))
     if abs(offset) > .015:
         return None, "position_conflict"
     return {"offset": offset, "normal": n.tolist(), "count": len(use)}, "supported"

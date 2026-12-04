@@ -68,6 +68,8 @@ SCENE_TOOLS = [
     descriptor('get_spatial_marks','Read named task positions together in map, base, or body/<official link>. '
                'contact_point={link,offset_m} locates a link-local point in the same snapshot and returns '
                'each mark minus that point as from_contact.delta_m in the output frame. Use [0,0,0] for the link origin. '
+               'link_pose and finger hand_shape describe the same FK sample; a mark with a normal reports '
+               'signed normal_component_m and tangent_distance_m. '
                'Optionally request pairs for relative vectors in metres. For historical coordinates at the scan time '
                'use body_time_basis=scan_aligned. A default read can return a remembered link measurement for up to '
                '24 h with held=true and fresh=false while valid map poses continue. Cached map poses expire after '
