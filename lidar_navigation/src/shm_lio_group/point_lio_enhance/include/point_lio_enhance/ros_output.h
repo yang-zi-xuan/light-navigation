@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deque>
 #include <rclcpp/rclcpp.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
@@ -159,7 +160,12 @@ class RosOutput
     std::mutex acc_pub_mtx_;
     double accumulated_timestamp_ = 0.0; // 与累计点云由 acc_pub_mtx_ 一同保护。
     mutable std::mutex pcl_wait_mtx_; // 保护 pcl_wait_save_
-    nav_msgs::msg::Path path_;
+    struct PathSample {
+        double timestamp;
+        geometry_msgs::msg::Pose pose;
+    };
+    std::deque<PathSample> path_samples_;
+    std::size_t path_max_poses_ = 600;
 
     // 地图保存相关
     int scan_wait_num_;

@@ -1,5 +1,7 @@
 # point_lio_enhance
 
+启用 `publish.path_en=true` 后，`/path` 提供最近的定位轨迹。启动参数 `publish.path_max_poses` 为正整数，默认 600，在 10 Hz 下约为最近一分钟。没有订阅者时，发布端仅保留同样有界的位姿记录。新订阅者在下一次有效定位时收到近期轨迹。
+
 提供雷达与 IMU 融合定位，源自 BPX 中的 batch_lio / Point-LIO。设备配置与启动统一见[工作区启动指南](../../../../WORKSPACE_STARTUP.md)。
 
 下方保留上游说明、作者与论文引用；其中示例不是本机启动流程。版权与许可见 [LICENSE](LICENSE)。

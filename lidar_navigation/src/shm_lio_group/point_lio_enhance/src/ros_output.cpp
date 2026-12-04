@@ -157,6 +157,13 @@ void RosOutput::init(std::shared_ptr<rclcpp::Node> &node,
         node->create_publisher<nav_msgs::msg::Odometry>(odom_lidar_topic, rclcpp::SensorDataQoS());
 
     // 轨迹 Publisher
+    rcl_interfaces::msg::ParameterDescriptor path_limit;
+    path_limit.description = "Maximum number of recent poses in /path, read at startup";
+    path_limit.read_only = true;
+    const auto max_poses = node->declare_parameter<int>("publish.path_max_poses", 600, path_limit);
+    if (max_poses <= 0)
+        throw std::invalid_argument("publish.path_max_poses must be positive");
+    path_max_poses_ = static_cast<std::size_t>(max_poses);
     pub_path_ = node->create_publisher<nav_msgs::msg::Path>("/path", rclcpp::SensorDataQoS());
 
     // LIO 信息 Publishers
@@ -193,7 +200,7 @@ void RosOutput::init(std::shared_ptr<rclcpp::Node> &node,
     // 初始化内部状态
     cloud_world_accumulated_ = pcl::PointCloud<pcl::PointXYZI>::Ptr(new pcl::PointCloud<pcl::PointXYZI>());
     pcl_wait_save_ = pcl::PointCloud<pcl::PointXYZI>::Ptr(new pcl::PointCloud<pcl::PointXYZI>());
-    path_.header.frame_id = world_frame;
+    path_samples_.clear();
     scan_wait_num_ = 0;
     pcd_index_ = 0;
 
@@ -313,6 +320,7 @@ void RosOutput::shutdownRosInterfaces()
     pub_lio_state_.reset();
     pub_lio_info_.reset();
     pub_path_.reset();
+    path_samples_.clear();
     pub_primary_lidar_odom_.reset();
     pub_imu_odom_.reset();
     pub_vehicle_odom_.reset();
@@ -505,19 +513,33 @@ void RosOutput::publishPrimaryPointcloud(const PointCloudXYZI::Ptr &feats_down_w
 
 void RosOutput::publishPath(const geometry_msgs::msg::Pose &pose, double timestamp)
 {
-
-    geometry_msgs::msg::PoseStamped pose_stamped;
-    pose_stamped.header.stamp = get_ros_time(timestamp);
-    pose_stamped.header.frame_id = world_frame;
-    pose_stamped.pose = pose;
-
-    path_.poses.emplace_back(pose_stamped);
-    while (path_.poses.size() > 20000000)
+    // Preserve recent history for a late RViz subscriber. A time rewind starts a new path.
+    if (!path_samples_.empty() && timestamp < path_samples_.back().timestamp)
+        path_samples_.clear();
+    if (!path_samples_.empty() && timestamp == path_samples_.back().timestamp)
+        path_samples_.back().pose = pose;
+    else
     {
-        path_.poses.erase(path_.poses.begin());
+        if (path_samples_.size() >= path_max_poses_)
+            path_samples_.pop_front();
+        path_samples_.push_back({timestamp, pose});
     }
-    path_.header.stamp = pose_stamped.header.stamp;
-    pub_path_->publish(path_);
+    if (pub_path_->get_subscription_count() == 0 && pub_path_->get_intra_process_subscription_count() == 0)
+        return;
+
+    nav_msgs::msg::Path path;
+    path.header.frame_id = world_frame;
+    path.poses.reserve(path_samples_.size());
+    for (const auto &sample : path_samples_)
+    {
+        geometry_msgs::msg::PoseStamped entry;
+        entry.header.frame_id = world_frame;
+        entry.header.stamp = get_ros_time(sample.timestamp);
+        entry.pose = sample.pose;
+        path.poses.emplace_back(std::move(entry));
+    }
+    path.header.stamp = path.poses.back().header.stamp;
+    pub_path_->publish(path);
 }
 
 void RosOutput::publishAccumulatedMap(float filter_size)

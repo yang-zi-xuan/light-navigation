@@ -264,6 +264,70 @@ class RosOutputRetentionTest : public ::testing::Test
     std::vector<OdometryMessage> gravity_aligned_messages_;
 };
 
+TEST_F(RosOutputRetentionTest, RollingPathRetainsRecentSamplesForLateAndReconnectingReaders)
+{
+    using Path = nav_msgs::msg::Path;
+    const int limit = node_->get_parameter("publish.path_max_poses").as_int();
+    ASSERT_EQ(limit, 600);
+    auto send = [this](double stamp, double x) {
+        geometry_msgs::msg::Pose pose;
+        pose.position.x = x;
+        pose.orientation.w = 1;
+        output_.publishPath(pose, stamp);
+    };
+    ASSERT_EQ(node_->count_subscribers("/path"), 0u);
+    for (int n = 1; n < 2 * limit; ++n)
+        send(n, n);
+
+    Path::ConstSharedPtr message;
+    auto subscribe = [&] {
+        return node_->create_subscription<Path>("/path", rclcpp::SensorDataQoS(),
+            [&](Path::ConstSharedPtr received) { message = received; });
+    };
+    auto reader = subscribe();
+    ASSERT_TRUE(spinUntil([&] { return reader->get_publisher_count() > 0; }));
+    send(2 * limit, 2 * limit);
+    ASSERT_TRUE(spinUntil([&] { return static_cast<bool>(message); }));
+    ASSERT_EQ(message->poses.size(), static_cast<size_t>(limit));
+    EXPECT_EQ(message->header.frame_id, world_frame);
+    EXPECT_EQ(message->header.stamp.sec, 2 * limit);
+    for (int n = 0; n < limit; ++n)
+    {
+        const auto &entry = message->poses[n];
+        EXPECT_EQ(entry.header.frame_id, world_frame);
+        EXPECT_EQ(entry.header.stamp.sec, limit + 1 + n);
+        EXPECT_EQ(entry.pose.position.x, limit + 1 + n);
+    }
+    reader.reset();
+    ASSERT_TRUE(spinUntil([&] { return node_->count_subscribers("/path") == 0; }));
+    send(2 * limit + 1, 0);
+    reader = subscribe();
+    ASSERT_TRUE(spinUntil([&] { return reader->get_publisher_count() > 0; }));
+    message.reset();
+    send(2 * limit + 1, -1);
+    ASSERT_TRUE(spinUntil([&] { return static_cast<bool>(message); }));
+    ASSERT_EQ(message->poses.size(), static_cast<size_t>(limit));
+    EXPECT_EQ(message->poses.front().header.stamp.sec, limit + 2);
+    EXPECT_EQ(message->poses.back().pose.position.x, -1);
+    message.reset();
+    send(1, 123);
+    ASSERT_TRUE(spinUntil([&] { return static_cast<bool>(message); }));
+    ASSERT_EQ(message->poses.size(), 1u);
+    EXPECT_EQ(message->poses.front().pose.position.x, 123);
+}
+
+TEST_F(RosOutputRetentionTest, RollingPathLimitRejectsNonpositiveValues)
+{
+    for (const int limit : {-1, 0})
+    {
+        rclcpp::NodeOptions options;
+        options.parameter_overrides({rclcpp::Parameter("publish.path_max_poses", limit)});
+        auto invalid_node = std::make_shared<rclcpp::Node>("invalid_path_limit", options);
+        RosOutput invalid_output;
+        EXPECT_THROW(invalid_output.init(invalid_node), std::invalid_argument);
+    }
+}
+
 // 固定朝向输出沿用 reference 的三维位置和 world 线速度，原六自由度输出继续随姿态变化。
 TEST_F(RosOutputRetentionTest, GravityAlignedOdometryKeepsIdentityThroughTiltLyingAndYaw)
 {
