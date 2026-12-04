@@ -183,7 +183,13 @@ class RobotRuntime:
         live_official = control.get("controller") == "official" and (
             official.get("arm_sdk_available") is True or official.get("walking") is True)
         live_sonic = control.get("controller") == "sonic" and control.get("arm_available") is True
-        if (control.get("available") or live_official or live_sonic) and control.get("controller") in CONTROLLERS:
+        # A passive or manually paused bridge still reports which outlet owns
+        # the robot. Its receive age identifies the profile independently of
+        # the walking/arm permits. The source flags stale before rounding age_s.
+        age = control.get("age_s")
+        recent_outlet = self.pose_number(age) and 0 <= age <= 1.0
+        if (control.get("controller") in CONTROLLERS and control.get("reason") != "actuator_bridge_stale"
+                and (recent_outlet or control.get("available") or live_official or live_sonic)):
             selected = control["controller"]
         if selected != self.controller:
             self.controller = selected
@@ -571,7 +577,7 @@ class RobotRuntime:
                 if not direct and "speed_m_s" in args:
                     return failure("relative_goal_speed_requires_direct", dispatched=False)
                 relative_goal = {"method": args["method"], "forward_m": forward, "left_m": left}
-            move_plan = wire_segments = None
+            move_plan = wire_segments = plan_receipt = None
             if direct:
                 # Amounts become timed joystick segments here; nothing is sent
                 # for a request the planner refuses.
@@ -589,6 +595,16 @@ class RobotRuntime:
                     return failure("sonic_requires_odometry_bridge", dispatched=False)
                 if self.backend == "direct" and len(wire_segments) != 1:
                     return failure("direct_backend_single_segment", dispatched=False)
+                # Prepare the response before dispatch. Odometry segments have a
+                # nominal duration; calibrated stick segments may have per-axis notes.
+                segment_fields = ("index", "forward_m", "left_m", "turn_deg", "speed",
+                                  "duration_s", "nominal_duration_s", "notes")
+                plan_receipt = {key: move_plan[key] for key in (
+                    "total_duration_s", "predicted_body_displacement", "warnings", "tracking")
+                    if key in move_plan}
+                plan_receipt["segments"] = [
+                    {key: segment[key] for key in segment_fields if key in segment}
+                    for segment in move_plan["segments"]]
             token = args.get("observation_token")
             if relative and not direct and token is None:
                 token = self.bind(sonic_state if sonic_state is not None else await self.state())
@@ -713,15 +729,8 @@ class RobotRuntime:
                     and now_pose.get("map_session_id") in (None, "", binding.get("map_session_id"))):
                 record["receipt"]["moved_since_observation_m"] = round(
                     math.hypot(now_pose["x"] - seen["x"], now_pose["y"] - seen["y"]), 2)
-            if move_plan is not None:
-                # What the bridge will execute, in the model's own units.
-                record["receipt"]["plan"] = {
-                    "segments": [{key: segment[key] for key in
-                                  ("index", "forward_m", "left_m", "turn_deg", "speed", "duration_s", "notes")}
-                                 for segment in move_plan["segments"]],
-                    "total_duration_s": move_plan["total_duration_s"],
-                    "predicted_body_displacement": move_plan["predicted_body_displacement"],
-                    "warnings": move_plan["warnings"]}
+            if plan_receipt is not None:
+                record["receipt"]["plan"] = plan_receipt
                 # The adapter echoes the raw joystick segments; the plan above replaces them.
                 record["receipt"].pop("segments", None)
             if self.backend == "lidar":

@@ -263,6 +263,22 @@ print(json.dumps({"camera": camera, "source": manual.filter_manual(raw, camera),
 
 
 class RuntimeControllerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_recent_passive_outlet_identifies_its_profile_without_granting_motion(self):
+        with patch.dict(os.environ, {"LONGAN_CONTROLLER_FILE": "", "LONGAN_CONTROLLER": ""}):
+            runtime = RobotRuntime(request=Backend().request)
+            for controller in ("sonic", "official", "custom"):
+                state = {"control": {"controller": controller, "available": False, "age_s": .12,
+                                     "reason": "controller_not_ready"}}
+                runtime.refresh_controller(state)
+                self.assertEqual(runtime.controller, controller)
+                self.assertFalse(state["control"]["available"])
+                self.assertEqual("robot_arm_move" in runtime.tools, controller != "custom")
+            for age, reason in ((1.8, "actuator_bridge_stale"), (1.0, "actuator_bridge_stale"),
+                                (True, "controller_not_ready"), (-.1, "controller_not_ready")):
+                runtime.refresh_controller({"control": {"controller": "sonic", "available": False,
+                                                       "age_s": age, "reason": reason}})
+                self.assertEqual(runtime.controller, "custom")
+
     async def test_automatic_connection_adopts_fresh_outlet_and_preserves_arm_disable(self):
         fake = Backend()
         with patch.dict(os.environ, {'LONGAN_CONTROLLER_FILE': '', 'LONGAN_CONTROLLER': '', 'LONGAN_ARM': '0'}):
@@ -311,6 +327,25 @@ class RuntimeControllerTests(unittest.IsolatedAsyncioTestCase):
             'segments': [{'forward_m': 1.0, 'speed_m_s': 0.9}]})
         self.assertFalse(refused['ok'])
         self.assertEqual(fake.motions(), [])
+
+    async def test_sonic_odometry_segment_keeps_its_receipt_after_acceptance(self):
+        fake = Backend()
+        fake.state["control"] = {"controller": "sonic", "available": True, "walking_available": True}
+        runtime = RobotRuntime(request=fake.request, controller="sonic", sonic_request=lambda *_: {"ok": False})
+        token = (await runtime.status())["observation_token"]
+        args = {"request_id": "walk1", "observation_token": token, "reason": "test",
+                "segments": [{"forward_m": .3, "left_m": .1, "turn_deg": 10}]}
+        receipt, _ = await runtime.call("robot_move", args)
+        self.assertTrue(receipt.get("accepted"), receipt)
+        self.assertEqual(receipt["plan"]["tracking"], "odometry_pose")
+        self.assertEqual(fake.motions()[0]["controller"], "sonic")
+        self.assertAlmostEqual(fake.motions()[0]["segments"][0]["turn_rad"], .174532925)
+        self.assertNotIn("ly", fake.motions()[0]["segments"][0])
+        replay, _ = await runtime.call("robot_move", args)
+        self.assertEqual(replay["plan"], receipt["plan"])
+        query, _ = await runtime.call("robot_query", {"request_id": "walk1"})
+        self.assertEqual(query["plan"], receipt["plan"])
+        self.assertEqual(len(fake.motions()), 1)
 
     async def test_status_says_when_the_running_controller_is_not_the_loaded_one(self):
         fake = Backend()
