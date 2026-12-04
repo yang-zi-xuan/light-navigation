@@ -215,6 +215,10 @@ class SurfaceMap:
         self.neighbours = np.array([(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1)])
         self.lock = threading.RLock()
 
+    def clear(self, session):
+        with self.lock:
+            self._clear(session)
+
     def _clear(self, session):
         self.session, self.stamp = session, -1
         self.patches.clear()

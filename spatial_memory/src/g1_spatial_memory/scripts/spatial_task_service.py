@@ -27,7 +27,8 @@ class SpatialTasks:
     def __init__(self, bridge, state_dir):
         self.instance_nonce = os.environ.get('G1_SPATIAL_TASK_NONCE') or uuid.uuid4().hex
         self.bridge = bridge
-        self.mirror = SceneMirror(bridge)
+        self.mirror = SceneMirror(bridge, self.change_session)
+        self.model_session = None
         self.marks = TaskMarks(Path(state_dir)/'marks.json')
         self.views = TaskViews()
         self.export_slot = threading.BoundedSemaphore(1)
@@ -48,6 +49,21 @@ class SpatialTasks:
         self.observation_duplicates = 0
         self.workers = []
 
+    def change_session(self, session):
+        if self.model_session == session:
+            return
+        # The mirror holds its directory lock until these new-session boundaries
+        # take effect. An outstanding render uses its own lock to finish or reject.
+        self.views.set_session(session)
+        with self.model_lock:
+            self.model_session = session
+            self.surfaces.clear(session)
+            self.marks.clear_runtime()
+            self.observation_watermarks.clear()
+            self.surface_models = 0
+            self.last_observed = self.last_surface_observed = 0.
+            self.surface_reset_pending = True
+
     def start(self):
         for target in (self.mirror.run, self.read_observations):
             worker = threading.Thread(target=target, daemon=True)
@@ -58,6 +74,7 @@ class SpatialTasks:
         self.mirror.stop.set()
         for worker in self.workers:
             worker.join(5)
+        self.mirror.clear()
 
     def read_observations(self):
         generation, sequence = None, 0
@@ -120,12 +137,6 @@ class SpatialTasks:
             self.observation_deferred += 1
             return False
         key = (session, field('Observation-Source'))
-        if reset:
-            self.surface_reset_pending = True
-            self.last_surface_observed = 0.
-        if stamp <= self.observation_watermarks.get(key, 0):
-            self.observation_duplicates += 1
-            return False
         volume = None
         try:
             base = np.asarray(scene['base']['position'], dtype=float)
@@ -138,7 +149,15 @@ class SpatialTasks:
         except (KeyError, TypeError, ValueError, OverflowError):
             pass
         with self.model_lock:
-            self.surface_reset_pending |= reset
+            if session != self.model_session or self.mirror.stop.is_set():
+                self.observation_deferred += 1
+                return False
+            if reset:
+                self.surface_reset_pending = True
+                self.last_surface_observed = 0.
+            if stamp <= self.observation_watermarks.get(key, 0):
+                self.observation_duplicates += 1
+                return False
             self.fusion_resets += bool(reset)
             if reset:
                 self.last_surface_observed = 0.
@@ -157,11 +176,11 @@ class SpatialTasks:
                         self.marks.refine(self.surfaces.freeze(session))
             else:
                 self.surface_volume_skips += 1
-        self.observed += 1
-        self.last_observed = time.monotonic()
-        self.observation_watermarks[key] = stamp
-        while len(self.observation_watermarks) > 16:
-            del self.observation_watermarks[next(iter(self.observation_watermarks))]
+            self.observed += 1
+            self.last_observed = time.monotonic()
+            self.observation_watermarks[key] = stamp
+            while len(self.observation_watermarks) > 16:
+                del self.observation_watermarks[next(iter(self.observation_watermarks))]
         return True
 
     def health(self):

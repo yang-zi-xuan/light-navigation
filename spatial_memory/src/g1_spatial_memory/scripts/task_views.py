@@ -365,6 +365,9 @@ def _place_label(draw, name, font, x, y, width, height, occupied):
     return shown,(l,t,r,b)
 
 
+_UNSCOPED = object()
+
+
 class TaskViews:
     """Serial render jobs and immutable per-pixel snapshots with TTL/LRU limits."""
     def __init__(self, cache_bytes=64*1024*1024, ttl_s=120., model_dir=None, clock=time.monotonic,
@@ -373,9 +376,16 @@ class TaskViews:
         self.ttl_s = _number(ttl_s, .01, 3600.)
         self.max_points = _integer(max_points, 1, 33_554_432)
         self.clock, self.cache, self.bytes = clock, OrderedDict(), 0
+        self.session = _UNSCOPED
         self.lock = threading.RLock()
         self.model_dir = model_dir or Path(__file__).resolve().parents[2]/'g1_console/web/public/g1-model'
         self.model = None
+
+    def set_session(self, session):
+        with self.lock:
+            self.cache.clear()
+            self.bytes = 0
+            self.session = session
 
     def _expire(self):
         for key, row in list(self.cache.items()):
@@ -391,6 +401,8 @@ class TaskViews:
         call returns; arrays are streamed and never retained by this object.
         """
         with self.lock:
+            if self.session is not _UNSCOPED and snapshot.get('session') != self.session:
+                return dict(status='map_session_changed'), []
             return self._render(args, snapshot, chunks, marks)
 
     def _render(self, args, snapshot, chunks, marks):

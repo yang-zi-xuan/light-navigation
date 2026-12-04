@@ -271,6 +271,11 @@ class TaskMarks:
                 raise ValueError("invalid task mark file")
             self.data = loaded
 
+    def clear_runtime(self):
+        with self.lock:
+            self.runtime.clear()
+            self.schedule.update(session=None, keys=[], until_ns=0, cursor=0)
+
     def _save(self, data):
         payload = json.dumps(data, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
         if len(payload.encode("utf8")) > 8 * 1024 * 1024:

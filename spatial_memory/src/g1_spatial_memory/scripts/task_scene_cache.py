@@ -85,8 +85,9 @@ class BridgeClient:
 
 class SceneMirror:
     """One writer. Exports pin arrays; subsequent mutations copy only pinned blocks."""
-    def __init__(self, client):
+    def __init__(self, client, session_changed=None):
         self.client = client
+        self.session_changed = session_changed
         self.lock = threading.RLock()
         self.session = None
         self.blocks = {}
@@ -112,9 +113,19 @@ class SceneMirror:
         self.boot_checked = False
         self.caught_up_at = 0.
 
+    def clear(self):
+        with self.lock:
+            self.reset(None)
+            self.directory = {}
+            self.received = 0.
+            if self.session_changed:
+                self.session_changed(None)
+
     def update_directory(self, scene):
         session = scene.get('session')
         with self.lock:
+            if self.stop.is_set():
+                return
             if not session or str(session) == '0' or 'allocated_slots' not in scene:
                 self.reset(None)
                 self.directory = scene
@@ -125,6 +136,8 @@ class SceneMirror:
                 raise ValueError('invalid_directory_span')
             if session != self.session:
                 self.reset(session)
+                if self.session_changed:
+                    self.session_changed(session)
             self.slots = max(slots, self.slots)
             self.target = max(self.target, int(scene['delta_head']))
             self.directory = scene
@@ -159,6 +172,11 @@ class SceneMirror:
     def apply_delta(self, after, h, payload):
         with self.lock:
             if (h['X-Spatial-Delta-Status'] != 'ok' or h['X-Spatial-Session'] != self.session):
+                # A bounded delta history gap only requires refetching chunks.
+                # A different map also invalidates per-session images and fit support.
+                if self.session_changed and (h['X-Spatial-Delta-Status'] == 'session_changed' or
+                                             h['X-Spatial-Session'] != self.session):
+                    self.session_changed(None)
                 self.reset(None)
                 self.received = 0.
                 return False

@@ -12,10 +12,50 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from spatial_task_service import SpatialTasks
 
 
+class SessionCacheLifecycleTest(unittest.TestCase):
+    def test_switch_purges_all_old_objects_before_an_old_render_can_publish(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = SpatialTasks(None, temp)
+            def directory(session):
+                return dict(session=session, frame='map', allocated_slots=2, delta_head=3)
+            app.mirror.update_directory(directory('7'))
+            app.mirror.blocks[0] = np.zeros((2, 3))
+            app.mirror.counts[0] = 2
+            app.mirror.baselines[0] = 3
+            app.views.cache['old'] = dict(bytes=4, expires=float('inf'))
+            app.views.bytes = 4
+            app.surfaces.patches['old'] = {}
+            app.surfaces.models['old'] = {}
+            app.marks.runtime['old'] = object()
+            app.observation_watermarks[('7', 'writer')] = 123
+            app.surface_models = 1
+            previous = dict(session='7', frame='map')
+            app.mirror.update_directory(directory('8'))
+            self.assertFalse(app.mirror.blocks or app.mirror.counts or app.mirror.baselines)
+            self.assertFalse(app.views.cache or app.views.bytes)
+            self.assertFalse(app.surfaces.models or app.surfaces.patches)
+            self.assertFalse(app.marks.runtime or app.observation_watermarks)
+            self.assertEqual(app.surface_models, 0)
+            self.assertEqual(app.views.sample('old', [[0,0]])['status'], 'view_expired')
+            # A request can freeze old geometry before invalidation, then reach
+            # the renderer only after the switch. It must never allocate a ref.
+            row, images = app.views.render({}, previous, [])
+            self.assertEqual((row['status'],images), ('map_session_changed', []))
+            self.assertFalse(app.views.cache)
+            app.views.cache['new'] = dict(bytes=1, expires=float('inf'))
+            app.views.bytes = 1
+            app.mirror.apply_delta(3,{'X-Spatial-Delta-Status':'history_gap','X-Spatial-Session':'8'},b'')
+            app.mirror.update_directory(directory('8'))
+            self.assertIn('new',app.views.cache)
+            app.close()
+            self.assertFalse(app.mirror.directory or app.views.cache or app.views.bytes)
+
+
 class ServiceObservationTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.service = SpatialTasks(None, self.directory.name)
+        self.service.change_session('7')
         self.service.marks = Mock()
         self.service.marks.active_regions.return_value = []
         self.service.surfaces = Mock()
