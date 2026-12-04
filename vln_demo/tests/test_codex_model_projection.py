@@ -409,6 +409,32 @@ class NativeModelProjectionTests(unittest.TestCase):
             shown = compact_codex_result("robot_status", {**status(), "arm": {**arm, **notable}, "sections": ["pose"]})
             self.assertEqual(shown["arm"]["state"], {**arm, **notable}["state"], notable)
 
+    def test_partial_controller_capability_survives_pose_only_status(self):
+        for control in ({"controller": "official", "official": {"arm_sdk_available": False}},
+                        {"controller": "official", "official": {"arm_velocity_inhibited": True}},
+                        {"controller": "sonic", "arm_available": False},
+                        {"controller": "sonic", "walking_available": False}):
+            original = {**status(), "sections": ["pose"]}
+            original["state"]["control"].update(control)
+            shown = compact_codex_result("robot_status", original)
+            self.assertEqual(shown["state"]["control"], original["state"]["control"])
+            self.assertNotIn("history", shown["state"])
+        arm = {"state": "idle", "engaged": False, "arm_sdk_available": False}
+        self.assertEqual(compact_codex_result("robot_status", {**status(), "arm": arm,
+                                                               "sections": ["pose"]})["arm"], arm)
+
+    def test_terminal_motion_reason_visible_after_outlet_recovers(self):
+        for branch, terminal in (("manual_step", "interrupted"), ("last_goal", "aborted"),
+                                 ("active_goal", "rejected"), ("manual_step", "cancelled")):
+            original = {**status(), "sections": ["pose"]}
+            receipt = {"status": terminal, "reason": "direct_odometry_stale", "goal_id": "step1"}
+            original["state"][branch] = receipt
+            shown = compact_codex_result("robot_status", original)
+            self.assertEqual(shown["state"][branch], receipt)
+        original = {**status(), "sections": ["pose"]}
+        original["state"]["control"]["manual_step"] = receipt
+        self.assertEqual(compact_codex_result("robot_status", original)["state"]["control"]["manual_step"], receipt)
+
     def test_state_attached_to_an_observation_reads_like_a_status_without_a_selection(self):
         original = {**result(), "robot": status()}
         shown = self.project(original)

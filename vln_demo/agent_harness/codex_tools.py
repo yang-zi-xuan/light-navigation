@@ -293,8 +293,21 @@ def catalogue(camera=None, controller=None):
             ["request_id"])
         tools["set_pocket4_view"]["inputSchema"]["anyOf"] = [
             {"required": [axis]} for axis in ("pan_deg", "tilt_deg", "zoom")]
-    tools["robot_relative_goal"]["inputSchema"]["anyOf"] = [
-        {"required": ["forward_m"]}, {"required": ["left_m"]}]
+    relative = tools["robot_relative_goal"]["inputSchema"]
+    relative["anyOf"] = [{"required": ["forward_m"]}, {"required": ["left_m"]}]
+    relative["if"] = {"properties": {"method": {"const": "direct"}}}
+    relative["then"] = {"required": ["observation_token"]}
+    relative["else"] = {"not": {"required": ["speed_m_s"]}}
+    if controller == "sonic":
+        # Only the direct route is one SONIC closed-loop step. A relative
+        # LiDAR goal goes to map planning and retains its own distance range.
+        segment = move_segment(controller)["properties"]
+        relative["then"]["properties"] = {
+            axis: {key: segment[axis][key] for key in ("minimum", "maximum")}
+            for axis in ("forward_m", "left_m")}
+        relative["properties"]["method"]["description"] = (
+            "direct 按新鲜里程计闭环执行，平移合长须大于 0.04 米且不超过 2 米。"
+            "lidar 根据定位换算地图目标并交给导航规划。")
     return sources, tools
 
 

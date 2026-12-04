@@ -587,6 +587,10 @@ def _waiting_writes(state):
     return isinstance(writes, dict) and any(writes.get(key) for key in ("pending", "expired", "pending_ids"))
 
 
+def _stopped_motion(receipt):
+    return isinstance(receipt, dict) and receipt.get("status") in ("interrupted", "aborted", "rejected", "cancelled")
+
+
 def _codex_status(result):
     """One robot status as the model asked for it.
 
@@ -610,6 +614,19 @@ def _codex_status(result):
     if "diagnostics" in selected:
         shown.update((key, copy.deepcopy(state[key])) for key in _CODEX_OBSERVATION_DIAGNOSTICS if key in state)
     hidden = set().union(*(keys for name, keys in _STATUS_STATE_KEYS.items() if name not in selected))
+    # Motion can be available again while its last request still carries a stop
+    # reason. Retain that receipt, including its request ID, on narrow queries.
+    for name in ("manual_step", "last_goal", "active_goal"):
+        if _stopped_motion(state.get(name)):
+            hidden.discard(name)
+    control = state.get("control")
+    if isinstance(control, dict):
+        official = control.get("official")
+        if (control.get("arm_available") is False or control.get("walking_available") is False
+                or _stopped_motion(control.get("manual_step"))
+                or isinstance(official, dict) and (official.get("arm_sdk_available") is False
+                                                    or official.get("arm_velocity_inhibited") is True)):
+            hidden.discard("control")
     if _waiting_writes(state):
         hidden.discard("deferred_writes")
     for key, value, related in _STATUS_NOTABLE:
@@ -621,7 +638,7 @@ def _codex_status(result):
     view = {key: value for key, value in result.items() if key not in ("sections", "arm")}
     view["state"] = shown
     if isinstance(arm, dict) and ("arm" in selected or any(key in arm for key in _STATUS_ARM_NOTABLE)
-                                  or arm.get("state") == "unavailable"):
+                                  or arm.get("state") == "unavailable" or arm.get("arm_sdk_available") is False):
         view["arm"] = arm
     elif arm is not None and not isinstance(arm, dict):
         view["arm"] = arm
