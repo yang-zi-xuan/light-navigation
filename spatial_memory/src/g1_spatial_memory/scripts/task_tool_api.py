@@ -50,11 +50,13 @@ MARK = obj(dict(name=NAME, mode=choices('surface','fixed','relative','attached',
                 parent_frame=NAME,attachment_confirmed=BOOL), ['name'])
 SCENE_TOOLS = [
     descriptor('get_spatial_view',
-        'Render all retained map points in a virtual overview, chest, top or directed view. depth=true adds a metric depth image. '
+        'Render retained geometry with optical depth colors: near yellow, far blue. depth_scale_m gives the bounds; '
+        'depth_range_m fixes the same color scale across views. color_by=height restores height coloring. depth=true adds a depth image. '
         'Use view_ref and image pixels to recover coordinates. Phone RGB has a separate, uncalibrated viewpoint.',
         obj(dict(**TASK, view=choices('overview','chest','top','look_at','base_forward','depth'), origin_m=VEC,
                  look_at=VEC, target=NAME, up=VEC, orientation=array(number(),4,4), depth=BOOL,
-                 depth_encoding=choices('color','millimetres_u16'), body=BOOL,
+                 depth_encoding=choices('color','millimetres_u16'), color_by=choices('depth','height'),
+                 depth_range_m=array(number(0,30),2,2), body=BOOL,
                  environment_only=BOOL, anchors=BOOL, marks=array(NAME,0,128), geometry=choices('raw','refined'),
                  width=number(64,1024,'integer'), height=number(64,768,'integer'), point_radius=number(0,2,'integer'),
                  horizontal_fov_deg=number(15,140), span_m=number(.05,30),
@@ -66,10 +68,12 @@ SCENE_TOOLS = [
                'Specify position_m in frame or view_ref and pixel. Relative marks accept parent and normal_offset_m or offset_m. '
                'For retryable writes reuse request_id.',obj(dict(**WRITE, marks=array(MARK,1,32),frame=NAME,session=NAME,output_frame=NAME),['marks'])),
     descriptor('get_spatial_marks','Read named task positions together in map, base, or body/<official link>. '
-               'contact_point={link,offset_m} locates a link-local point in the same snapshot and returns '
-               'each mark minus that point as from_contact.delta_m in the output frame. Use [0,0,0] for the link origin. '
+               'contact_point={link,offset_m} locates a link-local point; offset [0,0,0] measures from the joint origin. '
+               'For an estimated index fingertip use {link:"L_index_intermediate" or "R_index_intermediate",site:"model_tip"} '
+               'or supply the measured pad offset. from_contact.delta_m is the mark minus the selected point in the output frame. '
+               'point_basis identifies the reference; target_mode and target_quality identify the mark. '
                'link_pose and finger hand_shape describe the same FK sample; a mark with a normal reports '
-               'signed normal_component_m and tangent_distance_m. '
+               'signed normal_component_m and normal_delta_m + tangent_delta_m = delta_m in the output frame. '
                'Optionally request pairs for relative vectors in metres. For historical coordinates at the scan time '
                'use body_time_basis=scan_aligned. For a current arm with a slow hand encoder, live_arm_held_shape '
                'requires a fresh arm and recomputes the finger from its current palm and last measured six-axis shape '
@@ -77,7 +81,10 @@ SCENE_TOOLS = [
                '24 h with held=true and fresh=false while valid map poses continue. Cached map poses expire after '
                '10 s. Inspect retained_links for timestamps and age.',
                obj(dict(**TASK,names=array(NAME,0,128),frame=NAME,pairs=array(array(NAME,2,2),0,32),diagnostics=BOOL,
-                        contact_point=obj(dict(link=NAME,offset_m=VEC),['link','offset_m']),
+                        contact_point=dict(anyOf=[obj(dict(link=NAME,offset_m=VEC),['link','offset_m']),
+                                                  obj(dict(link=choices('L_index_intermediate','R_index_intermediate',
+                                                                        'body/L_index_intermediate','body/R_index_intermediate'),
+                                                           site=choices('model_tip')),['link','site'])]),
                         body_time_basis=choices('live','scan_aligned','live_arm_held_shape')))),
     descriptor('remove_spatial_marks','Remove named marks in this task. A mark with dependent children must be removed together with them or retained.',
                obj(dict(**WRITE,names=array(NAME,1,32),dependents=choices('reject','cascade','freeze')),['names'])),

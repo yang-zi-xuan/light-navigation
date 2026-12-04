@@ -323,6 +323,33 @@ def _triangles(world, faces, color, camera, depth, xyz, kind, colors):
     return 0
 
 
+# Near to far. The scale is optical Z, shared by the main and auxiliary images.
+_DEPTH_RGB = np.array([[255, 231, 100], [255, 148, 52], [221, 76, 102],
+                       [144, 77, 173], [65, 98, 184], [37, 135, 198]], dtype=np.uint8)
+_VIEW_BACKGROUND = (23, 43, 54)
+
+
+def _depth_limits(values, requested):
+    if requested is not None:
+        near, far = _vector(requested, 2)
+        if not 0 <= near < far <= 30:
+            raise ValueError('depth_range_m requires 0 <= near < far <= 30')
+        return float(near), float(far)
+    if not values.size:
+        return 0., 1.
+    # Sparse outliers should not consume most of the palette. Keep at least
+    # 30 cm of contrast range so noise on a flat wall stays visually small.
+    low, high = np.percentile(values, [2, 98])
+    near = max(0., min(29.7, np.floor(min(low, (low+high-.30)/2)*10)/10))
+    far = min(30., max(near+.30, np.ceil(high*10)/10))
+    return float(near), float(round(far, 2))
+
+
+def _depth_rgb(values, limits):
+    stops = np.linspace(*limits, len(_DEPTH_RGB))
+    return np.column_stack([np.interp(values, stops, channel) for channel in _DEPTH_RGB.T]).astype(np.uint8)
+
+
 def _png(image):
     buffer = io.BytesIO()
     image.save(buffer, format='PNG')
@@ -334,6 +361,34 @@ def _font():
         if Path(path).exists():
             return ImageFont.truetype(path, 13)
     return ImageFont.load_default()
+
+
+def _draw_depth_key(image, hits, limits, font):
+    """Draw the metric scale only over an unoccupied corner of the annotated image."""
+    labels = (f'Near {limits[0]:g} m', f'Far {limits[1]:g} m')
+    draw = ImageDraw.Draw(image)
+    bounds = [draw.textbbox((0, 0), label, font=font) if hasattr(draw, 'textbbox') else
+              (0, 0, *draw.textsize(label, font=font)) for label in labels]
+    widths = [right-left for left, _, right, _ in bounds]
+    padding, bar_height = 4, 6
+    width = sum(widths) + 20 + 2*padding
+    bar_top = padding + max(box[3]-box[1] for box in bounds) + 3
+    height = bar_top + bar_height + padding
+    if width + 2*padding > image.width or height + 2*padding > image.height:
+        return None
+    for y in (image.height-height-padding, padding):
+        for x in (padding, image.width-width-padding):
+            area = (x, y, x+width, y+height)
+            if np.any(hits[y:y+height, x:x+width]) or np.any(np.asarray(image.crop(area)) != _VIEW_BACKGROUND):
+                continue
+            for i, left in enumerate((padding, width-padding-widths[1])):
+                draw.text((x+left-bounds[i][0], y+padding-bounds[i][1]), labels[i],
+                          fill=(245, 247, 249), font=font)
+            gradient = _depth_rgb(np.linspace(*limits, width-2*padding), limits)
+            bar = np.repeat(gradient[None, :, :], bar_height, axis=0)
+            image.paste(Image.fromarray(bar), (x+padding, y+bar_top))
+            return [x, y, x+width-1, y+height-1]
+    return None
 
 
 def _place_label(draw, name, font, x, y, width, height, occupied):
@@ -409,7 +464,8 @@ class TaskViews:
         if not isinstance(args, dict) or not isinstance(snapshot, dict):
             raise ValueError('render expects argument and snapshot objects')
         allowed = {'view', 'depth', 'depth_encoding', 'width', 'height', 'horizontal_fov_deg', 'origin_m', 'orientation',
-                   'look_at', 'up', 'span_m', 'roi', 'environment_only', 'body', 'anchors', 'point_radius'}
+                   'look_at', 'up', 'span_m', 'roi', 'environment_only', 'body', 'anchors', 'point_radius',
+                   'color_by', 'depth_range_m'}
         if set(args)-allowed:
             raise ValueError('unsupported render arguments')
         for key in ('depth', 'environment_only', 'body', 'anchors'):
@@ -491,11 +547,19 @@ class TaskViews:
                 body_state = 'unavailable_assets'
                 body_error = type(error).__name__
         environment = (kind == 1) | (kind == 3)
-        floor = float(snapshot.get('sole_z_m', 0.))
-        tint = np.clip((xyz[environment, 2]-floor)/1.8, 0, 1)[:, None]
-        colors[environment] = (np.array([68, 129, 141])*(1-tint)+np.array([206, 191, 155])*tint).astype(np.uint8)
+        color_by = args.get('color_by', 'depth')
+        env_depth = depth[environment]
+        limits = _depth_limits(env_depth if env_depth.size else depth[kind != 0], args.get('depth_range_m'))
+        if color_by == 'depth':
+            colors[environment] = _depth_rgb(env_depth, limits)
+        elif color_by == 'height':
+            floor = float(snapshot.get('sole_z_m', 0.))
+            tint = np.clip((xyz[environment, 2]-floor)/1.8, 0, 1)[:, None]
+            colors[environment] = (np.array([68, 129, 141])*(1-tint)+np.array([206, 191, 155])*tint).astype(np.uint8)
+        else:
+            raise ValueError('unsupported color_by')
         display = colors.reshape(height, width, 3).copy()
-        display[kind.reshape(height, width) == 0] = [23, 43, 54]
+        display[kind.reshape(height, width) == 0] = _VIEW_BACKGROUND
         # Display-only dilation into unknown pixels. Exact numeric hits never move.
         if radius:
             known = kind.reshape(height, width) != 0
@@ -510,7 +574,11 @@ class TaskViews:
                     display[ys, xs][take] = colors.reshape(height, width, 3)[sy, sx][take]
         image = Image.fromarray(display)
         draw, font = ImageDraw.Draw(image), _font()
-        metadata = dict(status='ok', view_ref=uuid.uuid4().hex, frame='map', session=str(snapshot['session']),
+        legend = (dict(near_m=limits[0], near_color='yellow', far_m=limits[1], far_color='blue',
+                       gradient='yellow-orange-red-purple-blue', unit='optical_z_metres',
+                       background='no_return', robot='model_material') if color_by == 'depth' else {})
+        metadata = dict(status='ok', view_ref=uuid.uuid4().hex, color_by=color_by, color_key=legend,
+                        frame='map', session=str(snapshot['session']),
                         geometry_version=snapshot.get('geometry_version', snapshot.get('revision')),
                         pose_ns=str(snapshot.get('pose_ns') or '0'), base=copy.deepcopy(snapshot.get('base')),
                         position_basis=snapshot.get('position_basis', 'committed_map_geometry'),
@@ -523,6 +591,8 @@ class TaskViews:
                         depth_semantics='optical_z_metres', pixel_origin='top_left_integer_centres',
                         camera={k:v for k,v in camera.items() if k not in ('rotation', 'origin')},
                         roi=copy.deepcopy(roi), expires_after_s=self.ttl_s)
+        if color_by == 'depth' or args.get('depth') or args.get('view') == 'depth':
+            metadata['depth_scale_m'] = list(limits)
         if camera['view'] == 'base_forward':
             metadata.update(front_axis='+X', up_axis='+Z', horizontal_fov_deg=camera['horizontal_fov_deg'],
                             visible_cells=int(np.count_nonzero(environment)), anchor_kind='geometry_search_seeds')
@@ -569,6 +639,10 @@ class TaskViews:
             draw.text((box[0]+4,box[1]+1),shown,fill=color,font=font)
             draw.ellipse((x-3,y-3,x+3,y+3),outline=color,width=2)
             metadata['marks'].append(dict(name=name,view_pixel=[x,y],occluded=occluded,label_box=list(box)))
+        if color_by == 'depth' and env_depth.size:
+            box = _draw_depth_key(image, kind.reshape(height, width), limits, font)
+            if box is not None:
+                legend['legend_box'] = box
         pngs = [_png(image)]
         encoding = args.get('depth_encoding','color')
         if encoding not in ('color','millimetres_u16'):
@@ -581,15 +655,12 @@ class TaskViews:
             metadata['depth_encoding'] = dict(format='uint16_png',unit_m=.001,unknown=0,labels=False)
         elif args.get('depth') or args.get('view') == 'depth':
             valid = np.isfinite(depth)
-            maximum = max(.1, float(np.max(depth[valid], initial=0)))
             tone = np.zeros((width*height, 3), dtype=np.uint8)
-            t = depth[valid]/maximum
-            tone[valid] = np.column_stack((255*(1-t), 210*(1-np.abs(2*t-1)), 255*t)).astype(np.uint8)
+            tone[valid] = _depth_rgb(depth[valid], limits)
             depth_image = Image.fromarray(tone.reshape(height, width, 3))
-            ImageDraw.Draw(depth_image).text((8, 8), f'Optical depth: near 0 m  /  far {maximum:.3f} m; black = unknown',
+            ImageDraw.Draw(depth_image).text((8, 8), f'Optical Z: yellow {limits[0]:g} m to blue {limits[1]:g} m; black = unknown',
                                            fill=(255, 255, 255), font=font, stroke_width=1, stroke_fill=(0, 0, 0))
             pngs.append(_png(depth_image))
-            metadata['depth_scale_m'] = [0., maximum]
         size = xyz.nbytes+depth.nbytes+kind.nbytes+sum(map(len, pngs))
         if size > self.cache_bytes:
             raise ValueError('view exceeds configured cache budget; request smaller image')

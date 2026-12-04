@@ -119,7 +119,8 @@ def check_forward_ports(args, stopped):
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         listener.bind(('127.0.0.1', args.bridge_port))
     # Probe only: never stop an existing listener or alter its configuration.
-    candidates = list(range(9228, 9232)) if args.remote_task_port in range(9228, 9232) else [args.remote_task_port]
+    # 9231 is reserved for the onboard renderer, including while it is stopped.
+    candidates = list(range(9228, 9231)) if args.remote_task_port in range(9228, 9232) else [args.remote_task_port]
     script = ('import socket,json\n'
               'c=socket.create_connection(("127.0.0.1",%d),timeout=2);c.close()\n'
               'for port in %r:\n'
@@ -145,15 +146,40 @@ def verify_reverse_forward(args, stopped):
 
 
 def publish_endpoint(args, stopped):
+    if args.remote_task_port not in range(9228, 9231):
+        # Custom forwards are addressable via G1_SPATIAL_TASK_URL_OVERRIDE.
+        return
     endpoint = dict(url='http://127.0.0.1:%d' % args.remote_task_port,
                     nonce=args.instance_nonce, serial=args.serial, run_id=args.instance_nonce,
                     updated_unix_s=time.time())
-    script = ('import json,os,tempfile\nfrom pathlib import Path\n'
-              'root=Path.home()/".cache/g1-spatial-tasks";root.mkdir(parents=True,exist_ok=True)\n'
-              'fd,path=tempfile.mkstemp(prefix="endpoint-",dir=str(root))\n'
-              'with os.fdopen(fd,"w") as f:json.dump(%r,f)\n'
-              'os.chmod(path,0o600);os.replace(path,str(root/"endpoint.json"))\n' % endpoint)
-    ssh_probe(args, 'python3 -c ' + shlex.quote(script), stopped)
+    # This runs on the Linux board even when the supervisor is on Windows.
+    script = '''import fcntl, os, sys, tempfile
+from pathlib import Path
+
+root = Path.home() / ".cache/g1-spatial-tasks"
+root.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+def publish(name):
+    fd, path = tempfile.mkstemp(prefix="endpoint-", dir=root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(sys.argv[1])
+        os.replace(path, root / name)
+    finally:
+        Path(path).unlink(missing_ok=True)
+
+with (root / "endpoint.lock").open("a") as lock, (root / "onboard.lock").open("a") as owner:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    publish("workstation-endpoint.json")
+    try:
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        publish("endpoint.json")
+'''
+    command = shlex.join(['python3', '-c', script, json.dumps(endpoint, allow_nan=False)])
+    ssh_probe(args, command, stopped)
 
 
 def commands(args):

@@ -156,7 +156,8 @@ class Controller {
                 Frame targetFrame;
                 targetFrame.q=output.q;
                 trace=ArmTrackingTrace{input.epoch,input.handRequestIds,input.targets,driver_.sent(),state,
-                                       output,driver_.palmReferenceLimited(),planner_.threePoint(targetFrame),std::nullopt};
+                                       output,driver_.palmReferenceLimited(),planner_.threePoint(targetFrame),std::nullopt,
+                                       driver_.palmPoseCorrectionState()};
                 if (state.previousCommand.positionMode && state.previousCommand.sequence) {
                     targetFrame.q=state.previousCommand.q;
                     trace->previousFK=planner_.threePoint(targetFrame);

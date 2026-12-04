@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ACT="${1:-status}"
-UNITS=(astra-mid360s astra-lidar-observe astra-sensors astra-spatial-memory astra-spatial-body)
+UNITS=(astra-mid360s astra-lidar-observe astra-sensors astra-spatial-memory astra-spatial-body astra-spatial-query)
 start_unit() {
   local unit="$1"; shift
   if systemctl --user is-active --quiet "$unit"; then
@@ -28,6 +28,8 @@ start_unit() {
 case "$ACT" in
  spatial-mcp) exec /usr/bin/python3 "$ROOT/spatial_memory/scripts/services.py" mcp ;;
  spatial-status) exec /usr/bin/python3 "$ROOT/spatial_memory/scripts/services.py" status ;;
+ spatial-query-start) exec /usr/bin/python3 "$ROOT/spatial_memory/scripts/services.py" query-start ;;
+ spatial-query-stop) exec /usr/bin/python3 "$ROOT/spatial_memory/scripts/services.py" query-stop ;;
  body-reload) exec /usr/bin/python3 "$ROOT/spatial_memory/scripts/services.py" body-reload ;;
  start)
   serial="$(tr -d '\0' </sys/firmware/devicetree/base/serial-number)"
@@ -63,7 +65,8 @@ case "$ACT" in
   ;;
  logs)
   exec journalctl --user-unit=astra-mid360s --user-unit=astra-lidar-observe \
-    --user-unit=astra-sensors --user-unit=astra-spatial-memory --user-unit=astra-spatial-body --user-unit=robot-navigation-bridge -n 80 -f
+    --user-unit=astra-sensors --user-unit=astra-spatial-memory --user-unit=astra-spatial-body \
+    --user-unit=astra-spatial-query --user-unit=robot-navigation-bridge -n 80 -f
   ;;
- *) echo "用法：bash $0 {start|status|logs|stop|spatial-status|body-reload|spatial-mcp}" >&2; exit 2 ;;
+ *) echo "用法：bash $0 {start|status|logs|stop|spatial-status|spatial-query-start|spatial-query-stop|body-reload|spatial-mcp}" >&2; exit 2 ;;
 esac

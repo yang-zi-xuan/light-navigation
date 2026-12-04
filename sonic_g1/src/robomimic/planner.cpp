@@ -380,7 +380,8 @@ Eigen::Vector3d PalmPositionReference::advance(const Eigen::Vector3d& goal, cons
 
 void StationaryPalmPose::AxisBudget::integrate(const Eigen::Vector3d& error,
         const Eigen::Vector3d& increment, double progress, double travel, double maxNorm) {
-    Eigen::Vector3d next=offset+increment;
+    const Eigen::Vector3d proposed=offset+increment;
+    Eigen::Vector3d next=proposed;
     for (int k=0; k<3; ++k) {
         const double distance=std::abs(error[k]);
         if (best[k]-distance >= progress) {
@@ -390,6 +391,13 @@ void StationaryPalmPose::AxisBudget::integrate(const Eigen::Vector3d& error,
         next[k]=std::clamp(next[k],anchor[k]-travel,anchor[k]+travel);
     }
     offset=withinNorm(next,maxNorm);
+    limited = (offset-proposed).squaredNorm()>1e-14;
+}
+
+const char* StationaryPalmPose::state() const {
+    if (!armed_) return "inactive";
+    if (withdrawn_) return "withdrawn";
+    return holding_ ? "correcting" : "waiting_for_settle";
 }
 
 void StationaryPalmPose::adjust(Eigen::Vector3d& desired, Eigen::Quaterniond& orientation,

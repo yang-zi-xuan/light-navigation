@@ -261,20 +261,32 @@ def read_transform(frame, snapshot, retained):
 
 def query_contact_point(spec, snapshot, output_matrix, frame_error, frame_observation, reference):
     """Express a link-local point in the output frame, using the same FK snapshot as the marks."""
-    if not isinstance(spec, dict) or set(spec) != {"link", "offset_m"}:
-        raise ValueError("contact_point requires link and offset_m")
+    if not isinstance(spec, dict) or set(spec) not in ({"link", "offset_m"}, {"link", "site"}):
+        raise ValueError("contact_point requires link and exactly one of offset_m or site")
     link = label(spec["link"], "contact_point.link")
     link = link[5:] if link.startswith("body/") else link
     if not link or "/" in link:
         raise ValueError("invalid contact_point.link")
-    offset = vector(spec["offset_m"], "contact_point.offset_m")
-    output = dict(link=link, offset_m=offset.tolist(), status="unavailable", position_m=None)
+    output = dict(link=link, status="unavailable", position_m=None)
+    if "site" in spec:
+        if spec["site"] != "model_tip" or link not in ("L_index_intermediate", "R_index_intermediate"):
+            raise ValueError("model_tip requires L_index_intermediate or R_index_intermediate")
+        output.update(site="model_tip", point_basis="model_fingertip", offset_m=None)
+    else:
+        offset = vector(spec["offset_m"], "contact_point.offset_m")
+        output.update(offset_m=offset.tolist(), point_basis="link_offset" if np.any(offset) else "link_origin")
     if output_matrix is None:
         return dict(output, reason=frame_error)
     # Transform the offset as a point. Its axes turn with the selected link.
     retained = dict(reference) if reference is not None else None
     try:
         origin = read_transform("body/" + link, snapshot, retained)
+        if "site" in spec:
+            model = query_finger_model(snapshot["body"].get("sources", {}).get("urdf_sha256"))
+            if link not in model.model_tip_m:
+                raise ValueError("model_tip_geometry_unavailable")
+            offset = vector(model.model_tip_m[link], "model_tip_m")
+            output["offset_m"] = offset.tolist()
     except ValueError as error:
         return dict(output, reason=str(error))
     link_in_output = inverse(output_matrix) @ origin
@@ -477,13 +489,15 @@ class TaskMarks:
                 if contact is not None and contact["position_m"] is not None:
                     delta = np.subtract(output["position_m"], contact["position_m"])
                     output["from_contact"] = dict(delta_m=delta.tolist(), distance_m=float(np.linalg.norm(delta)),
-                                                  held=bool(retained) or contact["held"],
-                                                  target_state=output["state"], target_quality=quality)
+                                                  held=bool(retained) or contact["held"], point_basis=contact["point_basis"],
+                                                  target_mode=marks[name]["mode"], target_state=output["state"], target_quality=quality)
                     if normal is not None:
                         axis = np.asarray(output["normal"])
                         along = float(delta @ axis)
-                        tangent = delta - along * axis
-                        output["from_contact"].update(normal_component_m=along, tangent_delta_m=tangent.tolist(),
+                        normal_delta = along * axis
+                        tangent = delta - normal_delta
+                        output["from_contact"].update(normal_component_m=along, normal_delta_m=normal_delta.tolist(),
+                                                      tangent_delta_m=tangent.tolist(),
                                                       tangent_distance_m=float(np.linalg.norm(tangent)))
             except ValueError as error:
                 output["reason"] = str(error)

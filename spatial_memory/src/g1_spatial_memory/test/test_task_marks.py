@@ -131,7 +131,49 @@ class MarkTests(unittest.TestCase):
         self.assertEqual(contact["observation"]["feedback_epoch"], "boot-2")
         self.assertEqual(contact["observation"]["joint_tick"], 0)
         self.assertFalse(mark["from_contact"]["held"])
+        self.assertEqual(mark["from_contact"]["point_basis"], "link_offset")
         self.assertEqual(self.path.read_bytes(), before)
+
+    def test_index_tip_uses_verified_mesh_site_and_decomposes_panel_error(self):
+        self.set_marks([dict(name="panel", mode="fixed", position_m=[.75, -.14, .39],
+                             normal=[-.8, -.6, 0])])
+        package = Path(__file__).resolve().parents[1]
+        model = json.loads((package/"config/g1_dfq_fingers.json").read_text())
+        body = self.snap["body"]
+        body["sources"] = dict(urdf_sha256=model["source_sha256"])
+        q = [0, 0, np.sqrt(.5), np.sqrt(.5)]
+        for side, link in [("left", "L_index_intermediate"), ("right", "R_index_intermediate")]:
+            with self.subTest(side=side):
+                body["hands"] = {side: dict(sample_ns=self.snap["pose_ns"], age_ms=10., read_span_ms=2.,
+                                            geometry_available=True, fresh=True)}
+                body["links"] = [dict(name=link, xyz=[.7, -.1, .4], quat_xyzw=q, hand_side=side)]
+                args = dict(names=["panel"], contact_point=dict(link=link, site="model_tip"))
+                validate_value(SCENE_SCHEMAS["get_spatial_marks"], args)
+                result = self.store.get(args, self.snap)
+                offset = model["model_tip_m"][link]
+                tip = np.array([.7-offset[1], -.1+offset[0], .4+offset[2]])
+                np.testing.assert_allclose(result["contact_point"]["position_m"], tip, atol=1e-8)
+                delta = np.array([.75, -.14, .39]) - tip
+                error = result["marks"][0]["from_contact"]
+                np.testing.assert_allclose(error["delta_m"], delta)
+                normal = np.array([-.8, -.6, 0])
+                np.testing.assert_allclose(error["normal_delta_m"], normal * (delta @ normal))
+                np.testing.assert_allclose(np.add(error["normal_delta_m"], error["tangent_delta_m"]), delta)
+                self.assertAlmostEqual(np.dot(error["tangent_delta_m"], normal), 0.)
+                self.assertEqual((error["point_basis"], error["target_mode"], error["target_quality"]),
+                                 ("model_fingertip", "fixed", "coarse"))
+                origin = self.store.get(dict(args, contact_point=dict(link=link, offset_m=[0,0,0])), self.snap)
+                self.assertEqual(origin["marks"][0]["from_contact"]["point_basis"], "link_origin")
+                self.assertAlmostEqual(np.linalg.norm(np.subtract(origin["contact_point"]["position_m"], tip)),
+                                       .04553, delta=.00005)
+        body["sources"]["urdf_sha256"] = "different"
+        result = self.store.get(args, self.snap)
+        self.assertEqual(result["contact_point"]["reason"], "finger_model_unavailable_or_mismatched")
+        self.assertNotIn("from_contact", result["marks"][0])
+        for spec in [dict(link=link, site="model_tip", offset_m=[0,0,0]), dict(link=link),
+                     dict(link="L_index_proximal", site="model_tip")]:
+            with self.assertRaises(ValueError):
+                validate_value(SCENE_SCHEMAS["get_spatial_marks"], dict(args, contact_point=spec))
 
     def test_held_finger_contact_expiry_and_missing_link_preserve_marks(self):
         self.set_marks([dict(name="target", position_m=[1, 0, 0])])

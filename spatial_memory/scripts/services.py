@@ -7,6 +7,7 @@ only robot_stack's explicit stop ends these units. No motor entry is invoked.
 import argparse
 from contextlib import ExitStack
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -18,6 +19,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 UNITS = {'memory': 'astra-spatial-memory', 'body': 'astra-spatial-body',
+         'query': 'astra-spatial-query',
          'lio': 'astra-spatial-lio', 'mid360s': 'astra-mid360s',
          'tools': 'robot-navigation-bridge'}
 # These units are already installed on G1 #15. Only their exact sensing and
@@ -27,7 +29,32 @@ INSTALLED_COMMANDS = {
     'tools': ('vln_demo/run_codex.sh', '--backend', 'lidar', '--bridge-only'),
 }
 PROCESSES = {'memory': {'spatial_memory_node', 'spatial_scene_bridge', 'spatial_scene_bridge.py'},
+             'query': {'spatial_task_service', 'spatial_task_service.py'},
              'body': {'g1_body_model', 'g1_body_model.py'}}
+QUERY_SCRIPT = ROOT / 'spatial_memory/src/g1_spatial_memory/scripts/spatial_task_service.py'
+QUERY_REVISION_ENV = 'G1_SPATIAL_QUERY_REVISION'
+
+
+def query_revision():
+    # Use contents so deployments with preserved mtimes are detected. The
+    # checksum covers the local query modules and its cached finger calibration.
+    inputs = ('spatial_task_service.py', 'task_marks.py', 'task_scene_cache.py',
+              'task_tool_api.py', 'task_views.py', 'task_surface_map.py', 'task_surface.py',
+              'scene_data.py', 'body_kinematics.py', 'dfq_feedback.py', 'stable_surface.py',
+              '../config/g1_dfq_fingers.json')
+    digest = hashlib.sha256()
+    for name in inputs:
+        digest.update(hashlib.sha256((QUERY_SCRIPT.parent / name).read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def query_is_current(properties):
+    expected = (QUERY_REVISION_ENV + '=' + query_revision()).encode('ascii')
+    try:
+        environment = (Path('/proc') / str(int(properties['MainPID'])) / 'environ').read_bytes()
+    except FileNotFoundError:
+        return False
+    return expected in environment.split(b'\0')
 
 
 def call(*args, **kwargs):
@@ -50,6 +77,11 @@ def unit_properties(role):
 
 def verify_unit_owner(role, properties):
     command = properties.get('ExecStart', '')
+    if role == 'query' and properties.get('LoadState') == 'loaded':
+        argv = shlex.split(command.partition('argv[]=')[2].partition(' ;')[0])
+        if argv != ['/usr/bin/python3', str(Path(__file__).resolve()), 'run-query']:
+            raise RuntimeError('Unexpected query service owner: ' + UNITS[role])
+        return
     if role in INSTALLED_COMMANDS:
         entry, *args = INSTALLED_COMMANDS[role]
         raw = command.partition('argv[]=')[2].partition(' ;')[0]
@@ -100,8 +132,11 @@ def preflight(role):
     conflicts = conflicting_processes(role)
     if conflicts:
         raise RuntimeError('Existing ' + role + ' process has another owner: ' + str(conflicts))
-    executable = 'spatial_memory_node' if role == 'memory' else 'g1_body_model'
-    target = ROOT / 'spatial_memory/install/g1_spatial_memory/lib/g1_spatial_memory' / executable
+    if role == 'query':
+        target = QUERY_SCRIPT
+    else:
+        executable = 'spatial_memory_node' if role == 'memory' else 'g1_body_model'
+        target = ROOT / 'spatial_memory/install/g1_spatial_memory/lib/g1_spatial_memory' / executable
     if not target.is_file():
         raise RuntimeError('Build spatial_memory first; missing ' + str(target))
 
@@ -109,11 +144,17 @@ def preflight(role):
 def ensure_unit(role):
     props = unit_properties(role)
     verify_unit_owner(role, props)
-    if props.get('ActiveState') == 'active':
-        return False
     if props.get('ActiveState') == 'activating':
         # Join the existing start job, including the tool bridge readiness probe.
         call('systemctl', '--user', 'start', UNITS[role])
+        if role != 'query':
+            return False
+        props = unit_properties(role)
+        verify_unit_owner(role, props)
+    if props.get('ActiveState') == 'active':
+        if role == 'query' and not query_is_current(props):
+            print('查询代码已更新，正在重新加载 astra-spatial-query。请重新获取任务视图。', file=sys.stderr)
+            call('systemctl', '--user', 'restart', UNITS[role])
         return False
     # Loaded transient units can remain after a stop, including runtime overrides
     # migrated from the old entry. Reuse their verified command instead of racing
@@ -128,7 +169,8 @@ def ensure_unit(role):
                 stop_unit(role)
             raise
     else:
-        call('systemd-run', '--user', '--collect', '--unit=' + UNITS[role],
+        properties = ['--property=Type=notify', '--property=TimeoutStartSec=30'] if role == 'query' else []
+        call('systemd-run', '--user', '--collect', '--unit=' + UNITS[role], *properties,
              '--property=Restart=no', '--property=KillSignal=SIGINT',
              '--property=TimeoutStopSec=25', '/usr/bin/python3', str(Path(__file__).resolve()), 'run-' + role)
     return True
@@ -144,7 +186,7 @@ def stop_unit(role):
 def ensure(radar=False):
     # LIO belongs exclusively to the navigation launch. Body and memory
     # subscribe to its output and may remain alive across navigation restarts.
-    roles = ('mid360s', 'tools', 'body', 'memory') if radar else ('body', 'memory')
+    roles = ('mid360s', 'tools', 'body', 'memory', 'query') if radar else ('body', 'memory', 'query')
     for role in roles:
         preflight(role)
     created = []
@@ -195,7 +237,8 @@ def run_role(role):
     prefix = 'set -e; source ' + shlex.quote(str(ROOT / 'spatial_memory/env.sh')) + '; '
     lib = ROOT / 'spatial_memory/install/g1_spatial_memory/lib/g1_spatial_memory'
     if role == 'mcp':
-        command = ['exec', '/usr/bin/python3', str(lib / 'spatial_memory_mcp')]
+        # Serve the same tool schemas the onboard HTTP query uses.
+        command = ['exec', '/usr/bin/python3', str(QUERY_SCRIPT.with_name('spatial_memory_mcp.py'))]
     else:
         prefix += 'source ' + shlex.quote(str(ROOT / 'cpu_scheduler/enroll.sh')) + '; '
         prefix += 'astra_cpu_enroll ' + ('radar' if role == 'lio' else 'background') + '; '
@@ -205,6 +248,14 @@ def run_role(role):
                        'body:=false', 'web_bridge:=true']
         elif role == 'body':
             command = ['exec', '/usr/bin/python3', str(lib / 'g1_body_model')]
+        elif role == 'query':
+            # Keep numerical worker threads in the background CPU group alongside
+            # the query process. The source entry also resolves the robot mesh assets.
+            prefix += 'export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1; '
+            os.environ[QUERY_REVISION_ENV] = query_revision()
+            command = ['exec', '/usr/bin/python3', str(QUERY_SCRIPT), '--onboard',
+                       '--bridge', 'http://127.0.0.1:18765', '--port', '9231',
+                       '--state-dir', str(Path.home() / '.local/share/g1-spatial-tasks')]
         elif role == 'lio':
             # Existing localization-only unit is kept restartable during migration.
             # New navigation runs use the original fusion/SONIC entries, never this
@@ -226,6 +277,8 @@ def run_role(role):
 def status():
     for role in UNITS:
         props = unit_properties(role)
+        if role == 'query' and props.get('ActiveState') == 'active':
+            props['source_revision_current'] = query_is_current(props)
         props.pop('ExecStart', None)
         props.pop('Environment', None)
         print(UNITS[role] + ': ' + json.dumps(props))
@@ -235,7 +288,7 @@ def status():
             if name == 'scene':
                 url = 'http://127.0.0.1:18765/api/spatial-memory/snapshot'
             else:
-                sys.path.insert(0, str(ROOT / 'spatial_memory/install/g1_spatial_memory/lib/g1_spatial_memory'))
+                sys.path.insert(0, str(QUERY_SCRIPT.parent))
                 from task_tool_api import task_endpoint
                 endpoint, nonce = task_endpoint()
                 url = endpoint + '/health'
@@ -255,6 +308,7 @@ def status():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['ensure', 'ensure-radar', 'stop', 'status', 'body-reload', 'mcp', 'check-observer',
+                                         'query-start', 'query-stop', 'run-query',
                                          'run-memory', 'run-body', 'run-lio'])
     args = parser.parse_args()
     if args.action == 'status':
@@ -273,12 +327,17 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.action in ('ensure', 'ensure-radar'):
             ensure(radar=args.action == 'ensure-radar')
+        elif args.action == 'query-start':
+            preflight('query')
+            ensure_unit('query')
+        elif args.action == 'query-stop':
+            stop_unit('query')
         elif args.action == 'body-reload':
             stop_unit('body')
             preflight('body')
             ensure_unit('body')
         elif args.action == 'stop':
-            for role in ('memory', 'body', 'lio'):
+            for role in ('query', 'memory', 'body', 'lio'):
                 stop_unit(role)
 
 

@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import socket
 from pathlib import Path
 import subprocess
@@ -164,10 +165,36 @@ class LifecycleTests(unittest.TestCase):
         with patch.object(stack,'ssh_probe',return_value=b'{"port":9229}') as probe:
             stack.check_forward_ports(args,lambda:False)
         self.assertEqual(args.remote_task_port,9229)
-        self.assertIn('9231',probe.call_args.args[1])
+        self.assertIn('[9228, 9229, 9230]',probe.call_args.args[1])
+        self.assertNotIn('9231',probe.call_args.args[1])
         args.remote_task_port=9228
         stack.check_existing(args,dict(host=args.host,serial=args.serial,
                                       remote_task_port=9229,requested_remote_task_port=9228))
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'execute remote Linux registration locally')
+    def test_reconnect_keeps_the_onboard_endpoint_and_updates_its_fallback(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / '.cache/g1-spatial-tasks'
+            root.mkdir(parents=True)
+            current = root / 'endpoint.json'
+            fallback = root / 'workstation-endpoint.json'
+            current.write_text('{"nonce":"onboard"}')
+            def run_remote(args, command, stopped):
+                argv = shlex.split(command)
+                subprocess.run([sys.executable, *argv[1:]], env=dict(os.environ, HOME=directory), check=True)
+            args = argparse.Namespace(remote_task_port=9230, instance_nonce='a'*32, serial='1421426022480')
+            with patch.object(stack, 'ssh_probe', side_effect=run_remote):
+                with (root / 'onboard.lock').open('a') as owner:
+                    fcntl.flock(owner, fcntl.LOCK_EX)
+                    stack.publish_endpoint(args, lambda: False)
+                    self.assertEqual(json.loads(current.read_text()), {'nonce':'onboard'})
+                    self.assertEqual(json.loads(fallback.read_text())['nonce'], args.instance_nonce)
+                args.instance_nonce = 'b'*32
+                stack.publish_endpoint(args, lambda: False)
+                self.assertEqual(json.loads(current.read_text())['nonce'], args.instance_nonce)
+                self.assertEqual(current.read_bytes(), fallback.read_bytes())
+                self.assertEqual(current.stat().st_mode & 0o777, 0o600)
 
     def run_isolated_supervisor(self, mode):
         # This isolated supervisor launches two sleeping local Python children.

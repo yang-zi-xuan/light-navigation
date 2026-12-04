@@ -12,6 +12,8 @@ void check(bool ok, const std::string& why) { if (!ok) throw std::runtime_error(
 
 void checkStationaryPose() {
     StationaryPalmPose servo;
+    auto state = [&] { return std::string(servo.state()); };
+    check(state()=="inactive" && !servo.positionLimited(), "unexpected initial pose diagnostics");
     ThreePoint sent, measured;
     const Eigen::Vector3d goal(.45,.03,.2);
     const Eigen::Quaterniond attitude=Eigen::Quaterniond::Identity();
@@ -31,10 +33,14 @@ void checkStationaryPose() {
     check((sent.p[0]-goal).norm()==0, "duplicate measurements armed the pose trim");
     for (int i=0;i<11;++i) sample(++tick);
     check((sent.p[0]-goal).norm()==0, "trim armed before a settled approach");
+    check(state()=="waiting_for_settle" && !servo.positionLimited(), "waiting pose reported active trim");
+    sample(++tick);
+    check(state()=="correcting" && !servo.positionLimited(), "initial correction reported limited");
     for (int i=0;i<300;++i) sample(++tick);
     check(std::abs(sent.p[0].x()-goal.x()-.010)<1e-8 &&
           std::abs(sent.q[0].angularDistance(attitude)-.065)<1e-8,
           "blocked position or orientation accumulated extra reference travel");
+    check(servo.positionLimited(), "blocked explicit position correction omitted its limit");
     measured.p[0].x()+=.003;
     for(int i=0;i<40;++i) sample(tick-2);
     for(int i=0;i<40;++i) sample(std::nullopt);
@@ -46,6 +52,7 @@ void checkStationaryPose() {
     sample(++tick);
     check((sent.p[0]-goal).norm()==0 && sent.q[0].angularDistance(attitude)==0,
           "deteriorating pose did not withdraw trim");
+    check(state()=="withdrawn" && !servo.positionLimited(), "withdrawal retained old limit");
     measured.p[0].x()=goal.x()-.01;
     for (int i=0;i<30;++i) sample(++tick);
     check((sent.p[0]-goal).norm()==0, "same failed goal automatically restarted trim");
@@ -68,6 +75,7 @@ void checkStationaryPose() {
               std::abs(sent.q[0].angularDistance(attitude)-.065)<1e-8,
               "tangential motion rearmed a blocked axis");
         servo.reset();
+        check(state()=="inactive" && !servo.positionLimited(), "reset retained pose diagnostics");
         measured.p[0]=goal-.08*normal;
         for (int i=0;i<30;++i) sample(++tick);
         check((sent.p[0]-goal).norm()==0 && sent.q[0].angularDistance(attitude)==0,
@@ -196,15 +204,20 @@ void liveSocket(const std::string& path) {
     State sampled;
     sampled.feedbackTick=51;
     sampled.previousCommand.sequence=18;
-    sampled.previousCommand.time=.98;
-    sampled.feedbackTime=1.0;
+    sampled.feedbackTime=now();
+    sampled.previousCommand.time=sampled.feedbackTime-.02;
     sampled.previousCommand.positionMode=true;
     ArmTrackingTrace trace{input.epoch,input.handRequestIds,input.targets,input.targets.target,sampled,
                            Output{}, {},measured,measured};
     trace.policyFK.p[0].x()+=.03;
+    trace.referenceLimited[0]=true;
+    trace.poseCorrectionState[0]="correcting";
     trace.previousFK->p[0].x()+=.01;
     outlet.feedback(&measured,&q,nullptr,false,now(),51,&trace);
     const auto compact=status();
+    check(compact.at("hands").at("left").at("pose_correction_state")=="correcting" &&
+          compact.at("requests").at("left").at("position_reference_limited")==true,
+          "explicit correction missing from the normal tool feedback and request record");
     const auto& e=compact.at("hands").at("left").at("tracking_error");
     check(e.at("request_id")=="left" && e.at("feedback_sample_tick")==51 && !compact.contains("arm_trace"),
           "compact decomposition must be bound to this hand request and measured source tick");
@@ -220,6 +233,7 @@ void liveSocket(const std::string& path) {
     positionOnly["request_id"]="right-position-only";
     accepted(call(positionOnly));
     check(!status().at("hands").at("right").contains("tracking_error"),"mixed request trace after replacement");
+    check(!status().at("hands").at("right").contains("pose_correction_state"),"replaced request retained correction state");
     check(!sample().targets.hasRot[1] && sample().targets.hasRot[0], "position-only inherited the previous attitude");
     right["request_id"]="right-reoriented";
     accepted(call(right));

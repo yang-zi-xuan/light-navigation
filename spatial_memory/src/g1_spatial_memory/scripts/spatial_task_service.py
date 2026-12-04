@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Loopback workstation service for complete scene images and session-bound named positions."""
+"""Loopback service for complete scene images and session-bound named positions."""
 import argparse
 import json
+import math
 import os
+import re
+import signal
+import socket
+import stat
+import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -19,13 +26,89 @@ from task_views import TaskViews
 from task_surface_map import SurfaceMap
 
 
+ONBOARD_PORT = 9231
+BOARD_SERIAL = '1421426022480'
+
+
+def read_endpoint(path):
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 4096:
+            return {}
+        record = json.loads(path.read_text(encoding='utf-8'))
+    except (FileNotFoundError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def workstation_record(record):
+    nonce = record.get('nonce')
+    updated = record.get('updated_unix_s')
+    return (set(record) == {'url', 'nonce', 'serial', 'run_id', 'updated_unix_s'}
+            and record['serial'] == BOARD_SERIAL
+            and record['url'] in ['http://127.0.0.1:%d' % p for p in range(9228, ONBOARD_PORT)]
+            and isinstance(nonce, str) and re.fullmatch('[0-9a-f]{32}', nonce) is not None
+            and isinstance(record['run_id'], str) and re.fullmatch('[0-9a-f]{32}', record['run_id']) is not None
+            and type(updated) in (int, float) and 0 < updated < math.inf)
+
+
+def write_endpoint(path, record):
+    fd, name = tempfile.mkstemp(prefix='endpoint-', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(record, stream, allow_nan=False)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+@contextmanager
+def onboard_endpoint(nonce):
+    import fcntl
+
+    directory = Path.home()/'.cache/g1-spatial-tasks'
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory/'endpoint.json'
+    record = dict(url='http://127.0.0.1:%d' % ONBOARD_PORT, nonce=nonce, serial=BOARD_SERIAL,
+                  run_id=nonce, updated_unix_s=time.time())
+    # A busy renderer still owns the endpoint even if an HTTP probe times out.
+    with (directory/'onboard.lock').open('a') as owner, (directory/'endpoint.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        write_endpoint(path, record)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if read_endpoint(path).get('nonce') == nonce:
+                fallback = read_endpoint(directory/'workstation-endpoint.json')
+                if workstation_record(fallback):
+                    write_endpoint(path, fallback)
+                else:
+                    path.unlink()
+            fcntl.flock(owner, fcntl.LOCK_UN)
+
+
+def notify_ready():
+    address = os.environ.get('NOTIFY_SOCKET')
+    if address:
+        if address.startswith('@'):
+            address = '\0' + address[1:]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notification:
+            notification.sendto(b'READY=1', address)
+
+
 def content(result, images=()):
     return dict(content=[dict(type='text', text=json.dumps(result, ensure_ascii=False, allow_nan=False))] + list(images))
 
 
 class SpatialTasks:
-    def __init__(self, bridge, state_dir):
-        self.instance_nonce = os.environ.get('G1_SPATIAL_TASK_NONCE') or uuid.uuid4().hex
+    def __init__(self, bridge, state_dir, onboard=False):
+        self.deployment = 'onboard' if onboard else 'workstation'
+        workstation_nonce = None if onboard else os.environ.get('G1_SPATIAL_TASK_NONCE')
+        self.instance_nonce = workstation_nonce or uuid.uuid4().hex
         self.bridge = bridge
         self.mirror = SceneMirror(bridge, self.change_session)
         self.model_session = None
@@ -185,7 +268,8 @@ class SpatialTasks:
 
     def health(self):
         scene, _, status = self.mirror.freeze()
-        return dict(service='g1-spatial-task',instance_nonce=self.instance_nonce,status=status,session=scene.get('session'),
+        return dict(service='g1-spatial-task', deployment=self.deployment, instance_nonce=self.instance_nonce,
+                    status=status,session=scene.get('session'),
                     loaded_chunks=scene['loaded_chunks'],total_chunks=scene['total_chunks'],
                     point_count=scene['cloud_point_count'],geometry_version=scene['geometry_version'],
                     observation_frames=self.observed,observation_status=self.observation_status,
@@ -387,16 +471,29 @@ def handler(service):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bridge',default='http://127.0.0.1:18765')
-    parser.add_argument('--port',type=int,default=9228)
+    parser.add_argument('--port',type=int,help='Loopback HTTP port, default 9228 on workstation or 9231 onboard')
+    parser.add_argument('--onboard',action='store_true',help='Publish the G1-local query endpoint')
     parser.add_argument('--state-dir',type=Path,default=Path.home()/'.local/share/g1-spatial-tasks')
     args = parser.parse_args()
     if urlsplit(args.bridge).hostname not in ('127.0.0.1','localhost','::1'):
         parser.error('the scene bridge must be locally forwarded')
-    service = SpatialTasks(BridgeClient(args.bridge),args.state_dir)
+    if args.port is None:
+        args.port = ONBOARD_PORT if args.onboard else 9228
+    if args.onboard and (os.name != 'posix' or args.port != ONBOARD_PORT):
+        parser.error('--onboard requires the G1 host and port 9231')
+    service = SpatialTasks(BridgeClient(args.bridge),args.state_dir,onboard=args.onboard)
+    if args.onboard:
+        def stop_on_term(signum, frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, stop_on_term)
     with ThreadingHTTPServer(('127.0.0.1',args.port),handler(service)) as server:
-        service.start()
+        selection = onboard_endpoint(service.instance_nonce) if args.onboard else nullcontext()
         try:
-            server.serve_forever()
+            with selection:
+                service.start()
+                if args.onboard:
+                    notify_ready()
+                server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:

@@ -2,17 +2,19 @@
 import base64
 import copy
 import io
+import json
 import os
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE/'scripts'))
-from task_views import TaskViews, _triangles, _camera
+from task_views import TaskViews, _OfficialBody, _triangles, _camera, _draw_depth_key, _font
 from body_kinematics import G1Model
 
 
@@ -27,6 +29,90 @@ def args(**extra):
 
 
 class TaskViewTests(unittest.TestCase):
+    def test_index_model_sites_match_official_distal_mesh_edges(self):
+        directory = os.environ.get('G1_TASK_MODEL_DIR') or PACKAGE.parent/'g1_console/web/public/g1-model'
+        assets = _OfficialBody(directory)
+        config = json.loads((PACKAGE/'config/g1_dfq_fingers.json').read_text())
+        self.assertEqual(config['source_sha256'], assets.manifest['source']['urdf_sha256'])
+        for link, sign in [('L_index_intermediate', -1), ('R_index_intermediate', 1)]:
+            visual, = assets.manifest['links'][link]
+            vertices, _, _ = assets.mesh(visual['mesh'])
+            # The source mesh is expressed directly in link coordinates.
+            self.assertEqual((visual['xyz'], visual['quat_xyzw'], visual['scale']),
+                             ([0,0,0], [0,0,0,1], [1,1,1]))
+            distal = sign * vertices[:, 1]
+            edge = vertices[distal == distal.max()]
+            np.testing.assert_allclose(config['model_tip_m'][link], (edge.min(axis=0) + edge.max(axis=0)) / 2,
+                                       rtol=0, atol=1e-8)
+
+    def test_default_color_tracks_optical_depth_without_changing_pixel_hits(self):
+        points = np.array([[.5,.12,0], [2.,-.48,0]], np.float32)
+        renderer = TaskViews()
+        def render(**options):
+            meta, images = renderer.render(args(**options),snapshot(2),[points])
+            rgb = np.asarray(Image.open(io.BytesIO(base64.b64decode(images[0]['data']))))
+            return meta, rgb
+        meta, depth_rgb = render(depth_range_m=[.5,2.])
+        old, height_rgb = render(color_by='height')
+        self.assertEqual(meta['depth_scale_m'],[.5,2.])
+        indices = np.argwhere(np.any(height_rgb != [23,43,54], axis=2))
+        self.assertEqual(len(indices), 2)
+        hits = []
+        for v,u in indices:
+            pixel = [[int(u),int(v)]]
+            hit = renderer.sample(meta['view_ref'],pixel)['samples'][0]
+            self.assertEqual(hit,renderer.sample(old['view_ref'],pixel)['samples'][0])
+            hits.append((hit['depth_m'],depth_rgb[v,u].tolist(),height_rgb[v,u].tolist()))
+        near,far = sorted(hits)
+        self.assertEqual(near[1],[255,231,100])
+        self.assertEqual(far[1],[37,135,198])
+        self.assertEqual(near[2],far[2])
+        with self.assertRaises(ValueError):
+            render(depth_range_m=[2.,1.])
+
+    def test_main_depth_key_occupies_only_empty_pixels_and_preserves_depth_image(self):
+        points = np.array([[.5,.12,0], [2.,-.48,0]], np.float32)
+        renderer = TaskViews()
+        options = dict(view='base_forward', width=400, height=180, depth_range_m=[.5,2.],
+                       depth_encoding='millimetres_u16')
+        marks = [dict(name='panel', position_m=points[0].tolist())]
+        with patch('task_views._draw_depth_key', return_value=None):
+            old, plain = renderer.render(options, snapshot(2), [points], marks)
+        result, with_key = renderer.render(options, snapshot(2), [points], marks)
+        self.assertEqual(plain[1], with_key[1])
+        def pixels(block):
+            return np.asarray(Image.open(io.BytesIO(base64.b64decode(block['data']))))
+        original, rgb = pixels(plain[0]), pixels(with_key[0])
+        x0,y0,x1,y1 = result['color_key']['legend_box']
+        self.assertTrue(np.all(original[y0:y1+1,x0:x1+1] == [23,43,54]))
+        changed = np.any(rgb != original, axis=-1)
+        self.assertGreater(changed.sum(), 100)
+        changed[y0:y1+1,x0:x1+1] = False
+        self.assertFalse(changed.any())
+        self.assertEqual(rgb[y1-4, x0+4].tolist(), [255,231,100])
+        self.assertEqual(rgb[y1-4, x1-4].tolist(), [37,135,198])
+        selected = renderer.region(result['view_ref'], [x0,y0,x1,y1])['region']
+        self.assertEqual(selected['unknown_pixels'], (x1-x0+1)*(y1-y0+1))
+        self.assertEqual(result['marks'], old['marks'])
+
+    def test_depth_key_skips_corners_with_hits_dilation_or_overlays(self):
+        width, height = 400, 180
+        background = (23,43,54)
+        image = Image.new('RGB', (width, height), background)
+        hits = np.zeros((height, width), dtype=np.uint8)
+        # Raw hit even if its displayed color matches the background.
+        hits[-12,12] = 2
+        # Display-only contents (dilated points, anchors or drawn mark labels).
+        image.putpixel((width-12, height-12), (255,143,56))
+        image.putpixel((12, 12), (19,35,43))
+        image.putpixel((width-12, 12), (255,255,255))
+        before = image.tobytes()
+        self.assertIsNone(_draw_depth_key(image, hits, (0.4,0.7), _font()))
+        self.assertEqual(before, image.tobytes())
+        image.putpixel((width-12, 12), background)
+        x0, y0, x1, y1 = _draw_depth_key(image, hits, (0.4,0.7), _font())
+        self.assertTrue(x0 > width//2 and y1 < height//2)
+
     def test_metric_png_and_rectangle_match_the_same_hits(self):
         renderer = TaskViews()
         points = np.array([[1.2564,0,0],[2,.2,.1]],np.float32)

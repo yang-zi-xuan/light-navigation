@@ -12,7 +12,7 @@ spec.loader.exec_module(services)
 
 class ServicesTest(unittest.TestCase):
     def test_split_radar_uses_one_driver_and_lio_is_owned_by_navigation(self):
-        expected = ['mid360s', 'tools', 'body', 'memory']
+        expected = ['mid360s', 'tools', 'body', 'memory', 'query']
         with patch.object(services, 'preflight') as check, patch.object(services, 'ensure_unit', return_value=False) as start:
             services.ensure(radar=True)
         self.assertEqual([c.args[0] for c in check.call_args_list], expected)
@@ -58,9 +58,42 @@ class ServicesTest(unittest.TestCase):
     def test_existing_units_keep_map_and_body(self):
         with patch.object(services, 'preflight') as check, patch.object(services, 'ensure_unit', return_value=False) as start, patch.object(services, 'stop_unit') as stop:
             services.ensure()
-        self.assertEqual([c.args[0] for c in check.call_args_list], ['body', 'memory'])
-        self.assertEqual(start.call_count, 2)
+        self.assertEqual([c.args[0] for c in check.call_args_list], ['body', 'memory', 'query'])
+        self.assertEqual(start.call_count, 3)
         stop.assert_not_called()
+
+    def test_failed_query_start_preserves_existing_map_and_body(self):
+        with patch.object(services, 'preflight'), patch.object(services, 'ensure_unit', side_effect=[
+                False, False, RuntimeError('query failed')]), patch.object(services, 'stop_unit') as stop:
+            with self.assertRaisesRegex(RuntimeError, 'query failed'):
+                services.ensure()
+        stop.assert_not_called()
+
+    def test_active_query_refreshes_only_when_loaded_code_differs(self):
+        entry = str(Path(services.__file__).resolve())
+        props = dict(LoadState='loaded', ActiveState='active', MainPID='2468',
+                     ExecStart='{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 ' + entry + ' run-query ; }')
+        with patch.object(services, 'unit_properties', return_value=props), patch.object(services, 'call') as call:
+            for rev, stale in (('', True), ('previous', True), ('current', False)):
+                with self.subTest(rev=rev), patch.object(services, 'query_revision', return_value='current'):
+                    env = b'OTHER=1\0' + ((services.QUERY_REVISION_ENV+'='+rev).encode() if rev else b'') + b'\0'
+                    with patch.object(Path, 'read_bytes', return_value=env):
+                        self.assertFalse(services.ensure_unit('query'))
+                    if stale:
+                        call.assert_called_once_with('systemctl', '--user', 'restart', 'astra-spatial-query')
+                    else:
+                        call.assert_not_called()
+                    call.reset_mock()
+            props['ExecStart'] = props['ExecStart'].replace(' run-query', ' run-body')
+            with self.assertRaisesRegex(RuntimeError, 'owner'):
+                services.ensure_unit('query')
+            call.assert_not_called()
+
+    def test_query_process_carries_source_checksum(self):
+        with patch.dict(services.os.environ, {}), patch.object(services.os, 'execv') as execute:
+            services.run_role('query')
+            self.assertEqual(services.os.environ[services.QUERY_REVISION_ENV], services.query_revision())
+            self.assertIn(str(services.QUERY_SCRIPT), execute.call_args.args[1][-1])
 
     def test_preflight_failure_changes_nothing(self):
         with patch.object(services, 'preflight', side_effect=RuntimeError('conflict')), patch.object(services, 'ensure_unit') as start, patch.object(services, 'stop_unit') as stop:
@@ -102,7 +135,7 @@ class ServicesTest(unittest.TestCase):
         with patch.object(services.os, 'execv') as execute:
             services.run_role('mcp')
         command = execute.call_args.args[1][-1]
-        self.assertIn('spatial_memory_mcp', command)
+        self.assertIn(str(services.QUERY_SCRIPT.with_name('spatial_memory_mcp.py')), command)
         self.assertNotIn('systemd', command)
         self.assertNotIn('echo', command)
 

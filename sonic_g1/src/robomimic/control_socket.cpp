@@ -182,6 +182,7 @@ Json ControlSocket::status(double time, bool includeTrace) const {
         if (live && measured_ && feedbackTick_ && armTrace_ && armTrace_->epoch==epoch_ &&
             armTrace_->requested.has[side] && armTrace_->requests[side]==hand.requestId) {
             const auto& t=*armTrace_;
+            if (t.requested.hasRot[side]) data["pose_correction_state"]=t.poseCorrectionState[side];
             const auto& goal=t.requested.target.p[side];
             const auto& policy=t.policyFK.p[side];
             const auto& actual=measured_->p[side];

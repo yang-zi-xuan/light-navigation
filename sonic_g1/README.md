@@ -31,6 +31,13 @@ requests use their existing control paths. The learned policy retains control
 of all joint commands. Hardware arrival still requires independent, fresh joint
 FK evidence. Physical contact requires a separate observation.
 
+For explicit pose requests, `feedback.pose_correction_state` reports
+`inactive` when this correction path is disabled or inapplicable,
+`waiting_for_settle` before it acquires the near pose, `correcting` while
+it applies trim, and `withdrawn` after the measured error exceeds its entry
+margin. During correction, `position_reference_limited` reports whether the
+latest position trim exceeded an axis travel budget or the total trim budget.
+
 The live status for an active request includes `hands[side].tracking_error`.
 In the pelvis frame, `goal_minus_policy_fk_m` plus
 `policy_fk_minus_measured_m` gives the requested minus measured palm position.

@@ -31,6 +31,7 @@ class FingerModel:
             data = json.load(stream)
         if data['source_sha256'] != urdf_sha256:
             raise ValueError('hand and body URDF hashes differ')
+        self.model_tip_m = data.get('model_tip_m', {})
         self.rows = {side: [] for side in SIDES}
         for joint in data['joints']:
             name = joint['name']

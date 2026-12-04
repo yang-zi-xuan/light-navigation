@@ -27,6 +27,7 @@ struct ArmTrackingTrace {
     std::array<bool,2> referenceLimited;
     ThreePoint policyFK;
     std::optional<ThreePoint> previousFK;
+    std::array<const char*,2> poseCorrectionState{"inactive", "inactive"};
 };
 class ControlSocket {
     struct Hand {

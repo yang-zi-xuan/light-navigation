@@ -122,6 +122,7 @@ public:
 class StationaryPalmPose {
     struct AxisBudget {
         Eigen::Vector3d best, anchor = Eigen::Vector3d::Zero(), offset = Eigen::Vector3d::Zero();
+        bool limited = false;
         void integrate(const Eigen::Vector3d& error, const Eigen::Vector3d& increment,
                        double progress, double travel, double maxNorm);
     };
@@ -134,6 +135,8 @@ class StationaryPalmPose {
     std::optional<std::uint32_t> lastTick_;
 public:
     void reset() { armed_ = holding_ = false; lastTick_.reset(); }
+    const char* state() const;
+    bool positionLimited() const { return holding_ && !withdrawn_ && position_.limited; }
     void adjust(Eigen::Vector3d& desired, Eigen::Quaterniond& orientation,
                 const ThreePoint& sent, const ThreePoint& measured, int side,
                 double step, std::optional<std::uint32_t> tick, double sampleTime);
@@ -163,7 +166,11 @@ public:
     void tickVelocity(const State& state, const Eigen::Vector3d& velocity, double time,
                       const TargetPacket* packet, Output& output);
     bool teleop() const { return teleop_; }
-    std::array<bool,2> palmReferenceLimited() const { return {palms_[0].limited(),palms_[1].limited()}; }
+    std::array<bool,2> palmReferenceLimited() const {
+        return {palms_[0].limited() || poses_[0].positionLimited(),
+                palms_[1].limited() || poses_[1].positionLimited()};
+    }
+    std::array<const char*,2> palmPoseCorrectionState() const { return {poses_[0].state(), poses_[1].state()}; }
     const ThreePoint& sent() const { return sent_; }
     const PlannerCommand& applied() const { return applied_; }
 };

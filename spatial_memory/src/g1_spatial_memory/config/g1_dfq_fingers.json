@@ -1,4 +1,6 @@
-{"source_sha256":"e2b2d6bfe58f6b8d57b9f28df9ad9e5e5d0ea728f562e925b8b1482a902b6ff3","joints":[{"name":"L_thumb_proximal_yaw_joint","parent":"L_hand_base_link","child":"L_thumb_proximal_base","xyz":[-0.01696,-0.0691,0.02045],"rpy":[1.5708,-1.5708,0.0],"axis":[0.0,0.0,1.0],"limits":[-0.1,1.3]},
+{"source_sha256":"e2b2d6bfe58f6b8d57b9f28df9ad9e5e5d0ea728f562e925b8b1482a902b6ff3",
+"model_tip_m":{"L_index_intermediate":[-0.00045522,-0.04525248,-0.00500000],"R_index_intermediate":[-0.00093033,0.04524520,-0.00500000]},
+"joints":[{"name":"L_thumb_proximal_yaw_joint","parent":"L_hand_base_link","child":"L_thumb_proximal_base","xyz":[-0.01696,-0.0691,0.02045],"rpy":[1.5708,-1.5708,0.0],"axis":[0.0,0.0,1.0],"limits":[-0.1,1.3]},
 {"name":"L_thumb_proximal_pitch_joint","parent":"L_thumb_proximal_base","child":"L_thumb_proximal","xyz":[0.0099867,0.0098242,-0.0089],"rpy":[-1.5708,0.0,0.16939],"axis":[0.0,0.0,-1.0],"limits":[-0.1,0.6]},
 {"name":"L_thumb_intermediate_joint","parent":"L_thumb_proximal","child":"L_thumb_intermediate","xyz":[0.04407,-0.034553,-0.0008],"rpy":[0.0,0.0,0.0],"axis":[0.0,0.0,-1.0],"limits":[0.0,0.8],"mimic":{"joint":"L_thumb_proximal_pitch_joint","multiplier":"1.6","offset":"0"}},
 {"name":"L_thumb_distal_joint","parent":"L_thumb_intermediate","child":"L_thumb_distal","xyz":[0.020248,-0.010156,-0.0012],"rpy":[0.0,0.0,0.0],"axis":[0.0,0.0,-1.0],"limits":[0.0,1.2],"mimic":{"joint":"L_thumb_proximal_pitch_joint","multiplier":"2.4","offset":"0"}},
