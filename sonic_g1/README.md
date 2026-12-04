@@ -15,6 +15,22 @@ reference travel when its measured position progresses in the requested
 direction. `position_reference_limited` in the request receipt reports the
 reference travel limit. Hardware completion continues to use measured FK.
 
+`stationary_pose_feedback` enables a separate final correction for explicit
+position and orientation targets on the configured side. The G1 #15 profile
+enables it on the left. After the normal rate-limited approach, the measured
+palm must stay within 40 mm and 0.23 rad for 12 fresh 50 Hz samples before
+correction begins. The encoder reference moves at up to 50 mm/s within the
+requested speed and 0.3 rad/s of angular trim. Each pelvis axis earns further
+position trim after its absolute measured error decreases by 1.5 mm. A blocked
+axis can accumulate at most 10 mm beyond the last improvement. The corresponding
+rotation-vector limits are 0.01 rad of improvement and 0.065 rad of travel.
+Total trim is limited to 75 mm and 0.28 rad. If the position or angular error
+grows by more than 12 mm or 0.07 rad from entry, the reference slews back to the
+original target for the rest of that goal. Walking, release and position-only
+requests use their existing control paths. The learned policy retains control
+of all joint commands. Hardware arrival still requires independent, fresh joint
+FK evidence. Physical contact requires a separate observation.
+
 The live status for an active request includes `hands[side].tracking_error`.
 In the pelvis frame, `goal_minus_policy_fk_m` plus
 `policy_fk_minus_measured_m` gives the requested minus measured palm position.

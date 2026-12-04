@@ -10,6 +10,71 @@ using namespace rm;
 
 void check(bool ok, const std::string& why) { if (!ok) throw std::runtime_error(why); }
 
+void checkStationaryPose() {
+    StationaryPalmPose servo;
+    ThreePoint sent, measured;
+    const Eigen::Vector3d goal(.45,.03,.2);
+    const Eigen::Quaterniond attitude=Eigen::Quaterniond::Identity();
+    sent.p[0]=goal;
+    measured.p[0]=goal-Eigen::Vector3d(.03,0,0);
+    measured.q[0]=Eigen::AngleAxisd(-.10,Eigen::Vector3d::UnitZ());
+    std::uint32_t tick=0xfffffff0u;
+    double time=1.;
+    auto sample=[&](std::optional<std::uint32_t> source) {
+        Eigen::Vector3d next=goal;
+        Eigen::Quaterniond q=attitude;
+        servo.adjust(next,q,sent,measured,0,.001,source,time);
+        sent.p[0]=next; sent.q[0]=q;
+        time+=.02;
+    };
+    for (int i=0;i<35;++i) sample(tick);
+    check((sent.p[0]-goal).norm()==0, "duplicate measurements armed the pose trim");
+    for (int i=0;i<11;++i) sample(++tick);
+    check((sent.p[0]-goal).norm()==0, "trim armed before a settled approach");
+    for (int i=0;i<300;++i) sample(++tick);
+    check(std::abs(sent.p[0].x()-goal.x()-.010)<1e-8 &&
+          std::abs(sent.q[0].angularDistance(attitude)-.065)<1e-8,
+          "blocked position or orientation accumulated extra reference travel");
+    measured.p[0].x()+=.003;
+    for(int i=0;i<40;++i) sample(tick-2);
+    for(int i=0;i<40;++i) sample(std::nullopt);
+    check(std::abs(sent.p[0].x()-goal.x()-.010)<1e-8,
+          "regressive or missing ticks progressed a static pose");
+    for (int i=0;i<25;++i) sample(++tick);
+    check(sent.p[0].x()>goal.x()+.012,"measured progress failed to unlock the improving axis");
+    measured.p[0].x()=goal.x()-.06;
+    sample(++tick);
+    check((sent.p[0]-goal).norm()==0 && sent.q[0].angularDistance(attitude)==0,
+          "deteriorating pose did not withdraw trim");
+    measured.p[0].x()=goal.x()-.01;
+    for (int i=0;i<30;++i) sample(++tick);
+    check((sent.p[0]-goal).norm()==0, "same failed goal automatically restarted trim");
+
+    // A stationary wall on any axis earns no further trim, even while an
+    // orthogonal axis makes measured progress. Release discards both trims.
+    for (int axis=0; axis<3; ++axis) {
+        servo.reset();
+        sent.p[0]=goal; sent.q[0]=attitude;
+        const Eigen::Vector3d normal=Eigen::Vector3d::Unit(axis);
+        const Eigen::Vector3d tangent=Eigen::Vector3d::Unit((axis+1)%3);
+        measured.p[0]=goal-.020*normal-.020*tangent;
+        measured.q[0]=Eigen::AngleAxisd(-.10,normal);
+        for (int i=0; i<200; ++i) sample(++tick);
+        for (int i=0; i<60; ++i) {
+            if (i%10==0) measured.p[0]+=.002*tangent;
+            sample(++tick);
+        }
+        check(std::abs((sent.p[0]-goal).dot(normal)-.010)<1e-8 &&
+              std::abs(sent.q[0].angularDistance(attitude)-.065)<1e-8,
+              "tangential motion rearmed a blocked axis");
+        servo.reset();
+        measured.p[0]=goal-.08*normal;
+        for (int i=0;i<30;++i) sample(++tick);
+        check((sent.p[0]-goal).norm()==0 && sent.q[0].angularDistance(attitude)==0,
+              "released trim affected a new distant target");
+    }
+}
+
 void checkPalmReference() {
     PalmPositionReference servo;
     const Eigen::Vector3d goal(.25,-.18,.1);
@@ -289,6 +354,7 @@ int main() {
     int result = 0;
     try {
         checkPalmReference();
+        checkStationaryPose();
         liveSocket(std::string(root) + "/test.sock");
         arrivalEvidence(std::string(root) + "/evidence.sock");
     } catch (const std::exception& e) {

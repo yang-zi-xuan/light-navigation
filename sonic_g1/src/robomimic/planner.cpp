@@ -36,6 +36,22 @@ double bodyYaw(const State& state) {
 }
 
 bool isStatic(int mode) { return mode==0 || mode==4 || mode==5 || mode==6 || mode==7 || mode==9; }
+
+Eigen::Vector3d withinNorm(const Eigen::Vector3d& v, double limit) {
+    const double length = v.norm();
+    return length > limit ? Eigen::Vector3d(v * (limit / length)) : v;
+}
+
+Eigen::Vector3d rotationVector(const Eigen::Quaterniond& q) {
+    const Eigen::AngleAxisd aa(q.normalized());
+    return aa.angle()*aa.axis();
+}
+
+std::array<bool,2> enabledSides(const Json& cfg, const char* key) {
+    const auto sides=cfg.value(key,Json::object());
+    require(sides.is_object(),std::string(key)+" must be an object");
+    return {sides.value("left",false),sides.value("right",false)};
+}
 }
 
 SonicPlanner::SonicPlanner(const std::string& config,int threads,const std::string& backend):cfg_(readAssetConfig(config, {"planner", "planner_engine", "xml"})) {
@@ -268,11 +284,9 @@ TargetPacket TargetServer::parse(const std::string& text,const TargetPacket& pre
 }
 
 PlannerDriver::PlannerDriver(SonicPlanner& planner, Policy& sonic)
-    : planner_(planner), sonic_(sonic), feedbackEnabled_([&planner] {
-        const Json sides=planner.config().value("stationary_palm_feedback",Json::object());
-        require(sides.is_object(),"stationary_palm_feedback must be an object");
-        return std::array<bool,2>{sides.value("left",false),sides.value("right",false)};
-    }()) {}
+    : planner_(planner), sonic_(sonic),
+      feedbackEnabled_(enabledSides(planner.config(),"stationary_palm_feedback")),
+      poseFeedbackEnabled_(enabledSides(planner.config(),"stationary_pose_feedback")) {}
 
 void PlannerDriver::start(const State& s,const Output& current) {
     teleop_=false;facing_=0;waiting_=0;
@@ -364,6 +378,78 @@ Eigen::Vector3d PalmPositionReference::advance(const Eigen::Vector3d& goal, cons
     return next-sent;
 }
 
+void StationaryPalmPose::AxisBudget::integrate(const Eigen::Vector3d& error,
+        const Eigen::Vector3d& increment, double progress, double travel, double maxNorm) {
+    Eigen::Vector3d next=offset+increment;
+    for (int k=0; k<3; ++k) {
+        const double distance=std::abs(error[k]);
+        if (best[k]-distance >= progress) {
+            best[k]=distance;
+            anchor[k]=offset[k];
+        }
+        next[k]=std::clamp(next[k],anchor[k]-travel,anchor[k]+travel);
+    }
+    offset=withinNorm(next,maxNorm);
+}
+
+void StationaryPalmPose::adjust(Eigen::Vector3d& desired, Eigen::Quaterniond& orientation,
+        const ThreePoint& sent, const ThreePoint& measured, int side,
+        double step, std::optional<std::uint32_t> tick, double sampleTime) {
+    if (!armed_ || (desired-goal_).squaredNorm()>1e-12 ||
+        orientation.angularDistance(attitude_)>1e-6) {
+        goal_=desired;
+        attitude_=orientation;
+        armed_=true;
+        holding_=false;
+        nearSamples_=0;
+        withdrawn_=false;
+    }
+    if (withdrawn_) return;
+    const std::uint32_t delta=tick && lastTick_ ? *tick-*lastTick_ : 0;
+    const bool fresh=tick && std::isfinite(sampleTime) && (!lastTick_ ||
+        (delta!=0 && delta<(std::uint32_t{1}<<31) && sampleTime>lastTime_));
+    if (fresh) {
+        if (sampleTime-lastTime_>.1) nearSamples_=0;
+        lastTick_=tick;
+        lastTime_=sampleTime;
+    }
+    const Eigen::Vector3d posError=goal_-measured.p[side];
+    const Eigen::Vector3d rotError=rotationVector(attitude_*measured.q[side].conjugate());
+    const bool valid=posError.allFinite() && rotError.allFinite();
+    if (!holding_) {
+        if (!fresh || !valid || (sent.p[side]-goal_).norm()>1e-6 ||
+            sent.q[side].angularDistance(attitude_)>1e-6 ||
+            posError.norm()>.040 || rotError.norm()>.23) {
+            nearSamples_=0;
+            return;
+        }
+        if (++nearSamples_<12) return;
+        position_=AxisBudget{};
+        rotation_=AxisBudget{};
+        position_.best=posError.cwiseAbs();
+        rotation_.best=rotError.cwiseAbs();
+        entryDistance_=posError.norm();
+        entryAngle_=rotError.norm();
+        holding_=true;
+    }
+    if (fresh && valid) {
+        // Withdraw to the original rate-limited pose for the rest of this
+        // goal if the measured error degrades from its entry value.
+        if (posError.norm()>entryDistance_+.012 || rotError.norm()>entryAngle_+.07) {
+            withdrawn_=true;
+            return;
+        }
+        // Only the 50 Hz encoder reference is trimmed. A blocked axis has a
+        // fixed allowance relative to the last measured error improvement.
+        position_.integrate(posError,withinNorm(.028*posError,std::min(step,.001)),.0015,.010,.075);
+        rotation_.integrate(rotError,withinNorm(.014*rotError,.006),.010,.065,.28);
+    }
+    desired=goal_+position_.offset;
+    const double angle=rotation_.offset.norm();
+    if (angle>1e-12)
+        orientation=(Eigen::AngleAxisd(angle,rotation_.offset/angle)*attitude_).normalized();
+}
+
 void PlannerDriver::track(const State& s, const PlannerCommand& command,
                           const TargetPacket* packet, bool stationary, Output& output) {
     applied_ = command;
@@ -376,7 +462,11 @@ void PlannerDriver::track(const State& s, const PlannerCommand& command,
     // Upper body: planner arms (G1 encoder mode) until targets arrive, then VR 3-point teleop mode.
     const ThreePoint planned=planner_.threePoint(window.front());
     const bool wanted=packet && !packet->release && (packet->has[0] || packet->has[1] || packet->has[2]);
-    if(!teleop_ && wanted) {teleop_=true;sent_=planned;for(auto& palm:palms_) palm.reset();}
+    if(!teleop_ && wanted) {
+        teleop_=true;sent_=planned;
+        for(auto& palm:palms_) palm.reset();
+        for(auto& pose:poses_) pose.reset();
+    }
     if(teleop_) {
         ThreePoint desired=planned;
         if(wanted)for(int k=0;k<3;++k) {
@@ -391,9 +481,14 @@ void PlannerDriver::track(const State& s, const PlannerCommand& command,
         jointFrame.q = s.q;
         const auto measured = planner_.threePoint(jointFrame);
         for(int k=0;k<3;++k) {
-            Eigen::Vector3d d=desired.p[k]-sent_.p[k];
             const double pointStep = wanted && packet->speed[k] > 0 ?
                 std::min(step, packet->speed[k]*.02) : step;
+            if (k<2) {
+                if (poseFeedbackEnabled_[k] && stationary && wanted && packet->has[k] && packet->hasRot[k])
+                    poses_[k].adjust(desired.p[k],desired.q[k],sent_,measured,k,pointStep,s.feedbackTick,s.feedbackTime);
+                else poses_[k].reset();
+            }
+            Eigen::Vector3d d=desired.p[k]-sent_.p[k];
             // For a position-only stationary palm request the learned teleop policy can
             // settle far from its VR reference. Servo that reference using measured FK.
             const bool positionOnly = k<2 && feedbackEnabled_[k] && wanted && packet->has[k] && !packet->hasRot[k] &&

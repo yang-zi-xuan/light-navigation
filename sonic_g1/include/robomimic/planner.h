@@ -117,6 +117,28 @@ public:
                             Eigen::Quaterniond& nominalAttitude);
 };
 
+// Static trim of an explicit pelvis-frame pose after the nominal rate-limited
+// approach. Each axis earns further trim only when its measured error improves.
+class StationaryPalmPose {
+    struct AxisBudget {
+        Eigen::Vector3d best, anchor = Eigen::Vector3d::Zero(), offset = Eigen::Vector3d::Zero();
+        void integrate(const Eigen::Vector3d& error, const Eigen::Vector3d& increment,
+                       double progress, double travel, double maxNorm);
+    };
+    bool armed_ = false, holding_ = false, withdrawn_ = false;
+    unsigned nearSamples_ = 0;
+    double entryDistance_ = 0, entryAngle_ = 0, lastTime_ = 0;
+    Eigen::Vector3d goal_;
+    Eigen::Quaterniond attitude_;
+    AxisBudget position_, rotation_;
+    std::optional<std::uint32_t> lastTick_;
+public:
+    void reset() { armed_ = holding_ = false; lastTick_.reset(); }
+    void adjust(Eigen::Vector3d& desired, Eigen::Quaterniond& orientation,
+                const ThreePoint& sent, const ThreePoint& measured, int side,
+                double step, std::optional<std::uint32_t> tick, double sampleTime);
+};
+
 // Per-tick glue shared by the controller and the offline sim check: sticks/UDP move -> planner command,
 // planner window -> wrist SONIC, UDP targets -> rate-limited VR 3-point teleop (planner arms otherwise).
 class PlannerDriver {
@@ -129,6 +151,8 @@ class PlannerDriver {
     ThreePoint sent_;
     std::array<PalmPositionReference,2> palms_;
     const std::array<bool,2> feedbackEnabled_;
+    std::array<StationaryPalmPose,2> poses_;
+    const std::array<bool,2> poseFeedbackEnabled_;
     PlannerCommand applied_;
     void track(const State& state, const PlannerCommand& command, const TargetPacket* packet, bool stationary, Output& output);
 public:
