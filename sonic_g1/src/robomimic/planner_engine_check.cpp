@@ -6,6 +6,7 @@
 //
 // Writes <engine>.json with passed=true only if every case matches (atol = rtol = 1e-3, frame count exact).
 #include "robomimic/runtime.h"
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -17,6 +18,52 @@ void setFloat(Session& s,const std::string& name,const std::vector<float>& v) {
 }
 void setInt(Session& s,const std::string& name,const std::vector<int64_t>& v) {
     auto& t=s.inputs.at(name).i;require(t.size()==v.size(),"Planner integer input size: "+name);std::copy(v.begin(),v.end(),t.begin());
+}
+
+Json compareOutputs(const Session& cpu, const Session& engine) {
+    constexpr int64_t maxFrames = 64, qposWidth = 36;
+    const auto& a = cpu.outputs.at("mujoco_qpos").f;
+    const auto& b = engine.outputs.at("mujoco_qpos").f;
+    const auto& framesA = cpu.outputs.at("num_pred_frames").i;
+    const auto& framesB = engine.outputs.at("num_pred_frames").i;
+    Json result = {{"match", false}, {"max_abs_error", nullptr},
+                   {"frames_onnx", framesA.size() == 1 ? Json(framesA[0]) : Json(nullptr)},
+                   {"frames_engine", framesB.size() == 1 ? Json(framesB[0]) : Json(nullptr)}};
+    // SonicPlanner consumes a full 64 x 36 buffer and exactly one integer frame count.
+    if (a.size() != maxFrames * qposWidth || b.size() != maxFrames * qposWidth ||
+        framesA.size() != 1 || framesB.size() != 1) {
+        result["error"] = "unexpected output element count";
+        result["qpos_elements"] = {a.size(), b.size()};
+        result["frame_count_elements"] = {framesA.size(), framesB.size()};
+        return result;
+    }
+    if (framesA[0] != framesB[0] || framesA[0] < 2 || framesA[0] > maxFrames) {
+        result["error"] = "invalid or unequal predicted frame counts";
+        return result;
+    }
+
+    // The tail is padding. Scan every predicted element even after a tolerance failure.
+    bool withinTolerance = true;
+    size_t nonfinitePairs = 0;
+    double maxError = 0;
+    for (int64_t k = 0; k < framesA[0] * qposWidth; ++k) {
+        const double reference = a[k], candidate = b[k];
+        if (!std::isfinite(reference) || !std::isfinite(candidate)) {
+            ++nonfinitePairs;
+            continue;
+        }
+        const double error = std::abs(reference - candidate);
+        maxError = std::max(maxError, error);
+        if (error > 1e-3 + 1e-3 * std::abs(reference)) withinTolerance = false;
+    }
+    if (nonfinitePairs > 0) {
+        result["error"] = "non-finite predicted qpos";
+        result["nonfinite_pairs"] = nonfinitePairs;
+    } else {
+        result["max_abs_error"] = maxError;
+        result["match"] = withinTolerance;
+    }
+    return result;
 }
 }
 int main(int argc,char** argv) {
@@ -57,25 +104,22 @@ int main(int argc,char** argv) {
             cpu->run();
             const double start=now();gpu->run();const double ms=(now()-start)*1000;
             gpuMax=std::max(gpuMax,ms);gpuSum+=ms;++count;
-            const auto& a=cpu->outputs.at("mujoco_qpos").f;const auto& b=gpu->outputs.at("mujoco_qpos").f;
-            const int64_t framesCpu=cpu->outputs.at("num_pred_frames").i.at(0),framesGpu=gpu->outputs.at("num_pred_frames").i.at(0);
-            // Only the predicted frames carry meaning; the tail of the fixed 64-frame buffer is padding.
-            double maxErr=0;bool ok=framesCpu==framesGpu && framesCpu>=2 && framesCpu<=64;
-            for(int64_t k=0;ok && k<framesCpu*36;++k) {
-                double e=std::abs(double(a[k])-b[k]);maxErr=std::max(maxErr,e);
-                if(e>1e-3+1e-3*std::abs(double(a[k])))ok=false;
-            }
-            passed=passed && ok;
-            cases.push_back({{"mode",mode},{"seed",seed},{"perturbed",perturb},{"frames_onnx",framesCpu},{"frames_engine",framesGpu},
-                             {"max_abs_error",maxErr},{"match",ok},{"engine_ms",ms}});
+            Json comparison=compareOutputs(*cpu,*gpu);
+            passed=passed && comparison.at("match").get<bool>();
+            comparison.update(Json{{"mode",mode},{"seed",seed},{"perturbed",perturb},{"engine_ms",ms}});
+            cases.push_back(std::move(comparison));
         }
         for(int k=0;k<20;++k){const double start=now();gpu->run();const double ms=(now()-start)*1000;gpuMax=std::max(gpuMax,ms);gpuSum+=ms;++count;}
         Json proof={{"passed",passed},{"precision","fp32_no_tf32"},{"source_sha256",sha256(onnx)},{"engine_sha256",engineSha},
                     {"source",onnx},{"engine",engine},{"engine_ms_mean",gpuSum/count},{"engine_ms_max",gpuMax},{"cases",cases},
                     {"scope","24 synthetic planner cases, TensorRT vs CPU ONNX Runtime on the original model; not closed-loop or physical validation"}};
         if(!transformed.empty())proof["transformed_onnx_sha256"]=sha256(transformed);
-        std::ofstream(engine+".json")<<proof.dump(2)<<'\n';
-        std::cout<<proof.dump(2)<<std::endl;
+        const std::string proofPath=engine+".json", contents=proof.dump(2);
+        std::ofstream out(proofPath);
+        out<<contents<<'\n';
+        out.close();
+        require(bool(out),"Cannot write planner proof "+proofPath);
+        std::cout<<contents<<std::endl;
         return passed?0:1;
     } catch(const std::exception& e){std::cerr<<e.what()<<std::endl;return 1;}
 }
