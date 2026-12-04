@@ -13,6 +13,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from task_marks import TaskMarks
+from dfq_feedback import AXES
 from task_tool_api import SCENE_SCHEMAS, validate_value
 from scene_data import BodyCache
 from task_observations import ObservationQueue, ObservationStream, cloud_xyz
@@ -44,6 +45,63 @@ class MarkTests(unittest.TestCase):
 
     def set_marks(self, marks, **extra):
         return self.store.set(dict(marks=marks, **extra), self.snap)
+
+    def test_live_arm_recomputes_finger_from_palm_and_independently_aged_shape(self):
+        self.set_marks([dict(name="button", position_m=[1, .3, .4], normal=[-1, 0, 0])])
+        stamp = 100_000_000_000_000
+        scene = snapshot(stamp)
+        body = scene["body"]
+        checksum = json.loads((Path(__file__).resolve().parents[1]/"config/g1_dfq_fingers.json").read_text())["source_sha256"]
+        body.update(feedback_epoch="e", joint_tick=12, sources=dict(urdf_sha256=checksum))
+        hand = dict(geometry_available=True, held=True, fresh=False, source="dfq_fc03_1546",
+                    axis_order=list(AXES), positions_raw=[1000]*6, sample_ns=str(stamp - 2_000_000_000),
+                    age_ms=2000, read_span_ms=10)
+        body["hands"] = {"right": hand}
+        palm = body["links"][0]
+        body["links"].append(dict(name="R_index_intermediate", hand_side="right",
+                                  xyz=[9, 9, 9], quat_xyzw=[0, 0, 0, 1]))
+        args = dict(names=["button"], body_time_basis="live_arm_held_shape",
+                    contact_point=dict(link="R_index_intermediate", offset_m=[.01, .002, -.003]))
+        validate_value(SCENE_SCHEMAS["get_spatial_marks"], args)
+        first = self.store.get(args, scene)["contact_point"]
+        obs = first["observation"]
+        self.assertTrue(obs["arm_fresh"] and obs["hand_shape_held"] and first["held"])
+        self.assertFalse(first["fresh"])
+        self.assertEqual((obs["joint_tick"], obs["hand_age_ms"], obs["hand_sample_ns"]), (12, 2000, hand["sample_ns"]))
+        relative = np.array(first["position_m"]) - palm["xyz"]
+        self.assertLess(np.linalg.norm(relative), .3)  # Disregard the deliberately incorrect old map finger XYZ.
+        palm.update(xyz=[.8, -.2, .45], quat_xyzw=[0, 0, np.sqrt(.5), np.sqrt(.5)])
+        body["joint_tick"] += 1
+        result = self.store.get(args, scene)
+        point = result["contact_point"]
+        self.assertEqual(point["observation"]["joint_tick"], 13)
+        expected = np.array(palm["xyz"]) + [-relative[1], relative[0], relative[2]]
+        np.testing.assert_allclose(point["position_m"], expected, atol=1e-7)
+        error = result["marks"][0]["from_contact"]
+        delta = np.array([1, .3, .4]) - expected
+        np.testing.assert_allclose(error["delta_m"], delta, atol=1e-7)
+        np.testing.assert_allclose(error["tangent_delta_m"], [0, delta[1], delta[2]], atol=1e-7)
+        self.assertAlmostEqual(error["normal_component_m"], -delta[0])
+        original = list(hand["positions_raw"])
+        hand["positions_raw"][3] = 0
+        bent = self.store.get(args, scene)["contact_point"]
+        self.assertGreater(np.linalg.norm(np.array(bent["position_m"]) - expected), .005)
+        hand["positions_raw"] = original
+        hand.update(sample_ns=str(stamp), age_ms=10, held=False, fresh=True)
+        self.assertFalse(self.store.get(args, scene)["contact_point"]["observation"]["hand_shape_held"])
+
+        for body_changes, hand_changes in [
+                (dict(joint_age_ms=351), {}), (dict(session="8"), {}), (dict(held=True), {}),
+                ({}, dict(age_ms=86_400_001)), ({}, dict(sample_ns=str(stamp-86_400_000_000_001))),
+                ({}, dict(sample_ns=str(stamp+5_000_000_000))), ({}, dict(source="command")),
+                ({}, dict(positions_raw=[1]*5)), (dict(sources=dict(urdf_sha256="wrong-model")), {})]:
+            invalid = copy.deepcopy(scene)
+            invalid["body"].update(body_changes)
+            invalid["body"]["hands"]["right"].update(hand_changes)
+            with self.subTest(body=body_changes, hand=hand_changes):
+                result = self.store.get(args, invalid)
+                self.assertIsNone(result["contact_point"]["position_m"])
+                self.assertNotIn("from_contact", result["marks"][0])
 
     def test_contact_point_offsets_and_deltas_in_pelvis_frame(self):
         self.set_marks([dict(name="target", position_m=[1, .2, .4], normal=[-1, 0, 0])])

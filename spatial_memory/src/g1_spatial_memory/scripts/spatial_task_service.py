@@ -221,19 +221,20 @@ class SpatialTasks:
     def call_scene(self, name, args):
         scene, chunks, status = self.mirror.freeze(geometry=name=='get_spatial_view')
         needs_torso = name == 'get_spatial_view' and args.get('view') in ('chest', 'depth')
-        scan_frames = []
-        if name == 'get_spatial_marks' and args.get('body_time_basis') == 'scan_aligned':
+        required_frames = []
+        basis = args.get('body_time_basis')
+        if name == 'get_spatial_marks' and basis in ('scan_aligned', 'live_arm_held_shape'):
             if args.get('frame', '').startswith('body/'):
-                scan_frames.append(args['frame'])
+                required_frames.append(args['frame'])
             if 'contact_point' in args:
                 link = args['contact_point']['link']
-                scan_frames.append(link if link.startswith('body/') else 'body/' + link)
+                required_frames.append(link if link.startswith('body/') else 'body/' + link)
         if name in ('get_spatial_view','set_spatial_marks','get_spatial_marks') and scene.get('session'):
             # Fetch a fresh pose/body pair before a new write or image. The bridge
             # refreshes at 4 Hz and one stale sample must not force an immediate
             # rejection. Wait at most 1.2 s, then execute a write once. Request
             # idempotency remains inside marks.set, including after epoch changes.
-            deadline = time.monotonic() + (1.2 if name in ('get_spatial_view','set_spatial_marks') or scan_frames else 0.)
+            deadline = time.monotonic() + (1.2 if name in ('get_spatial_view','set_spatial_marks') or required_frames else 0.)
             while True:
                 try:
                     now = self.bridge.snapshot()
@@ -263,10 +264,10 @@ class SpatialTasks:
                         try:
                             # Both transforms must be valid in this exact snapshot.
                             # A fresh pelvis alone can coincide with an unpaired finger.
-                            if scan_frames:
-                                scan = dict(now, body_time_basis='scan_aligned')
-                                for frame in scan_frames:
-                                    map_transform(frame, scan)
+                            if required_frames:
+                                measured = dict(now, body_time_basis=basis)
+                                for frame in required_frames:
+                                    map_transform(frame, measured)
                             break
                         except ValueError:
                             pass  # A newer measured link can arrive within this request's deadline.

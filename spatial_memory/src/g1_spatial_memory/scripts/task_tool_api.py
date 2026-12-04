@@ -71,12 +71,14 @@ SCENE_TOOLS = [
                'link_pose and finger hand_shape describe the same FK sample; a mark with a normal reports '
                'signed normal_component_m and tangent_distance_m. '
                'Optionally request pairs for relative vectors in metres. For historical coordinates at the scan time '
-               'use body_time_basis=scan_aligned. A default read can return a remembered link measurement for up to '
+               'use body_time_basis=scan_aligned. For a current arm with a slow hand encoder, live_arm_held_shape '
+               'requires a fresh arm and recomputes the finger from its current palm and last measured six-axis shape '
+               '(up to 24 h). Inspect arm_fresh, hand_shape_held and hand_age_ms. A default read can return a remembered link measurement for up to '
                '24 h with held=true and fresh=false while valid map poses continue. Cached map poses expire after '
                '10 s. Inspect retained_links for timestamps and age.',
                obj(dict(**TASK,names=array(NAME,0,128),frame=NAME,pairs=array(array(NAME,2,2),0,32),diagnostics=BOOL,
                         contact_point=obj(dict(link=NAME,offset_m=VEC),['link','offset_m']),
-                        body_time_basis=choices('live','scan_aligned')))),
+                        body_time_basis=choices('live','scan_aligned','live_arm_held_shape')))),
     descriptor('remove_spatial_marks','Remove named marks in this task. A mark with dependent children must be removed together with them or retained.',
                obj(dict(**WRITE,names=array(NAME,1,32),dependents=choices('reject','cascade','freeze')),['names'])),
 ]

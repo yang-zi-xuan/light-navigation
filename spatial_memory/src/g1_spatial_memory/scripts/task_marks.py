@@ -7,6 +7,7 @@ The service owns observation provenance: clients cannot submit historical pool
 points through set() as though they were fresh scans.
 """
 import copy
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -20,6 +21,7 @@ import numpy as np
 from scene_data import FEEDBACK_HOLD_S, MAP_POSE_HOLD_S
 
 from body_kinematics import inverse, pose_json, quaternion, transform
+from dfq_feedback import AXES, MAX_AGE_NS, PAIR_NS, FingerModel
 from task_surface import SurfaceObservation
 
 
@@ -105,7 +107,54 @@ def rigid_fit(local, measured, previous):
         return None, dict(status=str(error))
 
 
-def map_transform(frame, snapshot):
+@lru_cache(maxsize=1)
+def query_finger_model(checksum):
+    scripts = Path(__file__).resolve()
+    path = scripts.parents[1]/"config/g1_dfq_fingers.json"
+    if not path.is_file():
+        path = scripts.parents[2]/"share/g1_spatial_memory/config/g1_dfq_fingers.json"
+    try:
+        return FingerModel(path, checksum)
+    except (OSError, ValueError) as error:
+        raise ValueError("finger_model_unavailable_or_mismatched") from error
+
+
+def current_palm_finger(frame, snapshot, side, retained):
+    """Solve from this snapshot's measured palm and an independently dated encoder sample."""
+    body = snapshot["body"]
+    hand = body["hands"][side]
+    raw = hand.get("positions_raw")
+    if (side not in ("left", "right") or not hand.get("geometry_available")
+            or not (hand.get("held") or hand.get("fresh"))
+            or hand.get("source") not in ("dfq_fc03_1546", "dfq_broker_state")
+            or tuple(hand.get("axis_order") or ()) != AXES or not isinstance(raw, (tuple, list))
+            or len(raw) != 6 or any(type(value) is not int or not 0 <= value <= 1000 for value in raw)):
+        raise ValueError("measured_hand_shape_unavailable")
+    stamp, pose, current = int(hand["sample_ns"]), int(body["pose_ns"]), int(snapshot["pose_ns"])
+    age, span = float(hand["age_ms"]), float(hand["read_span_ms"])
+    if (stamp <= 0 or not 0 <= age <= FEEDBACK_HOLD_S * 1000 or not 0 <= span <= 250
+            or max(pose, current) - stamp > FEEDBACK_HOLD_S * 1e9):
+        raise ValueError("hand_shape_expired_or_unavailable")
+    paired = abs(stamp - current) + span * 500_000 <= PAIR_NS
+    reused = bool(hand.get("held") or not hand.get("fresh") or not paired or age * 1e6 > MAX_AGE_NS)
+    if reused and stamp > pose:
+        raise ValueError("future_hand_shape")
+    palm_name = ("L_" if side == "left" else "R_") + "hand_base_link"
+    palms = [row for row in body["links"] if row.get("name") == palm_name and not row.get("hand_side")]
+    if len(palms) != 1:
+        raise ValueError("current_palm_unavailable")
+    model = query_finger_model(body["sources"]["urdf_sha256"])
+    _, links = model.chain(side, raw, palms[0])
+    link = next((row for row in links if row["name"] == frame[5:]), None)
+    if link is None:
+        raise ValueError("finger_not_in_verified_model")
+    if reused and retained is not None:
+        retained[frame] = dict(component="hand_shape", arm_fresh=True, hand_side=side,
+                               hand_sample_ns=str(stamp), hand_age_ms=age, palm_link=palm_name)
+    return transform(link["xyz"], link["quat_xyzw"])
+
+
+def map_transform(frame, snapshot, retained=None):
     """Return T_map_frame using the same bounded snapshot for an entire query."""
     if not isinstance(frame, str) or not frame:
         raise ValueError("unsupported_frame")
@@ -136,6 +185,8 @@ def map_transform(frame, snapshot):
         link = links[0]
         side = link.get("hand_side")
         if side:
+            if snapshot.get("body_time_basis") == "live_arm_held_shape":
+                return current_palm_finger(frame, snapshot, side, retained)
             hand = body.get("hands", {}).get(side, {})
             span = float(hand["read_span_ms"]) * 1e6
             if (hand.get("held") or not hand.get("fresh") or not hand.get("geometry_available") or not 0 <= span <= 250_000_000
@@ -149,7 +200,7 @@ def map_transform(frame, snapshot):
 def read_transform(frame, snapshot, retained):
     """Use bridge-approved display geometry as remembered data only in default reads."""
     try:
-        return map_transform(frame, snapshot)
+        return map_transform(frame, snapshot, retained)
     except ValueError:
         if retained is None or not frame.startswith("body/") or snapshot.get("body_time_basis") != "live":
             raise
@@ -245,6 +296,9 @@ def query_contact_point(spec, snapshot, output_matrix, frame_error, frame_observ
         # can refer to a different shape even if the wrist tick is unchanged.
         observation["hand_shape"] = {key: copy.deepcopy(hand[key]) for key in
                                      ("axis_order", "positions_raw", "source", "mapping") if key in hand}
+        if snapshot.get("body_time_basis") == "live_arm_held_shape":
+            observation.update(arm_fresh=True, hand_shape_held="body/" + link in (retained or {}),
+                               fk_basis="current_palm_measured_hand_shape")
         if "position_basis" in row:
             observation["position_basis"] = row["position_basis"]
     return dict(output, status="remembered" if retained else "observed", fresh=not retained,
@@ -380,7 +434,7 @@ class TaskMarks:
             raise ValueError("invalid names")
         frame = args.get("frame", "map")
         basis = args.get("body_time_basis", "live")
-        if basis not in ("live", "scan_aligned"):
+        if basis not in ("live", "scan_aligned", "live_arm_held_shape"):
             raise ValueError("invalid body_time_basis")
         snapshot = dict(snapshot, body_time_basis=basis)
         result = dict(status="ok", task=task, revision=str(data["revision"]), session=snapshot.get("session"), frame=frame, marks=[])
@@ -428,8 +482,9 @@ class TaskMarks:
                     if normal is not None:
                         axis = np.asarray(output["normal"])
                         along = float(delta @ axis)
-                        output["from_contact"].update(normal_component_m=along,
-                                                      tangent_distance_m=float(np.linalg.norm(delta - along * axis)))
+                        tangent = delta - along * axis
+                        output["from_contact"].update(normal_component_m=along, tangent_delta_m=tangent.tolist(),
+                                                      tangent_distance_m=float(np.linalg.norm(tangent)))
             except ValueError as error:
                 output["reason"] = str(error)
             result["marks"].append(output)
