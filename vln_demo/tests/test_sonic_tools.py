@@ -139,6 +139,7 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sonic.hands["left"]["request_id"], result["command_id"])
         self.assertEqual((await self.tool("robot_query", {"request_id": "hand1"}))["status"], "tracking")
         self.sonic.requests[result["command_id"]].update(status="reached", reason="measured_joint_fk")
+        self.sonic.hands["left"]["feedback_sample_tick"] = 2
         reached = await self.tool("robot_query", {"request_id": "hand1"})
         self.assertTrue(reached["completed"])
         self.assertEqual(reached["feedback"]["feedback_source"], "joint_fk")
@@ -203,6 +204,52 @@ class SonicToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("feedback", different_goal)
         self.assertNotIn("tracking_comparison", different_goal)
         self.assertNotIn("position_residual_m", different_goal)
+
+    async def test_reach_requires_a_hardware_sample_without_transport_failure(self):
+        accepted = await self.tool("robot_arm_move", self.args())
+        lookup = {"request_id": "hand1"}
+        hand = self.sonic.hands["left"]
+        self.sonic.requests[accepted["command_id"]].update(status="reached", reason="measured_joint_fk")
+        for tick in (None, True, -1, 2**32):
+            hand["feedback_sample_tick"] = tick
+            result = await self.tool("robot_query", lookup)
+            self.assertFalse(result["completed"])
+            self.assertTrue(result["current_status_unknown"])
+        hand["feedback_sample_tick"] = 36
+        self.assertFalse((await self.tool("robot_query", lookup))["completed"])
+        hand["feedback_sample_tick"] = 37
+        self.assertTrue((await self.tool("robot_query", lookup))["completed"])
+
+    async def test_regressed_tick_never_establishes_motion_or_reach(self):
+        accepted = await self.tool("robot_arm_move", self.args())
+        lookup = {"request_id": "hand1"}
+        hand = self.sonic.hands["left"]
+        hand["measured_pose"].update(frame_id="pelvis", reference_point="sonic_palm")
+        hand["feedback_sample_tick"] = 104
+        await self.tool("robot_query", lookup)
+        hand["feedback_sample_tick"] = 101
+        regressed = await self.tool("robot_query", lookup)
+        self.assertTrue(regressed.get("current_status_unknown"))
+        self.assertNotIn("tracking_comparison", regressed)
+        self.sonic.requests[accepted["command_id"]].update(status="reached", reason="measured_joint_fk")
+        for tick in (102, 104, 104 + 2**31):
+            hand["feedback_sample_tick"] = tick
+            self.assertFalse((await self.tool("robot_query", lookup))["completed"])
+        hand["feedback_sample_tick"] = 105
+        self.assertTrue((await self.tool("robot_query", lookup))["completed"])
+        self.assertEqual(sum(row["op"] == "arm_move" for row in self.sonic.calls), 1)
+
+    async def test_cached_tracking_frame_cannot_newly_confirm_reached(self):
+        accepted = await self.tool("robot_arm_move", self.args())
+        lookup = {"request_id": "hand1"}
+        hand = self.sonic.hands["left"]
+        hand["feedback_sample_tick"] = 913
+        self.assertEqual((await self.tool("robot_query", lookup))["status"], "tracking")
+        self.sonic.requests[accepted["command_id"]].update(status="reached", reason="measured_joint_fk")
+        self.assertFalse((await self.tool("robot_query", lookup))["completed"])
+        hand["feedback_sample_tick"] = 914
+        self.assertTrue((await self.tool("robot_query", lookup))["completed"])
+        self.assertTrue((await self.tool("robot_query", lookup))["completed"])
 
     async def test_reference_limit_only_from_current_matching_request(self):
         accepted = await self.tool("robot_arm_move", self.args())

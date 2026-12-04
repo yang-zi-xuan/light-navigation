@@ -69,6 +69,11 @@ def transport(payload, timeout_ms=4500):
         sock.close(0)
 
 
+def _joint_sample_tick(feedback):
+    tick = (feedback or {}).get("feedback_sample_tick")
+    return tick if type(tick) is int and 0 <= tick < 2**32 else None
+
+
 def compact_state(state):
     keys = ("ok", "error", "ready", "status", "reason", "pose", "frame_id", "units",
             "map_session_id", "bridge_session_id", "control_epoch", "manual_latched",
@@ -1866,6 +1871,9 @@ class RobotRuntime:
                 or measured.get("request_id") != record["wire_id"]):
             measured = None
         physical_feedback = reply.get("shadow") is False and receipt["shadow"] is False
+        physical_arm = record["backend"] == "sonic_arm" and receipt["shadow"] is False
+        prior_tick = _joint_sample_tick(receipt.get("feedback"))
+        tick = _joint_sample_tick(measured)
         query_error = reply.get("error") or "sonic_request_not_observed"
         if ((status == "reached" or status == "tracking" and receipt.get("feedback"))
                 and record["backend"] == "sonic_arm" and not receipt["shadow"]
@@ -1873,21 +1881,30 @@ class RobotRuntime:
                      or (measured or {}).get("feedback_source") != "joint_fk")):
             remotely_tracked = None
             query_error = "sonic_joint_feedback_unavailable"
+        if remotely_tracked is not None and physical_arm and status in ("tracking", "reached"):
+            # Socket success alone says nothing about the order of LowState frames.
+            # Once a tagged sample was seen, preserve it as the recovery anchor.
+            if tick is None and (status == "reached" or prior_tick is not None):
+                remotely_tracked = None
+                query_error = "sonic_joint_tick_unavailable"
+            elif tick is not None and prior_tick is not None:
+                delta = (tick - prior_tick) % 2**32
+                if delta >= 2**31 or (delta == 0 and status == "reached" and not receipt.get("completed")):
+                    remotely_tracked = None
+                    query_error = "awaiting_new_joint_feedback"
         save_gap = False
-        if remotely_tracked is None and record["backend"] == "sonic_arm" and receipt["shadow"] is False:
+        if remotely_tracked is None and physical_arm:
             if "resume_after_tick" not in record:
-                prior = (receipt.get("feedback") or {}).get("feedback_sample_tick")
-                record["resume_after_tick"] = prior if type(prior) is int and 0 <= prior < 2**32 else None
+                record["resume_after_tick"] = prior_tick
                 save_gap = True
         elif "resume_after_tick" in record and status in ("accepted", "tracking", "reached"):
             # A status socket can recover before a joint sample does. Keep the
             # request alive, but do not certify the last sample twice. LowState
             # tick is uint32; half-range ordering permits a normal wrap.
             anchor = record["resume_after_tick"]
-            tick = (measured or {}).get("feedback_sample_tick")
             usable = (physical_feedback and reply.get("ready") is True
                       and (measured or {}).get("feedback_source") == "joint_fk"
-                      and type(tick) is int and 0 <= tick < 2**32)
+                      and tick is not None)
             if usable and anchor is not None and 0 < (tick - anchor) % 2**32 < 2**31:
                 del record["resume_after_tick"]
             else:
