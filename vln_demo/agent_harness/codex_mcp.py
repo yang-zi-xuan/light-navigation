@@ -91,8 +91,7 @@ def create_server(runtime):
                        for frame in images)
         return CallToolResult(content=content, isError=not bool(data.get("ok")))
 
-    return Server("longan-robot", version="1.0.0", instructions=read_manual(controller=runtime.controller)
-                  + "\n会话中运控切换后，按最新工具清单和工具回执 controller_transition.instructions 中的说明操作。",
+    return Server("longan-robot", version="1.0.0", instructions=read_manual(controller=runtime.controller),
                   lifespan=lifespan,
                   get_tool_input_schema=lambda name: (getattr(runtime, "tools", None) or TOOLS).get(name, {}).get("inputSchema"),
                   on_list_tools=list_tools, on_call_tool=call_tool)
