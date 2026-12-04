@@ -117,7 +117,7 @@ def main():
                 odom = Odometry()
                 odom.header.stamp = node.get_clock().now().to_msg()
                 odom.header.frame_id = "map"
-                odom.child_frame_id = "g1_lidar_base"
+                odom.child_frame_id = "g1_base_link"
                 odom.pose.pose.orientation.w = 1.0
                 odom_pub.publish(odom)
                 next_odom_at = now + 0.02

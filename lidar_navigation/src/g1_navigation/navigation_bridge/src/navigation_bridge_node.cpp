@@ -136,11 +136,14 @@ public:
     const auto sonic_socket = declare_parameter<std::string>("sonic.socket_path", "/tmp/g1_sonic_outlet.sock");
     if (sonic_enabled) {
       sonic_ = std::make_unique<sonic::Client>(sonic_socket);
-      sonic_started_ros_ns_ = get_clock()->now().nanoseconds();
+      sonic_goal_floor_ros_ns_ = get_clock()->now().nanoseconds();
       sonic_goal_sub_ = create_subscription<plan_interfaces::msg::NavigationGoal>(
         "/g1/navigation/active_goal", rclcpp::QoS(1).reliable().transient_local(),
         [this](const plan_interfaces::msg::NavigationGoal::ConstSharedPtr goal) {
-          if (sonic_goal_ && stampNanoseconds(goal->header.stamp) <= stampNanoseconds(sonic_goal_->header.stamp))
+          const auto emitted = stampNanoseconds(goal->header.stamp);
+          const auto now_ros_ns = get_clock()->now().nanoseconds();
+          if (emitted <= sonic_goal_floor_ros_ns_ || (emitted - now_ros_ns) * 1e-9 > header_future_tolerance_s_ ||
+              (sonic_goal_ && emitted <= stampNanoseconds(sonic_goal_->header.stamp)))
             return;
           const bool map_changed = sonic_goal_ && goal->session_id != sonic_goal_->session_id;
           const bool changed = !sonic_goal_ || map_changed ||
@@ -148,8 +151,7 @@ public:
           sonic_goal_ = goal;
           if (changed || !goal->active) sonic_route_at_ = 0;
           if (changed) {
-            const auto emitted = stampNanoseconds(goal->header.stamp);
-            sonic_goal_fenced_ = !sonicStatusReady() || !sonicWalkingAvailable() || emitted < sonic_started_ros_ns_;
+            sonic_goal_fenced_ = !control_enabled_ || !sonicStatusReady() || !sonicWalkingAvailable();
           }
           if (map_changed) {
             if (sonic_step_.active()) sendSonicVelocity({}, "direct");
@@ -179,9 +181,11 @@ public:
         [this](const plan_interfaces::msg::NavigationControl::SharedPtr value) {
           // This is an explicit pause/enable state, without a heartbeat lease.
           // Missing control messages and diagnostic SDK state do not deny output.
+          const bool was_enabled = control_enabled_;
           control_enabled_ = value->enabled;
           if (sonic_) {
             if (!control_enabled_) stopSonic("navigation_paused");
+            else if (!was_enabled) fenceSonicRoute();
             return;
           }
           IpcCommand control;
@@ -205,7 +209,10 @@ public:
         if (sonic_) {
           pollSonic();
           reply->success = sonicStatusReady();
-          if (reply->success) control_enabled_ = true;
+          if (reply->success && !control_enabled_) {
+            fenceSonicRoute();
+            control_enabled_ = true;
+          }
           reply->message = reply->success ? "SONIC bridge resumed; submit a new motion request" :
             "SONIC requires fresh feedback and a neutral handheld before the physical rearm";
           publishBridgeState();
@@ -405,7 +412,8 @@ private:
   {
     const auto stamp = stampNanoseconds(message.header.stamp);
     const auto now = steadyNs();
-    const auto age = (get_clock()->now().nanoseconds() - stamp) * 1e-9;
+    const auto age_ns = get_clock()->now().nanoseconds() - stamp;
+    const auto age = age_ns * 1e-9;
     if (stamp <= sonic_odom_stamp_ || message.header.frame_id != "map" ||
         message.child_frame_id != "g1_base_link" || age < -0.05 || age > 0.25) {
       standing_evidence_.clear();
@@ -428,19 +436,17 @@ private:
          std::abs(sonic::wrap(yaw-sonic_odom_.yaw)) > .35)) {
       sonic_step_.interrupt("odometry_discontinuity", wallNs());
       standing_evidence_.clear();
-      sonic_route_at_ = 0;
-      sonic_goal_fenced_ = true;
-      sonic_barrier_ = wallNs();
+      fenceSonicRoute();
       sendSonicVelocity({}, "direct");
     }
     sonic_odom_stamp_ = stamp;
-    sonic_odom_ = {p.x, p.y, yaw, speed, std::abs(w.z), now};
+    // Direct motion and standing evidence share the measured pose's age. Time
+    // spent in transport already consumes part of the 250 ms freshness budget.
+    sonic_odom_ = {p.x, p.y, yaw, speed, std::abs(w.z), now - std::max<int64_t>(0, age_ns)};
     if (age < 0 || age > .15) {
       standing_evidence_.clear();
     } else {
-      auto measured = sonic_odom_;
-      measured.received -= static_cast<std::int64_t>(age * 1e9);
-      standing_evidence_.observe(measured);
+      standing_evidence_.observe(sonic_odom_);
     }
   }
 
@@ -458,10 +464,8 @@ private:
         !std::isfinite(message.v_x) || !std::isfinite(message.v_y) || !std::isfinite(message.v_yaw)) {
       ++rejected_invalid_;
       if (sonic_route_at_) {
-        sonic_goal_fenced_ = true;
-        sonic_barrier_ = wallNs();
+        fenceSonicRoute();
       }
-      sonic_route_at_ = 0;
       return;
     }
     if (sonic_step_.active()) {++preempted_; return;}
@@ -524,10 +528,10 @@ private:
     const bool now_stationary = could_walk && !sonicWalkingAvailable();
     if (prior_ready && (!sonicStatusReady() || now_stationary || old_epoch != sonic_status_["motion_epoch"] ||
         old_boot != sonic_status_["boot_id"])) {
-      sonic_goal_fenced_ = true;
-      sonic_route_at_ = 0;
+      fenceSonicRoute();
       sonic_step_.interrupt(now_stationary ? "sonic_stationary_only" : "sonic_control_epoch_changed", wallNs());
-      sonic_barrier_ = wallNs();
+    } else if (sonicStatusReady() && sonicWalkingAvailable() && (!prior_ready || !could_walk)) {
+      fenceSonicRoute();
     }
   }
 
@@ -547,11 +551,19 @@ private:
     return sonic_->request(request)["ok"].asBool();
   }
 
-  bool stopSonic(const char *reason)
+  void fenceSonicRoute()
   {
+    // Queue goals use ROS time; the observer's restore barrier uses wall time.
+    // A delayed goal created before a stop must not reopen the velocity outlet.
+    sonic_goal_floor_ros_ns_ = get_clock()->now().nanoseconds();
     sonic_barrier_ = wallNs();
     sonic_goal_fenced_ = true;
     sonic_route_at_ = 0;
+  }
+
+  bool stopSonic(const char *reason)
+  {
+    fenceSonicRoute();
     sonic_step_.interrupt(reason, sonic_barrier_);
     Json::Value request(Json::objectValue);
     request["op"] = "stop";
@@ -576,17 +588,13 @@ private:
       return;
     }
     if (sonic_route_at_ && now - sonic_route_at_ > 170000000) {
-      sonic_route_at_ = 0;
-      sonic_goal_fenced_ = true;
-      sonic_barrier_ = wallNs();
+      fenceSonicRoute();
     }
     if (control_enabled_ && sonic_route_at_) {
       sonic_route_moving_ = std::hypot(sonic_route_.x, sonic_route_.y) > 0 || sonic_route_.yaw != 0;
       if (!sendSonicVelocity(sonic_route_, "navigation")) {
         ++send_failures_;
-        sonic_route_at_ = 0;
-        sonic_goal_fenced_ = true;
-        sonic_barrier_ = wallNs();
+        fenceSonicRoute();
       }
     } else if (sonic_route_moving_) {
       sonic_route_moving_ = false;
@@ -777,7 +785,7 @@ private:
   rclcpp::Subscription<plan_interfaces::msg::NavigationGoal>::SharedPtr sonic_goal_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sonic_odom_sub_;
   std::int64_t sonic_status_at_{}, sonic_last_poll_{}, sonic_route_at_{}, sonic_odom_stamp_{};
-  std::int64_t sonic_started_ros_ns_{}, sonic_barrier_{wallNs()};
+  std::int64_t sonic_goal_floor_ros_ns_{}, sonic_barrier_{wallNs()};
   bool sonic_goal_fenced_{true}, sonic_route_moving_{false};
   EncoderConfig config_;
   double input_header_max_age_s_{0.25};
