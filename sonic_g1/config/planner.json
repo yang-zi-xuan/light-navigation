@@ -41,6 +41,7 @@
   "target_speed": 0.6,
   "target_turn": 3.0,
   "planner": "../models/planner_sonic.onnx",
+  "planner_engine": "../models/planner_sonic_fp32.plan",
   "xml": "../kinematics/g1.xml",
   "button_target": [
     0.39694,
