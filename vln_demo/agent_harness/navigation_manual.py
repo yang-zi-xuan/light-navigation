@@ -53,7 +53,7 @@ def read_manual_source() -> str:
     return MANUAL_PATH.read_text(encoding="utf-8")
 
 
-def active_tags(camera: str | None = None, controller: str | None = None) -> tuple:
+def active_tags(camera: str | None = None) -> tuple:
     """Tags switched on for the selected Pocket camera."""
     camera = camera or _sibling("pocket_camera").active_pocket_camera()
     if camera not in CAMERAS:
@@ -78,14 +78,14 @@ def _filtered(text: str, tags: tuple) -> str:
     return "".join(kept)
 
 
-def filter_manual(text: str, camera: str, controller: str | None = None) -> str:
-    """``text`` as one configuration reads it; the active controller when none is given."""
-    return _filtered(text, active_tags(camera, controller))
+def filter_manual(text: str, camera: str) -> str:
+    """Return the manual for the selected camera."""
+    return _filtered(text, active_tags(camera))
 
 
-def read_manual(camera: str | None = None, controller: str | None = None) -> str:
-    """The manual the model receives, for the active (or given) camera and controller."""
-    return _filtered(read_manual_source(), active_tags(camera, controller))
+def read_manual(camera: str | None = None) -> str:
+    """Return the manual for the active or given camera."""
+    return _filtered(read_manual_source(), active_tags(camera))
 
 
 @lru_cache(maxsize=16)
@@ -101,9 +101,9 @@ def _sections(text: str) -> dict[str, str]:
     return result
 
 
-def section(title: str, camera: str | None = None, controller: str | None = None) -> str:
+def section(title: str, camera: str | None = None) -> str:
     """Select a section of the current MCP navigation manual."""
-    return _sections(read_manual(camera, controller))[title]
+    return _sections(read_manual(camera))[title]
 
 
 @lru_cache(maxsize=16)
@@ -130,5 +130,5 @@ def _tool_descriptions(text: str) -> dict[str, str]:
     return descriptions
 
 
-def tool_description(name: str, camera: str | None = None, controller: str | None = None) -> str:
-    return _tool_descriptions(read_manual(camera, controller))[name]
+def tool_description(name: str, camera: str | None = None) -> str:
+    return _tool_descriptions(read_manual(camera))[name]

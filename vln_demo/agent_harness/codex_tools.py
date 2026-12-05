@@ -1,7 +1,5 @@
 """Model-facing LightNav tool schemas shared by the MCP server and CLI."""
 
-import math
-
 from jsonschema import Draft202012Validator
 
 from .navigation_manual import tool_description

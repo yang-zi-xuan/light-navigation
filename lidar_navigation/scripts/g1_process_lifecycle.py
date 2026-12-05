@@ -184,16 +184,6 @@ def shutdown_owned(root):
     print('本工作区雷达实例已停止。', flush=True)
 
 
-def clear_controller_selection(root):
-    """Forget the controller this owner was started with (see controller_selection.py)."""
-    path = Path(root).resolve() / 'runtime' / 'controller.json'
-    try:
-        if json.loads(path.read_text(encoding='utf-8')).get('owner_pid') == os.getpid():
-            path.unlink()
-    except (OSError, ValueError, AttributeError):
-        pass
-
-
 def run_owned(root, command, startup_lock_fd=None, companion=None):
     if command and command[0] == '--':
         command = command[1:]
@@ -208,11 +198,7 @@ def run_owned(root, command, startup_lock_fd=None, companion=None):
         if old_owner and old_owner.start_time == old['start_time'] and old_owner.state not in {'Z', 'X'}:
             raise RuntimeError('存在仍活动的雷达 owner，拒绝覆盖其身份。')
         for token in owner_tokens(old):
-            if os.environ.get('G1_SONIC_SPLIT_RADAR') == '1':
-                if owned_processes(old, token):
-                    raise RuntimeError('旧雷达或运动桥仍有子进程，请先退出旧实例。')
-            else:
-                stop_owned_children(old, token=token)
+            stop_owned_children(old, token=token)
     owner = read_process(os.getpid())
     state = dict(root=root, uid=os.getuid(), pid=os.getpid(), start_time=owner.start_time,
                  token=uuid.uuid4().hex, phase='starting', attempt=0)
@@ -341,7 +327,6 @@ def run_owned(root, command, startup_lock_fd=None, companion=None):
         current = read_owned_state(root)
         if current and current['token'] == state['token']:
             owned_state_path(root).unlink(missing_ok=True)
-        clear_controller_selection(root)
     return result
 
 

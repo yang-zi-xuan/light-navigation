@@ -25,24 +25,18 @@ int main()
   gate.remote(0, .2F, 0, 0, t + 1);
   check(!gate.ready(t + 1) && !gate.accept(packet(3), t + 1), "actual handheld input wins");
   check(!gate.resume(t + 2), "explicit resume cannot override an active handheld");
-  gate.setEnabled(true);
-  check(!gate.ready(t + 2), "enable state cannot override an active handheld");
   gate.remote(0, 0, 0, 0, t + 3);
   check(gate.ready(t + 3), "neutral handheld releases physical priority");
   check(gate.accept(packet(4), t + 4), "post-release commands need no epoch or SDK status handshake");
 
-  gate.setEnabled(false);
+  gate.pause();
   check(!gate.ready(t + 5) && !gate.accept(packet(5), t + 5), "explicit pause blocks automatic output");
   gate.tick(t + 30000000000LL);
   check(!gate.ready(t + 30000000000LL), "explicit pause persists without a manager heartbeat");
-  gate.setEnabled(false);
+  gate.pause();
   check(gate.status(t + 30000000000LL).flags & Paused, "repeated pause is a persistent state assignment");
   check(gate.resume(t + 30000000001LL), "explicit resume requires no expected epoch");
   check(gate.accept(packet(6), t + 30000000002LL), "resume permits ordinary valid commands");
-  gate.setEnabled(false);
-  gate.setEnabled(true);
-  gate.setEnabled(true);
-  check(gate.ready(t + 30000000003LL), "repeated enable does not require or renew a lease");
 
   ManualGate expiry(400, true);
   expiry.remote(.4F, 0, 0, 0, t);
@@ -57,25 +51,6 @@ int main()
   check(expiry.status(t + 600000001).reason == GateReason::InvalidRemote, "invalid handheld is reported");
   expiry.tick(t + 1100000002);
   check(expiry.ready(t + 1100000002), "invalid physical input does not outlive its bounded sample lifetime");
-
-  // A held controller blocks output; only an explicit resume lifts it, and only
-  // when the controller can walk again.
-  ManualGate hold(450, true);
-  hold.setHolding(true);
-  check(!hold.ready(t) && !hold.accept(packet(), t), "a controller hold blocks ordinary commands");
-  check(!hold.resume(t + 1), "resume is refused while the controller is held");
-  check((hold.status(t + 1).flags & Holding) && hold.status(t + 1).reason == GateReason::Holding,
-        "the hold is reported");
-  hold.setHolding(false);
-  check(hold.ready(t + 2) && hold.accept(packet(2), t + 2), "releasing the hold without a resume restores output");
-  hold.setHolding(false);
-  check(hold.resume(t + 3) && hold.ready(t + 3), "resume works once the controller can walk again");
-  hold.setEnabled(false);
-  hold.setHolding(true);
-  hold.setEnabled(true);
-  check(!hold.ready(t + 4), "enabling does not lift a controller hold");
-  hold.setHolding(false);
-  check(hold.ready(t + 5), "only the hold kept output off");
 
   ManualGate multi(500, true);
   multi.remote({.5F, 0, 0, 0, 0}, RemoteSource::LowState, t);
@@ -114,10 +89,15 @@ int main()
   check(!validIpcCommand(invalid), "finite axis validation remains");
   auto buttons = packet(); buttons.keys = 1;
   check(!gate.accept(buttons, t), "automatic output does not synthesize handheld buttons");
-  for (const auto kind : {IpcKind::Pause, IpcKind::Enable, IpcKind::Clear, IpcKind::Resume, IpcKind::Status}) {
+  for (const auto kind : {IpcKind::Pause, IpcKind::Resume, IpcKind::Status}) {
     auto operation = packet(); operation.kind = kind;
     check(validIpcCommand(operation), "explicit operation is a valid IPC frame");
     check(!gate.accept(operation, t), "operation frames cannot be published as joystick commands");
+  }
+  for (std::uint16_t kind = 5; kind <= 13; ++kind) {
+    auto unsupported = packet();
+    unsupported.kind = static_cast<IpcKind>(kind);
+    check(!validIpcCommand(unsupported), "retired operation kinds are rejected by the SDK bridge");
   }
   std::cout << "manual priority and explicit pause tests passed; no identity or heartbeat permit\n";
 }

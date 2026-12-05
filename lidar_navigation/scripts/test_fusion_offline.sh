@@ -17,7 +17,6 @@ for package in navigation_bridge mpc_tracking; do
 done
 python3 scripts/test_navigation_launch_config.py
 python3 scripts/test_navigation_install.py
-python3 scripts/test_controller_selection.py
 python3 scripts/test_fusion_startup.py
 cd "$ROOT/../vln_demo"
 export OPENAI_API_KEY=offline-test-key OPENAI_BASE_URL=http://127.0.0.1:9/v1

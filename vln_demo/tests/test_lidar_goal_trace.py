@@ -8,7 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PIL import Image, ImageDraw
-from agent_harness.navigation_manual import section
+from agent_harness.lidar_fused import SELECTION_GUIDANCE
 from agent_harness.lidar_goal_trace import (
     MODEL_TARGET, SNAPSHOT_ACTIVE, SNAPSHOT_START, GoalOverlayUnavailable,
     render_goal_overlay, snapshot_start, _textbbox,
@@ -60,7 +60,7 @@ class LidarGoalTraceTests(unittest.TestCase):
         self.assertEqual(details["status"], "accepted")
         self.assertTrue(details["accepted_is_not_arrival"])
         self.assertTrue(any("不是避障规划路径" in line for line in details["legend_lines"]))
-        self.assertIn(section("雷达图说明"), details["legend_lines"])
+        self.assertIn(SELECTION_GUIDANCE, details["legend_lines"])
         self.assertNotIn("Pocket", "\n".join(details["legend_lines"]))
 
     def test_negative_world_coordinates_keep_the_same_orientation(self):

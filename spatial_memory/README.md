@@ -84,4 +84,4 @@ py -3.13 scripts/sync_official_model.py C:/Users/23896/Desktop/study/G1_of_Astra
 
 旧独立空间启动脚本已逐份备份后移除。存量三个 systemd 单元通过 runtime drop-in 更新内部运行命令，`daemon-reload` 不重启当前进程。旧纯定位单元仅保留可恢复运行体，后续定位使用正常导航入口。迁移证据、PID 与会话核对和原文件备份位于忽略的 `.runtime/spatial-task-validation` 及 `.migration_backups`。
 
-入口测试使用临时 checkout、假 ROS 命令、隔离锁和伪服务，覆盖默认接入、重复启动、所有权、失败回滚及两条 SONIC 启动顺序。构建与 MCP 只读查询另有实测。当前现场定位组合启动没有重新执行，已有地图保持运行；不能把隔离测试视作新的实机运动验收。
+入口测试使用临时 checkout、假 ROS 命令、隔离锁和伪服务，覆盖默认接入、重复启动、所有权、失败回滚及已有定位实例的复用。构建与 MCP 只读查询另有实测。当前现场定位组合启动没有重新执行，已有地图保持运行；不能把隔离测试视作新的实机运动验收。

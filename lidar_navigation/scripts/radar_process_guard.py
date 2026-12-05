@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Stop competing G1 radar stacks before launch; never signal process groups."""
+"""Check for competing localization, navigation and motion processes."""
 import argparse
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import shlex
-import signal
 import subprocess
-import time
 
 
 RADAR_NODES = {
@@ -123,7 +121,7 @@ def scan_processes():
     return result
 
 
-def select_targets(processes, current_uid, protected, domain='0', *, radar_only=False):
+def select_targets(processes, current_uid, protected, domain='0'):
     targets = {}
     children = {}
     for process in processes.values():
@@ -170,8 +168,6 @@ def select_targets(processes, current_uid, protected, domain='0', *, radar_only=
             continue
         if process.uid != current_uid:
             raise PermissionError('其他用户的雷达仍在运行，拒绝并行启动，PID: '+str(pid))
-        if process.split_role == 'motion' and radar_only:
-            continue
         if process.split_role:
             component = 'SONIC 运控' if process.split_role == 'motion' else '雷达导航'
             raise RuntimeError('独立'+component+'终端已在运行，PID: '+str(pid))
@@ -195,66 +191,6 @@ def select_targets(processes, current_uid, protected, domain='0', *, radar_only=
                 targets[pid] = process
                 changed = True
     return targets
-
-
-def send_signal(process, number):
-    current = read_process(process.pid)
-    if current and current.start_time == process.start_time and current.uid == process.uid:
-        try:
-            os.kill(process.pid, number)
-        except ProcessLookupError:
-            pass
-
-
-def stop_conflicts(scan, send, clock, sleep, uid, protected, grace=(6, 3, 1),
-                   domain='0', announce=print):
-    tracked = {}
-
-    def refresh():
-        processes = scan()
-        targets = select_targets(processes, uid, protected, domain)
-        for identity, old in tracked.items():
-            current = processes.get(old.pid)
-            if (current and current.start_time == old.start_time and current.uid == uid
-                    and current.state not in {'Z', 'X'}):
-                targets[current.pid] = current
-        tracked.update({(p.pid, p.start_time): p for p in targets.values()})
-        return targets
-
-    pending = refresh()
-    if not pending:
-        announce('雷达启动检查：没有其他冲突雷达。')
-        return
-    announce('正在关闭冲突雷达链路，PID: '+','.join(map(str, sorted(pending))))
-    for number, timeout in zip((signal.SIGINT, signal.SIGTERM, signal.SIGKILL), grace):
-        sent = set()
-        deadline = clock()+timeout
-        while True:
-            pending = refresh()
-            if not pending:
-                # Catch a launcher respawning a child during shutdown.
-                sleep(.2)
-                if not refresh():
-                    announce('冲突雷达已退出，可以启动当前工作区。')
-                    return
-                pending = refresh()
-            for process in pending.values():
-                identity = (process.pid, process.start_time)
-                # Let the owner relay the first SIGINT normally; do not send
-                # duplicate interrupts to every ROS child at the same time.
-                if number == signal.SIGINT and process.ppid in pending:
-                    continue
-                if identity not in sent:
-                    send(process, number)
-                    if number == signal.SIGINT and process.state in {'T', 't'}:
-                        send(process, signal.SIGCONT)
-                    sent.add(identity)
-            if clock() >= deadline:
-                break
-            sleep(.1)
-    remaining = refresh()
-    if remaining:
-        raise RuntimeError('冲突雷达未能退出，取消本次启动。PID: '+','.join(map(str, sorted(remaining))))
 
 
 def service_properties():
@@ -310,7 +246,7 @@ def service_entry_matches(properties, entries, *, exact=False, modes=()):
     return any(entry.endswith(suffix) for suffix in entries)
 
 
-def plan_managed_services(targets, domain='0', protected=(), *, radar_only=False):
+def plan_managed_services(targets, domain='0', protected=()):
     """Validate service ownership without stopping anything."""
     services = {p.service for p in targets.values() if p.service} - SESSION_SERVICES
     unknown = services - {RADAR_SERVICE, USER_RADAR_SERVICE, USER_FUSION_SERVICE}
@@ -334,8 +270,6 @@ def plan_managed_services(targets, domain='0', protected=(), *, radar_only=False
         environment = dict(value.split('=', 1) for value in shlex.split(properties.get('Environment', '')) if '=' in value)
         service_domain = environment.get('G1_ROS_DOMAIN_ID', environment.get('ROS_DOMAIN_ID', '0'))
         main_process = read_process(main_pid) if main_pid else None
-        if radar_only and main_process and main_process.split_role == 'motion':
-            continue
         if main_process and main_process.domain is not None:
             service_domain = main_process.domain
         if service_domain != domain:
@@ -354,27 +288,10 @@ def plan_managed_services(targets, domain='0', protected=(), *, radar_only=False
     return plans
 
 
-def stop_managed_services(targets, domain='0', protected=()):
-    # Validate every service before stopping any of them. Stop the manager first
-    # so a Restart=always policy cannot race the process cleanup below.
-    for service, user, read_properties in plan_managed_services(targets, domain, protected):
-        command = ['systemctl', *(['--user'] if user else []), '--no-ask-password', 'stop', service]
-        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
-        if result.returncode and not user:
-            result = subprocess.run(['sudo', '-n', *command], stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, timeout=25)
-        if result.returncode:
-            raise RuntimeError('无法停止雷达服务 '+service+'，取消本次启动。')
-        if read_properties().get('ActiveState') not in {'inactive', 'failed'}:
-            raise RuntimeError('雷达服务尚未停止，取消本次启动。')
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    action = parser.add_mutually_exclusive_group()
-    action.add_argument('--check-only', action='store_true', help='只列出冲突进程，不发送信号')
-    action.add_argument('--check-split-radar', action='store_true', help='检查独立雷达所需的节点与服务是否空闲')
-    args = parser.parse_args()
+    parser.add_argument('--check-only', action='store_true', help='只列出冲突进程')
+    parser.parse_args()
     processes = scan_processes()
     protected = {os.getpid()}
     current = processes.get(os.getpid())
@@ -383,22 +300,11 @@ def main():
         current = processes.get(current.ppid)
     domain = os.environ.get('ROS_DOMAIN_ID', '0')
     try:
-        targets = select_targets(processes, os.getuid(), protected, domain, radar_only=args.check_split_radar)
-        if args.check_split_radar:
-            services = plan_managed_services(targets, domain, protected, radar_only=True)
-            if targets or services:
-                conflicts = [name for name, _, _ in services] + ['PID '+str(pid) for pid in sorted(targets)]
-                raise RuntimeError('已有雷达导航或运动桥，请先退出原实例。'+'，'.join(conflicts))
-            return
-        if args.check_only:
-            for service, _, _ in plan_managed_services(targets, domain, protected):
-                print('service=%s takeover=validated' % service)
-            for process in targets.values():
-                print('PID=%d domain=%s role=%s' % (process.pid, process.domain, classify(process) or 'radar_child'))
-            return
-        stop_managed_services(targets, domain, protected)
-        stop_conflicts(scan_processes, send_signal, time.monotonic, time.sleep,
-                       os.getuid(), protected, domain=domain)
+        targets = select_targets(processes, os.getuid(), protected, domain)
+        for service, _, _ in plan_managed_services(targets, domain, protected):
+            print('service=%s' % service)
+        for process in targets.values():
+            print('PID=%d domain=%s role=%s' % (process.pid, process.domain, classify(process) or 'radar_child'))
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, str(error)+'\n')
 

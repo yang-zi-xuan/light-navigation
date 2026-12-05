@@ -15,7 +15,7 @@ bash /home/unitree/astra-navigation/vln_demo/run_g1_voice.sh service
 
 ## 安装与重新构建
 
-在项目根目录执行。安装使用项目已有的 Codex Python 和 Unitree SDK2。将[语音模型压缩包](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23.tar.bz2)保存为 `/tmp/g1-zh14m.tar.bz2`。
+在项目根目录执行。构建使用项目已有的 Codex Python、Unitree SDK2 和系统中的 `nlohmann/json.hpp`。如果 JSON 头文件在自定义位置，向 CMake 传入包含 `nlohmann` 子目录的 `-DJSON_INCLUDE=/path/to/include`。将[语音模型压缩包](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23.tar.bz2)保存为 `/tmp/g1-zh14m.tar.bz2`。
 
 ```bash
 runtime="$PWD/.runtime/g1-voice"
@@ -26,8 +26,7 @@ printf '%s\n' '2cbd71b640d9c37d3784f29367333a4577b0398b62e9deeed418170b081cba8b 
 vln_demo/.venv-codex/bin/python -m venv "$runtime/venv"
 "$runtime/venv/bin/python" -m pip install --only-binary=:all: sherpa-onnx==1.12.33
 cmake -S vln_demo/g1_voice -B "$runtime/build" -DCMAKE_BUILD_TYPE=Release \
-  -DUNITREE_SDK2_ROOT="$PWD/.runtime/third_party/unitree_sdk2" \
-  -DJSON_INCLUDE="$PWD/.runtime/sonic-deps/json-include"
+  -DUNITREE_SDK2_ROOT="$PWD/.runtime/third_party/unitree_sdk2"
 cmake --build "$runtime/build" -j2
 ```
 

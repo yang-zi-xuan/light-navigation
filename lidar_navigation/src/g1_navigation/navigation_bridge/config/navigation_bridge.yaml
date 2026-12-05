@@ -1,8 +1,8 @@
 /**:
   ros__parameters:
-    # MPC command topic. CmdVelOri.v_x/v_y are already in current g1_base_link.
+    # LightNav tracker command topic. CmdVelOri.v_x/v_y are already in current g1_base_link.
     input_topic: /g1/cmd_vel_ori
-    # Opt in only from the fusion launch; legacy standalone behavior stays available.
+    # The launch sets this to give the physical handheld priority.
     fusion_mode: false
     # Native SDK2 topic consumed by hiking_deploy_g1 robot.vln_stick_topic: /vln/stick.
     dds_output_topic: rt/vln/stick
@@ -15,13 +15,9 @@
       domain_id: 0
     # Must match the Longan controller watchdog in g1_four_policies.yaml.
     input_timeout_s: 0.2
-    watchdog_period_s: 0.02
     # Header validation uses ROS time. Zero timestamps are accepted for offline unit tests.
     input_header_max_age_s: 0.25
     header_future_tolerance_s: 0.05
-    manual_step:
-      # A direct move is refused, and a running one stopped, when the SDK status is older than this.
-      status_fresh_s: 0.5
     encoder:
       # Longan applies the same deadband before converting joystick axes to policy velocity.
       deadband: 0.15

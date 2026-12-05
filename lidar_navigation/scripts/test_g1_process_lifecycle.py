@@ -58,17 +58,6 @@ class OwnedLifecycleTests(unittest.TestCase):
         with patch.object(lifecycle, 'scan_processes', return_value={p.pid:p for p in (owned, other, foreign, zombie)}):
             self.assertEqual(lifecycle.owned_processes({'uid':UID, 'token':'a'*32}), {10:owned})
 
-    def test_split_radar_preserves_orphaned_combined_motion(self):
-        state = {'pid': 10, 'start_time': 54, 'token': 'radar', 'companion_token': 'motion'}
-        with patch.dict(os.environ, {'G1_SONIC_SPLIT_RADAR': '1'}), \
-                patch.object(lifecycle, 'read_owned_state', return_value=state), \
-                patch.object(lifecycle, 'read_process', return_value=None), \
-                patch.object(lifecycle, 'owned_processes', side_effect=[{}, {55: object()}]), \
-                patch.object(lifecycle, 'stop_owned_children') as cleanup:
-            with self.assertRaisesRegex(RuntimeError, '旧雷达或运动桥'):
-                lifecycle.run_owned('/work', ['fake-launch'])
-        cleanup.assert_not_called()
-
     def test_shutdown_reused_owner_pid_is_never_signalled(self):
         state = dict(root='/work', uid=UID, pid=10, start_time=1000, token='a'*32)
         replacement = process(10, ['/robot/camera'], start=9999)

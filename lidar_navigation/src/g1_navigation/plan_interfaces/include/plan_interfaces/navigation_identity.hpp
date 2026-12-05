@@ -3,7 +3,6 @@
 #include <string>
 
 namespace plan_interfaces {
-// Queue commands are latched states: source age is unlimited for late joins.
 // Global stamp order additionally fences delayed packets from an older session.
 // Clock reversal does not lower this fence: new commands fail closed until the
 // clock catches up or the whole navigation session is explicitly restarted.

@@ -29,19 +29,12 @@ def finite_json(value):
 
 
 def navigation_summary(data):
-    # Explicit selection excludes rendered images, trajectory arrays and arbitrary payloads.
-    keys = ('map_session_id', 'control_epoch', 'generation', 'ready', 'status', 'reason',
-            'pose', 'pose_stamp_ns', 'observation_stamp_ns', 'planning_bounds_m', 'health',
-            'observation_ages', 'operator_paused', 'manual_latched', 'remote_active',
-            'execution_enabled', 'observer_source_counts')
-    result = {k: data[k] for k in keys if k in data}
-    for k in ('active_goal', 'pending_goal', 'last_goal'):
-        goal = data.get(k)
-        result[k] = ({key: goal[key] for key in
-                     ('x', 'y', 'yaw', 'has_yaw', 'goal_id', 'status', 'generation',
-                      'reason', 'actual_endpoint') if key in goal}
-                    if isinstance(goal, dict) else None)
-    return result
+    # Preserve bounded controller evidence without paths or camera payloads.
+    keys = ('session_id', 'generation', 'has_goal', 'has_path', 'mode', 'reason',
+            'progress_m', 'reference_yaw', 'deviation_m', 'heading_error_rad',
+            'command_vx_m_s', 'command_vy_m_s', 'command_yaw_rad_s',
+            'speed_limit_m_s', 'compute_ms')
+    return {key: data[key] for key in keys if key in data}
 
 
 def diagnostic_entries(msg, entry_name):
@@ -169,7 +162,7 @@ def main():
             self.create_subscription(DiagnosticArray, '/g1/sensors/status', self.sensors, qos)
             self.create_subscription(DiagnosticArray, '/point_lio_enhance/tracking_status',
                                      self.tracking, qos)
-            self.create_subscription(String, '/g1/navigation/state', self.navigation, qos)
+            self.create_subscription(String, '/g1/controller/status', self.navigation, qos)
             self.timer = self.create_timer(min(0.25, 1.0 / rate), self.snapshot,
                                            clock=Clock(clock_type=ClockType.STEADY_TIME))
             self.get_logger().info('Passive navigation diagnostics: %s, %.1f Hz, %d files x %d bytes'
@@ -221,7 +214,7 @@ def main():
                 data = json.loads(msg.data)
                 if not isinstance(data, dict):
                     return
-                self.cache('navigation', data.get('pose_stamp_ns'), navigation_summary(data))
+                self.cache('navigation', None, navigation_summary(data))
             except (ValueError, TypeError):
                 self.cache('navigation', None, dict(parse_error=True))
 

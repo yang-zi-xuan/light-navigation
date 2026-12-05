@@ -1,4 +1,4 @@
-"""Independent workspace MCP clients share one simulated Modbus hand."""
+"""Standalone DFQ MCP clients share one simulated Modbus hand."""
 import asyncio
 from contextlib import asynccontextmanager
 import json
@@ -23,13 +23,9 @@ async def connected(parameters):
             yield client
 
 
-class WorkspaceHandClientTests(unittest.IsolatedAsyncioTestCase):
+class StandaloneHandClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_clients_share_state_and_write_each_distinct_target_once(self):
-        project = Path(__file__).resolve().parents[2]
-        servers = json.loads((project / ".mcp.json").read_text())["mcpServers"]
-        hand = servers["inspire_dfq"]
-        args = hand["args"].copy()
-        package_dir = Path(hand["env"]["PYTHONPATH"]).relative_to("/home/unitree/astra-navigation")
+        package_dir = Path(__file__).resolve().parents[1]
         device = VirtualDFQ()
         self.addCleanup(device.close)
         registers = {
@@ -90,14 +86,17 @@ class WorkspaceHandClientTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(poll(), timeout=5)
 
         with tempfile.TemporaryDirectory() as directory:
-            for side, channel in (("left", "if02"), ("right", "if01")):
-                port = args.index(f"--{side}-port") + 1
-                self.assertIn(channel, args[port])
-                args[port] = device.path if side == "right" else str(Path(directory) / "missing-left")
-            args.extend(["--state-dir", directory])
+            args = [
+                "-m", "agent_harness.inspire_dfq_mcp",
+                "--left-port", str(Path(directory) / "missing-left"),
+                "--right-port", device.path,
+                "--state-dir", directory,
+                "--finger-force", str(registers[1498][0]),
+                "--actuate",
+            ]
             parameters = StdioServerParameters(
                 command=sys.executable, args=args, cwd=directory,
-                env={"PYTHONPATH": str(project / package_dir)})
+                env={"PYTHONPATH": str(package_dir)})
             async with connected(parameters) as first:
                 tools = {tool.name: tool for tool in (await first.list_tools()).tools}
                 self.assertEqual(set(tools), {"inspire_dfq_state", "inspire_dfq_move",

@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, patch
 from agent_harness import pocket4_control as control
 from agent_harness.codex_runtime import RobotRuntime
 from agent_harness.codex_tools import catalogue, validate
-from agent_harness.model_projection import compact_codex_result
 
 
 STATE = {"ok": True, "pan_deg": 10.0, "tilt_deg": -5.0, "zoom_ratio": 2.0}

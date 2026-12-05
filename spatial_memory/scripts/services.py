@@ -257,8 +257,8 @@ def run_role(role):
                        '--state-dir', str(Path.home() / '.local/share/g1-spatial-tasks')]
         elif role == 'lio':
             # Existing localization-only unit is kept restartable during migration.
-            # New navigation runs use the original fusion/SONIC entries, never this
-            # recovery implementation as a second localization owner.
+            # The fusion entry owns localization for new navigation runs. This
+            # recovery path is for the existing localization-only unit.
             locks = Path.home() / '.cache/g1-debug-locks'
             runtime = ROOT / '.runtime/spatial-lio'
             locks.mkdir(parents=True, exist_ok=True)

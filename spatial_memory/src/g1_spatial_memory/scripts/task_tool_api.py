@@ -45,8 +45,8 @@ BOOL = dict(type='boolean')
 ARM_SAMPLE = obj(dict(feedback_epoch=NAME, joint_tick=number(0, 2**32-1, 'integer')), ['feedback_epoch','joint_tick'])
 TRACKING_STEP = obj(dict(name=NAME, max_step_m=dict(type='number', exclusiveMinimum=0),
                          tolerance_m=number(0), after_sample=ARM_SAMPLE,
-                         min_hand_sample_ns=dict(string(20), pattern='^[1-9][0-9]{0,19}$', format='positive-uint64-decimal'),
-                         sonic_side=choices('left','right')), ['name','max_step_m','tolerance_m'])
+                         min_hand_sample_ns=dict(string(20), pattern='^[1-9][0-9]{0,19}$', format='positive-uint64-decimal')),
+                    ['name','max_step_m','tolerance_m'])
 TASK = dict(task=NAME)
 WRITE = dict(**TASK, request_id=string(128), expected_revision=dict(anyOf=[string(20),number(0,None,'integer')]))
 MARK = obj(dict(name=NAME, mode=choices('surface','fixed','relative','attached','rigid'), frame=NAME,
@@ -81,10 +81,7 @@ SCENE_TOOLS = [
                'For a fixed-world waypoint request tracking_step={name,max_step_m,tolerance_m,after_sample?} with expected_session. '
                'advance returns a pelvis translation bounded by the remaining distance and max_step_m. Pass its sample as after_sample '
                'after moving. When changing finger shape, set min_hand_sample_ns to the confirmed new hand measurement. '
-               'Add sonic_side=left or right for a contact point on that hand; advance then includes '
-               'sonic_palm_target with the absolute pelvis-frame SONIC position_m and orientation_wxyz plus the measured pose '
-               'from those same encoders. within_tolerance reports sonic_palm_measurement for the selected side and geometric '
-               'arrival only. map_state and map_quality describe the target in map. '
+               'within_tolerance reports geometric arrival. map_state and map_quality describe the target in map. '
                'link_pose and finger hand_shape describe the same FK sample; a mark with a normal reports '
                'signed normal_component_m and normal_delta_m + tangent_delta_m = delta_m in the output frame. '
                'Optionally request pairs for relative vectors in metres. For historical coordinates at the scan time '

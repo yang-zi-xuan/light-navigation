@@ -1,4 +1,0 @@
-bash scripts/g1_control.sh start
-
-cd ~/longan/hiking_deploy_g1
-./run_d435_cpp.sh --nodryrun

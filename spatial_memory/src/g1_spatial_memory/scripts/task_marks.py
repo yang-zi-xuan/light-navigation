@@ -322,26 +322,7 @@ def query_contact_point(spec, snapshot, output_matrix, frame_error, frame_observ
                 link_pose=pose_json(link_in_output), observation=observation)
 
 
-def sonic_waypoint_palm(side, contact, snapshot):
-    """Reproduce SonicPlanner::threePoint's pelvis-frame wrist site for these encoders."""
-    wrist = side + "_wrist_yaw_link"
-    hand = ("L_" if side == "left" else "R_") + "hand_base_link"
-    observation = contact["observation"]
-    # Finger links qualify only after current_palm_finger has resolved the
-    # verified DFQ chain. The wrist roll/pitch and elbow are upstream of yaw.
-    if contact["link"] not in (wrist, hand) and not (
-            observation.get("hand_side") == side and observation.get("fk_basis") == "current_palm_measured_hand_shape"):
-        raise ValueError("contact_not_on_selected_hand")
-    pelvis = map_transform("body/pelvis", snapshot)
-    palm = inverse(pelvis) @ map_transform("body/" + wrist, snapshot)
-    # These are SONIC's kOffsets in wrist-yaw axes, not URDF hand-base origins.
-    offset = [.18, -.025 if side == "left" else .025, 0.]
-    position = (palm[:3, 3] + palm[:3, :3] @ offset).tolist()
-    x, y, z, w = quaternion(palm)
-    return position, [w, x, y, z]
-
-
-def waypoint_step(args, result, marks, snapshot):
+def waypoint_step(args, result, marks):
     """Bound the pelvis translation to a static waypoint using this single query's FK."""
     spec = args["tracking_step"]
     validate_value(TRACKING_STEP, spec, "tracking_step")
@@ -394,22 +375,10 @@ def waypoint_step(args, result, marks, snapshot):
     if not math.isfinite(distance):
         return dict(step, reason="invalid_waypoint_geometry")
     step["distance_m"] = distance
-    side = spec.get("sonic_side")
-    if side:
-        try:
-            palm, orientation = sonic_waypoint_palm(side, contact, snapshot)
-        except ValueError as error:
-            return dict(step, reason=str(error))
-        step.update(contact_position_m=contact["position_m"], waypoint_position_m=target["position_m"])
     if distance <= spec["tolerance_m"]:
-        if side:
-            step["sonic_palm_measurement"] = dict(side=side, position_m=palm, orientation_wxyz=orientation)
         return dict(step, status="within_tolerance")
     scale = min(1., spec["max_step_m"] / distance)
     translation = [axis * scale for axis in residual["delta_m"]]
-    if side:
-        step["sonic_palm_target"] = dict(side=side, position_m=np.add(palm, translation).tolist(),
-            orientation_wxyz=orientation, measured_position_m=palm, measured_orientation_wxyz=orientation.copy())
     return dict(step, status="advance", translation_m=translation)
 
 
@@ -643,7 +612,7 @@ class TaskMarks:
             result = self._query(self.data, args, snapshot, allow_held=True)
             if "tracking_step" in args:
                 marks = self.data["tasks"].get(result["task"], {})
-                result["tracking_step"] = waypoint_step(args, result, marks, snapshot)
+                result["tracking_step"] = waypoint_step(args, result, marks)
             return result
 
     def set(self, args, snapshot, resolve_pixel=None):

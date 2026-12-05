@@ -3,9 +3,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
-from agent_harness.navigation import NavigationSession
 from agent_harness.ros_subscribers import RosSensorNode, gps_record_from_message
 from agent_harness.trace_recorder import build_frame
 
@@ -106,7 +104,6 @@ class PhoneGpsTests(unittest.TestCase):
             fix = self.buffer.gps_fix()
             self.assertFalse(fix["ok"])
             self.assertIsNone(fix["latitude"])
-
 
     def test_trace_keeps_gps_in_the_text_results(self):
         record = gps_record_from_message(gps_message(), self.buffer.phone_gps_topic)

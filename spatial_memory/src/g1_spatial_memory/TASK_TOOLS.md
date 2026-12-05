@@ -77,7 +77,7 @@ AI 在这张图上辨认接触处，把下例中的引用和像素换成本次�
 
 `tracking_step.status=advance` 给出骨盆系 `translation_m`，方向从所选指端指向所选标记，长度为实际余量与 `max_step_m` 中的较小者。`within_tolerance` 表示指端到本阶段标记的几何距离已进入容差。到达板前点后，下一次查询选择具体接触处。关节样本重复、倒退、换代，或坐标、腕臂、目标依据不足时，返回 `unavailable` 及 `reason`。换代后先核实当前腕臂与目标状态，再建立新采样基准。此查询适用于 `fixed`、`surface` 及其派生点。净空与接触效果由现场反馈判断。
 
-SONIC 站定接近时，用 `robot_arm_move.spatial_target` 传入以上同一任务、地图会话、标记名、接触点、步长上限和容差。运控入口重新读取空间快照，按同一快照的虚拟掌点和指端余量生成绝对掌目标，避免旧余量叠加到已移动的手掌。只读预看同样的目标时，在 `tracking_step` 中加 `"sonic_side":"left"` 或 `"right"`。原动作跟踪期间用 `robot_query` 等待；下一段把上次动作回执中的 `tracking_step.sample` 原样传入 `spatial_target.after_sample`。若刚改变手形，先在 `contact_point.observation.hand_shape` 核对六轴读数与新手形一致，将该次 `hand_sample_ns` 作为 `min_hand_sample_ns` 传给下一次 `tracking_step` 或 `spatial_target`。保持同一手形时可以复用该手形的实测值。
+移动后重新测量时，将上次查询的 `tracking_step.sample` 传入本次的 `tracking_step.after_sample`，以确认使用了新的关节样本。若刚改变手形，先在 `contact_point.observation.hand_shape` 核对六轴读数，再将该次 `hand_sample_ns` 作为下一次 `tracking_step.min_hand_sample_ns`。保持同一手形时可以复用该手形的实测值。
 
 每个可解析标记的 `from_contact.delta_m` 等于标记坐标减去所选点坐标，`distance_m` 是两点间距。有单位法向的标记还返回法向有符号投影 `normal_component_m` 和切向距离 `tangent_distance_m`。输出坐标系中的三个轴上，`normal_delta_m` 与 `tangent_delta_m` 相加为原始向量。法向朝向自由空间时，指腹位于板前对应负投影。派生接近点的分量以该派生点为原点。未给法向的按键标记只返回原始向量和距离。
 

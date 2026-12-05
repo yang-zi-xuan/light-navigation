@@ -13,30 +13,9 @@ find_package(std_msgs REQUIRED)
 find_package(builtin_interfaces REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
-  "msg/NavigationGoal.msg"
-  "msg/NavigationControl.msg"
-  "msg/NavigationEvent.msg"
-  "srv/SubmitNavigationGoal.srv"
-  "srv/QueryNavigationGoal.srv"
-  "srv/CancelNavigationGoal.srv"
   "srv/CancelLightNavTracking.srv"
   "msg/MincoTrajectory.msg"
-  "msg/NavigationWaypoint.msg"
-  "msg/NavigationProgress.msg"
-  "msg/NavigationSegmentPreview.msg"
-  "msg/NavigationQueueState.msg"
-  "srv/ManageWaypointQueue.srv"
-  "srv/ManageFusionWaypointQueue.srv"
-  "srv/PreviewNavigationSegment.srv"
   "msg/CmdVelOri.msg"
-  "msg/RelativeGoal.msg"
-  "msg/RelativeGoalResult.msg"
-  "msg/Se2Path.msg"
-  "msg/DynamicObstacle.msg"
-  "msg/DynamicObstacleArray.msg"
-  "msg/ManualSegment.msg"
-  "msg/ManualStep.msg"
-  "srv/ManualStep.srv"
 
   DEPENDENCIES
     std_msgs

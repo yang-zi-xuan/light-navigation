@@ -39,52 +39,6 @@ class TrackingStepTests(unittest.TestCase):
     def assert_unavailable(self, step, reason):
         self.assertEqual((step["status"], step["reason"]), ("unavailable", reason))
         self.assertNotIn("translation_m", step)
-        self.assertNotIn("sonic_palm_target", step)
-
-    def test_absolute_sonic_target_from_rotated_same_sample_wrist_and_pelvis(self):
-        half = 2 ** -.5
-        self.body["links"][1]["quat_xyzw"] = [0, 0, half, half]
-        self.body["links"].append(dict(name="right_wrist_yaw_link", xyz=[.49, .055, .17],
-                                       quat_xyzw=[0, 0, 1, 0]))
-        for side, prefix, expected in (("right", "R", [-.095, -.060, .17]),
-                                      ("left", "L", [-.045, -.060, .17])):
-            self.body["links"][0]["name"] = prefix + "_hand_base_link"
-            self.body["links"][2]["name"] = side + "_wrist_yaw_link"
-            self.args["contact_point"]["link"] = "body/" + prefix + "_hand_base_link"
-            with self.subTest(side=side):
-                step = self.step(sonic_side=side)
-                palm = step["sonic_palm_target"]
-                self.assertEqual(palm["side"], side)
-                np.testing.assert_allclose(step["translation_m"], [.016, -.012, 0])
-                np.testing.assert_allclose(step["contact_position_m"], [-.125, -.25, .25])
-                np.testing.assert_allclose(step["waypoint_position_m"], [-.085, -.28, .25])
-                np.testing.assert_allclose(palm["measured_position_m"], expected)
-                np.testing.assert_allclose(palm["position_m"], np.add(expected, [.016, -.012, 0]))
-                np.testing.assert_allclose(palm["orientation_wxyz"], [half, 0, 0, half])
-                self.assertEqual(palm["orientation_wxyz"], palm["measured_orientation_wxyz"])
-                self.assertNotIn("sonic_palm_target", self.step())
-                within = self.step(sonic_side=side, tolerance_m=.1)
-                self.assertEqual(within["status"], "within_tolerance")
-                self.assertNotIn("sonic_palm_target", within)
-                self.assertNotIn("translation_m", within)
-                self.assertEqual(within["contact_position_m"], step["contact_position_m"])
-                self.assertEqual(within["waypoint_position_m"], step["waypoint_position_m"])
-                self.assertEqual(within["sonic_palm_measurement"], dict(side=side,
-                    position_m=palm["measured_position_m"], orientation_wxyz=palm["measured_orientation_wxyz"]))
-
-    def test_sonic_target_requires_side_matched_rigid_contact_and_valid_wrist(self):
-        self.assert_unavailable(self.step(sonic_side="right"), "link_unavailable")
-        self.assert_unavailable(self.step(sonic_side="left"), "contact_not_on_selected_hand")
-        self.body["links"].append(dict(name="right_wrist_yaw_link", xyz=[.4, .1, .2], quat_xyzw=[0,0,0,1]))
-        self.args["contact_point"]["link"] = "right_wrist_yaw_link"
-        self.assertEqual(self.step(sonic_side="right")["status"], "advance")
-        for name in ("right_wrist_roll_link", "left_wrist_yaw_link", "torso_link"):
-            self.body["links"].append(dict(name=name, xyz=[0,0,0], quat_xyzw=[0,0,0,1]))
-            self.args["contact_point"]["link"] = name
-            self.assert_unavailable(self.step(sonic_side="right"), "contact_not_on_selected_hand")
-        self.args["contact_point"]["link"] = "R_hand_base_link"
-        self.body["links"][2]["quat_xyzw"] = [0,0,0,0]
-        self.assert_unavailable(self.step(sonic_side="right"), "invalid rigid transform")
 
     def test_limit_follows_rotated_pelvis_and_relative_offset(self):
         self.body["links"][1]["quat_xyzw"] = [0, 0, 1, 0]
@@ -210,15 +164,13 @@ class TrackingStepTests(unittest.TestCase):
         self.body["links"].append(dict(name="R_index_intermediate", hand_side="right",
                                        xyz=[9, 9, 9], quat_xyzw=[0, 0, 0, 1]))
         self.args["contact_point"] = dict(link="R_index_intermediate", site="model_tip")
-        self.body["links"].append(dict(name="right_wrist_yaw_link", xyz=[.42,-.01,.25], quat_xyzw=[0,0,0,1]))
-        self.args["tracking_step"]["sonic_side"] = "right"
         result = self.store.get(self.args, self.scene)
         observation = result["contact_point"]["observation"]
         self.assertTrue(observation["arm_fresh"] and observation["hand_shape_held"])
+        self.assertEqual(observation["hand_shape"]["positions_raw"], [1000] * 6)
         before = result["tracking_step"]
         self.assertEqual(before["status"], "advance")
         self.assertEqual(before["hand_sample_ns"], "300000000")
-        np.testing.assert_allclose(before["sonic_palm_target"]["measured_position_m"], [.35, -.11, .25])
         self.body["joint_tick"] += 1
         self.body["links"][0]["xyz"][0] += .02
         step = self.step(after_sample=before["sample"])
@@ -232,8 +184,6 @@ class TrackingStepTests(unittest.TestCase):
                 rejected = self.step(min_hand_sample_ns="400000000", tolerance_m=tolerance)
                 self.assert_unavailable(rejected, "new_hand_sample_required")
                 self.assertEqual(rejected["hand_sample_ns"], "300000000")
-                self.assertNotIn("sonic_palm_measurement", rejected)
-                self.assertNotIn("sonic_palm_target", rejected)
                 hand.update(sample_ns="400000000", positions_raw=[700]*6, age_ms=600)
                 for floor in ("399999999", "400000000"):
                     accepted = self.step(min_hand_sample_ns=floor, tolerance_m=tolerance)

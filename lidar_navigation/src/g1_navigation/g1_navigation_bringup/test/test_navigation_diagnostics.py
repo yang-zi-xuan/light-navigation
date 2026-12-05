@@ -54,13 +54,11 @@ class DiagnosticLoggingTest(unittest.TestCase):
             self.assertFalse(list(Path(directory).glob('*')))
 
     def test_navigation_excludes_images_and_trajectories(self):
-        output = module.navigation_summary(dict(status='stopped', reason='path_deviation',
-                                                images='secret', trajectory_samples=list(range(100)),
-                                                active_goal=dict(x=2, images='secret')))
-        self.assertEqual(output['status'], 'stopped')
-        self.assertEqual(output['active_goal'], dict(x=2))
-        self.assertNotIn('images', output)
-        self.assertNotIn('trajectory_samples', output)
+        output = module.navigation_summary(dict(mode='tracking', reason='waypoint_tracking',
+                                                generation=2, has_path=True, command_vy_m_s=0.3,
+                                                images='secret', trajectory_samples=list(range(100))))
+        self.assertEqual(output, dict(mode='tracking', reason='waypoint_tracking', generation=2,
+                                      has_path=True, command_vy_m_s=0.3))
 
     def test_nonfinite_numbers_remain_explicit_json_values(self):
         output = module.finite_json(dict(values=[float('nan'), float('inf'), 1]))
