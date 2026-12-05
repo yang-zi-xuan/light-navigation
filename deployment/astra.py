@@ -207,11 +207,11 @@ def wait_bridge(setup):
 
 
 def launch_tool(setup, name, arguments=()):
-    if name != "call" and name not in setup.mcp_components:
+    if name not in {"call", "lightnav"} and name not in setup.mcp_components:
         raise ValueError(f"Astra MCP {name} is not installed; rerun install with --with-{name}")
     env = tools_env(setup)
     modules = {"navigation": "codex_mcp", "voice": "g1_voice_mcp",
-               "archive": "memory_mcp", "call": "codex_cli"}
+               "archive": "memory_mcp", "call": "codex_cli", "lightnav": "lightnav_console"}
     args = ["--socket", setup.voice_socket] if name == "voice" else list(arguments)
     exec_process([setup.mcp_python, "-m", "agent_harness." + modules[name], *args], env)
 
@@ -219,7 +219,7 @@ def launch_tool(setup, name, arguments=()):
 def parser():
     top = argparse.ArgumentParser(description=__doc__)
     commands = top.add_subparsers(dest="command", required=True,
-                                 metavar="{build,install,start,status,stop,logs,motion,mcp,call}")
+                                 metavar="{build,install,start,status,stop,logs,motion,mcp,call,lightnav}")
     build_parser = commands.add_parser("build", help="build the Astra ROS packages")
     build_parser.add_argument("--profile", choices=PROFILES)
     build_parser.add_argument("--voice", action="store_true", help="also build the voice speaker helper")
@@ -253,6 +253,7 @@ def parser():
     mcp = commands.add_parser("mcp")
     mcp.add_argument("server", choices=MCP_NAMES)
     commands.add_parser("call", help="run one JSON navigation tool call using a durable session")
+    commands.add_parser("lightnav", help="open a terminal session for direct LightNav navigation")
     for name in ("_service", "_wait-bridge"):
         internal = commands.add_parser(name)
         internal.add_argument("--state-file", type=Path, required=True)
@@ -298,6 +299,8 @@ def main(argv=None):
             return native(setup, operation, check=False)
         elif args.command == "mcp":
             launch_tool(setup, args.server)
+        elif args.command == "lightnav":
+            launch_tool(setup, "lightnav")
         elif args.command == "_service":
             service(setup, args.component)
         elif args.command == "_wait-bridge":

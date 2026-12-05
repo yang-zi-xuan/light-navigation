@@ -143,6 +143,15 @@ class AstraDeploymentTests(unittest.TestCase):
         self.assertEqual(argv, [setup.mcp_python, "-m", "agent_harness.codex_cli", *args])
         self.assertEqual(env["VLN_SENSOR_BRIDGE_ENDPOINT"], setup.endpoint)
 
+    def test_lightnav_opens_console_with_the_deployed_bridge_and_python(self):
+        setup = config.new_deployment("old-g1")
+        with patch.object(astra, "read_deployment", return_value=setup), \
+             patch.object(astra, "select_profile"), patch.object(astra, "exec_process") as execute:
+            self.assertEqual(astra.main(["lightnav"]), 0)
+        argv, env = execute.call_args.args
+        self.assertEqual(argv, [setup.mcp_python, "-m", "agent_harness.lightnav_console"])
+        self.assertEqual(env["VLN_SENSOR_BRIDGE_ENDPOINT"], setup.endpoint)
+
 
 if __name__ == "__main__":
     unittest.main()

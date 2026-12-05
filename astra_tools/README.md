@@ -8,6 +8,21 @@ JSON CLI 与 MCP 使用相同的五个工具。连续调用时使用同一个 se
 
 在仓库根目录执行 `bash astra call --session <名称> navigation_status '{}'` 可查询执行状态。支持 stdio 的客户端使用 `bash astra mcp navigation` 加载 `astra-navigation`。
 
+## 直接使用 LightNav
+
+相机和工具桥启动后，在仓库根目录执行 `./astra lightnav`。终端接收局部导航指令，从胸前相机取得连续八帧，并将指令交给 LightNav。现场完成运控启动后，由现有执行器执行航点。输入新指令时，新模型结果按现有规则接替正在执行的轨迹。
+
+| 输入 | 用途 |
+| --- | --- |
+| 导航指令 | 提交任务并显示请求 ID |
+| `/status` | 查看相机和当前导航状态 |
+| `/query [请求ID]` | 查询回执，省略 ID 时查询本会话最近的请求 |
+| `/watch [请求ID]` | 跟踪回执的变化，期间可按 `Ctrl+C` 停止会话并退出 |
+| `/stop` | 停止本终端会话的导航 |
+| `/exit` 或 `Ctrl+C` | 结束会话并在有任务时请求停止，终端报告停止回执 |
+
+`completed` 表示一批航点的执行计时结束。可用 `/status` 查看任务是否仍活跃，也可观察实际位置。
+
 ## LightNav 服务配置
 
 用户服务读取 ~/.config/astra/lightnav.env。参考 [配置示例](config/lightnav.env.example)，指定 HTTPS 地址、CA 文件路径和 API 密钥文件路径。将实际密钥保存在配置指向的独立文件中。

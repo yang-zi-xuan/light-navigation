@@ -14,6 +14,8 @@ Astra 用胸前相机观察并拆分任务，LightNav 根据连续八帧图像�
 
 `astra_tools` 提供工具定义和服务实现，`deployment` 管理旧 G1 与 G1 #15 的部署配置。通过 `./astra` 构建、安装和启动。默认启动相机与导航工具桥，按配置启用语音和任务归档。现场启用底层运控后，通过 `./astra motion start --actuate` 启动开环执行器。
 
+现场操作员也可以运行 `./astra lightnav`，在终端直接给 LightNav 输入导航指令并查看执行回执。见 [LightNav 终端说明](astra_tools/README.md#直接使用-lightnav)。
+
 - [日常启动命令](docs/使用说明.md)
 - [部署与操作手册](docs/WORKSPACE_STARTUP.md)
 - [导航工具与准则](astra_tools/CODEX.md)
