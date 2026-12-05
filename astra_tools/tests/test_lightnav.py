@@ -1,3 +1,6 @@
+import gzip
+from http.client import RemoteDisconnected
+from io import BytesIO
 import json
 import math
 import os
@@ -29,41 +32,114 @@ class ClientTest(unittest.TestCase):
         with patch.dict(os.environ, {"LIGHTNAV_BASE_URL": "https://192.168.43.23:8051/v1/"}):
             self.assertEqual(LightNavClient().url, "https://192.168.43.23:8051/v1")
 
-    def test_request_contains_ordered_frames_and_uses_https(self):
-        class Response:
-            def __enter__(self):
-                from io import StringIO
-                return StringIO(json.dumps({"choices": [{"message": {
-                    "content": json.dumps({"waypoints": [[0.2, 0.1, 0.3]] * 10,
-                                           "waypoint_dt_s": 0.12, "stop": False})
-                }}]}))
+    def client(self, *, gzip_requests="0"):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        key = Path(temp.name) / "key"
+        key.write_text("fixture-secret", encoding="utf-8")
+        ca = Path(temp.name) / "ca.pem"
+        tls = self.enter_patch("agent_harness.lightnav.ssl.create_default_context")
+        factory = self.enter_patch("agent_harness.lightnav.HTTPSConnection")
+        with patch.dict(os.environ, {"LIGHTNAV_GZIP_REQUESTS": gzip_requests}):
+            client = LightNavClient(url="https://fixture.invalid:8051/v1", api_key_file=key, ca_file=ca)
+        self.addCleanup(client.close)
+        return client, factory, tls
 
-            def __exit__(self, *_exc):
-                return False
+    def enter_patch(self, target):
+        patcher = patch(target)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
 
-        class Opener:
-            def open(self, request, timeout):
-                self.request = request
-                return Response()
+    def response(self, status=200):
+        response = BytesIO(json.dumps({"choices": [{"message": {
+            "content": json.dumps({"waypoints": [[0.2, 0.1, 0.3]] * 10,
+                                   "waypoint_dt_s": 0.12, "stop": False})
+        }}]}).encode("utf-8"))
+        response.status = status
+        response.reason = "fixture status"
+        response.headers = {"Location": "https://other.invalid/"} if status == 302 else {}
+        return response
 
-        with tempfile.TemporaryDirectory() as root:
-            key = Path(root) / "key"
-            key.write_text("fixture-secret", encoding="utf-8")
-            client = LightNavClient(url="https://fixture.invalid/v1", api_key_file=key)
-            client._opener = opener = Opener()
-            result = client.predict("璧板埌闂ㄥ彛", (b"a", b"b"))
-        request = opener.request
-        body = json.loads(request.data)
+    def connection(self, *responses):
+        connection = Mock(host="fixture.invalid", port=8051, sock=None)
+
+        def connect(*_args, **_kwargs):
+            connection.sock = object()
+
+        connection.request.side_effect = connect
+        connection.getresponse.side_effect = responses
+        return connection
+
+    def test_requests_reuse_one_verified_https_connection_and_preserve_order(self):
+        client, factory, tls = self.client()
+        connection = factory.return_value = self.connection(self.response(), self.response())
+        result = client.predict("走到门口", (b"a", b"b"))
+        client.predict("Next", (b"c",))
+        tls.assert_called_once_with(cafile=str(client.ca_file))
+        factory.assert_called_once_with("fixture.invalid", 8051, timeout=6.0, context=tls.return_value)
+        params, options = connection.request.call_args_list[0]
+        self.assertEqual(params, ("POST", "/v1/chat/completions"))
+        self.assertEqual(options["headers"], {"Authorization": "Bearer fixture-secret",
+                                              "Content-Type": "application/json"})
+        body = json.loads(options["body"])
         self.assertFalse(body["stream"])
         self.assertEqual(body["model"], "lightnav-0.5")
-        self.assertEqual(request.full_url, "https://fixture.invalid/v1/chat/completions")
-        self.assertEqual(request.get_header("Authorization"), "Bearer fixture-secret")
+        self.assertEqual(body["response_format"], {"type": "json_object"})
         messages = body["messages"][0]["content"]
-        self.assertEqual(messages[0]["text"], "璧板埌闂ㄥ彛")
+        self.assertEqual(messages[0]["text"], "走到门口")
         self.assertEqual([part["image_url"]["url"] for part in messages[1:]],
                          ["data:image/jpeg;base64,YQ==", "data:image/jpeg;base64,Yg=="])
         self.assertEqual(len(result.waypoints), 10)
         self.assertEqual(result.waypoint_dt_s, 0.12)
+        client.close()
+        connection.close.assert_called_once()
+
+    def test_gzip_is_opt_in_and_body_limit_applies_before_compressing(self):
+        client, factory, _ = self.client(gzip_requests="1")
+        connection = factory.return_value = self.connection(self.response())
+        client.predict("Go", (b"a" * 300,))
+        request = connection.request.call_args.kwargs
+        self.assertEqual(request["headers"]["Content-Encoding"], "gzip")
+        content = json.loads(gzip.decompress(request["body"]))["messages"][0]["content"]
+        self.assertEqual(content[1]["image_url"]["url"], "data:image/jpeg;base64," + "YWFh" * 100)
+        with patch("agent_harness.lightnav.MAX_REQUEST_BYTES", len(request["body"]) + 1):
+            with self.assertRaisesRegex(ValueError, "request exceeds 64 MiB"):
+                client.predict("Go", (b"a" * 300,))
+        self.assertEqual(connection.request.call_count, 1)
+
+    def test_retries_closed_reused_socket_once(self):
+        client, factory, _ = self.client()
+        old = self.connection(self.response(), RemoteDisconnected("idle socket closed"))
+        replacement = self.connection(self.response())
+        factory.side_effect = [old, replacement]
+        client.predict("First", (b"a",))
+        client.predict("Go", (b"b",))
+        self.assertEqual(factory.call_count, 2)
+        old.close.assert_called_once()
+        self.assertEqual(replacement.request.call_args, old.request.call_args)
+
+    def test_does_not_retry_fresh_disconnect_or_timeout(self):
+        for responses in ((RemoteDisconnected("fresh socket closed"),),
+                          (self.response(), TimeoutError("prediction took too long"))):
+            with self.subTest(responses=responses):
+                client, factory, _ = self.client()
+                factory.return_value = self.connection(*responses)
+                if len(responses) > 1:
+                    client.predict("First", (b"a",))
+                with self.assertRaisesRegex(RuntimeError, "LightNav connection failed"):
+                    client.predict("Go", (b"b",))
+                self.assertEqual(factory.call_count, 1)
+                self.assertEqual(factory.return_value.request.call_count, len(responses))
+
+    def test_http_error_is_reported_without_following_redirect(self):
+        client, factory, _ = self.client()
+        connection = factory.return_value = self.connection(self.response(302))
+        with self.assertRaisesRegex(RuntimeError, "LightNav HTTP 302") as error:
+            client.predict("Go", (b"a",))
+        self.assertIsInstance(error.exception.__cause__, HTTPError)
+        self.assertEqual(error.exception.__cause__.code, 302)
+        connection.request.assert_called_once()
+        connection.close.assert_called_once()
 
     def test_rejects_invalid_response(self):
         for waypoint in ([0, 1], [0, 1, float("nan")], [0, 1, True]):

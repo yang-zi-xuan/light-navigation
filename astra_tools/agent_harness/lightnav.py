@@ -6,6 +6,8 @@ import base64
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
+import gzip
+from http.client import HTTPException, HTTPSConnection, RemoteDisconnected
 import json
 import math
 import os
@@ -14,8 +16,8 @@ import ssl
 import threading
 import time
 from typing import Callable, Optional
-from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
 import uuid
 
 from .decision_journal import safe_emit
@@ -24,6 +26,9 @@ from .decision_journal import safe_emit
 HORIZON = 10
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 MODEL_NAME = "lightnav-0.5"
+_CLOSED_CONNECTION = (
+    RemoteDisconnected, BrokenPipeError, ConnectionAbortedError, ConnectionResetError, ssl.SSLEOFError,
+)
 _CANCEL_REASONS = {
     "different_session_active", "invalid_session", "invalid_tracker_cancel_reply",
     "lightnav_tracker_cancel_unavailable", "lightnav_tracker_cancel_timeout",
@@ -79,11 +84,6 @@ def _failure_log_details(failure):
     return details
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 class LightNavClient:
     def __init__(self, *, url=None, api_key_file=None, ca_file=None, timeout=6.0):
         self.url = (url or os.getenv("LIGHTNAV_BASE_URL", "https://lightnav-renlab.local:8051/v1")).rstrip("/")
@@ -92,7 +92,48 @@ class LightNavClient:
         self.ca_file = Path(ca_file or os.getenv(
             "LIGHTNAV_CA_FILE", "/lightnav-assets/runtime/lan-ca.pem"))
         self.timeout = timeout
-        self._opener = None
+        self._gzip_requests = os.getenv("LIGHTNAV_GZIP_REQUESTS") == "1"
+        self._context = None
+        self._connection = None
+        self._connection_lock = threading.Lock()
+
+    def _disconnect(self):
+        if self._connection is not None:
+            self._connection.close()
+            self._connection = None
+
+    def close(self):
+        with self._connection_lock:
+            self._disconnect()
+
+    def _request(self, address, body, headers):
+        target = address.path + "/chat/completions"
+        origin = (address.hostname, address.port)
+        if self._connection is not None and (self._connection.host, self._connection.port) != (
+            origin[0], origin[1] or HTTPSConnection.default_port
+        ):
+            self._disconnect()
+        for attempt in range(2):
+            if self._connection is None:
+                if self._context is None:
+                    self._context = ssl.create_default_context(cafile=str(self.ca_file))
+                self._connection = HTTPSConnection(*origin, timeout=self.timeout, context=self._context)
+            connection = self._connection
+            reused_socket = connection.sock is not None
+            try:
+                connection.request("POST", target, body=body, headers=headers)
+                response = connection.getresponse()
+                break
+            except _CLOSED_CONNECTION:
+                self._disconnect()
+                if not reused_socket or attempt:
+                    raise
+
+        with response:
+            if not 200 <= response.status < 300:
+                raise HTTPError(address.geturl() + "/chat/completions", response.status, response.reason,
+                                response.headers, None)
+            return json.load(response)
 
     def predict(self, instruction, frames):
         if not 1 <= len(frames) <= 64:
@@ -109,25 +150,28 @@ class LightNavClient:
         }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(body) > MAX_REQUEST_BYTES:
             raise ValueError("LightNav request exceeds 64 MiB")
-        if not self.url.startswith("https://"):
-            raise ValueError("LightNav URL must use HTTPS")
+        address = urlsplit(self.url)
+        if address.scheme != "https" or not address.hostname or address.username is not None:
+            raise ValueError("LightNav URL must use HTTPS without embedded credentials")
+        if address.query or address.fragment:
+            raise ValueError("LightNav URL must not contain a query or fragment")
         key = self.api_key_file.read_text(encoding="utf-8").strip()
         if not key:
             raise ValueError("LightNav API key is empty")
-        if self._opener is None:
-            context = ssl.create_default_context(cafile=str(self.ca_file))
-            self._opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context), _NoRedirect())
-        request = Request(self.url + "/chat/completions", body, {
-            "Authorization": "Bearer " + key,
-            "Content-Type": "application/json",
-        })
-        try:
-            with self._opener.open(request, timeout=self.timeout) as response:
-                return Prediction.from_response(json.load(response))
-        except HTTPError as error:
-            raise RuntimeError(f"LightNav HTTP {error.code}") from error
-        except (URLError, TimeoutError) as error:
-            raise RuntimeError(f"LightNav connection failed: {error}") from error
+        headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+        if self._gzip_requests:
+            body = gzip.compress(body, compresslevel=1, mtime=0)
+            headers["Content-Encoding"] = "gzip"
+        with self._connection_lock:
+            try:
+                value = self._request(address, body, headers)
+            except HTTPError as error:
+                self._disconnect()
+                raise RuntimeError(f"LightNav HTTP {error.code}") from error
+            except (OSError, HTTPException) as error:
+                self._disconnect()
+                raise RuntimeError(f"LightNav connection failed: {error}") from error
+        return Prediction.from_response(value)
 
 
 @dataclass(frozen=True)
@@ -188,7 +232,8 @@ class LightNavNavigation:
         self._receipts = OrderedDict()
         self._publish = publish
         self._cancel_tracker = cancel_tracker
-        self._predict = predict or LightNavClient().predict
+        self._http_client = LightNavClient() if predict is None else None
+        self._predict = self._http_client.predict if self._http_client is not None else predict
         self._journal = journal
         self._ready = threading.Condition()
         self._motion = threading.Lock()
@@ -203,7 +248,7 @@ class LightNavNavigation:
         self._model_state = "untested"
         self._sequence = 0
         self._closed = False
-        self._thread = threading.Thread(target=self._worker, name="lightnav-inference", daemon=True)
+        self._thread = threading.Thread(target=self._run_inference, name="lightnav-inference", daemon=True)
         self._thread.start()
 
     def _update_latest_frame(self, frame):
@@ -439,6 +484,13 @@ class LightNavNavigation:
         if len(frames) > 1 and self._multiview_sync_error(frames) is not None:
             return None
         return task, frames
+
+    def _run_inference(self):
+        try:
+            self._worker()
+        finally:
+            if self._http_client is not None:
+                self._http_client.close()
 
     def _worker(self):
         while True:
