@@ -31,7 +31,10 @@ public:
   void remote(const RemoteInput &input, RemoteSource source, std::int64_t now)
   {
     gate_.remote(input, source, now);
-    if (!gate_.ready(now)) neutral();
+    if (!gate_.ready(now)) {
+      pending_ = false;
+      neutral();
+    }
   }
 
   // One valid IPC packet of the current drain. True when `reply` must be sent
@@ -41,6 +44,8 @@ public:
     bool accepted = false;
     if (packet.kind == IpcKind::Resume) {
       accepted = gate_.resume(now);
+    } else if (packet.kind == IpcKind::ManualCancelAck) {
+      accepted = gate_.acknowledgeManualCancellation(packet.sequence, now);
     } else if (packet.kind == IpcKind::Pause) {
       gate_.pause();
       pending_ = false;

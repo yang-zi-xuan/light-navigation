@@ -26,6 +26,7 @@
 #include "diagnostic_msgs/msg/key_value.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/string.hpp"
+#include "std_msgs/msg/u_int64.hpp"
 #include "std_srvs/srv/trigger.hpp"
 
 namespace navigation_bridge
@@ -55,7 +56,9 @@ public:
   ~UnixDatagramSender() {closeSocket();}
   bool send(IpcCommand &packet)
   {
-    packet.sequence = sequence_ = std::max(sequence_ + 1, static_cast<std::uint64_t>(steadyNs()));
+    if (packet.kind != IpcKind::ManualCancelAck) {
+      packet.sequence = sequence_ = std::max(sequence_ + 1, static_cast<std::uint64_t>(steadyNs()));
+    }
     if (!ensureConnected()) return false;
     const auto size = ::send(fd_, &packet, sizeof(packet), MSG_DONTWAIT);
     if (size == static_cast<ssize_t>(sizeof(packet))) return true;
@@ -126,6 +129,9 @@ public:
       "/g1/navigation_bridge/status", rclcpp::QoS(1));
     bridge_state_ = create_publisher<std_msgs::msg::String>(
       "/g1/navigation/bridge_state", rclcpp::QoS(1).reliable().transient_local());
+    manual_cancel_ack_ = create_subscription<std_msgs::msg::UInt64>(
+      "/g1/navigation/manual_cancel_ack", rclcpp::QoS(1).reliable(),
+      [this](const std_msgs::msg::UInt64::SharedPtr message) {acknowledgeManualCancellation(message->data);});
     resume_ = create_service<std_srvs::srv::Trigger>("/g1/navigation/bridge_resume",
       [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
              std::shared_ptr<std_srvs::srv::Trigger::Response> reply) {resume(*reply);});
@@ -165,11 +171,29 @@ private:
       reply.success = (state.flags & OperationAccepted) && (state.flags & Ready);
       if (reply.success) control_enabled_ = true;
       reply.message = reply.success ? "resumed; control_epoch=" + std::to_string(state.control_epoch) :
-        "resume requires no active handheld input";
+        "resume requires no active handheld input and confirmation of manual cancellation";
       publishBridgeState();
       return;
     }
     reply.message = "resume outcome unknown; query bridge_state before retrying";
+  }
+
+  void acknowledgeManualCancellation(std::uint64_t takeover_id)
+  {
+    if (!fusion_mode_ || !(status_.flags & ManualCancelSupported) ||
+        !(status_.flags & ManualCancelPending) || takeover_id == 0 ||
+        takeover_id != status_.manual_takeover_id) return;
+
+    const auto stamp_floor = get_clock()->now().nanoseconds();
+    IpcCommand packet;
+    packet.kind = IpcKind::ManualCancelAck;
+    packet.sequence = takeover_id;
+    if (sender_->send(packet) && last_cancel_ack_ != takeover_id) {
+      // The tracker has confirmed it cleared the old path. Discard any command
+      // from that path still in the ROS subscription queue after the SDK reopens.
+      last_cancel_ack_ = takeover_id;
+      cancel_ack_stamp_floor_ns_ = stamp_floor;
+    }
   }
 
   static int64_t stampNanoseconds(const builtin_interfaces::msg::Time &stamp)
@@ -180,6 +204,10 @@ private:
   bool headerIsUsable(const plan_interfaces::msg::CmdVelOri &message, const rclcpp::Time &now)
   {
     const int64_t stamp_ns = stampNanoseconds(message.header.stamp);
+    if (cancel_ack_stamp_floor_ns_ != 0 && stamp_ns <= cancel_ack_stamp_floor_ns_) {
+      ++rejected_stale_;
+      return false;
+    }
     if (stamp_ns == 0) {
       return true;
     }
@@ -242,10 +270,14 @@ private:
   {
     std_msgs::msg::String output;
     const bool seen = status_received_ns_ != 0;
+    const bool manual_cancel_supported = seen && (status_.flags & ManualCancelSupported);
     const double age = seen ? std::max(0.0, (steadyNs() - status_received_ns_) * 1e-9) : -1.0;
     std::ostringstream json;
     json << "{\"boot_id\":\"" << status_.boot_id << "\",\"control_epoch\":" << status_.control_epoch
          << ",\"manual_latched\":" << ((status_.flags & ManualLatched) ? "true" : "false")
+         << ",\"manual_takeover_id\":" << (manual_cancel_supported ? status_.manual_takeover_id : 0)
+         << ",\"manual_cancel_pending\":" <<
+      ((manual_cancel_supported && (status_.flags & ManualCancelPending)) ? "true" : "false")
          << ",\"remote_active\":" << ((status_.flags & RemoteActive) ? "true" : "false")
          << ",\"remote_fresh\":" << (seen && (status_.flags & RemoteFresh) ? "true" : "false")
          << ",\"ready\":" << (seen && (status_.flags & Ready) ? "true" : "false")
@@ -297,12 +329,15 @@ private:
   double input_header_max_age_s_{0.25};
   double header_future_tolerance_s_{0.05};
   int64_t last_stamp_ns_{0};
+  int64_t cancel_ack_stamp_floor_ns_{0};
+  std::uint64_t last_cancel_ack_{0};
   bool fusion_mode_{false}, control_enabled_{true};
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr pause_;
   IpcStatus status_;
   bool status_this_poll_{false};
   std::int64_t status_received_ns_{0};
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr bridge_state_;
+  rclcpp::Subscription<std_msgs::msg::UInt64>::SharedPtr manual_cancel_ack_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr resume_;
   rclcpp::TimerBase::SharedPtr timer_;
   uint64_t accepted_{0};

@@ -19,7 +19,7 @@ try:
     import rclpy
     from rclpy.qos import qos_profile_sensor_data
     from ament_index_python.packages import get_package_prefix, get_package_share_directory
-    from std_msgs.msg import String
+    from std_msgs.msg import String, UInt64
     from std_srvs.srv import Trigger
     from plan_interfaces.msg import CmdVelOri
     ROS_READY = True
@@ -29,6 +29,9 @@ except ImportError:
 PACKET = struct.Struct('<IHHIIQffffHHI')
 STATUS = struct.Struct('<IHHQQQIIqqBBHhh')
 IPC_VERSION = 4
+MANUAL_CANCEL_SUPPORTED = 128
+MANUAL_CANCEL_PENDING = 256
+MANUAL_CANCEL_ACK_KIND = 14
 
 
 @unittest.skipUnless(ROS_READY and os.getenv('RUN_ROS_BRIDGE_SIM_TESTS') == '1',
@@ -55,6 +58,7 @@ class BridgeSimulation(unittest.TestCase):
         self.initialized = True
         self.node = rclpy.create_node('bridge_simulated_input')
         self.command_pub = self.node.create_publisher(CmdVelOri, '/g1/cmd_vel_ori', qos_profile_sensor_data)
+        self.manual_ack_pub = self.node.create_publisher(UInt64, '/g1/navigation/manual_cancel_ack', 1)
         self.pause_client = self.node.create_client(Trigger, '/g1/control/pause')
         self.node.create_subscription(String, '/g1/navigation/bridge_state',
                                       lambda value: self.states.append(json.loads(value.data)), 10)
@@ -139,10 +143,11 @@ class BridgeSimulation(unittest.TestCase):
     def commands(self):
         return [packet for packet in self.packets if packet['kind'] == 1]
 
-    def send_command(self, age=0., vx=.5):
+    def send_command(self, age=0., vx=.5, stamp=None):
         value = CmdVelOri()
-        now = self.node.get_clock().now().nanoseconds - int(age * 1e9)
-        value.header.stamp.sec, value.header.stamp.nanosec = divmod(now, 1000000000)
+        if stamp is None:
+            stamp = self.node.get_clock().now().nanoseconds - int(age * 1e9)
+        value.header.stamp.sec, value.header.stamp.nanosec = divmod(stamp, 1000000000)
         # Metadata deliberately does not match any manager or SDK session.
         value.fusion_valid = False
         value.map_session_id = 'unrelated-session'
@@ -214,6 +219,43 @@ class BridgeSimulation(unittest.TestCase):
             self.spin(.04)
         self.assertGreater(len(self.commands()), count)
         self.assertGreater(self.commands()[-1]['sequence'], previous_sequence)
+
+    def test_brief_takeover_and_matching_ack_fence_commands_from_the_old_path(self):
+        def fake_status(flags, takeover_id, reason):
+            self.receiver.sendto(STATUS.pack(0x47314E42, IPC_VERSION, STATUS.size, 111, 222, 0,
+                                             flags, reason, takeover_id, 1, 1, 5, 0, 0, 0), self.peer)
+
+        # A previous v4 SDK used this slot for the latest physical sample time.
+        fake_status(16, 123, 0)
+        self.until(lambda: self.states and self.states[-1].get('sdk_status_seen'))
+        self.assertEqual(self.states[-1]['manual_takeover_id'], 0)
+        self.assertFalse(self.states[-1]['manual_cancel_pending'])
+
+        # The physical sample has already returned to neutral by the time of a poll.
+        takeover_id = 987654321
+        fake_status(MANUAL_CANCEL_SUPPORTED | MANUAL_CANCEL_PENDING, takeover_id, 4)
+        self.until(lambda: self.states[-1].get('manual_takeover_id') == takeover_id)
+        self.assertTrue(self.states[-1]['manual_cancel_pending'])
+        self.assertFalse(self.states[-1]['remote_active'])
+
+        self.until(lambda: self.manual_ack_pub.get_subscription_count() > 0)
+        self.manual_ack_pub.publish(UInt64(data=takeover_id - 1))
+        self.spin(.12)
+        self.assertFalse(any(packet['kind'] == MANUAL_CANCEL_ACK_KIND for packet in self.packets))
+
+        stamp_before_cancel = self.node.get_clock().now().nanoseconds
+        self.manual_ack_pub.publish(UInt64(data=takeover_id))
+        self.until(lambda: any(packet['kind'] == MANUAL_CANCEL_ACK_KIND and packet['sequence'] == takeover_id
+                               for packet in self.packets))
+        fake_status(MANUAL_CANCEL_SUPPORTED | 16, takeover_id, 0)
+        self.until(lambda: not self.states[-1]['manual_cancel_pending'])
+        self.assertEqual(self.states[-1]['manual_takeover_id'], takeover_id)
+
+        self.send_command(stamp=stamp_before_cancel)
+        self.spin(.12)
+        self.assertEqual(self.commands(), [])
+        self.send_command()
+        self.until(lambda: len(self.commands()) == 1)
 
 
 if __name__ == '__main__':

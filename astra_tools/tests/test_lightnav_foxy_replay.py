@@ -1,5 +1,6 @@
 """Replay the Python scheduling and native tracker together on isolated ROS Foxy."""
 
+import json
 import math
 import os
 import subprocess
@@ -15,7 +16,7 @@ TRACKER = os.environ.get("LIGHTNAV_REPLAY_TRACKER")
 
 @unittest.skipUnless(TRACKER, "requires an isolated ROS Foxy tracker build (LIGHTNAV_REPLAY_TRACKER)")
 class LightNavFoxyReplay(unittest.TestCase):
-    def test_single_images_replace_a_live_path_and_stop(self):
+    def test_single_images_replace_a_live_path_and_stop_on_a_command_or_manual_takeover(self):
         # Use synthetic camera samples in a separate, loopback-only ROS domain.
         # The replay never starts the SDK bridge or an actuator.
         os.environ["ROS_DOMAIN_ID"] = "118"
@@ -30,6 +31,8 @@ class LightNavFoxyReplay(unittest.TestCase):
         import rclpy
         from plan_interfaces.msg import CmdVelOri
         from rclpy.executors import SingleThreadedExecutor
+        from rclpy.qos import QoSDurabilityPolicy, QoSProfile
+        from std_msgs.msg import String, UInt64
 
         from agent_harness.lightnav import Pose2D, Prediction
         from agent_harness.lightnav_ros import LightNavRosBridge
@@ -53,8 +56,9 @@ class LightNavFoxyReplay(unittest.TestCase):
         def wait_for(check):
             deadline = time.monotonic() + 6
             while time.monotonic() < deadline:
-                if check():
-                    return
+                result = check()
+                if result:
+                    return result
                 time.sleep(0.02)
             self.fail("replay did not receive the expected state")
 
@@ -66,6 +70,8 @@ class LightNavFoxyReplay(unittest.TestCase):
         thread = None
         bridge = None
         commands = []
+        tracker_status = []
+        takeover_acks = []
         enabled = threading.Event()
         sample_lock = threading.Lock()
         latest_frame = {}
@@ -75,6 +81,19 @@ class LightNavFoxyReplay(unittest.TestCase):
             with patch("agent_harness.lightnav.LightNavClient.predict", predict):
                 bridge = LightNavRosBridge(node)
             command_subscription = node.create_subscription(CmdVelOri, "/g1/cmd_vel_ori", commands.append, 10)
+            status_subscription = node.create_subscription(
+                String, "/g1/controller/status", lambda message: tracker_status.append(json.loads(message.data)), 10)
+            bridge_state = node.create_publisher(String, "/g1/navigation/bridge_state", QoSProfile(
+                depth=1, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL))
+            ack_subscription = node.create_subscription(
+                UInt64, "/g1/navigation/manual_cancel_ack", lambda message: takeover_acks.append(message.data), 10)
+
+            def report_manual_state(event_id, pending):
+                bridge_state.publish(String(data=json.dumps({
+                    "fusion_mode": True, "sdk_status_seen": True, "sdk_status_fresh": True, "boot_id": "103",
+                    "manual_takeover_id": event_id, "manual_cancel_pending": pending,
+                    "manual_latched": False, "remote_active": False,
+                })))
 
             def sample():
                 with sample_lock:
@@ -90,6 +109,8 @@ class LightNavFoxyReplay(unittest.TestCase):
             thread = threading.Thread(target=executor.spin, daemon=True)
             thread.start()
             wait_for(lambda: bridge.trajectory.get_subscription_count() and bridge.cancel.service_is_ready())
+            wait_for(lambda: bridge_state.get_subscription_count())
+            report_manual_state(0, False)
             enabled.set()
             wait_for(lambda: "color" in latest_frame)
             with sample_lock:
@@ -134,7 +155,53 @@ class LightNavFoxyReplay(unittest.TestCase):
             wait_for(lambda: bridge.navigation.query(third["request_id"])["state"] == "completed")
             self.assertEqual(bridge.navigation.query(third["request_id"])["reason"], "trajectory_elapsed")
             self.assertIsNone(bridge.navigation.status()["tracking_request_id"])
+
+            fourth = bridge.request({
+                "op": "lightnav_navigate", "owner_id": owner, "instruction": "forward",
+                "observation_tokens": [token],
+            })
+            wait_for(lambda: any(command.generation == 4 and command.v_x > 0.02 for command in commands))
+            waiting.clear()
+            release.clear()
+            fifth = bridge.request({
+                "op": "lightnav_navigate", "owner_id": owner, "instruction": "left",
+                "observation_tokens": [second_token],
+            })
+            self.assertTrue(waiting.wait(3))
+
+            # The operator let go before the sampled status was published. The
+            # persistent takeover event still cancels both trajectories.
+            takeover_id = time.monotonic_ns()
+            report_manual_state(takeover_id, True)
+            wait_for(lambda: takeover_id in takeover_acks)
+            for request in (fourth, fifth):
+                receipt = bridge.navigation.query(request["request_id"])
+                self.assertEqual((receipt["state"], receipt["reason"]), ("stopped", "manual_takeover"))
+            wait_for(lambda: any(item["generation"] == 4 and item["reason"] == "lightnav_cancelled"
+                                 and not item["has_path"] for item in tracker_status))
+            wait_for(lambda: bool(commands and commands[-1].v_x == commands[-1].v_y == commands[-1].v_yaw == 0.0))
+
+            report_manual_state(takeover_id, False)
+            release.set()
+            wait_for(lambda: bridge.navigation.status()["inference_request_id"] is None)
+            self.assertIsNone(bridge.navigation.status()["active_request_id"])
+            self.assertFalse(any(command.generation >= 5 for command in commands))
+
+            def submit_after_release():
+                receipt = bridge.request({
+                    "op": "lightnav_navigate", "owner_id": owner, "instruction": "forward",
+                    "observation_tokens": [token],
+                })
+                if receipt.get("reason") != "manual_control_active":
+                    return receipt
+
+            sixth = wait_for(submit_after_release)
+            self.assertTrue(sixth["ok"], sixth)
+            wait_for(lambda: any(command.generation == 5 and command.goal_id == sixth["request_id"]
+                                 and command.v_x > 0.02 for command in commands))
             self.assertTrue(command_subscription)
+            self.assertTrue(status_subscription)
+            self.assertTrue(ack_subscription)
             self.assertTrue(timer)
         finally:
             release.set()

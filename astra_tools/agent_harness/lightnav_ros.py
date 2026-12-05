@@ -17,7 +17,8 @@ class LightNavRosBridge:
         from geometry_msgs.msg import Pose2D
         from plan_interfaces.msg import MincoTrajectory
         from plan_interfaces.srv import CancelLightNavTracking
-        from std_msgs.msg import String
+        from rclpy.qos import QoSProfile, QoSDurabilityPolicy
+        from std_msgs.msg import String, UInt64
 
         self.node = node
         self.Pose2D = Pose2D
@@ -43,6 +44,21 @@ class LightNavRosBridge:
                                              multiview=multiview, journal=getattr(node, "decision_journal", None))
         self.status_subscription = node.create_subscription(
             String, "/g1/controller/status", self.on_tracker_status, 10)
+        self._manual_changed = threading.Condition()
+        self._manual_boot = None
+        self._manual_seen = 0
+        self._manual_pending = 0
+        self._manual_to_clear = 0
+        self._manual_cleared = 0
+        self._manual_active = False
+        self._manual_closed = False
+        self._manual_ack = node.create_publisher(UInt64, "/g1/navigation/manual_cancel_ack", 1)
+        self._manual_status = node.create_subscription(
+            String, "/g1/navigation/bridge_state", self.on_manual_status,
+            QoSProfile(depth=1, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL))
+        self._manual_thread = threading.Thread(target=self._manual_cancellations, args=(UInt64,),
+                                               name="lightnav-manual-cancel", daemon=True)
+        self._manual_thread.start()
 
     def add_frame(self, source, stamp_ns, jpeg, capture_stamp_ns=None):
         self.navigation.add_frame(source, stamp_ns, jpeg, capture_stamp_ns)
@@ -112,6 +128,55 @@ class LightNavRosBridge:
         if request_id:
             self.navigation.update_tracker_status({**value, "request_id": request_id,
                                                    "trajectory_sequence": generation})
+
+    def on_manual_status(self, message):
+        try:
+            value = json.loads(message.data)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(value, dict) or value.get("sdk_status_seen") is not True:
+            return
+        takeover = value.get("manual_takeover_id")
+        pending = value.get("manual_cancel_pending") is True
+        if type(takeover) is not int or not 0 <= takeover < 2**64 or (pending and not takeover):
+            return
+        boot = value.get("boot_id")
+        with self._manual_changed:
+            if self._manual_closed or (takeover < self._manual_seen and (takeover or boot == self._manual_boot)):
+                return
+            self._manual_boot = boot
+            self._manual_seen = takeover
+            self._manual_pending = takeover if pending else 0
+            self._manual_active = value.get("remote_active") is True
+            if pending and takeover != self._manual_cleared:
+                self._manual_to_clear = takeover
+            self._refresh_manual_block()
+            self._manual_changed.notify()
+
+    def _refresh_manual_block(self):
+        self.navigation.set_manual_blocked(bool(self._manual_to_clear or self._manual_pending or self._manual_active))
+
+    def _manual_cancellations(self, ack_type):
+        # The ROS executor must remain available to receive the tracker service reply.
+        while True:
+            with self._manual_changed:
+                self._manual_changed.wait_for(lambda: self._manual_closed or self._manual_to_clear or self._manual_pending)
+                if self._manual_closed:
+                    return
+                to_clear = self._manual_to_clear
+                takeover = to_clear or self._manual_pending
+            cleared = to_clear and self.navigation.manual_takeover()["ok"]
+            with self._manual_changed:
+                if cleared:
+                    if self._manual_to_clear == takeover:
+                        self._manual_to_clear = 0
+                    self._manual_cleared = takeover
+                    self._refresh_manual_block()
+                if not self._manual_closed and self._manual_pending == self._manual_cleared == takeover:
+                    self._manual_ack.publish(ack_type(data=takeover))
+                state = self._manual_to_clear, self._manual_pending
+                self._manual_changed.wait_for(
+                    lambda: self._manual_closed or (self._manual_to_clear, self._manual_pending) != state, timeout=0.25)
 
     def publish(self, curve):
         with self.publish_lock:
@@ -194,4 +259,8 @@ class LightNavRosBridge:
         return {"ok": False, "error": "unknown_operation"}
 
     def close(self):
+        with self._manual_changed:
+            self._manual_closed = True
+            self._manual_changed.notify()
+        self._manual_thread.join(timeout=2.2)
         self.navigation.close()

@@ -208,6 +208,88 @@ class SchedulingTest(unittest.TestCase):
         self.assertTrue(any(event.get("state") == "superseded" and event["request_id"] == mid["request_id"]
                             for event in self.events))
 
+    def test_handheld_takeover_clears_tracking_and_discards_the_inflight_replacement(self):
+        tracked = self.navigator.navigate("door", [self.bound("obs-track", 1)])
+        tracked_id = tracked["request_id"]
+        self.assertEqual(self.calls.get(timeout=2), ("door", (b"1",)))
+        self.answers.put(FORWARD)
+        old_trajectory = self.trajectories.get(timeout=2)
+        self.assertEqual(self.navigator.query(tracked_id)["state"], "tracking")
+
+        replacing = self.navigator.navigate("corridor", [self.bound("obs-replace", 2)])
+        replacing_id = replacing["request_id"]
+        self.assertEqual(self.calls.get(timeout=2), ("corridor", (b"2",)))
+
+        self.navigator.manual_takeover()
+        self.assertEqual(self.stops, [True])
+        for request_id in (tracked_id, replacing_id):
+            with self.subTest(request_id=request_id):
+                receipt = self.navigator.query(request_id)
+                self.assertEqual((receipt["state"], receipt["reason"]), ("stopped", "manual_takeover"))
+        status = self.navigator.status()
+        for field in ("active_request_id", "tracking_request_id", "submitted_request_id"):
+            self.assertIsNone(status[field])
+
+        self.navigator.update_tracker_status({"request_id": tracked_id, "trajectory_sequence": old_trajectory.sequence,
+                                              "reason": "trajectory_elapsed"})
+        self.frames(3, 5)
+        self.answers.put(FORWARD)
+        self.waiter(lambda: any(event.get("request_id") == replacing_id and event.get("outdated")
+                                for event in self.events))
+        self.assertEqual(self.navigator.query(tracked_id)["reason"], "manual_takeover")
+        self.assertEqual(self.navigator.query(replacing_id)["reason"], "manual_takeover")
+        self.assertTrue(self.trajectories.empty())
+        self.assertTrue(self.calls.empty())
+
+        fresh = self.navigator.navigate("new route", [self.bound("obs-fresh", 5)])
+        self.assertEqual(self.calls.get(timeout=2), ("new route", (b"5",)))
+        self.answers.put(FORWARD)
+        new_trajectory = self.trajectories.get(timeout=2)
+        self.assertEqual(new_trajectory.request_id, fresh["request_id"])
+        self.assertGreater(new_trajectory.sequence, old_trajectory.sequence)
+
+    def test_handheld_takeover_discards_a_request_waiting_for_the_inflight_prediction(self):
+        old = self.navigator.navigate("first", [self.bound("obs-first", 1)])
+        self.assertEqual(self.calls.get(timeout=2), ("first", (b"1",)))
+        waiting = self.navigator.navigate("waiting", [self.bound("obs-waiting", 2)])
+
+        self.navigator.manual_takeover()
+        self.answers.put(FORWARD)
+        self.waiter(lambda: any(event.get("request_id") == old["request_id"] and event.get("outdated")
+                                for event in self.events))
+        self.assertTrue(self.calls.empty())
+        self.assertTrue(self.trajectories.empty())
+        self.assertIsNone(self.navigator.status()["active_request_id"])
+        receipt = self.navigator.query(waiting["request_id"])
+        self.assertEqual((receipt["state"], receipt["reason"]), ("stopped", "manual_takeover"))
+        self.assertEqual(self.navigator.query(old["request_id"])["state"], "superseded")
+
+    def test_handheld_takeover_retries_unconfirmed_tracker_cancellation(self):
+        request = self.navigator.navigate("door", [self.bound("obs-track", 1)])
+        request_id = request["request_id"]
+        self.calls.get(timeout=2)
+        self.answers.put(FORWARD)
+        tracked = self.trajectories.get(timeout=2)
+
+        self.navigator.set_manual_blocked(True)
+        self.cancel_ok = False
+        self.assertFalse(self.navigator.manual_takeover()["stopped"])
+        self.navigator.update_tracker_status({"request_id": request_id, "trajectory_sequence": tracked.sequence,
+                                              "reason": "trajectory_elapsed"})
+        self.assertEqual(self.navigator.query(request_id)["state"], "stop_unconfirmed")
+        self.assertIsNone(self.navigator.status()["active_request_id"])
+        self.assertIsNone(self.navigator.status()["tracking_request_id"])
+        new_observation = self.bound("obs-new", 2)
+        self.assertEqual(self.navigator.navigate("new route", [new_observation]),
+                         {"ok": False, "reason": "manual_control_active"})
+        self.assertTrue(self.calls.empty())
+
+        self.cancel_ok = True
+        self.assertTrue(self.navigator.manual_takeover()["stopped"])
+        receipt = self.navigator.query(request_id)
+        self.assertEqual((receipt["state"], receipt["reason"]), ("stopped", "manual_takeover"))
+        self.assertEqual(self.stops, [True, True])
+
     def test_failed_prediction_leaves_path_until_model_stop(self):
         self.frames(1, 8)
         request = self.navigator.navigate("door", [self.bound("obs", 8)])

@@ -195,6 +195,8 @@ class LightNavNavigation:
         self._desired = None
         self._tracking = None
         self._submitted = None
+        self._manual_blocked = False
+        self._manual_canceled = {}
         self._last_sent_stamps = None
         self._inflight = None
         self._prediction_error = None
@@ -259,6 +261,8 @@ class LightNavNavigation:
         with self._motion, self._ready:
             if self._closed:
                 return {"ok": False, "reason": "closed"}
+            if self._manual_blocked:
+                return {"ok": False, "reason": "manual_control_active"}
             frames = tuple(self._observations.get(token) for token in tokens)
             if any(frame is None for frame in frames):
                 return {"ok": False, "reason": "camera_observation_unavailable"}
@@ -331,20 +335,50 @@ class LightNavNavigation:
         except Exception as error:
             return {"stopped": False, "reason": f"tracker cancellation failed: {error}"}
 
+    def set_manual_blocked(self, blocked):
+        with self._ready:
+            if self._manual_blocked != blocked:
+                self._manual_blocked = blocked
+                self._ready.notify()
+
+    def _active_generations(self):
+        affected = {self._desired.request_id: None} if self._desired is not None else {}
+        for trajectory in (self._tracking, self._submitted):
+            if trajectory is not None:
+                affected[trajectory.request_id] = trajectory.sequence
+        return affected
+
+    def manual_takeover(self):
+        with self._motion:
+            with self._ready:
+                self._manual_canceled.update(self._active_generations())
+                self._desired = self._submitted = self._tracking = None
+                self._ready.notify()
+            reply = self._cancel()
+            stopped = bool(reply.get("stopped"))
+            state = "stopped" if stopped else "stop_unconfirmed"
+            reason = "manual_takeover" if stopped else reply.get("reason", "stop_unconfirmed")
+            with self._ready:
+                for request_id, generation in self._manual_canceled.items():
+                    current = self._receipts.get(request_id, {})
+                    if (current.get("state"), current.get("reason")) != (state, reason):
+                        self._receipt(request_id, state, log_generation=generation,
+                                      log_reason="manual_takeover" if stopped else _cancel_log_reason(reply),
+                                      reason=reason)
+                if stopped:
+                    self._manual_canceled.clear()
+            return {**reply, "ok": stopped}
+
     def stop(self, reason):
         with self._motion:
             with self._ready:
-                canceled = (self._desired, self._tracking, self._submitted)
+                affected = self._active_generations()
                 self._desired = None
                 self._submitted = None
                 self._ready.notify()
             reply = self._cancel()
             with self._ready:
                 stopped = reply.get("stopped", False)
-                affected = {item.request_id: None for item in canceled if item is not None}
-                for trajectory in canceled[1:]:
-                    if trajectory is not None:
-                        affected[trajectory.request_id] = trajectory.sequence
                 stop_reason = "session_closed" if reason == "session_closed" else "operator_stop"
                 for request_id, generation in affected.items():
                     self._receipt(request_id, "stopped" if stopped else "stop_unconfirmed",
@@ -395,7 +429,7 @@ class LightNavNavigation:
 
     def _pending(self):
         task = self._desired
-        if task is None:
+        if task is None or self._manual_blocked:
             return None
         if self._last_sent_stamps is None:
             return task, task.first_frames
@@ -442,7 +476,7 @@ class LightNavNavigation:
             with self._motion:
                 with self._ready:
                     self._inflight = None
-                    outdated = self._closed or self._desired != task
+                    outdated = self._closed or self._manual_blocked or self._desired != task
                     if not outdated:
                         self._prediction_error = error
                         self._model_state = "error" if error is not None else "responding"

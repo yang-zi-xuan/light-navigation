@@ -8,13 +8,14 @@ namespace navigation_bridge
 
 constexpr std::uint32_t kIpcMagic = 0x47314E42U;
 constexpr std::uint16_t kIpcVersion = 4U;
-enum class IpcKind : std::uint16_t {Command = 1, Status = 2, Resume = 3, Pause = 4};
+enum class IpcKind : std::uint16_t {Command = 1, Status = 2, Resume = 3, Pause = 4, ManualCancelAck = 14};
 enum StatusFlag : std::uint32_t {
   Fusion = 1U, ManualLatched = 2U, RemoteActive = 4U, RemoteFresh = 8U,
-  Ready = 16U, OperationAccepted = 32U, Paused = 64U
+  Ready = 16U, OperationAccepted = 32U, Paused = 64U,
+  ManualCancelSupported = 128U, ManualCancelPending = 256U
 };
 enum class GateReason : std::uint32_t {
-  Ready = 0, Manual = 1, Paused = 2, InvalidRemote = 3
+  Ready = 0, Manual = 1, Paused = 2, InvalidRemote = 3, AwaitingManualCancellation = 4
 };
 enum class SinkKind : std::uint8_t {None = 0, Stick = 1};
 enum class ControllerState : std::uint8_t {Unknown = 0, Unobserved = 5};
@@ -46,7 +47,9 @@ struct IpcStatus
   std::uint64_t reply_sequence{0U};
   std::uint32_t flags{0U};
   GateReason reason{GateReason::Ready};
-  std::int64_t remote_monotonic_ns{0};
+  // This slot was the latest remote sample time in version 4. The capability
+  // flag distinguishes the sticky takeover marker without changing the ABI.
+  std::uint64_t manual_takeover_id{0};
   std::int64_t monotonic_ns{0};
   std::uint8_t sink{0};
   std::uint8_t controller_state{0};
@@ -61,7 +64,8 @@ inline bool validIpcCommand(const IpcCommand &command)
   if (command.magic != kIpcMagic || command.version != kIpcVersion ||
       command.size != sizeof(IpcCommand)) return false;
   return (command.kind == IpcKind::Command || command.kind == IpcKind::Status ||
-          command.kind == IpcKind::Resume || command.kind == IpcKind::Pause) &&
+          command.kind == IpcKind::Resume || command.kind == IpcKind::Pause ||
+          command.kind == IpcKind::ManualCancelAck) &&
          std::isfinite(command.lx) && std::isfinite(command.ly) &&
          std::isfinite(command.rx) && std::isfinite(command.ry) &&
          std::abs(command.lx) <= 1 && std::abs(command.ly) <= 1 &&
@@ -83,6 +87,7 @@ inline const char *gateReasonName(GateReason reason)
     case GateReason::Manual: return "manual_takeover";
     case GateReason::Paused: return "explicit_pause";
     case GateReason::InvalidRemote: return "invalid_handheld";
+    case GateReason::AwaitingManualCancellation: return "manual_cancel_pending";
   }
   return "unknown";
 }

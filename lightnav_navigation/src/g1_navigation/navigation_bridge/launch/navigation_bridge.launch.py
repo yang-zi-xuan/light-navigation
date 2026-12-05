@@ -114,7 +114,7 @@ def _start_processes(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
-            "fusion_mode", default_value="false", description="Give handheld input priority and release automatically at neutral"),
+            "fusion_mode", default_value="false", description="Cancel active navigation when the handheld takes over"),
         DeclareLaunchArgument(
             "parameters", default_value="",
             description="Bridge parameter file; empty selects navigation_bridge.yaml"),

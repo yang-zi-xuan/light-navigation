@@ -71,25 +71,33 @@ int main()
         reply.controller_state == static_cast<std::uint8_t>(ControllerState::Unobserved),
         "the joystick output reports that it cannot see its controller");
 
-  // Handheld input wins at once and releases at neutral.
+  // Handheld input wins at once and holds automatic output through cancellation.
   core.remote({0, .4F, 0, 0, 0}, RemoteSource::WirelessController, t + 600 * kMs);
   check(sink.neutrals == 2, "handheld input forces a neutral output");
   core.packet(command(30), t + 610 * kMs, reply);
   check(core.flush(t + 610 * kMs) && sink.written.size() == 2, "commands are dropped during a takeover");
   check(core.packet(operation(IpcKind::Status, 78), t + 610 * kMs, reply) &&
-        (reply.flags & ManualLatched) && !(reply.flags & Ready) && reply.reason == GateReason::Manual,
+        (reply.flags & ManualLatched) && (reply.flags & ManualCancelPending) && !(reply.flags & Ready) &&
+        reply.reason == GateReason::Manual && reply.manual_takeover_id == t + 600 * kMs,
         "takeover is reported");
   check(core.packet(operation(IpcKind::Resume, 79), t + 620 * kMs, reply) && !(reply.flags & OperationAccepted),
         "resume cannot override an active handheld");
   core.remote({}, RemoteSource::WirelessController, t + 700 * kMs);
   core.packet(command(31), t + 710 * kMs, reply);
-  check(core.flush(t + 710 * kMs) && sink.written.size() == 3, "a neutral handheld releases the outlet");
+  check(core.flush(t + 710 * kMs) && sink.written.size() == 2, "release without cancellation drops old commands");
+  check(core.packet(operation(IpcKind::ManualCancelAck, t + 600 * kMs), t + 711 * kMs, reply) &&
+        (reply.flags & OperationAccepted) && (reply.flags & Ready) && !(reply.flags & ManualCancelPending),
+        "matching cancellation acknowledgement releases the outlet");
+  check(core.flush(t + 712 * kMs) && sink.written.size() == 2, "the cancelled trajectory is never replayed");
+  core.packet(command(32), t + 713 * kMs, reply);
+  check(core.flush(t + 713 * kMs) && sink.written.size() == 3, "a new automatic command can proceed");
 
   // A handheld sample arriving between admission and the write still wins.
-  core.packet(command(32), t + 720 * kMs, reply);
+  core.packet(command(33), t + 720 * kMs, reply);
   core.remote({.5F, 0, 0, 0, 0}, RemoteSource::LowState, t + 721 * kMs);
-  check(core.flush(t + 722 * kMs) && sink.written.size() == 3, "priority is checked again at the write");
-  core.remote({}, RemoteSource::LowState, t + 800 * kMs);
+  core.remote({}, RemoteSource::LowState, t + 722 * kMs);
+  core.packet(operation(IpcKind::ManualCancelAck, t + 721 * kMs), t + 723 * kMs, reply);
+  check(core.flush(t + 724 * kMs) && sink.written.size() == 3, "even a takeover inside one drain discards queued output");
 
   // Explicit pause holds neutral until resume.
   core.packet(command(40), t + 900 * kMs, reply);

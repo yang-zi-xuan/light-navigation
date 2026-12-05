@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 #include "navigation_bridge/ipc_protocol.hpp"
 #include "navigation_bridge/remote_input.hpp"
 
@@ -32,7 +34,6 @@ public:
     sample.active = !valid || std::abs(lx) > static_cast<float>(deadband_) ||
       std::abs(ly) > static_cast<float>(deadband_) || std::abs(rx) > static_cast<float>(deadband_) ||
       std::abs(ry) > static_cast<float>(deadband_) || input.keys;
-    if (now > remote_ns_) remote_ns_ = now;
     tick(now);
   }
   void tick(std::int64_t now)
@@ -50,17 +51,24 @@ public:
       }
     }
     if (!fusion_) return;
-    if (remote_active_) latch(invalid ? GateReason::InvalidRemote : GateReason::Manual);
+    if (remote_active_) latch(invalid ? GateReason::InvalidRemote : GateReason::Manual, now);
     else release();
   }
   void pause() {paused_ = true;}
   bool resume(std::int64_t now)
   {
     tick(now);
-    if (fusion_ && remote_active_) return false;
+    if (fusion_ && (remote_active_ || manual_cancel_pending_)) return false;
     paused_ = false;
     ++epoch_;
     reason_ = GateReason::Ready;
+    return true;
+  }
+  bool acknowledgeManualCancellation(std::uint64_t takeover_id, std::int64_t now)
+  {
+    tick(now);
+    if (takeover_id == 0 || takeover_id != manual_takeover_id_) return false;
+    manual_cancel_pending_ = false;
     return true;
   }
   bool accept(const IpcCommand &p, std::int64_t now)
@@ -69,7 +77,7 @@ public:
     return validIpcCommand(p) && p.kind == IpcKind::Command && !p.keys && ready(now);
   }
   bool ready(std::int64_t) const
-  {return !paused_ && (!fusion_ || (!latched_ && !remote_active_));}
+  {return !paused_ && (!fusion_ || (!latched_ && !remote_active_ && !manual_cancel_pending_));}
   bool fresh(std::int64_t now) const
   {
     for (const auto &sample : inputs_) if (sampleFresh(sample, now)) return true;
@@ -81,11 +89,16 @@ public:
     tick(now);
     IpcStatus out;
     out.boot_id = boot_id_; out.control_epoch = epoch_; out.reply_sequence = reply;
-    out.remote_monotonic_ns = remote_ns_; out.monotonic_ns = now;
+    out.manual_takeover_id = manual_takeover_id_; out.monotonic_ns = now;
     out.flags = (fusion_ ? Fusion : 0U) | (latched_ ? ManualLatched : 0U) |
       (remote_active_ ? RemoteActive : 0U) | (fresh(now) ? RemoteFresh : 0U) |
-      (ready(now) ? Ready : 0U) | (accepted ? OperationAccepted : 0U) | (paused_ ? Paused : 0U);
-    out.reason = latched_ ? reason_ : (paused_ ? GateReason::Paused : GateReason::Ready);
+      (ready(now) ? Ready : 0U) | (accepted ? OperationAccepted : 0U) | (paused_ ? Paused : 0U) |
+      ManualCancelSupported | (manual_cancel_pending_ ? ManualCancelPending : 0U);
+    out.reason = reason_;
+    if (!latched_) {
+      if (paused_) out.reason = GateReason::Paused;
+      else if (manual_cancel_pending_) out.reason = GateReason::AwaitingManualCancellation;
+    }
     return out;
   }
 private:
@@ -98,15 +111,22 @@ private:
     if (latched_) {latched_ = false; ++epoch_;}
     reason_ = GateReason::Ready;
   }
-  void latch(GateReason reason)
+  void latch(GateReason reason, std::int64_t now)
   {
-    if (!latched_) {latched_ = true; ++epoch_;}
+    if (!latched_) {
+      latched_ = true;
+      ++epoch_;
+      manual_takeover_id_ = std::max(manual_takeover_id_ + 1, static_cast<std::uint64_t>(now));
+      manual_cancel_pending_ = true;
+    }
     reason_ = reason;
   }
   std::uint64_t boot_id_, epoch_;
   bool fusion_, latched_{false}, remote_active_{false}, paused_{false};
+  bool manual_cancel_pending_{false};
+  std::uint64_t manual_takeover_id_{0};
   double deadband_;
-  std::int64_t remote_timeout_ns_, remote_ns_{0};
+  std::int64_t remote_timeout_ns_;
   GateReason reason_{GateReason::Ready};
   std::array<RemoteSample, static_cast<std::size_t>(RemoteSource::Count)> inputs_{};
 };
