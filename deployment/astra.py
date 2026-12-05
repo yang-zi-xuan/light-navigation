@@ -157,6 +157,11 @@ def exec_process(argv, env):
     os.execvpe(str(argv[0]), [str(arg) for arg in argv], env)
 
 
+def exec_enrolled(role, argv, env):
+    exec_process(["/bin/bash", "-c", 'set -e; source "$1"; astra_cpu_enroll "$2"; shift 2; exec "$@"',
+                  "astra", ROOT / "operations/cpu_scheduler/enroll.sh", role, *argv], env)
+
+
 def service(setup, component):
     env = tools_env(setup)
     if component == "sensors":
@@ -178,7 +183,7 @@ def service(setup, component):
         ]
         if env.get("G1_VOICE_USB_DEVICE"):
             arguments.extend(["--usb-device", env["G1_VOICE_USB_DEVICE"]])
-        exec_process(arguments, env)
+        exec_enrolled("background", arguments, env)
 
 
 def wait_bridge(setup):
@@ -213,13 +218,14 @@ def launch_tool(setup, name, arguments=()):
     modules = {"navigation": "codex_mcp", "voice": "g1_voice_mcp",
                "archive": "memory_mcp", "call": "codex_cli", "lightnav": "lightnav_console"}
     args = ["--socket", setup.voice_socket] if name == "voice" else list(arguments)
-    exec_process([setup.mcp_python, "-m", "agent_harness." + modules[name], *args], env)
+    role = "background" if name in {"voice", "archive"} else "navigation"
+    exec_enrolled(role, [setup.mcp_python, "-m", "agent_harness." + modules[name], *args], env)
 
 
 def parser():
     top = argparse.ArgumentParser(description=__doc__)
     commands = top.add_subparsers(dest="command", required=True,
-                                 metavar="{build,install,start,status,stop,logs,motion,mcp,call,lightnav}")
+                                 metavar="{build,install,start,status,stop,logs,motion,mcp,call,lightnav,cpu}")
     build_parser = commands.add_parser("build", help="build the Astra ROS packages")
     build_parser.add_argument("--profile", choices=PROFILES)
     build_parser.add_argument("--voice", action="store_true", help="also build the voice speaker helper")
@@ -254,6 +260,10 @@ def parser():
     mcp.add_argument("server", choices=MCP_NAMES)
     commands.add_parser("call", help="run one JSON navigation tool call using a durable session")
     commands.add_parser("lightnav", help="open a terminal session for direct LightNav navigation")
+    cpu = commands.add_parser("cpu", help="inspect CPU workload and scheduling")
+    cpu_actions = cpu.add_subparsers(dest="operation", required=True)
+    cpu_status = cpu_actions.add_parser("status", help="show CPU usage for each online core and scheduling roles")
+    cpu_status.add_argument("--sample-seconds", type=float, default=1.0)
     for name in ("_service", "_wait-bridge"):
         internal = commands.add_parser(name)
         internal.add_argument("--state-file", type=Path, required=True)
@@ -276,6 +286,10 @@ def main(argv=None):
             return 0
         if args.command == "build":
             build(args)
+            return 0
+        if args.command == "cpu":
+            exec_process(["/usr/bin/python3", ROOT / "operations/cpu_scheduler/scheduler.py",
+                          "status", "--sample-seconds", str(args.sample_seconds)], os.environ)
             return 0
         setup = read_deployment(getattr(args, "state_file", None))
         select_profile(setup.profile)

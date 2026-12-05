@@ -2,11 +2,19 @@
 # Sourced by launchers: migrate the calling shell before it spawns workloads.
 # cgroup membership survives exec/fork; no wrapper process, PID or lock changes.
 astra_cpu_enroll() {
-  local scheduler_root scheduler_program
+  local role="$1" scheduler_root scheduler_program role_help
   scheduler_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
   scheduler_program="$scheduler_root/scheduler.py"
   if [[ -e /etc/astra-cpu-scheduler.json || -L /etc/astra-cpu-scheduler.json ]]; then
     scheduler_program=/usr/local/lib/astra-cpu-scheduler/scheduler.py
+    if [[ "$role" == navigation ]]; then
+      role_help=$(/usr/bin/python3 "$scheduler_program" join --help) || return
+      if [[ "$role_help" != *navigation* ]]; then
+        # Version 1 installations can serve the new bridge until the administrator upgrades.
+        role=phone
+        echo '[CPU 调度] 系统调度器尚未支持 navigation，暂用采集组。' >&2
+      fi
+    fi
   fi
-  /usr/bin/python3 "$scheduler_program" join "$1" --pid "$$"
+  /usr/bin/python3 "$scheduler_program" join "$role" --pid "$$"
 }

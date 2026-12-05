@@ -33,7 +33,7 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 
 旧 G1 在约 30 秒内收不到必需画面时会退出采集。重新接入并授权胸前手机后，在项目根目录运行 `./astra start`。
 
-机体诊断使用 `bash spatial_memory/run_body.sh`，见[只读关节和指尖反馈](../spatial_memory/README.md)。进程 CPU 权重见[动态 CPU 调度](../operations/cpu_scheduler/README.md)。
+机体诊断使用 `bash spatial_memory/run_body.sh`，见[只读关节和指尖反馈](../spatial_memory/README.md)。用 `./astra cpu status --sample-seconds 10` 查看各核负载与角色调度。安装和策略见[动态 CPU 调度](../operations/cpu_scheduler/README.md)。
 
 ## 开环执行和停止
 

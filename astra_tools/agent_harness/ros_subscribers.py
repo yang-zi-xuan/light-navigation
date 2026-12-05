@@ -11,7 +11,8 @@ from .phone_navigation import navigation_record_from_message, navigation_observa
 # On this aarch64 board, importing OpenCV after rclpy makes libgomp fail with
 # "cannot allocate memory in static TLS block" and every phone JPEG encode errors.
 try:
-    import cv2  # noqa: F401
+    import cv2
+    cv2.setNumThreads(1)
 except ImportError:
     cv2 = None
 

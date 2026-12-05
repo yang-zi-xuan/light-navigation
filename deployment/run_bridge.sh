@@ -25,8 +25,11 @@ source "$sensor_setup" >&2
 source "$nav_setup" >&2
 set -u
 source "$root/operations/cpu_scheduler/enroll.sh"
-astra_cpu_enroll background
+astra_cpu_enroll navigation
 
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
 export PYTHONPATH="$tools${PYTHONPATH:+:$PYTHONPATH}"
 export ROS_LOG_DIR="${ROS_LOG_DIR:-/tmp/astra-ros-logs-${UID}}"
 mkdir -p -- "$ROS_LOG_DIR"

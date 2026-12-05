@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU v1 weighted scheduling; never starts, stops, or signals robot workloads."""
+"""CPU v1 weighted scheduling with a nice fallback for uninstalled hosts."""
 
 import argparse
 import fcntl
@@ -15,9 +15,11 @@ import time
 
 DEFAULT_CONFIG = Path("/etc/astra-cpu-scheduler.json")
 NORMAL = {"control": 8192, "critical-sensors": 4096,
-          "phone": 1024, "background": 512}
-PRESSURE = dict(NORMAL, phone=512, background=128)
+          "navigation": 2048, "phone": 1024, "background": 512}
+PRESSURE = dict(NORMAL, background=128)
 PROFILES = {"normal": NORMAL, "pressure": PRESSURE}
+FALLBACK_NICE = dict.fromkeys(NORMAL, 0)
+FALLBACK_NICE["background"] = 8
 DEFAULTS = {
     "cgroup_mount": "/sys/fs/cgroup/cpu",
     "state_dir": "/run/astra-cpu-scheduler",
@@ -111,6 +113,28 @@ def boot_id(proc_root=Path("/proc")):
     return (Path(proc_root) / "sys/kernel/random/boot_id").read_text().strip()
 
 
+def verify_enrollment_target(role, pid, parent, uid, proc_root):
+    if role not in NORMAL:
+        raise SchedulerError("未知角色: " + role)
+    expected_pid = os.getppid() if parent else os.getpid()
+    if pid != expected_pid:
+        raise SchedulerError("只允许加入当前进程或直接父进程")
+    if os.getuid() != uid or (Path(proc_root) / str(pid)).stat().st_uid != uid:
+        raise SchedulerError("进程用户与调度配置不符")
+
+
+def apply_nice_fallback(role, pid, parent=False, proc_root=Path("/proc")):
+    verify_enrollment_target(role, pid, parent, os.getuid(), proc_root)
+    current = os.getpriority(os.PRIO_PROCESS, pid)
+    minimum = FALLBACK_NICE[role]
+    if minimum and current < minimum:
+        os.setpriority(os.PRIO_PROCESS, pid, minimum)
+        current = os.getpriority(os.PRIO_PROCESS, pid)
+        if current < minimum:
+            raise SchedulerError("nice 调整后回读不一致: " + str(pid))
+    return current
+
+
 class Groups:
     def __init__(self, config, proc_root=Path("/proc")):
         self.config = config
@@ -164,13 +188,7 @@ class Groups:
                         raise SchedulerError("资源组不可写: " + str(group / filename))
 
     def join(self, role, pid, parent=False):
-        if role not in NORMAL:
-            raise SchedulerError("未知角色: " + role)
-        expected_pid = os.getppid() if parent else os.getpid()
-        if pid != expected_pid:
-            raise SchedulerError("只允许加入当前进程或直接父进程")
-        if os.getuid() != self.config["uid"] or (self.proc / str(pid)).stat().st_uid != os.getuid():
-            raise SchedulerError("进程用户与调度配置不符")
+        verify_enrollment_target(role, pid, parent, self.config["uid"], self.proc)
         self.validate()
         location = "/" + self.name + "/" + role
         if cpu_membership(pid, self.proc) != location:
@@ -254,10 +272,54 @@ class Policy:
         return True
 
 
+def read_cpu_ticks(proc_root=Path("/proc")):
+    rows = {}
+    with (proc_root / "stat").open() as stream:
+        for line in stream:
+            fields = line.split(maxsplit=9)
+            name = fields[0] if fields else ""
+            if name != "cpu" and not (name.startswith("cpu") and name[3:].isdigit()):
+                break
+            try:
+                ticks = tuple(int(value) for value in fields[1:9])
+            except ValueError:
+                continue
+            # Guest time (columns 9 and 10) is already included in user/nice.
+            if len(ticks) == 8 and min(ticks) >= 0:
+                rows[name] = ticks
+    if "cpu" not in rows:
+        raise SchedulerError("无法读取系统 CPU 计数")
+    return rows
+
+
+def busy_fraction(previous, current):
+    if previous is None:
+        return None
+    delta = [after - before for before, after in zip(previous, current)]
+    total = sum(delta)
+    if min(delta) < 0 or total == 0:
+        return None  # Counter reset or no elapsed ticks; the next sample can recover.
+    return (total - delta[3] - delta[4]) / total
+
+
+def cpu_usage(previous, current):
+    return {"cpu_fraction": busy_fraction(previous.get("cpu"), current["cpu"]),
+            "per_core_cpu_fraction": {name: busy_fraction(previous.get(name), ticks)
+                                      for name, ticks in current.items() if name != "cpu"}}
+
+
+def sample_cpu_usage(seconds, proc_root=Path("/proc")):
+    previous = read_cpu_ticks(proc_root)
+    started = time.monotonic()
+    time.sleep(seconds)
+    current = read_cpu_ticks(proc_root)
+    return {"sample_seconds": time.monotonic() - started, **cpu_usage(previous, current)}
+
+
 class Sampler:
     def __init__(self, groups):
         self.groups = groups
-        self.previous_cpu = None
+        self.previous_cpu = {}
         self.previous_tasks = {}
         self.previous_time = None
 
@@ -265,17 +327,8 @@ class Sampler:
         now = time.monotonic()
         elapsed = None if self.previous_time is None else now - self.previous_time
         self.previous_time = now
-        fields = (self.groups.proc / "stat").read_text().splitlines()[0].split()
-        if not fields or fields[0] != "cpu":
-            raise SchedulerError("无法读取系统 CPU 计数")
-        ticks = [int(value) for value in fields[1:9]]  # guest time is included in user/nice.
-        cpu = (sum(ticks), ticks[3] + ticks[4])
-        fraction = None
-        if self.previous_cpu is not None:
-            total = cpu[0] - self.previous_cpu[0]
-            idle = cpu[1] - self.previous_cpu[1]
-            if total > 0 and 0 <= idle <= total:
-                fraction = (total - idle) / total
+        cpu = read_cpu_ticks(self.groups.proc)
+        usage = cpu_usage(self.previous_cpu, cpu)
         self.previous_cpu = cpu
         tasks = {}
         runtime = wait = observed = 0
@@ -305,7 +358,7 @@ class Sampler:
         self.previous_tasks = tasks
         # This is cumulative runnable scheduling delay, NOT max receiver/IMU age.
         wait_fraction = wait / (runtime + wait) if observed and runtime + wait > 0 else (0.0 if observed else None)
-        return {"sample_seconds": elapsed, "cpu_fraction": fraction, "control_active": bool(pids),
+        return {"sample_seconds": elapsed, **usage, "control_active": bool(pids),
                 "control_process_count": len(pids), "control_wait_fraction": wait_fraction,
                 "control_runtime_delta_ns": runtime, "control_wait_delta_ns": wait,
                 "control_threads_observed": observed, "robot_freshness_telemetry_available": False}
@@ -325,9 +378,10 @@ def daemon_state(config, proc_root=Path("/proc")):
 
 def snapshot(config):
     if config is None:
-        return {"installed": False, "enrollment_ready": False, "daemon_fresh": False}
+        return {"installed": False, "enrollment_ready": False, "daemon_fresh": False,
+                "policy": "nice_fallback", "nice_minimums": dict(FALLBACK_NICE)}
     groups = Groups(config)
-    result = {"installed": True, "uid": config["uid"], "cgroup_root": str(groups.root),
+    result = {"installed": True, "policy": "cgroup_v1", "uid": config["uid"], "cgroup_root": str(groups.root),
               "enrollment_ready": False, "robot_freshness_telemetry_available": False}
     daemon = daemon_state(config)
     result.update(daemon_fresh=daemon["fresh"], daemon_age_seconds=daemon["age_seconds"], daemon=daemon["state"])
@@ -417,7 +471,9 @@ def _run_daemon_locked(config):
 
 def enroll(config, role, pid, parent=False):
     if config is None:
-        print("[CPU 调度] 未启用：尚未安装管理员配置，按原方式启动。", file=sys.stderr, flush=True)
+        nice = apply_nice_fallback(role, pid, parent)
+        print("[CPU 调度] cgroup v1 未启用：角色 {} 使用 nice={}。".format(role, nice),
+              file=sys.stderr, flush=True)
         return
     Groups(config).join(role, pid, parent=parent)
     if not daemon_state(config)["fresh"]:
@@ -438,11 +494,17 @@ def main(argv=None):
     commands.add_parser("daemon", help="普通用户运行动态权重调节")
     status_parser = commands.add_parser("status")
     status_parser.add_argument("--json", action="store_true")
+    status_parser.add_argument("--sample-seconds", type=float, metavar="SECONDS",
+                               help="采样总 CPU 和各核心忙碌比例（0.2 到 10 秒）")
     args = parser.parse_args(argv)
+    if args.action == "status" and args.sample_seconds is not None and not 0.2 <= args.sample_seconds <= 10:
+        status_parser.error("--sample-seconds 必须在 0.2 到 10 秒之间")
     try:
         config = load_config(args.config)
         if args.action == "status":
             result = snapshot(config)
+            if args.sample_seconds is not None:
+                result["cpu_sample"] = sample_cpu_usage(args.sample_seconds)
             print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
             return 0 if not result["installed"] or result["enrollment_ready"] else 1
         if args.action == "join":

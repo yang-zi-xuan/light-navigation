@@ -1,6 +1,6 @@
 # 动态 CPU 调度
 
-适用于当前 G1 的 Linux cgroup v1 `cpu,cpuacct` 层级。仍使用全部 8 个核心，由内核按竞争情况分配时间；不设固定绑核、CPU 配额或实时调度策略。此功能只管理 CPU 权重，不负责启动、停机或重启机器人程序。
+G1 使用全部在线核心，由 Linux 在核心之间调度可运行线程。网口、USB 中断和串行线程会使各核忙碌率有所不同。管理员安装后使用 cgroup v1 `cpu,cpuacct` 权重，普通用户也可用下述后台优先级分配。调度只改相对优先级，CPU 配额为无限，运控的实时策略沿用原配置。
 
 ## 一次性安装
 
@@ -24,34 +24,35 @@ sudo /usr/bin/python3 operations/cpu_scheduler/install.py --user unitree
 
 | 角色 | 自动接入的入口 / 进程 | 正常权重 | 拥挤时权重 |
 | --- | --- | ---: | ---: |
-| control | 自研运控和 `fusion_control.sh start --actuate` 的 LightNav 执行器及桥 | 8192 | 8192 |
-| critical-sensors | 共享 D435 采集进程 | 4096 | 4096 |
-| phone | `run_phone_sensors.sh`、`run_g1_15_sensors.sh` 的采集进程 | 1024 | 512 |
-| background | Astra 常驻导航工具桥、调度器自身及联合启动入口 | 512 | 128 |
+| control | 自研运控和启用运动时的开环执行器、SDK 运动桥 | 8192 | 8192 |
+| critical-sensors | 深度配置所用的共享 D435 采集 | 4096 | 4096 |
+| navigation | Astra 导航桥、导航工具客户端和 LightNav 终端 | 2048 | 2048 |
+| phone | 胸前手机和 Pocket 等配置启用的辅助相机采集 | 1024 | 1024 |
+| background | 本地语音、归档、机体与被动导航诊断、调度器 | 512 | 128 |
 
-这些值是同级组竞争时的相对权重，不是 CPU 百分比、核心数或时延保证。空闲资源可以被其他组使用。父组 `/sys/fs/cgroup/cpu/astra-1000` 权重为 1024，与系统其他顶层资源组继续竞争；未经过这些入口启动的程序不受本方案归组。MCP 自带的临时工具桥仍继承调用方资源组。
+这些值表达同级组竞争时的相对权重。空闲 CPU 时间可以被其他组使用。父组 `/sys/fs/cgroup/cpu/astra-1000` 权重为 1024，与系统其他顶层资源组竞争。LightNav 模型推理在远端，G1 的导航桥负责图像处理、HTTPS 和轨迹转发。桥内 OpenCV 使用一个线程，OpenMP 和 OpenBLAS 默认也使用一个线程，OpenMP 默认被动等待。
 
 启动入口在启动运控、获取相机或接替旧执行器前完成归组。加入时回读 `/proc/PID/cgroup`，后续线程、子进程及自动恢复进程继承分组。共享相机通过原位 `exec` 单独归入关键传感器组。
 
-未安装系统配置时，入口明确提示“未启用”，继续原来的启动流程。已安装但组缺失、不可写或存在异常配额时，新启动会失败并报错，不继续替换旧实例。组有效但后台状态不新鲜时，入口提示调节异常，内核仍按当前权重调度。
+未安装系统配置时，后台入口使用至少 `nice 8`，其余角色沿用继承的优先级。已有管理员副本缺少 `navigation` 角色时，导航入口暂用 `phone` 组，重装调度器后可使用独立组。已安装的资源组缺失、不可写或存在异常配额时，新启动会报告异常。组有效但后台状态不新鲜时，内核继续应用当前权重。
 
 ## 调节规则与观测
 
 默认每秒采样一次 `/proc/stat` 和 control 组线程的 `/proc/PID/task/TID/schedstat`。只有 control 组存在进程时才进入拥挤模式：整机 CPU 忙碌比例达到 85%，或 control 线程累计等待占“运行加等待”的比例达到 20% 且累计等待至少 10 毫秒，连续 3 次满足后切换。任意模式切换后至少保持 10 秒，因此刚启动时也先观察 10 秒。
 
-恢复需要 CPU 忙碌比例不超过 65%，且累计等待比例不超过 5%（或累计等待低于上述最小值），连续 10 次满足，并达到最短保持时间。等待门槛随实际采样间隔放大：`10 毫秒 × max(1, 采样秒数)`。没有 control 进程时恢复正常权重；缺失测量不会被当作正常测量。线程身份同时使用 PID/TID 与启动时间，避免退出后的编号复用污染差分。
+恢复需要 CPU 忙碌比例不超过 65%，且累计等待比例不超过 5%（或累计等待低于上述最小值），连续 10 次满足，并达到最短保持时间。等待门槛随实际采样间隔放大，为 `10 毫秒 × max(1, 采样秒数)`。没有 control 进程时恢复正常权重。缺失测量继续显示为未知。线程身份同时使用 PID/TID 与启动时间，避免编号复用污染差分。
 
 这些是累计调度等待指标，不是单次最坏延迟，也不是机器人状态/IMU 接收间隔。每秒调节处理持续竞争，不能保证消除 100 毫秒失联；原有运控超时、急停和安全检查保持原样。
 
-查看实际归组与权重：
+在项目根目录测量各核过去 10 秒的负载，并查看调度状态。
 
 ```bash
-python3 operations/cpu_scheduler/scheduler.py status --json
+./astra cpu status --sample-seconds 10
 systemctl status astra-cpu-scheduler.service
 journalctl -u astra-cpu-scheduler.service -n 60 -f
 ```
 
-`installed` 表示配置已安装，`enrollment_ready` 表示资源组可用，`daemon_fresh` 表示同一开机周期、同一后台进程有新鲜心跳。`groups` 列出实际 shares、无限配额 `-1`、CPU 使用计数、成员 PID、进程名、CPU 分组及允许的核心列表。必须在各业务组看到对应进程，才能确认业务已接入；空组不表示已接管。后台心跳在 `/run/astra-cpu-scheduler/status.json`，只保留最新快照；启动、模式切换、退出和错误以 JSON 行写入系统 journal。
+`cpu_sample.per_core_cpu_fraction` 的值为 0 到 1，表示各在线核心在采样窗口内的忙碌比例。`policy` 显示当前使用 `nice_fallback` 或 `cgroup_v1`。`enrollment_ready` 表示资源组可用，`daemon_fresh` 表示后台状态新鲜。`groups` 列出实际 shares、成员和允许的核心。运行中的成员出现在组内后即可确认接入。后台在 `/run/astra-cpu-scheduler/status.json` 更新最新快照，模式切换和错误写入系统 journal。
 
 配置可调整采样间隔、进入/恢复阈值、连续样本数及最短保持时间，字段见 `scheduler.py` 的 `DEFAULTS`。修改后只需 `sudo systemctl restart astra-cpu-scheduler.service`。不要在这里改变运控接收超时。正常停止后台会恢复正常权重；异常退出由 systemd 重启。若被 SIGKILL 或系统故障打断，可能短暂保留上次权重，状态会显示不新鲜。
 

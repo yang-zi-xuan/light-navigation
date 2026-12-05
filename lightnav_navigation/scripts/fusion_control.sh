@@ -92,7 +92,8 @@ esac
 source "$ROOT/scripts/fusion_pockets.sh"
 prepare_fusion_pockets
 source "$ROOT/../operations/cpu_scheduler/enroll.sh"
-role=background
+export G1_FUSION_CPU_SCHEDULER="$ROOT/../operations/cpu_scheduler/scheduler.py"
+role=phone
 [[ "$actuate" != true ]] || role=control
 astra_cpu_enroll "$role"
 

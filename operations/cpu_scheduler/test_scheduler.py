@@ -177,6 +177,52 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(policy.update(substantive, 22))
 
 
+class FallbackTests(FakeTree):
+    def test_background_lowers_priority_of_current_process_or_parent(self):
+        for pid, parent in ((os.getpid(), False), (os.getppid(), True)):
+            self.make_process(pid)
+            with self.subTest(parent=parent), \
+                    mock.patch.object(scheduler.os, 'getpriority', side_effect=[0, 8]) as get, \
+                    mock.patch.object(scheduler.os, 'setpriority') as set_priority:
+                self.assertEqual(scheduler.apply_nice_fallback('background', pid, parent, self.proc), 8)
+            set_priority.assert_called_once_with(os.PRIO_PROCESS, pid, 8)
+            self.assertEqual(get.call_args_list, [mock.call(os.PRIO_PROCESS, pid)] * 2)
+
+    def test_no_fallback_role_raises_priority_and_only_background_can_lower_it(self):
+        pid = os.getpid()
+        self.make_process(pid)
+        for role, inherited in (('background', 12), ('control', -5), ('control', 8), ('critical-sensors', 8),
+                                ('navigation', 0), ('phone', 0)):
+            with self.subTest(role=role), \
+                    mock.patch.object(scheduler.os, 'getpriority', return_value=inherited), \
+                    mock.patch.object(scheduler.os, 'setpriority') as set_priority:
+                self.assertEqual(scheduler.apply_nice_fallback(role, pid, proc_root=self.proc), inherited)
+            set_priority.assert_not_called()
+
+    def test_wrong_targets_are_rejected_before_any_priority_operation(self):
+        pid = os.getpid()
+        self.make_process(pid)
+        with mock.patch.object(scheduler.os, 'getpriority') as get, \
+                mock.patch.object(scheduler.os, 'setpriority') as set_priority:
+            with self.assertRaises(scheduler.SchedulerError):
+                scheduler.apply_nice_fallback('background', pid + 123456, proc_root=self.proc)
+            with self.assertRaises(scheduler.SchedulerError):
+                scheduler.apply_nice_fallback('background', pid, parent=True, proc_root=self.proc)
+            with mock.patch.object(scheduler.os, 'getuid', return_value=os.getuid() + 1):
+                with self.assertRaises(scheduler.SchedulerError):
+                    scheduler.apply_nice_fallback('background', pid, proc_root=self.proc)
+        get.assert_not_called()
+        set_priority.assert_not_called()
+
+    def test_nice_adjustment_requires_successful_readback(self):
+        pid = os.getpid()
+        self.make_process(pid)
+        with mock.patch.object(scheduler.os, 'getpriority', return_value=0), \
+                mock.patch.object(scheduler.os, 'setpriority'):
+            with self.assertRaisesRegex(scheduler.SchedulerError, '回读'):
+                scheduler.apply_nice_fallback('background', pid, proc_root=self.proc)
+
+
 class GroupTests(FakeTree):
     def test_requires_both_v1_cpu_controllers(self):
         self.groups.validate()
@@ -210,14 +256,15 @@ class GroupTests(FakeTree):
         self.assertEqual(set(delegated), {'cpu.shares', 'cgroup.procs'})
 
     def test_profile_preserves_sensor_and_control_weights_and_unlimited_quotas(self):
+        normal = {'control': 8192, 'critical-sensors': 4096, 'navigation': 2048, 'phone': 1024, 'background': 512}
+        self.assertEqual(scheduler.NORMAL, normal)
         self.groups.set_profile('pressure')
-        self.assertEqual(scheduler.read_int(self.groups.root / 'control/cpu.shares'), 8192)
-        self.assertEqual(scheduler.read_int(self.groups.root / 'critical-sensors/cpu.shares'), 4096)
-        self.assertLess(scheduler.read_int(self.groups.root / 'phone/cpu.shares'), scheduler.NORMAL['phone'])
-        for role in scheduler.NORMAL:
+        for role, shares in dict(normal, background=128).items():
+            self.assertEqual(scheduler.read_int(self.groups.root / role / 'cpu.shares'), shares)
             self.assertEqual(scheduler.read_int(self.groups.root / role / 'cpu.cfs_quota_us'), -1)
         self.groups.set_profile('normal')
-        self.assertEqual(scheduler.read_int(self.groups.root / 'phone/cpu.shares'), 1024)
+        for role, shares in normal.items():
+            self.assertEqual(scheduler.read_int(self.groups.root / role / 'cpu.shares'), shares)
 
     def test_profile_write_is_verified(self):
         with mock.patch.object(scheduler, 'write_int'):
@@ -288,6 +335,54 @@ class SamplerTests(FakeTree):
         self.assertEqual(measured['control_wait_delta_ns'], 20_000_000)
         self.assertAlmostEqual(measured['control_wait_fraction'], 1 / 6)
         self.assertFalse(measured['robot_freshness_telemetry_available'])
+
+    def test_busy_fraction_per_core_and_system_excludes_guest_and_idle_io_wait(self):
+        stat_file = self.proc / 'stat'
+        stat_file.write_text('cpu 100 0 0 100 15 0 0 0 2 0\n'
+                             'cpu0 60 0 0 40 10 0 0 0 1 0\n'
+                             'cpu3 40 0 0 60 5 0 0 0 1 0\n'
+                             'intr 123 456\n')
+        self.assertEqual(self.sample(100)['per_core_cpu_fraction'], {'cpu0': None, 'cpu3': None})
+        stat_file.write_text('cpu 150 0 0 120 25 0 0 0 102 0\n'
+                             'cpu0 90 0 0 60 20 0 0 0 101 0\n'
+                             'cpu3 60 0 0 60 5 0 0 0 1 0\n')
+        measured = self.sample(101)
+        self.assertEqual(measured['cpu_fraction'], 0.625)
+        self.assertEqual(measured['per_core_cpu_fraction'], {'cpu0': 0.5, 'cpu3': 1.0})
+
+    def test_resets_and_new_or_missing_cores_do_not_produce_false_fractions(self):
+        stat_file = self.proc / 'stat'
+        stat_file.write_text('cpu 100 0 0 100 0 0 0 0\n'
+                             'cpu0 40 0 0 40 0 0 0 0\n'
+                             'cpu1 30 0 0 30 0 0 0 0\n'
+                             'cpu2 30 0 0 30 0 0 0 0\n')
+        self.sample(100)
+        reset = ('cpu 99 0 0 110 0 0 0 0\n'
+                 'cpu0 38 0 0 44 0 0 0 0\n'
+                 'cpu1 30 0 0 30 0 0 0 0\n'
+                 'cpu3 31 0 0 36 0 0 0 0\n')
+        stat_file.write_text(reset)
+        measured = self.sample(101)
+        self.assertIsNone(measured['cpu_fraction'])
+        self.assertEqual(measured['per_core_cpu_fraction'], {'cpu0': None, 'cpu1': None, 'cpu3': None})
+        stat_file.write_text('cpu 104 0 0 115 0 0 0 0\n'
+                             'cpu0 43 0 0 49 0 0 0 0\n'
+                             'cpu1 30 0 0 30 0 0 0 0\n'
+                             'cpu3 31 0 0 36 0 0 0 0\n')
+        recovered = self.sample(102)
+        self.assertEqual(recovered['cpu_fraction'], 0.5)
+        self.assertEqual(recovered['per_core_cpu_fraction'], {'cpu0': 0.5, 'cpu1': None, 'cpu3': None})
+
+    def test_read_only_sample_reports_measured_duration_and_busy_fraction(self):
+        def update_counts(_seconds):
+            self.proc.joinpath('stat').write_text('cpu 160 0 0 140 0 0 0 0\n')
+
+        with mock.patch.object(scheduler.time, 'sleep', side_effect=update_counts) as sleep, \
+                mock.patch.object(scheduler.time, 'monotonic', side_effect=[10.0, 10.4]):
+            sample = scheduler.sample_cpu_usage(0.3, self.proc)
+        sleep.assert_called_once_with(0.3)
+        self.assertAlmostEqual(sample['sample_seconds'], 0.4)
+        self.assertEqual(sample['cpu_fraction'], 0.6)
 
     def test_reused_tid_is_not_a_continuation_of_previous_thread(self):
         self.sample(100)
@@ -360,6 +455,7 @@ class DaemonTests(FakeTree):
             (self.groups.root / 'phone/cpu.shares').unlink()
             result = scheduler.snapshot(self.config)
         self.assertTrue(result['installed'])
+        self.assertEqual(result['policy'], 'cgroup_v1')
         self.assertFalse(result['enrollment_ready'])
         self.assertFalse(result['daemon_fresh'])
 
@@ -396,6 +492,32 @@ class DaemonTests(FakeTree):
 
 
 class CommandTests(unittest.TestCase):
+    def test_status_with_no_admin_reports_fallback_and_optional_cpu_sample(self):
+        output = io.StringIO()
+        sample = {'sample_seconds': 0.4, 'cpu_fraction': 0.5, 'per_core_cpu_fraction': {'cpu0': 0.5}}
+        with mock.patch.object(scheduler, 'load_config', return_value=None), \
+                mock.patch.object(scheduler, 'sample_cpu_usage', return_value=sample) as measure, \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(scheduler.main(['status', '--json', '--sample-seconds', '0.4']), 0)
+        result = json.loads(output.getvalue())
+        self.assertFalse(result['installed'])
+        self.assertFalse(result['enrollment_ready'])
+        self.assertFalse(result['daemon_fresh'])
+        self.assertEqual(result['policy'], 'nice_fallback')
+        self.assertEqual(result['nice_minimums'], {'control': 0, 'critical-sensors': 0,
+                                                 'navigation': 0, 'phone': 0, 'background': 8})
+        self.assertEqual(result['cpu_sample'], sample)
+        measure.assert_called_once_with(0.4)
+
+    def test_invalid_status_sampling_intervals_are_rejected_before_sampling(self):
+        with mock.patch.object(scheduler, 'sample_cpu_usage') as measure, \
+                contextlib.redirect_stderr(io.StringIO()):
+            for interval in ('0.1', '10.1', 'inf', 'nan'):
+                with self.subTest(interval=interval), self.assertRaises(SystemExit) as error:
+                    scheduler.main(['status', '--sample-seconds', interval])
+                self.assertEqual(error.exception.code, 2)
+        measure.assert_not_called()
+
     def test_invalid_installed_groups_prevent_exec(self):
         with mock.patch.object(scheduler, 'load_config', return_value=config()), \
                 mock.patch.object(scheduler.Groups, 'join', side_effect=scheduler.SchedulerError('groups unavailable')), \
@@ -453,6 +575,16 @@ class CommandTests(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
                     process.communicate()
+
+    def test_no_admin_background_exec_sets_nice_only_for_its_child(self):
+        inherited = os.getpriority(os.PRIO_PROCESS, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, str(PROGRAM), '--config', str(Path(directory) / 'absent.json'),
+                       'run', 'background', '--', sys.executable, '-c',
+                       'import os; print(os.getpriority(os.PRIO_PROCESS, 0))']
+            result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=True)
+        self.assertEqual(int(result.stdout), max(8, inherited))
+        self.assertEqual(os.getpriority(os.PRIO_PROCESS, 0), inherited)
 
     def test_join_cli_rejects_unrelated_pid_even_when_uninstalled(self):
         with mock.patch.object(scheduler, 'load_config', return_value=None), \

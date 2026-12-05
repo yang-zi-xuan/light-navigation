@@ -2,6 +2,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import shlex
 import socket
 import tempfile
 from types import SimpleNamespace
@@ -35,13 +36,17 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         self.assertEqual(self.fusion._tracker_nodes(context), [])
         context.launch_configurations['actuate'] = 'true'
         with patch.dict(os.environ, {'G1_CONTROLLER': 'custom'}), \
+                patch.object(self.fusion.os.path, 'lexists', return_value=True), \
                 patch.object(self.fusion, 'get_package_share_directory', side_effect=lambda name: '/unused/' + name), \
                 patch.object(self.fusion, 'Node', side_effect=lambda **kwargs: SimpleNamespace(**kwargs)), \
                 patch.object(self.fusion, 'RegisterEventHandler', return_value=None), \
                 patch.object(self.fusion, 'OnProcessExit', return_value=None):
             _, tracker, diagnostics = self.fusion._tracker_nodes(context)
         self.assertEqual(tracker.executable, 'forward_path_tracking')
+        self.assertFalse(hasattr(tracker, 'prefix'))
         self.assertEqual(diagnostics.executable, 'navigation_diagnostics.py')
+        self.assertEqual(shlex.split(diagnostics.prefix), [
+            '/usr/bin/python3', '/usr/local/lib/astra-cpu-scheduler/scheduler.py', 'run', 'background', '--'])
 
     def test_official_controller_cannot_start_lightnav_or_the_outlet(self):
         context = LaunchContext()
@@ -57,13 +62,30 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         context.launch_configurations.update(pocket3_config='', pocket4_config='', actuate='false')
         self.assertEqual(self.fusion._pocket_nodes(context), [])
         context.launch_configurations['pocket4_config'] = '/pocket4.yaml'
-        with patch.object(self.fusion, 'Node', side_effect=lambda **kwargs: SimpleNamespace(**kwargs)):
+        with patch.object(self.fusion, 'Node', side_effect=lambda **kwargs: SimpleNamespace(**kwargs)), \
+                patch.object(self.fusion.os.path, 'lexists', side_effect=(False, True, True)):
             self.assertEqual([x.executable for x in self.fusion._pocket_nodes(context)], ['pocket4_node'])
             context.launch_configurations['pocket3_config'] = '/pocket3.yaml'
             nodes = self.fusion._pocket_nodes(context)
         self.assertEqual([x.executable for x in nodes], ['pocket3_node', 'pocket4_node'])
         self.assertEqual([x.arguments for x in nodes], [['--config', '/pocket3.yaml'], ['--config', '/pocket4.yaml']])
         self.assertTrue(all(x.package == 'sensor_hub' and x.respawn for x in nodes))
+        for node in nodes:
+            self.assertEqual(shlex.split(node.prefix), [
+                '/usr/bin/python3', '/usr/local/lib/astra-cpu-scheduler/scheduler.py', 'run', 'phone', '--'])
+
+    def test_no_prefix_when_scheduler_is_not_installed(self):
+        with patch.dict(os.environ, {'G1_FUSION_CPU_SCHEDULER': ''}), \
+                patch.object(self.fusion.os.path, 'lexists', return_value=False):
+            self.assertIsNone(self.fusion._cpu_prefix('phone'))
+            self.assertIsNone(self.fusion._cpu_prefix('background'))
+
+    def test_launcher_scheduler_applies_unprivileged_diagnostics_priority(self):
+        scheduler = '/home/unitree/Astra Navigation/operations/cpu_scheduler/scheduler.py'
+        with patch.dict(os.environ, {'G1_FUSION_CPU_SCHEDULER': scheduler}), \
+                patch.object(self.fusion.os.path, 'lexists', return_value=False):
+            self.assertEqual(shlex.split(self.fusion._cpu_prefix('background')),
+                             ['/usr/bin/python3', scheduler, 'run', 'background', '--'])
 
     def bridge_values(self, name):
         import yaml

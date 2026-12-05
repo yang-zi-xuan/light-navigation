@@ -137,20 +137,37 @@ class AstraDeploymentTests(unittest.TestCase):
         setup = config.new_deployment("old-g1")
         args = ["--session", "task-one", "navigation_status", "{}"]
         with patch.object(astra, "read_deployment", return_value=setup), \
-             patch.object(astra, "select_profile"), patch.object(astra, "exec_process") as execute:
+             patch.object(astra, "select_profile"), patch.object(astra, "exec_enrolled") as execute:
             self.assertEqual(astra.main(["call", *args]), 0)
-        argv, env = execute.call_args.args
+        role, argv, env = execute.call_args.args
+        self.assertEqual(role, "navigation")
         self.assertEqual(argv, [setup.mcp_python, "-m", "agent_harness.codex_cli", *args])
         self.assertEqual(env["VLN_SENSOR_BRIDGE_ENDPOINT"], setup.endpoint)
 
     def test_lightnav_opens_console_with_the_deployed_bridge_and_python(self):
         setup = config.new_deployment("old-g1")
         with patch.object(astra, "read_deployment", return_value=setup), \
-             patch.object(astra, "select_profile"), patch.object(astra, "exec_process") as execute:
+             patch.object(astra, "select_profile"), patch.object(astra, "exec_enrolled") as execute:
             self.assertEqual(astra.main(["lightnav"]), 0)
-        argv, env = execute.call_args.args
+        role, argv, env = execute.call_args.args
+        self.assertEqual(role, "navigation")
         self.assertEqual(argv, [setup.mcp_python, "-m", "agent_harness.lightnav_console"])
         self.assertEqual(env["VLN_SENSOR_BRIDGE_ENDPOINT"], setup.endpoint)
+
+    def test_optional_voice_and_archive_use_background_scheduling(self):
+        setup = config.new_deployment("old-g1", voice=True, archive=True)
+        with patch.object(astra, "exec_enrolled") as execute:
+            astra.service(setup, "voice")
+            astra.launch_tool(setup, "voice")
+            astra.launch_tool(setup, "archive")
+        self.assertEqual([call.args[0] for call in execute.call_args_list], ["background"] * 3)
+
+    def test_cpu_status_samples_without_requiring_a_deployment(self):
+        with patch.object(astra, "exec_process") as execute, patch.object(astra, "read_deployment") as read:
+            self.assertEqual(astra.main(["cpu", "status", "--sample-seconds", "2"]), 0)
+        read.assert_not_called()
+        self.assertEqual(execute.call_args.args[0], ["/usr/bin/python3", config.ROOT / "operations/cpu_scheduler/scheduler.py",
+                                                    "status", "--sample-seconds", "2.0"])
 
 
 if __name__ == "__main__":
