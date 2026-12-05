@@ -43,9 +43,11 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 | --- | --- |
 | `codex_tools-` | Astra 的观测、导航提交与停止回执 |
 | `lightnav_console-` | 直连终端的指令、提交结果与停止回执，含取图失败的指令 |
-| `ros_bridge-` | LightNav 推理尝试、帧时间戳、耗时、航点、换轨和执行回执 |
+| `ros_bridge-` | LightNav 推理尝试、实际输入图片、帧时间戳、耗时、航点、换轨和执行回执 |
 
-用 `request_id` 关联提交、推理和执行事件。操作员可读取原目录，或按需用 `bash astra mcp archive` 启动独立的只读历史查询服务。该服务支持当前归档和旧版 SQLite 归档，可通过 `ASTRA_TASK_ARCHIVE_ROOT` 设置归档目录，已有 `VLN_MEMORY_DIR` 和 `VLN_MEMORY_TASK_ID` 配置继续有效。Codex 和 Claude Code 的对话记录见[对话自动归档](../operations/conversation_archive/README.md)。
+用 `request_id` 关联提交、推理和执行事件。每轮的 `lightnav.inference.finished` 记录用 `attempt_id` 标识该次推理，包含模型返回的航点和输入图片的 `image_paths`。路径相对于日志目录，顺序与帧时间戳一致。图片随对应的 JSONL 分片轮转，`image_archive_status` 记录图片归档结果。
+
+操作员可读取原目录，或按需用 `bash astra mcp archive` 启动独立的只读历史查询服务。该服务支持当前归档和旧版 SQLite 归档，可通过 `ASTRA_TASK_ARCHIVE_ROOT` 设置归档目录，已有 `VLN_MEMORY_DIR` 和 `VLN_MEMORY_TASK_ID` 配置继续有效。Codex 和 Claude Code 的对话记录见[对话自动归档](../operations/conversation_archive/README.md)。
 
 ## 开环执行和停止
 
@@ -56,7 +58,7 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 ./astra motion status
 ```
 
-`navigation_observe` 的 RGB 图像条目提供观测令牌。`navigation_submit` 接收令牌数组和指令。单图走 HTTP，已标定的同步相机组走 WebSocket。LightNav 返回十个 `[前向, 左移, 航向]` 航点，执行器以 1.2 m/s 发送各段平移目标，发送时长为距离除以 1.2。原地转向使用模型航点的时间间隔。新结果返回后接替正在执行的轨迹。`navigation_query` 的完成回执表示发令计时结束，Astra 可复查画面确认实际位置。
+`navigation_observe` 的 RGB 图像条目提供观测令牌。`navigation_submit` 接收令牌数组和指令。单图走 HTTP，已标定的同步相机组走 WebSocket。LightNav 返回十个 `[前向, 左移, 航向]` 航点。几乎原地的转向按角度分配开环执行时间，转向段结束后再执行平移。各段平移按 1.2 m/s 发令，时长为距离除以 1.2。新结果返回后接替正在执行的轨迹。`navigation_query` 的完成回执表示发令计时结束，Astra 可复查画面确认实际位置。
 
 任务停止使用同一会话的 `navigation_stop`。用 `./astra motion pause` 和 `./astra motion resume` 暂停和恢复运动出口，用 `./astra motion shutdown` 退出执行器。底层运控由现场操作员退出。
 

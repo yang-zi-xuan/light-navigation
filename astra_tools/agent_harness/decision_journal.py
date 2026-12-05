@@ -1,8 +1,8 @@
 """Bounded, best-effort JSONL journal for public navigation events (Python 3.8).
 
-Callers supply public tool arguments, results and state transitions only. This
-module does not inspect model reasoning, sessions, network traffic or credentials.
-Only the daemon writer touches the filesystem. Queue or disk failures must never
+Callers supply public tool arguments, results, state transitions, and selected
+inference images. This module does not inspect reasoning or credentials. Only
+the daemon writer touches the filesystem. Queue or disk failures must never
 change whether a robot command is sent or cause a command to be retried.
 """
 from datetime import datetime, timezone
@@ -12,17 +12,23 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
+import tempfile
 import threading
 import time
 import uuid
 
 
 MAX_EVENT_BYTES = 64 * 1024
+MAX_QUEUED_IMAGE_BYTES = 32 * 1024 * 1024
+MAX_PART_IMAGE_BYTES = 64 * 1024 * 1024
+_MAX_IMAGES_PER_ATTEMPT = 64
 _CONTENT_BYTES = MAX_EVENT_BYTES - 2048
 _REDACTED = "[redacted]"
 _OMITTED = "[omitted image/binary data]"
 _RESERVED = frozenset(("schema_version", "timestamp_ns", "timestamp", "event", "seq",
                        "stream_id", "component", "pid", "journal_health"))
+_IMAGE_FIELDS = frozenset(("image_paths", "image_archive_status"))
 _CORRELATION_KEYS = frozenset(("call_id", "request_id", "command_id", "task_id", "owner_id",
                                "snapshot_id", "observation_id", "input_id", "attempt_id", "tool",
                                "phase", "source"))
@@ -160,12 +166,15 @@ def _bounded_record(record):
 class DecisionJournal:
     """One process-local stream, retained as at most ``max_files`` JSONL files.
 
-    ``max_bytes`` is the per-file rotation target. A single bounded event can
-    exceed a smaller target and occupies a file by itself. Storage is best effort:
-    health events expose loss, and sudden power loss is not guaranteed durable.
+    Each JSONL part owns its referenced images. Metadata and images have
+    separate byte targets for rotation. A single event exceeding a smaller
+    target occupies its own part. Health events expose loss.
     """
-    def __init__(self, component, root=None, max_queue=512, max_bytes=16 * 1024 * 1024, max_files=8):
-        for name, value in (("max_queue", max_queue), ("max_bytes", max_bytes), ("max_files", max_files)):
+    def __init__(self, component, root=None, max_queue=512, max_bytes=16 * 1024 * 1024, max_files=8, *,
+                 max_queued_image_bytes=MAX_QUEUED_IMAGE_BYTES, max_part_image_bytes=MAX_PART_IMAGE_BYTES):
+        for name, value in (("max_queue", max_queue), ("max_bytes", max_bytes), ("max_files", max_files),
+                            ("max_queued_image_bytes", max_queued_image_bytes),
+                            ("max_part_image_bytes", max_part_image_bytes)):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(name + " must be a positive integer")
         if not isinstance(component, str) or not component:
@@ -177,11 +186,14 @@ class DecisionJournal:
         safe_component = re.sub(r"[^A-Za-z0-9_.-]", "_", self.component)[:64] or "journal"
         self._prefix = "{}-{}-{}".format(safe_component, self.pid, self.stream_id)
         self.max_bytes, self.max_files = max_bytes, max_files
+        self.max_queued_image_bytes, self.max_part_image_bytes = max_queued_image_bytes, max_part_image_bytes
         self._index = 0
         self._path = self.root / (self._prefix + ".000000.jsonl")
         self._paths = []
         self._file = None
         self._size = 0
+        self._part_image_bytes = 0
+        self._pending_image_bytes = 0
         self._repair_position = None
         self._queue = queue.Queue(maxsize=max_queue)
         self._lock = threading.Lock()
@@ -203,27 +215,49 @@ class DecisionJournal:
 
     def emit(self, event, **fields):
         """Enqueue a bounded snapshot without serialization or filesystem I/O."""
+        return self._emit(event, fields)
+
+    def emit_with_images(self, event, images, **fields):
+        """Keep references to immutable JPEGs in the same order as the event sources."""
+        attempt = fields.get("attempt_id")
+        valid = (type(images) is tuple and 0 < len(images) <= _MAX_IMAGES_PER_ATTEMPT
+                 and all(type(image) is bytes and image for image in images)
+                 and isinstance(attempt, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", attempt))
+        return self._emit(event, fields, images if valid else (), None if valid else "invalid_images")
+
+    def _emit(self, event, fields, images=(), image_status=None):
         try:
             if not isinstance(event, str) or not event:
                 raise ValueError("invalid event")
             snapshot = _Snapshot()
             clean = snapshot.take(fields)
-            for key in _RESERVED:
+            for key in _RESERVED | _IMAGE_FIELDS:
                 clean.pop(key, None)
             if snapshot.truncated or len(event) > 128:
                 clean["truncated"] = True
             if snapshot.redacted or snapshot.omitted:
                 clean["sanitization"] = {"redacted_fields": snapshot.redacted, "omitted_fields": snapshot.omitted}
+            if images and "attempt_id" not in clean:
+                images, image_status = (), "invalid_images"
+            image_bytes = sum(map(len, images))
             with self._lock:
                 record = self._record_locked(event[:128], clean)
                 if self._closed:
                     self._dropped += 1
                     return False
+                if image_bytes + self._pending_image_bytes > self.max_queued_image_bytes:
+                    images, image_bytes = (), 0
+                    image_status = "queue_budget"
+                if image_status is not None:
+                    record["image_archive_status"] = image_status
                 try:
-                    self._queue.put_nowait(record)
+                    self._queue.put_nowait((record, images, image_bytes))
                 except queue.Full:
                     self._dropped += 1
                     return False
+                self._pending_image_bytes += image_bytes
+                if image_status is not None:
+                    self._dropped += 1
             return True
         except Exception:
             with self._lock:
@@ -235,6 +269,7 @@ class DecisionJournal:
             return {"path": str(self._path), "stream_id": self.stream_id, "component": self.component,
                     "pid": self.pid, "dropped": self._dropped, "write_errors": self._write_errors,
                     "pending": self._queue.qsize() + self._active, "closed": self._closed,
+                    "pending_image_bytes": self._pending_image_bytes,
                     "last_error": self._last_error, "worker_alive": self._worker.is_alive()}
 
     def close(self, timeout=2):
@@ -246,15 +281,16 @@ class DecisionJournal:
         self._worker.join(max(0, timeout))
         return not self._worker.is_alive()
 
-    def _append_line(self, line):
-        """Worker only. Recover a partial write before appending another JSON line."""
+    def _prepare_part(self, line_bytes, image_bytes=0):
         self.root.mkdir(parents=True, exist_ok=True)
         if self._repair_position is not None:
             with open(str(self._path), "r+b") as repair:
                 repair.truncate(self._repair_position)
             self._size = self._repair_position
             self._repair_position = None
-        if self._size and self._size + len(line) > self.max_bytes:
+        metadata_limit = self._size + line_bytes > self.max_bytes
+        image_limit = image_bytes and self._part_image_bytes + image_bytes > self.max_part_image_bytes
+        if self._size and (metadata_limit or image_limit):
             if self._file is not None:
                 self._file.close()
                 self._file = None
@@ -262,6 +298,18 @@ class DecisionJournal:
             with self._lock:
                 self._path = self.root / (self._prefix + ".{:06d}.jsonl".format(self._index))
             self._size = 0
+            self._part_image_bytes = 0
+
+    @staticmethod
+    def _remove_tree(path):
+        try:
+            shutil.rmtree(str(path))
+        except FileNotFoundError:
+            pass
+
+    def _append_line(self, line):
+        """Worker only. Recover a partial write before appending another JSON line."""
+        self._prepare_part(len(line))
         if self._file is None:
             descriptor = os.open(str(self._path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             self._file = os.fdopen(descriptor, "ab", buffering=0)
@@ -273,6 +321,7 @@ class DecisionJournal:
                 self._paths[0].unlink()
             except FileNotFoundError:
                 pass
+            self._remove_tree(self._paths[0].with_suffix(".images"))
             self._paths.pop(0)
         offset = self._size
         try:
@@ -287,23 +336,79 @@ class DecisionJournal:
             self._repair_position = offset
             raise
 
-    def _write(self, record, health_only=False):
+    def _image_directory(self, record):
+        name = "{}-{}".format(record["seq"], record["attempt_id"])
+        return self._path.with_suffix(".images") / name
+
+    def _image_paths(self, directory, count):
+        return [(directory / ("{:02d}.jpg".format(index))).relative_to(self.root).as_posix()
+                for index in range(1, count + 1)]
+
+    def _save_images(self, directory, images):
+        directory.parent.mkdir(mode=0o700, exist_ok=True)
+        pending = Path(tempfile.mkdtemp(prefix=".pending-", dir=str(directory.parent)))
+        try:
+            for index, image in enumerate(images, start=1):
+                path = pending / ("{:02d}.jpg".format(index))
+                descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, "wb") as stream:
+                    if stream.write(image) != len(image):
+                        raise OSError("short image write")
+            os.replace(str(pending), str(directory))
+        finally:
+            self._remove_tree(pending)
+
+    def _image_lost(self, error=None):
+        with self._lock:
+            self._dropped += 1
+            if error is not None:
+                self._write_errors += 1
+                self._last_error = type(error).__name__
+
+    def _format_record(self, record, health_only):
         with self._lock:
             health = (self._dropped, self._write_errors)
             previous = self._reported
             last_error = self._last_error
+        seconds, nanos = divmod(record["timestamp_ns"], 1_000_000_000)
+        date = datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        record["timestamp"] = "{}.{:09d}Z".format(date, nanos)
+        record, line = _bounded_record(record)
+        if health != previous or health_only:
+            record["journal_health"] = {"gap": health != previous, "dropped": health[0],
+                "write_errors": health[1], "dropped_since_last_report": health[0] - previous[0],
+                "write_errors_since_last_report": health[1] - previous[1], "last_error": last_error}
+            line = _encode(record)
+        if len(line) > MAX_EVENT_BYTES:
+            raise ValueError("journal event exceeds the byte limit")
+        return record, line, health
+
+    def _write(self, record, health_only=False, images=(), image_bytes=0):
+        saved = None
         try:
-            seconds, nanos = divmod(record["timestamp_ns"], 1_000_000_000)
-            date = datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-            record["timestamp"] = "{}.{:09d}Z".format(date, nanos)
-            record, line = _bounded_record(record)
-            if health != previous or health_only:
-                record["journal_health"] = {"gap": health != previous, "dropped": health[0],
-                    "write_errors": health[1], "dropped_since_last_report": health[0] - previous[0],
-                    "write_errors_since_last_report": health[1] - previous[1], "last_error": last_error}
-                line = _encode(record)
-            if len(line) > MAX_EVENT_BYTES:
-                raise ValueError("journal event exceeds the byte limit")
+            if images:
+                directory = self._image_directory(record)
+                record["image_archive_status"] = "saved"
+                record["image_paths"] = self._image_paths(directory, len(images))
+            record, line, health = self._format_record(record, health_only)
+            if images and "image_paths" not in record:
+                self._image_lost()
+                record["image_archive_status"] = "event_byte_limit"
+                record, line, health = self._format_record(record, health_only)
+            elif images:
+                try:
+                    self._prepare_part(len(line), image_bytes)
+                    target = self._image_directory(record)
+                    if target != directory:
+                        record["image_paths"] = self._image_paths(target, len(images))
+                        record, line, health = self._format_record(record, health_only)
+                    self._save_images(target, images)
+                    saved = target
+                except OSError as exc:
+                    self._image_lost(exc)
+                    record.pop("image_paths", None)
+                    record["image_archive_status"] = "write_error"
+                    record, line, health = self._format_record(record, health_only)
         except Exception as exc:
             with self._lock:
                 self._dropped += int(not health_only)
@@ -312,6 +417,11 @@ class DecisionJournal:
         try:
             self._append_line(line)
         except Exception as exc:
+            if saved is not None:
+                try:
+                    self._remove_tree(saved)
+                except OSError:
+                    pass
             with self._lock:
                 self._write_errors += 1
                 if not health_only:
@@ -324,6 +434,8 @@ class DecisionJournal:
                     pass
                 self._file = None
             return False
+        if saved is not None:
+            self._part_image_bytes += image_bytes
         with self._lock:
             self._reported = health
         return True
@@ -332,7 +444,7 @@ class DecisionJournal:
         try:
             while True:
                 try:
-                    item = self._queue.get(timeout=0.05)
+                    item, images, image_bytes = self._queue.get(timeout=0.05)
                 except queue.Empty:
                     with self._lock:
                         # emit holds the same lock while reserving its seq and enqueueing.
@@ -354,10 +466,12 @@ class DecisionJournal:
                 with self._lock:
                     self._active = 1
                 try:
-                    self._write(item)
+                    self._write(item, images=images, image_bytes=image_bytes)
                 finally:
+                    images = ()
                     with self._lock:
                         self._active = 0
+                        self._pending_image_bytes -= image_bytes
                     self._queue.task_done()
         finally:
             if self._file is not None:
@@ -372,5 +486,14 @@ def safe_emit(journal, event, **fields):
     """Instrumentation must remain harmless even with an absent/broken journal."""
     try:
         return bool(journal is not None and journal.emit(event, **fields))
+    except Exception:
+        return False
+
+
+def safe_emit_with_images(journal, event, images, **fields):
+    """Archive exact inference JPEGs when supported by the journal."""
+    try:
+        archive = getattr(journal, "emit_with_images", None)
+        return safe_emit(journal, event, **fields) if archive is None else bool(archive(event, images, **fields))
     except Exception:
         return False

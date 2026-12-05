@@ -20,7 +20,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 import uuid
 
-from .decision_journal import safe_emit
+from .decision_journal import safe_emit, safe_emit_with_images
 
 
 HORIZON = 10
@@ -511,14 +511,16 @@ class LightNavNavigation:
                     "camera_source": frames[0].source if len(frames) == 1 else None,
                     "camera_sources": list(task.sources), "frame_count": len(frames),
                     "frame_stamps_ns": [frame.stamp_ns for frame in frames],
+                    "frame_capture_stamps_ns": [frame.capture_stamp_ns for frame in frames],
                 }
                 safe_emit(self._journal, "lightnav.inference.started", **attempt)
             started_ns = time.monotonic_ns() if attempt is not None else None
             error = None
             failure_details = None
+            images = tuple(frame.jpeg for frame in frames)
             try:
                 predict = self._predict if len(frames) == 1 else self._multiview.predict
-                prediction = predict(task.instruction, tuple(frame.jpeg for frame in frames))
+                prediction = predict(task.instruction, images)
             except Exception as failure:
                 prediction = None
                 error = str(failure)
@@ -533,7 +535,7 @@ class LightNavNavigation:
                         self._prediction_error = error
                         self._model_state = "error" if error is not None else "responding"
                 if attempt is not None:
-                    self._log_prediction(attempt, prediction, failure_details, elapsed_ms, outdated)
+                    self._log_prediction(attempt, prediction, failure_details, elapsed_ms, outdated, images)
                 if outdated:
                     continue
                 if prediction is None:
@@ -548,13 +550,14 @@ class LightNavNavigation:
                     continue
                 self._commit(task, max(frame.stamp_ns for frame in frames), prediction)
 
-    def _log_prediction(self, attempt, prediction, failure_details, elapsed_ms, outdated):
+    def _log_prediction(self, attempt, prediction, failure_details, elapsed_ms, outdated, images):
         result = failure_details or {}
         if isinstance(prediction, Prediction):
             result.update(waypoints=[[point.x, point.y, point.yaw] for point in prediction.waypoints],
                           waypoint_dt_s=prediction.waypoint_dt_s, stop=prediction.stop)
-        safe_emit(self._journal, "lightnav.inference.finished", **attempt, **result,
-                  elapsed_ms=elapsed_ms, outcome="error" if prediction is None else "success", outdated=outdated)
+        safe_emit_with_images(self._journal, "lightnav.inference.finished", images, **attempt, **result,
+                              elapsed_ms=elapsed_ms, outcome="error" if prediction is None else "success",
+                              outdated=outdated)
 
     def _request_generation(self, request_id):
         for trajectory in (self._submitted, self._tracking):

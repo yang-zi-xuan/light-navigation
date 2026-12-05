@@ -550,6 +550,47 @@ class SchedulingTest(unittest.TestCase):
         self.assertNotIn("sensitive", serialized)
         self.assertNotIn("jpeg", serialized)
 
+    def test_inference_archive_links_exact_multiview_frames_in_backend_order(self):
+        self.enable_multiview()
+        calibrated_frames = (b"color snapshot", b"phone snapshot")
+        rolling_frames = (b"live color", b"live phone")
+        with tempfile.TemporaryDirectory() as root:
+            journal = DecisionJournal("test_multiview", root=root)
+            try:
+                with patch.object(self.navigator, "_journal", journal):
+                    self.assertTrue(self.navigator.bind_observation("phone", "phone", 10, calibrated_frames[1], 103))
+                    self.assertTrue(self.navigator.bind_observation("color", "color", 11, calibrated_frames[0], 100))
+                    request_id = self.navigator.navigate("door", ["phone", "color"])["request_id"]
+                    self.assertEqual(self.calls.get(timeout=2)[1], calibrated_frames)
+                    self.answers.put(FORWARD)
+                    self.assertEqual(self.trajectories.get(timeout=2).request_id, request_id)
+
+                    self.navigator.add_frame("phone", 20, rolling_frames[1], 200)
+                    self.navigator.add_frame("color", 21, rolling_frames[0], 201)
+                    self.assertEqual(self.calls.get(timeout=2)[1], rolling_frames)
+                    self.answers.put(TimeoutError("prediction did not complete"))
+                    self.waiter(lambda: self.navigator.status()["inference_error"])
+                    # Serialize with the in-progress worker decision before flushing the journal.
+                    self.assertTrue(self.navigator.stop("operator")["stopped"])
+            finally:
+                self.assertTrue(journal.close())
+
+            records = [json.loads(line) for path in Path(root).glob("*.jsonl")
+                       for line in path.read_text(encoding="utf-8").splitlines()]
+            started = [event for event in records if event["event"] == "lightnav.inference.started"]
+            finished = [event for event in records if event["event"] == "lightnav.inference.finished"]
+            self.assertEqual(len(finished), 2)
+            self.assertEqual([row["attempt_id"] for row in finished], [row["attempt_id"] for row in started])
+            self.assertEqual([row["outcome"] for row in finished], ["success", "error"])
+            self.assertEqual(finished[0]["waypoints"], [[point.x, point.y, point.yaw] for point in FORWARD.waypoints])
+            self.assertNotIn("waypoints", finished[1])
+            for row, images, stamps in zip(finished, (calibrated_frames, rolling_frames), ([100, 103], [201, 200])):
+                self.assertEqual(row["request_id"], request_id)
+                self.assertEqual(row["camera_sources"], ["color", "phone"])
+                self.assertEqual(row["frame_capture_stamps_ns"], stamps)
+                self.assertEqual(row["image_archive_status"], "saved")
+                self.assertEqual(tuple((Path(root) / path).read_bytes() for path in row["image_paths"]), images)
+
     def test_inference_failure_is_sanitized_without_changing_ui_error(self):
         self.frames(1, 8)
         request_id = self.navigator.navigate("door", [self.bound("obs", 8)])["request_id"]
@@ -607,6 +648,9 @@ class SchedulingTest(unittest.TestCase):
             records = [json.loads(line) for path in Path(root).glob("*.jsonl")
                        for line in path.read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any(event.get("state") == "stopped" for event in records))
+            finished = next(event for event in records if event["event"] == "lightnav.inference.finished")
+            self.assertEqual(finished["image_archive_status"], "saved")
+            self.assertEqual([(Path(root) / path).read_bytes() for path in finished["image_paths"]], [b"8"])
 
     def test_publish_failure_logs_generation_and_preserves_public_error(self):
         public_reason = "private transport diagnostics"

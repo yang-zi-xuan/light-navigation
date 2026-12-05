@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_harness import decision_journal
-from agent_harness.decision_journal import DecisionJournal, MAX_EVENT_BYTES, safe_emit
+from agent_harness.decision_journal import DecisionJournal, MAX_EVENT_BYTES, safe_emit, safe_emit_with_images
 
 
 def records(root):
@@ -109,6 +109,93 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(rows[0]["timestamp_ns"], 1_700_000_000_000_000_123)
         self.assertEqual(rows[0]["timestamp"], "2023-11-14T22:13:20.000000123Z")
         self.assertEqual(encoder_threads, [journal._worker, journal._worker])
+
+    def test_inference_record_references_exact_images_in_model_input_order(self):
+        journal = self.journal()
+        images = (b"\xff\xd8front-image\xff\xd9", b"\xff\xd8side-image\xff\xd9")
+        waypoints = [[i / 10, 0, 0] for i in range(1, 11)]
+        self.assertTrue(safe_emit_with_images(journal, "lightnav.inference.finished", images,
+                                             attempt_id="a1", waypoints=waypoints, camera_sources=["front", "side"]))
+        self.assertTrue(journal.close())
+        row, = records(self.root)
+        self.assertEqual(row["attempt_id"], "a1")
+        self.assertEqual(row["waypoints"], waypoints)
+        self.assertEqual(row["image_archive_status"], "saved")
+        paths = [Path(name) for name in row["image_paths"]]
+        self.assertTrue(all(not path.is_absolute() for path in paths))
+        self.assertEqual(tuple((self.root / path).read_bytes() for path in paths), images)
+        if os.name == "posix":
+            self.assertTrue(all((self.root / path).stat().st_mode & 0o777 == 0o600 for path in paths))
+
+    def test_active_image_group_counts_towards_byte_budget_without_blocking_metadata(self):
+        journal = self.journal(max_queued_image_bytes=8)
+        entered, release = threading.Event(), threading.Event()
+        save = journal._save_images
+
+        def blocked_save(directory, images):
+            self.assertIs(images, first)
+            self.assertIs(threading.current_thread(), journal._worker)
+            entered.set()
+            release.wait(2)
+            save(directory, images)
+
+        first = (b"first",)
+        with patch.object(journal, "_save_images", side_effect=blocked_save):
+            try:
+                self.assertTrue(journal.emit_with_images("first", first, attempt_id="a1"))
+                self.assertTrue(entered.wait(1))
+                started = time.monotonic()
+                self.assertTrue(journal.emit_with_images("second", (b"next",), attempt_id="a2", waypoints=[[1, 0, 0]]))
+                self.assertTrue(journal.emit("tracking"))
+                self.assertLess(time.monotonic() - started, .2)
+                self.assertEqual(journal.status()["pending_image_bytes"], len(first[0]))
+                self.assertEqual(journal.status()["dropped"], 1)
+            finally:
+                release.set()
+            self.assertTrue(journal.close())
+        rows = {row["event"]: row for row in records(self.root)}
+        self.assertEqual(rows["first"]["image_archive_status"], "saved")
+        self.assertEqual(rows["second"]["image_archive_status"], "queue_budget")
+        self.assertEqual(rows["second"]["waypoints"], [[1, 0, 0]])
+        self.assertNotIn("image_paths", rows["second"])
+        self.assertIn("tracking", rows)
+        self.assertEqual(journal.status()["pending_image_bytes"], 0)
+
+    def test_image_write_failure_keeps_result_removes_partial_group_and_recovers(self):
+        journal = self.journal()
+        real_open = os.open
+
+        def open_except_second_image(path, *args, **kwargs):
+            if Path(path).name == "02.jpg":
+                raise OSError("write failed")
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(decision_journal.os, "open", side_effect=open_except_second_image):
+            self.assertTrue(journal.emit_with_images("lost", (b"first", b"second"),
+                                                     attempt_id="a1", waypoints=[[0, 1, 0]]))
+            self.assertTrue(journal.emit_with_images("kept", (b"third",), attempt_id="a2"))
+            self.assertTrue(journal.close())
+        rows = {row["event"]: row for row in records(self.root)}
+        self.assertEqual(rows["lost"]["image_archive_status"], "write_error")
+        self.assertEqual(rows["lost"]["waypoints"], [[0, 1, 0]])
+        self.assertNotIn("image_paths", rows["lost"])
+        self.assertEqual(rows["lost"]["journal_health"]["write_errors"], 1)
+        self.assertEqual(list(self.root.rglob("*.jpg")),
+                         [self.root / rows["kept"]["image_paths"][0]])
+        self.assertFalse(list(self.root.rglob(".pending-*")))
+
+    def test_prunes_images_with_their_jsonl_part_and_preserves_other_streams(self):
+        journal = self.journal(max_files=2, max_part_image_bytes=8)
+        other = self.journal()
+        self.assertTrue(other.emit_with_images("other", (b"other",), attempt_id="another"))
+        self.assertTrue(other.close())
+        for i in range(4):
+            self.assertTrue(journal.emit_with_images("inference", (b"image",), attempt_id="attempt-" + str(i)))
+        self.assertTrue(journal.close())
+        logged = records(self.root)
+        self.assertEqual({row["attempt_id"] for row in logged}, {"attempt-2", "attempt-3", "another"})
+        self.assertEqual({path for path in self.root.rglob("*.jpg")},
+                         {self.root / row["image_paths"][0] for row in logged})
 
     def test_bad_encoding_drops_one_event_and_worker_recovers(self):
         journal = self.journal()
