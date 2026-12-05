@@ -8,6 +8,7 @@ import time
 
 
 ENTRY = Path(__file__).resolve().with_name('rgbd_capture.py')
+LEGACY_ENTRY = ENTRY.parents[2] / 'g1_sensor_recorder' / ENTRY.name
 
 
 @dataclass(frozen=True)
@@ -60,7 +61,10 @@ def is_frontend(process, entry=ENTRY):
         args = args[1:]
         if args[:1] == ('-u',):
             args = args[1:]
-    return bool(args and Path(args[0]).is_absolute() and Path(args[0]).resolve() == entry)
+    if not args or not Path(args[0]).is_absolute():
+        return False
+    target = Path(args[0]).resolve()
+    return target == entry or (entry == ENTRY and target == LEGACY_ENTRY)
 
 
 def same_process(old, current):

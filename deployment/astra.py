@@ -126,7 +126,7 @@ def start(setup, voice):
         if not Path(path).is_file():
             raise ValueError(f"Astra runtime path missing: {path}; run astra build or check the installed paths")
     run(["/bin/bash", "-c", 'set -e; source "$1"; astra_cpu_enroll background',
-         "astra", ROOT / "cpu_scheduler/enroll.sh"], env=setup.environment())
+         "astra", ROOT / "operations/cpu_scheduler/enroll.sh"], env=setup.environment())
     for unit in ("astra-phone-sensors.service", "robot-navigation-bridge.service",
                  "astra-lightnav-old-g1-phone.service", "astra-lightnav-old-g1-bridge.service"):
         if active(unit):

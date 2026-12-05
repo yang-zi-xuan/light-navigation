@@ -91,7 +91,7 @@ esac
 /usr/bin/python3 "$ROOT/scripts/check_navigation_install.py" --actuate "$actuate"
 source "$ROOT/scripts/fusion_pockets.sh"
 prepare_fusion_pockets
-source "$ROOT/../cpu_scheduler/enroll.sh"
+source "$ROOT/../operations/cpu_scheduler/enroll.sh"
 role=background
 [[ "$actuate" != true ]] || role=control
 astra_cpu_enroll "$role"

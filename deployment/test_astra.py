@@ -92,6 +92,7 @@ class AstraDeploymentTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 astra.start(setup, False)
         self.assertIn("astra_cpu_enroll background", run.call_args.args[0][2])
+        self.assertEqual(run.call_args.args[0][-1], config.ROOT / "operations/cpu_scheduler/enroll.sh")
         ctl.assert_not_called()
 
     def test_observation_start_only_selects_owned_units(self):

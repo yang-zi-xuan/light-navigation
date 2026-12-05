@@ -36,9 +36,10 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(guard.service_from_cgroup(cgroup), '')
 
     def test_only_exact_workspace_frontend_is_matched(self):
-        for argv in (('python3', str(guard.ENTRY)), ('python3.8', '-u', str(guard.ENTRY), '--preview')):
+        for argv in (('python3', str(guard.ENTRY)), ('python3.8', '-u', str(guard.ENTRY), '--preview'),
+                     ('python3', str(guard.LEGACY_ENTRY))):
             self.assertTrue(guard.is_frontend(replace(frontend(), argv=argv)))
-        for argv in (('python3', '/other/rgbd_capture.py'), ('python3', '-c', str(guard.ENTRY)),
+        for argv in (('python3', '/other/g1_sensor_recorder/rgbd_capture.py'), ('python3', '-c', str(guard.ENTRY)),
                      ('grep', str(guard.ENTRY)), ('python3', 'rgbd_capture.py'),
                      ('python3', str(SOURCE / 'camera_control.py')), ('ros2', 'launch', 'fusion')):
             self.assertFalse(guard.is_frontend(replace(frontend(), argv=argv)))
@@ -96,9 +97,9 @@ class LauncherTests(unittest.TestCase):
     def test_repeated_launcher_waits_for_old_release_before_new_acquire(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            shutil.copyfile(SOURCE.parent / 'run_rgbd.sh', root / 'run_rgbd.sh')
-            capture = root / 'g1_sensor_recorder'
-            capture.mkdir()
+            shutil.copyfile(SOURCE.parents[1] / 'run_rgbd.sh', root / 'run_rgbd.sh')
+            capture = root / 'operations/g1_sensor_recorder'
+            capture.mkdir(parents=True)
             for name in ('rgbd_capture.py', 'rgbd_process_guard.py'):
                 shutil.copyfile(SOURCE / name, capture / name)
             deploy = root / 'hiking_deploy_g1'
@@ -111,7 +112,7 @@ class LauncherTests(unittest.TestCase):
             (deploy / 'setup_g1_foxy.sh').write_text('export PATH="' + str(binary) + ':$PATH"\n')
             (capture / 'camera_control.py').write_text('''import os, time
 from pathlib import Path
-ROOT = Path(__file__).resolve().parents[1] / 'hiking_deploy_g1'
+ROOT = Path(__file__).resolve().parents[2] / 'hiking_deploy_g1'
 def record(message):
     with open(os.environ['RGBD_TEST_EVENTS'], 'a') as stream:
         stream.write(message + ' ' + str(os.getpid()) + '\\n')

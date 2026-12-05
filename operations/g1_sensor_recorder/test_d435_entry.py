@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ENTRY = Path(__file__).resolve().parents[1] / "hiking_deploy_g1/run_d435_cpp.sh"
+ENTRY = Path(__file__).resolve().parents[2] / "hiking_deploy_g1/run_d435_cpp.sh"
 
 
 class D435EntryTests(unittest.TestCase):
@@ -17,8 +17,8 @@ class D435EntryTests(unittest.TestCase):
             root.mkdir()
             entry = root / "run_d435_cpp.sh"
             shutil.copyfile(ENTRY, entry)
-            scheduler = root.parent / "cpu_scheduler"
-            scheduler.mkdir()
+            scheduler = root.parent / "operations/cpu_scheduler"
+            scheduler.mkdir(parents=True)
             (scheduler / "enroll.sh").write_text(
                 "astra_cpu_enroll() {\n"
                 '  printf "cpu:%s\\n" "$1" >> "$D435_TEST_LOG"\n'
@@ -27,6 +27,7 @@ class D435EntryTests(unittest.TestCase):
             )
             (root / "setup_g1_foxy.sh").write_text(
                 "python() {\n"
+                '  [[ "$1" == */operations/g1_sensor_recorder/camera_control.py ]] || return 99\n'
                 '  printf "%s\\n" "$2" >> "$D435_TEST_LOG"\n'
                 '  if [[ "$2" == acquire ]]; then return "$D435_TEST_ACQUIRE"; fi\n'
                 '  return "$D435_TEST_RELEASE"\n'

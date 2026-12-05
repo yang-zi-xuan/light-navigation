@@ -42,7 +42,7 @@ def test_robot_profiles_select_pocket4_without_starting_pocket3(filename):
 def test_phone_entrypoint_routes_camera_flag_and_preserves_launch_arguments(tmp_path, option, profile):
     shutil.copy2(WORKSPACE / 'run_phone_sensors.sh', tmp_path)
     for name, content in {
-        'cpu_scheduler/enroll.sh': 'astra_cpu_enroll() { :; }\n',
+        'operations/cpu_scheduler/enroll.sh': 'astra_cpu_enroll() { :; }\n',
         'hiking_deploy_g1/setup_g1_foxy.sh': ':\n',
         'zixuan.yang-dev/sensor_hub/scripts/start_sensor_hub.sh': 'printf "%s\\n" "$@"\n',
     }.items():

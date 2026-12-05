@@ -12,7 +12,7 @@ import uuid
 import numpy as np
 import zmq
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "astra_tools"), str(ROOT / "zixuan.yang-dev/sensor_hub")]
 import rgbd_preview
 

@@ -9,7 +9,7 @@ while [[ $# -gt 0 ]]; do
     *) CONTROL_ARGS+=("$1"); shift ;;
   esac
 done
-source "$ROOT/../cpu_scheduler/enroll.sh"
+source "$ROOT/../operations/cpu_scheduler/enroll.sh"
 astra_cpu_enroll control
 source "$ROOT/setup_g1_foxy.sh"
 export HIKING_DEPLOY_ROOT="$ROOT"
@@ -17,7 +17,7 @@ test -x "$ROOT/instinct_onboard/cpp/build/g1_four_policies" || {
   echo "Build first: cmake -S '$ROOT/instinct_onboard/cpp' -B '$ROOT/instinct_onboard/cpp/build' && cmake --build '$ROOT/instinct_onboard/cpp/build' -j2"
   exit 1
 }
-CAMERA_CONTROL="$ROOT/../g1_sensor_recorder/camera_control.py"
+CAMERA_CONTROL="$ROOT/../operations/g1_sensor_recorder/camera_control.py"
 CAMERA_OWNER="hiking:$$"
 CONTROL_PID=""
 cleanup() {

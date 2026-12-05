@@ -178,7 +178,7 @@ class CameraLogTests(unittest.TestCase):
     def test_bad_policy_or_status_remains_a_hard_error_with_existing_capture(self):
         config = self.root / "camera.yaml"
         # Use the deployment's real YAML/variant loader, leaving device I/O mocked.
-        source = SCRIPT.parent.parent / "hiking_deploy_g1/instinct_onboard/instinct_onboard/policy_config.py"
+        source = SCRIPT.parents[2] / "hiking_deploy_g1/instinct_onboard/instinct_onboard/policy_config.py"
         spec = importlib.util.spec_from_file_location("profile_test_policy", source)
         loader = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(loader)

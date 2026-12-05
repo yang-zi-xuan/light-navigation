@@ -31,11 +31,11 @@ if [[ -n "$config" && "$config" != /* ]]; then
     config="$PWD/$config"
 fi
 
-source "$G1_WS/cpu_scheduler/enroll.sh"
+source "$G1_WS/operations/cpu_scheduler/enroll.sh"
 astra_cpu_enroll phone
 source "$G1_WS/hiking_deploy_g1/setup_g1_foxy.sh"
 if (( ! inspect_launch )); then
-    profile_tool="$G1_WS/g1_sensor_recorder/d435_collection_config.py"
+    profile_tool="$G1_WS/operations/g1_sensor_recorder/d435_collection_config.py"
     uses_depth=$(python "$profile_tool" --uses-d435 "$config")
     if [[ "$uses_depth" == yes && "$depth_mode" != --no-depth ]]; then
         acquire_args=(acquire --owner "g1-15-sensors-$$" --pid "$$"
@@ -43,7 +43,7 @@ if (( ! inspect_launch )); then
         if [[ "$depth_mode" == auto ]]; then
             acquire_args+=(--if-free)
         fi
-        if python "$G1_WS/g1_sensor_recorder/camera_control.py" "${acquire_args[@]}"; then
+        if python "$G1_WS/operations/g1_sensor_recorder/camera_control.py" "${acquire_args[@]}"; then
             echo "D435 已接入共享采集。" >&2
         else
             status=$?

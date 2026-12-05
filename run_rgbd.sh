@@ -5,7 +5,7 @@ source "$workspace/hiking_deploy_g1/setup_g1_foxy.sh"
 export PYTHONPATH="$workspace/astra_tools:$workspace/zixuan.yang-dev/sensor_hub:${PYTHONPATH:-}"
 for argument in "$@"; do
   case "$argument" in
-    -h|--help) exec python "$workspace/g1_sensor_recorder/rgbd_capture.py" "$@" ;;
+    -h|--help) exec python "$workspace/operations/g1_sensor_recorder/rgbd_capture.py" "$@" ;;
   esac
 done
 # Waiting starters remain shells, so cleanup only sees active RGB-D frontends.
@@ -17,4 +17,4 @@ if ! flock -w 170 9; then
   exit 73
 fi
 export ASTRA_RGBD_START_LOCK_FD=9
-exec python "$workspace/g1_sensor_recorder/rgbd_capture.py" "$@"
+exec python "$workspace/operations/g1_sensor_recorder/rgbd_capture.py" "$@"

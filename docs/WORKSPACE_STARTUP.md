@@ -27,9 +27,11 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 
 `./astra start` 默认启动相机与导航工具桥。用 `./astra logs --follow` 查看日志，`./astra stop` 关闭服务。若同一机器仍在运行上一版独立的手机采集或工具桥用户服务，先结束导航会话，再按原流程停止旧服务并切换。旧 G1 的 LightNav 网关 SSH 隧道属于网关连接，需保持运行。
 
-胸前手机通过 USB 接入 G1，开启 USB 调试并授权，保持手机已解锁。必要时用 `adb install -r releases/phone-gps-helper-latest.apk` 安装辅助应用，并在手机上授予应用和定位权限。胸前普通图为 640×360、10 Hz，`navigation_observe` 可读取普通图、高清图及当前部署配置中的辅助 RGB。G1 #15 使用 [相机配置](zixuan.yang-dev/sensor_hub/config/sensors_g1_15_navigation.yaml)。Pocket 4 选择网络摄像头模式后通过 USB 接入。
+胸前手机通过 USB 接入 G1，开启 USB 调试并授权，保持手机已解锁。必要时用 `adb install -r releases/phone-gps-helper-latest.apk` 安装辅助应用，并在手机上授予应用和定位权限。胸前普通图为 640×360、10 Hz，`navigation_observe` 可读取普通图、高清图及当前部署配置中的辅助 RGB。G1 #15 使用 [相机配置](../zixuan.yang-dev/sensor_hub/config/sensors_g1_15_navigation.yaml)。Pocket 4 选择网络摄像头模式后通过 USB 接入。
 
-机体诊断使用 `bash spatial_memory/run_body.sh`，见[只读关节和指尖反馈](spatial_memory/README.md)。进程 CPU 权重见[动态 CPU 调度](cpu_scheduler/README.md)。
+旧 G1 在约 30 秒内收不到必需画面时会退出采集。重新接入并授权胸前手机后，在项目根目录运行 `./astra start`。
+
+机体诊断使用 `bash spatial_memory/run_body.sh`，见[只读关节和指尖反馈](../spatial_memory/README.md)。进程 CPU 权重见[动态 CPU 调度](../operations/cpu_scheduler/README.md)。
 
 ## 开环执行和停止
 
@@ -44,4 +46,4 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 
 任务停止使用同一会话的 `navigation_stop`。用 `./astra motion pause` 和 `./astra motion resume` 暂停和恢复运动出口，用 `./astra motion shutdown` 退出执行器。底层运控由现场操作员退出。
 
-工具的参数定义见[导航工具说明](astra_tools/CODEX.md)。语音配置见 [G1 语音工具](astra_tools/G1_VOICE.md)。
+工具的参数定义见[导航工具说明](../astra_tools/CODEX.md)。语音配置见 [G1 语音工具](../astra_tools/G1_VOICE.md)。

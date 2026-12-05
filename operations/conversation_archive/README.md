@@ -41,25 +41,27 @@ Markdown 采用原子替换更新，内容随记录增加；重启或重复读�
 
 ```bash
 cd /home/unitree/astra-navigation
-python3 conversation_archive/service.py install
-python3 conversation_archive/archive.py status
+python3 operations/conversation_archive/service.py install
+python3 operations/conversation_archive/archive.py status
 ```
 
 安装后仍正常使用 `codex`、VS Code Codex 或 `claude`。用户级 systemd 启动时会自动启动归档服务；是否在无人登录时运行取决于机器的 user lingering 设置。服务本身不调用这两个客户端。首次运行会补录当前工作区已有会话，其后增量处理；原有记录不删除。
+
+如果已安装服务仍指向旧目录，执行上面的安装命令更新启动路径。归档仍保存在仓库根目录的 `.runtime/conversation_logs/`。
 
 查看后台日志、停止或取消自动启动：
 
 ```bash
 journalctl --user -u astra-conversation-archive.service -n 40
-python3 conversation_archive/service.py stop
-python3 conversation_archive/service.py disable
+python3 operations/conversation_archive/service.py stop
+python3 operations/conversation_archive/service.py disable
 ```
 
 未启动后台时可手动同步一次。后台已运行时会拒绝第二个写入进程：
 
 ```bash
-python3 conversation_archive/archive.py sync
-python3 conversation_archive/archive.py quota
+python3 operations/conversation_archive/archive.py sync
+python3 operations/conversation_archive/archive.py quota
 ```
 
 `status` 返回进程身份和状态新鲜度、归档会话数、最近扫描错误；`model_calls` 固定为 0，因为归档器没有模型调用路径。原始文件损坏的记录会在 Markdown 标记缺口，其他可解析内容继续记录。磁盘故障导致退出时，systemd 会重启服务；已落盘的读取位置和未完成渲染状态支持恢复。当前版本不自动删除旧会话，需操作员按磁盘空间管理存档。
@@ -67,7 +69,7 @@ python3 conversation_archive/archive.py quota
 ## 验证
 
 ```bash
-python3 -m unittest discover -s conversation_archive -p 'test_*.py'
+python3 -m unittest discover -s operations/conversation_archive -p 'test_*.py'
 ```
 
 测试使用合成会话和小图，验证续聊去重、公开内容过滤、图像字节一致性、未写完的记录、文件重建、崩溃恢复和权限，不调用模型或真实账号接口。

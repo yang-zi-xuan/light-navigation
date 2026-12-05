@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import struct
 import subprocess
@@ -71,6 +72,28 @@ class ArchiveTests(unittest.TestCase):
 
     def md(self, provider, name='对话记录.md'):
         return (self.output / self.session(provider)['folder'] / name).read_text()
+
+    def test_relocated_archive_resolves_the_repository_and_unit_entry(self):
+        archive_directory = Path(__file__).resolve().parent
+        workspace = archive_directory.parents[1]
+        self.assertEqual(module.WORKSPACE, workspace)
+        with mock.patch.object(module, 'status', return_value={}) as status, \
+                mock.patch.object(module.os, 'umask'), mock.patch('builtins.print'):
+            self.assertEqual(module.main(['status']), 0)
+        status.assert_called_once_with(workspace / '.runtime/conversation_logs')
+
+        result = subprocess.run(
+            [sys.executable, str(archive_directory / 'service.py'), 'print-unit'],
+            cwd=self.root,
+            env={**os.environ, 'CLAUDE_CONFIG_DIR': str(self.claude), 'CODEX_HOME': str(self.codex)},
+            check=True, capture_output=True, text=True,
+        )
+        exec_start = next(line.split('=', 1)[1] for line in result.stdout.splitlines()
+                          if line.startswith('ExecStart='))
+        self.assertEqual(shlex.split(exec_start), [
+            '/bin/bash', str(archive_directory / 'run_archive.sh'),
+            '--claude-home', str(self.claude), '--codex-home', str(self.codex), 'watch',
+        ])
 
     def test_one_conversation_one_beijing_folder_resume_adds_without_duplicates(self):
         path = self.claude_file()

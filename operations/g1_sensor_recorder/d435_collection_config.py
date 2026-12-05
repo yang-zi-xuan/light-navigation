@@ -9,7 +9,7 @@ import tempfile
 import yaml
 
 # Use the same parser, driver predicates and recording topics as this checkout.
-HUB_ROOT = Path(__file__).resolve().parents[1] / "zixuan.yang-dev/sensor_hub"
+HUB_ROOT = Path(__file__).resolve().parents[2] / "zixuan.yang-dev/sensor_hub"
 sys.path.insert(0, str(HUB_ROOT))
 from sensor_hub.config import active_streams, load_yaml, validate_config
 from sensor_hub.recording import STREAM_TOPICS

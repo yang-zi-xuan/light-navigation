@@ -8,8 +8,8 @@
 
 ```bash
 cd /home/unitree/astra-navigation
-python3 cpu_scheduler/install.py --user unitree --check
-sudo /usr/bin/python3 cpu_scheduler/install.py --user unitree
+python3 operations/cpu_scheduler/install.py --user unitree --check
+sudo /usr/bin/python3 operations/cpu_scheduler/install.py --user unitree
 ```
 
 安装需要 root，因为系统 CPU 控制器不允许普通用户创建资源组。安装器将代码复制到 root 所有的 `/usr/local/lib/astra-cpu-scheduler/`，配置写入 `/etc/astra-cpu-scheduler.json`。开机执行的管理员服务只使用这份安装副本。相同用户再次安装会更新代码并保留已有配置；不同用户不能直接覆盖。
@@ -20,7 +20,7 @@ sudo /usr/bin/python3 cpu_scheduler/install.py --user unitree
 
 ## 仍使用原来的启动命令
 
-参见 [工作区启动说明](../WORKSPACE_STARTUP.md)。不用每次额外运行调度器，也不用加 `taskset`。
+参见 [工作区启动说明](../../docs/WORKSPACE_STARTUP.md)。不用每次额外运行调度器，也不用加 `taskset`。
 
 | 角色 | 自动接入的入口 / 进程 | 正常权重 | 拥挤时权重 |
 | --- | --- | ---: | ---: |
@@ -46,7 +46,7 @@ sudo /usr/bin/python3 cpu_scheduler/install.py --user unitree
 查看实际归组与权重：
 
 ```bash
-python3 /home/unitree/astra-navigation/cpu_scheduler/scheduler.py status --json
+python3 operations/cpu_scheduler/scheduler.py status --json
 systemctl status astra-cpu-scheduler.service
 journalctl -u astra-cpu-scheduler.service -n 60 -f
 ```
@@ -75,8 +75,8 @@ sudo mv /etc/astra-cpu-scheduler.json /etc/astra-cpu-scheduler.json.disabled
 ## 离线验证
 
 ```bash
-python3 -m unittest discover -s cpu_scheduler -p 'test_*.py'
-python3 cpu_scheduler/install.py --user unitree --output-dir .runtime/cpu-scheduler-validation/units
+python3 -m unittest discover -s operations/cpu_scheduler -p 'test_*.py'
+python3 operations/cpu_scheduler/install.py --user unitree --output-dir .runtime/cpu-scheduler-validation/units
 systemd-analyze verify .runtime/cpu-scheduler-validation/units/*.service
 ```
 

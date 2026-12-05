@@ -24,7 +24,7 @@ source "$root/hiking_deploy_g1/setup_g1_foxy.sh" >&2
 source "$sensor_setup" >&2
 source "$nav_setup" >&2
 set -u
-source "$root/cpu_scheduler/enroll.sh"
+source "$root/operations/cpu_scheduler/enroll.sh"
 astra_cpu_enroll background
 
 export PYTHONPATH="$tools${PYTHONPATH:+:$PYTHONPATH}"

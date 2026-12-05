@@ -7,4 +7,4 @@ bash scripts/fusion_control.sh build
 bash scripts/test_fusion_offline.sh
 ```
 
-执行流程和现场启动见 [部署手册](../WORKSPACE_STARTUP.md)。
+执行流程和现场启动见 [部署手册](../docs/WORKSPACE_STARTUP.md)。

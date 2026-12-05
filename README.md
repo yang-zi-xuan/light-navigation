@@ -14,8 +14,18 @@ Astra 用胸前相机观察并拆分任务，LightNav 根据连续八帧图像�
 
 `astra_tools` 提供工具定义和服务实现，`deployment` 管理旧 G1 与 G1 #15 的部署配置。通过 `./astra` 构建、安装和启动。默认启动相机与导航工具桥，按配置启用语音和任务归档。现场启用底层运控后，通过 `./astra motion start --actuate` 启动开环执行器。
 
-- [日常启动命令](使用说明.md)
-- [部署与操作手册](WORKSPACE_STARTUP.md)
+- [日常启动命令](docs/使用说明.md)
+- [部署与操作手册](docs/WORKSPACE_STARTUP.md)
 - [导航工具与准则](astra_tools/CODEX.md)
-- [参考资料与索引](shared_knowledge/README.md)
+- [参考资料与索引](docs/reference/README.md)
 - [开发约定](VERSIONING.md)
+
+| 目录 | 内容 |
+| --- | --- |
+| `astra_tools/` | Astra 可调用的导航、语音和任务归档服务 |
+| `deployment/` | G1 部署配置、服务定义与 USB 设备规则 |
+| `operations/` | 对话归档、相机录制和 CPU 调度 |
+| `docs/` | 操作手册和本地参考资料索引 |
+| `lightnav_navigation/`、`hiking_deploy_g1/` | 开环执行和 G1 底层运控 |
+| `robot_interfaces_ws/`、`zixuan.yang-dev/`、`spatial_memory/` | ROS 消息、传感器采集和只读机体反馈 |
+| `releases/` | 手机辅助应用的发布信息 |

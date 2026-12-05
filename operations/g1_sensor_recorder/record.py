@@ -60,7 +60,10 @@ def camera_request(operation, folder=None, timeout_ms=3000, owner=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seconds', type=float, default=0, help='0: until Ctrl+C')
-    parser.add_argument('--output', type=Path, default=Path(__file__).resolve().parent / 'recordings')
+    recorder = Path(__file__).resolve().parent
+    legacy_output = recorder.parents[1] / 'g1_sensor_recorder/recordings'
+    default_output = legacy_output if legacy_output.is_dir() else recorder / 'recordings'
+    parser.add_argument('--output', type=Path, default=default_output)
     parser.add_argument('--serial', default='243422073232')
     args = parser.parse_args()
     owner = 'record:' + str(os.getpid())

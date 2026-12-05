@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 
-WORKSPACE = Path(__file__).resolve().parents[1]
+WORKSPACE = Path(__file__).resolve().parents[2]
 
 
 class SensorCpuEntryTests(unittest.TestCase):
@@ -17,8 +17,8 @@ class SensorCpuEntryTests(unittest.TestCase):
             root = Path(directory)
             entry = root / name
             shutil.copyfile(WORKSPACE / name, entry)
-            scheduler = root / 'cpu_scheduler'
-            scheduler.mkdir()
+            scheduler = root / 'operations/cpu_scheduler'
+            scheduler.mkdir(parents=True)
             (scheduler / 'enroll.sh').write_text(
                 'astra_cpu_enroll() {\n'
                 '  echo "cpu:$1" >> "$TEST_EVENTS"\n'
@@ -27,7 +27,7 @@ class SensorCpuEntryTests(unittest.TestCase):
             setup = root / 'hiking_deploy_g1/setup_g1_foxy.sh'
             setup.parent.mkdir()
             setup.write_text('echo setup >> "$TEST_EVENTS"\n')
-            recorder = root / 'g1_sensor_recorder'
+            recorder = root / 'operations/g1_sensor_recorder'
             recorder.mkdir()
             (recorder / 'camera_control.py').write_text(
                 'import os, sys\n'

@@ -13,11 +13,12 @@ import time
 import zmq
 
 
+WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY_ROOT_ENV = os.environ.get('HIKING_DEPLOY_ROOT')
 if DEPLOY_ROOT_ENV:
     ROOT = Path(DEPLOY_ROOT_ENV).expanduser().resolve()
 else:
-    ROOT = (Path(__file__).resolve().parent.parent / 'hiking_deploy_g1').resolve()
+    ROOT = (WORKSPACE_ROOT / 'hiking_deploy_g1').resolve()
 PID_FILE = ROOT / '.shared_camera.pid'
 LOCK_FILE = ROOT / '.shared_camera.flock'
 LOG_FILE = ROOT / '.d435_validation/shared_camera.log'
@@ -27,7 +28,7 @@ STARTUP_TIMEOUT = 80
 STARTUP_CANCEL_TIMEOUT = 15
 CPU_SCHEDULER_CONFIG = Path('/etc/astra-cpu-scheduler.json')
 INSTALLED_CPU_SCHEDULER = Path('/usr/local/lib/astra-cpu-scheduler/scheduler.py')
-WORKSPACE_CPU_SCHEDULER = Path(__file__).resolve().parent.parent / 'cpu_scheduler/scheduler.py'
+WORKSPACE_CPU_SCHEDULER = WORKSPACE_ROOT / 'operations/cpu_scheduler/scheduler.py'
 
 
 class CameraBusyError(RuntimeError):

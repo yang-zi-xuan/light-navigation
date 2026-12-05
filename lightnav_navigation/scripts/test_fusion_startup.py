@@ -54,8 +54,8 @@ class FusionStartupTests(unittest.TestCase):
         self.root = Path(self.temporary.name) / 'lightnav_navigation'
         self.root.mkdir()
         (self.root/'ros.bash').write_text('true\n')
-        scheduler = self.root.parent/'cpu_scheduler'
-        scheduler.mkdir()
+        scheduler = self.root.parent/'operations/cpu_scheduler'
+        scheduler.mkdir(parents=True)
         (scheduler/'enroll.sh').write_text(
             'astra_cpu_enroll() { [[ "$1" == background || "$1" == control ]] || return 99; '
             'return "${TEST_SCHEDULER_RESULT:-0}"; }\n')

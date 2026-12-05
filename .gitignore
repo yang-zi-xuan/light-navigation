@@ -84,11 +84,12 @@ Thumbs.db
 **/phone_gps/amap_config.json
 **/phone_gps/coarse_location_config.json
 # User-owned shared source material; task copies live in ignored trace memory.
-/shared_knowledge/*
-!/shared_knowledge/README.md
-!/shared_knowledge/images/
-!/shared_knowledge/documents/
-!/shared_knowledge/rules/
+/shared_knowledge/
+/docs/reference/*
+!/docs/reference/README.md
+!/docs/reference/images/
+!/docs/reference/documents/
+!/docs/reference/rules/
 
 # Astra Navigation machine-local artifacts and dependency installations
 .migration_backups/

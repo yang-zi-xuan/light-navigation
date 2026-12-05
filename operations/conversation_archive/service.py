@@ -7,12 +7,13 @@ import shlex
 import subprocess
 import time
 
-WORKSPACE = Path(__file__).resolve().parents[1]
+ARCHIVE_DIR = Path(__file__).resolve().parent
+WORKSPACE = ARCHIVE_DIR.parents[1]
 NAME = 'astra-conversation-archive.service'
 
 
 def unit_text():
-    arguments = ['/bin/bash', str(WORKSPACE / 'conversation_archive/run_archive.sh'),
+    arguments = ['/bin/bash', str(ARCHIVE_DIR / 'run_archive.sh'),
                  '--claude-home', os.environ.get('CLAUDE_CONFIG_DIR', str(Path.home() / '.claude')),
                  '--codex-home', os.environ.get('CODEX_HOME', str(Path.home() / '.codex')), 'watch']
     command = ' '.join(shlex.quote(arg.replace('%', '%%').replace('$', '$$')) for arg in arguments)

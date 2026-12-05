@@ -19,7 +19,7 @@ import time
 from tool_labels import call_text, describe_call
 
 
-WORKSPACE = Path(__file__).resolve().parents[1]
+WORKSPACE = Path(__file__).resolve().parents[2]
 BEIJING = timezone(timedelta(hours=8))
 MAX_LINE = 32 * 1024 * 1024
 MAX_IMAGE = 24 * 1024 * 1024
