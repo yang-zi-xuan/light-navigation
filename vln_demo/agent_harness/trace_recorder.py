@@ -30,7 +30,6 @@ from .http_timing import http_phases, install_http_probe, split_for_window as _h
 
 from .phone_context import prefetched_phone_from_input
 from .trace_image_labels import image_source_title, image_request_title
-from .trace_goal_summary import enrich_image_metadata, prepare_goal_visual, render_prepared_goal_visual
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -186,7 +185,6 @@ class AutonomousFrame:
     goal: str = ""
     model_records: dict = field(default_factory=dict)
     image_requests: list[dict] = field(default_factory=list)
-    goal_visual: dict | None = None
 
 
 @dataclass
@@ -1352,7 +1350,10 @@ def _snapshot_image_requests(context, store):
             elif isinstance(image_id, str) and image_id and store is not None:
                 try:
                     original_metadata, payload = store.get_image(image_id)
-                    image["metadata"] = enrich_image_metadata(image.get("metadata"), original_metadata)
+                    metadata = image.get("metadata")
+                    image["metadata"] = dict(original_metadata) if isinstance(original_metadata, dict) else {}
+                    if isinstance(metadata, dict):
+                        image["metadata"].update(metadata)
                     assets[image_id] = payload
                 except (OSError, KeyError, ValueError, TypeError) as exc:
                     payload = None
@@ -1414,19 +1415,6 @@ def build_autonomous_frame(context, result=None, error=None, calls=None, total_s
     if step_calls:
         step = step_calls[-1]
         terminal = {"step_arguments": step.arguments, "step_receipt": _json_object(step.text), **terminal}
-    if getattr(context, "motion_backend", "direct") == "lidar" and store is not None:
-        terminal = dict(terminal)
-        events = []
-        for kind in ("navigation_status", "api_reconnect", "goal_reconciliation"):
-            try:
-                records = store.list_records(kind=kind, cycle=context.cycle, limit=100)["records"]
-                for row in records:
-                    raw_ids.append(row["record_id"])
-                    events.append({"kind": kind, "record_id": row["record_id"],
-                                   "content": store.get_record(row["record_id"])["content"]})
-            except (OSError, KeyError, TypeError, ValueError):
-                pass
-        terminal["navigation_events"] = events
     if not terminal:
         final_text = getattr(result, "final_output", "") if result is not None else ""
         terminal = {"output": final_text} if final_text else {"status": "本轮没有已记录的执行回执"}
@@ -1451,10 +1439,6 @@ def build_autonomous_frame(context, result=None, error=None, calls=None, total_s
         goal=str(getattr(context, "goal", "") or ""), model_records=model_records,
         image_requests=image_requests,
     )
-    try:
-        frame.goal_visual = prepare_goal_visual(frame, store)
-    except Exception as exc:
-        frame.goal_visual = {"image": None, "details": {}, "error": type(exc).__name__+": "+str(exc)}
     return frame
 
 
@@ -1628,80 +1612,18 @@ def _autonomous_sections(frame, batch_calls=None):
                   or receipt.get("answer") or receipt.get("text") or terminal.get("answer") or "")
         decision = [decision[0], decision[2], "回答正文：", str(answer)]
     sections.append(("本轮决策与执行结果", "\n".join(decision)))
-    if frame.goal_visual:
-        details = frame.goal_visual.get("details", {})
-        note = ["本轮模型目标：x="+str(details.get("x"))+"，y="+str(details.get("y"))+" m；编号="+str(details.get("goal_id")),
-                f"派生标注图见本页和 nav_{frame.index:04d}_goal.png；不属于原始入模图片。",
-                str(details.get("basemap_note", "")),
-                "底图采样至目标受理间隔："+str(details.get("observation_to_accept_s", "未记录"))+" 秒。",
-                "受理不等于开始执行或已到达；虚线连接取图时位置与本轮目标，不是雷达规划路径。"]
-        if frame.goal_visual.get("error"):
-            note.append("目标图绘制问题："+frame.goal_visual["error"])
-        sections.append(("本轮目标图说明", "\n".join(note)))
     if terminal.get("navigation_events"):
-        sections.append(("雷达状态、目标核实与重连", json.dumps(terminal["navigation_events"], ensure_ascii=False, indent=2)))
+        sections.append(("历史导航事件", json.dumps(terminal["navigation_events"], ensure_ascii=False, indent=2)))
     if frame.error:
         sections.append(("本轮错误", frame.error))
     sections.append(("完整原文与图片记录", "；".join(frame.raw_record_ids) or "未提供记录编号"))
     return sections
 
 
-def _goal_panel_height(frame):
-    visual = frame.goal_visual or {}
-    if not visual.get("image") or Image is None:
-        return 0
-    try:
-        with Image.open(io.BytesIO(visual["image"])) as image:
-            scaled = image.height * (CANVAS_WIDTH-2*MARGIN-24) / image.width
-        return 190 + int(min(1000, max(560, scaled)))
-    except Exception:
-        return 0
-
-
-def _draw_goal_panel(canvas, frame, top, height):
-    draw = ImageDraw.Draw(canvas)
-    visual, details = frame.goal_visual, frame.goal_visual.get("details", {})
-    draw.rounded_rectangle((MARGIN, top, CANVAS_WIDTH-MARGIN, top+height), radius=8, fill=PANEL, outline=BORDER)
-    title = "本轮规划目标 · ({}, {}) m · 已受理，执行另看雷达状态".format(details.get("x"), details.get("y"))
-    draw.text((MARGIN+12, top+10), title, font=_font(24), fill=(255, 92, 199))
-    text = str(details.get("basemap_note", "决策后日志标注，不属于原始入模图片"))
-    draw.text((MARGIN+12, top+48), _ellipsize(text, _font(18), CANVAS_WIDTH-2*MARGIN-24), font=_font(18), fill=MUTED)
-    box = (MARGIN+12, top+80, CANVAS_WIDTH-MARGIN-12, top+height-102)
-    _paste(canvas, box, visual["image"], draw, _font(18))
-    timing = []
-    for key, label in (("model_api_s", "目标决策的模型API请求"), ("goal_submission_s", "目标提交至受理回执"),
-                       ("observation_to_accept_s", "底图采样至目标受理")):
-        if isinstance(details.get(key), (int, float)):
-            timing.append(label+f" {details[key]:.3f}s")
-    lines = ["；".join(timing) or "时间信息见本轮耗时明细。",
-             "紫红色为模型目标；虚线连接取图时位置与目标，只表示意图，不是规划路径。",
-             "目标编号："+str(details.get("goal_id"))]
-    for index, line in enumerate(lines):
-        draw.text((MARGIN+12, top+height-84+index*25), _ellipsize(line, _font(18), CANVAS_WIDTH-2*MARGIN-24),
-                  font=_font(18), fill=TEXT if index == 0 else MUTED)
-
-
-def render_goal_summary_frame(frame):
-    if Image is None:
-        raise RuntimeError("Pillow is unavailable")
-    if frame.goal_visual and frame.goal_visual.get("prepared"):
-        frame.goal_visual = render_prepared_goal_visual(frame.goal_visual, _font(20))
-    panel_height = _goal_panel_height(frame)
-    canvas = Image.new("RGB", (CANVAS_WIDTH, MARGIN+HEADER_HEIGHT+panel_height+MARGIN), BG)
-    draw = ImageDraw.Draw(canvas)
-    draw.text((MARGIN, MARGIN), f"任务第 {frame.cycle or frame.index} 轮 · 最终规划目标图", font=_font(30), fill=TEXT)
-    draw.text((MARGIN, MARGIN+45), frame.when+" · 仅用于日志解释，不是模型原始输入", font=_font(18), fill=MUTED)
-    if panel_height:
-        _draw_goal_panel(canvas, frame, MARGIN+HEADER_HEIGHT, panel_height)
-    return canvas
-
-
 def render_autonomous_frame(frame: AutonomousFrame, *, pictures=None, batch=None, page=1, pages=1):
     """The familiar dark two-column style, driven by actual calls rather than slots."""
     if Image is None:
         raise RuntimeError("Pillow is unavailable")
-    if batch is None and frame.goal_visual and frame.goal_visual.get("prepared"):
-        frame.goal_visual = render_prepared_goal_visual(frame.goal_visual, _font(20))
     if pictures is None:
         pictures = (frame.images if batch is None else
                     [picture for call in frame.batch_calls if call.batch == batch for picture in call.images])
@@ -1717,9 +1639,6 @@ def render_autonomous_frame(frame: AutonomousFrame, *, pictures=None, batch=None
         laid_out.append((title, lines, height))
     leading = 2  # Scope summary and its detailed timing panel precede images.
     image_top = MARGIN + HEADER_HEIGHT + sum(section[2] + GAP for section in laid_out[:leading])
-    goal_top = image_top
-    goal_height = _goal_panel_height(frame) if batch is None else 0
-    image_top += goal_height + (GAP if goal_height else 0)
     rows = (len(pictures) + IMAGE_COLUMNS - 1) // IMAGE_COLUMNS
     grid_height = rows * (IMAGE_PANEL_HEIGHT + GAP)
     bottom_h = sum(section[2] + GAP for section in laid_out[leading:])
@@ -1747,8 +1666,6 @@ def render_autonomous_frame(frame: AutonomousFrame, *, pictures=None, batch=None
     for section in laid_out[:leading]:
         panel(top_y, section)
         top_y += section[2] + GAP
-    if goal_height:
-        _draw_goal_panel(canvas, frame, goal_top, goal_height)
     for index, picture in enumerate(pictures):
         row, column = divmod(index, IMAGE_COLUMNS)
         left = MARGIN + column * (panel_width() + GAP)
@@ -2250,29 +2167,7 @@ class TraceRecorder:
             print(f"trace {path.name}", file=sys.stderr, flush=True)
 
         base = f"nav_{frame.index:04d}"
-        if frame.goal_visual and frame.goal_visual.get("prepared"):
-            frame.goal_visual = render_prepared_goal_visual(frame.goal_visual, _font(20))
         save(self.directory / (base + ".png"))
-        if frame.goal_visual:
-            try:
-                path = self.directory / (base + "_goal.json")
-                temporary = path.with_name(path.name + ".part")
-                try:
-                    temporary.write_text(json.dumps({
-                        "cycle": frame.cycle or frame.index,
-                        "derived_log_only": True,
-                        "details": frame.goal_visual.get("details", {}),
-                        "error": frame.goal_visual.get("error"),
-                    }, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-                    os.replace(temporary, path)
-                finally:
-                    if temporary.exists():
-                        temporary.unlink()
-                if frame.goal_visual.get("image"):
-                    save(self.directory / (base + "_goal.png"), renderer=render_goal_summary_frame)
-            except Exception as exc:
-                self.event("goal_frame_error", kind=frame.kind, index=frame.index,
-                           error_type=type(exc).__name__)
         batches = sorted({call.batch for call in frame.batch_calls if call.batch > 0 and call.name != "step"})
         for batch in batches:
             pictures = [picture for call in frame.batch_calls if call.batch == batch for picture in call.images]
@@ -2487,9 +2382,7 @@ def _wrap_run(original, recorder: TraceRecorder):
                 round_context.trace_total_s = time.perf_counter() - round_context.trace_origin_perf
                 recorder.event("round_timing", cycle=round_context.cycle, total_s=round_context.trace_total_s,
                                timings=[vars(item) for item in accumulated])
-                retry_pending = (getattr(round_context, "motion_backend", "direct") == "lidar"
-                                 and error is not None and _transient_api_error(error))
-                if getattr(round_context, "terminal_result", None) or (error is not None and not retry_pending):
+                if getattr(round_context, "terminal_result", None) or error is not None:
                     store = getattr(round_context, "store", None)
                     if store is not None and not getattr(round_context, "trace_timing_archived", False):
                         try:
@@ -2559,17 +2452,3 @@ def install(recorder: TraceRecorder, runner_cls=None) -> None:
         from agents import Runner as runner_cls
     install_http_probe()
     runner_cls.run = classmethod(_wrap_run(runner_cls.run.__func__, recorder))
-
-
-def _transient_api_error(exc):
-    # Reference initialization wraps SDK failures with its own public error.
-    seen = set()
-    while exc is not None and id(exc) not in seen:
-        seen.add(id(exc))
-        name = type(exc).__name__
-        status = getattr(exc, "status_code", None)
-        if (name in {"APIConnectionError", "APITimeoutError", "RateLimitError", "ConnectError", "ReadTimeout", "ConnectTimeout"}
-                or status in {408, 409, 429} or isinstance(status, int) and status >= 500):
-            return True
-        exc = getattr(exc, "__cause__", None)
-    return False

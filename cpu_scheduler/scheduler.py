@@ -14,9 +14,9 @@ import time
 
 
 DEFAULT_CONFIG = Path("/etc/astra-cpu-scheduler.json")
-NORMAL = {"control": 8192, "critical-sensors": 4096, "radar": 2048,
+NORMAL = {"control": 8192, "critical-sensors": 4096,
           "phone": 1024, "background": 512}
-PRESSURE = dict(NORMAL, radar=1024, phone=512, background=128)
+PRESSURE = dict(NORMAL, phone=512, background=128)
 PROFILES = {"normal": NORMAL, "pressure": PRESSURE}
 DEFAULTS = {
     "cgroup_mount": "/sys/fs/cgroup/cpu",

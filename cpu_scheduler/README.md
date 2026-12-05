@@ -24,15 +24,14 @@ sudo /usr/bin/python3 cpu_scheduler/install.py --user unitree
 
 | 角色 | 自动接入的入口 / 进程 | 正常权重 | 拥挤时权重 |
 | --- | --- | ---: | ---: |
-| control | `hiking_deploy_g1/run_d435_cpp.sh`，含运控及其 DDS、推理线程 | 8192 | 8192 |
-| critical-sensors | `start_g1_15_mid360s.sh` 原始雷达驱动；共享 D435 实际采集进程 | 4096 | 4096 |
-| radar | `fusion_control.sh start/restart` 的生命周期管理及其定位、地图、规划、跟踪、控制台子进程 | 2048 | 1024 |
+| control | 自研运控和 `fusion_control.sh start --actuate` 的 LightNav 执行器及桥 | 8192 | 8192 |
+| critical-sensors | 共享 D435 采集进程 | 4096 | 4096 |
 | phone | `run_phone_sensors.sh`、`run_g1_15_sensors.sh` 的采集进程 | 1024 | 512 |
 | background | `run_codex.sh --bridge-only` 常驻工具桥、调度器自身及联合启动入口 | 512 | 128 |
 
 这些值是同级组竞争时的相对权重，不是 CPU 百分比、核心数或时延保证。空闲资源可以被其他组使用。父组 `/sys/fs/cgroup/cpu/astra-1000` 权重为 1024，与系统其他顶层资源组继续竞争；未经过这些入口启动的程序不受本方案归组。MCP 自带的临时工具桥仍继承调用方资源组。
 
-启动入口在启动运控、获取相机或接替旧雷达前完成归组。加入时回读 `/proc/PID/cgroup`，保留原有 PID、锁、信号和退出处理；后续线程、子进程及雷达自动恢复进程继承分组。共享相机通过原位 `exec` 单独归入关键传感器组，不受第一个使用者角色影响。
+启动入口在启动运控、获取相机或接替旧执行器前完成归组。加入时回读 `/proc/PID/cgroup`，后续线程、子进程及自动恢复进程继承分组。共享相机通过原位 `exec` 单独归入关键传感器组。
 
 未安装系统配置时，入口明确提示“未启用”，继续原来的启动流程。已安装但组缺失、不可写或存在异常配额时，新启动会失败并报错，不继续替换旧实例。组有效但后台状态不新鲜时，入口提示调节异常，内核仍按当前权重调度。
 

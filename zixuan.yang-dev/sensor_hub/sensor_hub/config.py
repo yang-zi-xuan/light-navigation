@@ -124,7 +124,6 @@ def validate_config(config: Dict[str, Any]) -> None:
                       "stream_start_grace_seconds", "stream_stale_after_sec"),
         "realsense": ("shared_stale_after_sec", "shared_max_capture_age_sec"),
         "g1": ("stale_after_sec",),
-        "livox": ("stale_after_sec",),
         "odometry": ("stale_after_sec",),
         "supervisor": ("stale_after_sec", "startup_timeout_sec", "recovery_timeout_sec"),
     }

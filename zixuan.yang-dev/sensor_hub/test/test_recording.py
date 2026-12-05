@@ -60,7 +60,7 @@ def test_unknown_selection_is_rejected(selected):
 
 def test_all_uses_only_known_project_topics_and_includes_auxiliaries():
     selected, topics = recording.select_topics(recording.STREAM_TOPICS)
-    assert len(selected) == 18
+    assert len(selected) == 16
     assert "/sensors/phone/camera_info" in topics
     assert "/sensors/phone/gps/status" in topics
     assert all(topic.startswith("/sensors/") for topic in topics)
@@ -75,10 +75,10 @@ def test_bad_topic_whitelist_rejected(topics):
 def test_required_streams_respects_disabled_and_optional_drivers():
     config = {"streams": {
         "g1_imu": {"required": True, "driver": "g1"},
-        "livox_points": {"required": True, "driver": "lidar"},
+        "depth_image": {"required": True, "driver": "realsense"},
         "phone_image": {"required": True, "driver": "phone"},
         "phone_gps": {"required": False},
-    }, "drivers": {"lidar": {"enabled": False}, "phone": {"required": False}}}
+    }, "drivers": {"realsense": {"enabled": False}, "phone": {"required": False}}}
     assert recording.required_streams(config) == ["g1_imu"]
 
 

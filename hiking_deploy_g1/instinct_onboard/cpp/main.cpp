@@ -532,11 +532,15 @@ static void run(Runtime& rt,bool real,const std::string& interface,double second
             if(fsq_active<0 && !cold && target<0 && crouch_exit<0 && !sequence){
                 const auto& range=ranges[active];float db=deadband;
                 auto axis=[db](float v,float scale){return std::abs(v)<=db?0.f:std::copysign((std::abs(v)-db)/(1-db)*scale,v);};
-                float lx=s.lx,ly=s.ly,rx=s.rx;
                 bool remote_stick=std::abs(s.lx)>db||std::abs(s.ly)>db||std::abs(s.rx)>db;
                 bool vln_live=s.vln_received>0&&began-s.vln_received<=vln_timeout;
-                if(!remote_stick&&s.keys==0&&vln_live){lx=s.vln_lx;ly=s.vln_ly;rx=s.vln_rx;}
-                command={axis(ly,ly>=0?range.forward:range.backward),axis(-lx,range.lateral),axis(-rx,range.yaw)};
+                if(!remote_stick&&s.keys==0&&vln_live) {
+                    // The navigation bridge uses these full-stick scales for its autonomous lane.
+                    command={axis(s.vln_ly,1.2f),axis(-s.vln_lx,1.2f),axis(-s.vln_rx,1.57f)};
+                } else {
+                    command={axis(s.ly,s.ly>=0?range.forward:range.backward),
+                             axis(-s.lx,range.lateral),axis(-s.rx,range.yaw)};
+                }
                 float planar=std::hypot(command[0],command[1]);
                 if(range.linear_limit>0&&planar>range.linear_limit){float scale=range.linear_limit/planar;command[0]*=scale;command[1]*=scale;}
                 if(range.yaw_limit>0)command[2]=std::clamp(command[2],-range.yaw_limit,range.yaw_limit);

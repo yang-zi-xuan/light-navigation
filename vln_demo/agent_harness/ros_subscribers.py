@@ -2,7 +2,6 @@ from __future__ import annotations
 import base64
 import math
 import os
-import struct
 import threading
 import time
 from .realsense_color import RgbZmqSubscriber
@@ -30,7 +29,7 @@ try:
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
-    from sensor_msgs.msg import PointCloud2, Imu, Image, NavSatFix
+    from sensor_msgs.msg import Image, NavSatFix
     from rclpy.qos import QoSProfile, HistoryPolicy, ReliabilityPolicy, qos_profile_sensor_data
     from std_msgs.msg import String
     from unitree_go.msg import WirelessController
@@ -40,7 +39,7 @@ except Exception:
     rclpy = None
     SingleThreadedExecutor = None
     Node = object
-    PointCloud2 = Imu = Image = NavSatFix = WirelessController = String = None
+    Image = NavSatFix = WirelessController = String = None
     qos_profile_sensor_data = 10
     QoSProfile = HistoryPolicy = ReliabilityPolicy = None
 
@@ -140,48 +139,6 @@ def _pocket4_image_observation(record, sensor_key: str, topic: str, freshness_ms
     if "error" in result:
         result["error"] = result["error"].replace("Pocket 3", "Pocket 4")
     return result
-
-
-def _cloud_values(msg, max_points: int = 256):
-    fields = list(msg.fields)
-    names = [field.name for field in fields]
-    by_name = {field.name: field for field in fields}
-    if not all(axis in by_name for axis in ("x", "y", "z")):
-        return names, [], None
-    specs = {}
-    for axis in ("x", "y", "z"):
-        field = by_name[axis]
-        if field.datatype == 7:
-            specs[axis] = ("f", 4, field.offset)
-        elif field.datatype == 8:
-            specs[axis] = ("d", 8, field.offset)
-        else:
-            return names, [], None
-    count = int(msg.width) * int(msg.height)
-    if count <= 0 or msg.point_step <= 0:
-        return names, [], None
-    stride = max(1, int(math.ceil(count / float(max_points))))
-    endian = ">" if bool(msg.is_bigendian) else "<"
-    blob = memoryview(msg.data)
-    points = []
-    for index in range(0, count, stride):
-        row, col = divmod(index, int(msg.width))
-        base = row * int(msg.row_step) + col * int(msg.point_step)
-        values = []
-        for axis in ("x", "y", "z"):
-            fmt, size, offset = specs[axis]
-            if offset + size > int(msg.point_step) or base + offset + size > len(blob):
-                values = []
-                break
-            values.append(float(struct.unpack_from(endian + fmt, blob, base + offset)[0]))
-        if len(values) == 3 and all(math.isfinite(v) for v in values):
-            points.append(values)
-    if not points:
-        return names, [], None
-    mins = [min(p[i] for p in points) for i in range(3)]
-    maxs = [max(p[i] for p in points) for i in range(3)]
-    bounds = {"min_x": mins[0], "max_x": maxs[0], "min_y": mins[1], "max_y": maxs[1], "min_z": mins[2], "max_z": maxs[2]}
-    return names, points, bounds
 
 
 def rgb_array_from_image(width: int, height: int, encoding: str, step: int, data: bytes):
@@ -293,12 +250,12 @@ def _encode_bgr_jpeg(image, max_width: int, quality: int) -> tuple[bytes, int, i
 
 
 class RosSensorNode(Node if ROS_AVAILABLE else object):
-    def __init__(self, cloud_topic: str, imu_topic: str, joystick_topic: str, color_topic: str = "/sensors/realsense/color/image_raw", color_max_width: int = 640, color_jpeg_quality: int = 80, phone_topic: str = "/sensors/phone/image_raw", phone_freshness_ms: float = 2500.0, color_zmq_addr: str = "tcp://127.0.0.1:5558", phone_image_hd_topic: str = "/sensors/phone/image_hd_raw", phone_image_hd_max_width: int = 0, phone_image_hd_jpeg_quality: int = 95, phone_image_hd_freshness_ms: float = 2500.0, phone_gps_topic: str = "/sensors/phone/gps/fix", phone_gps_freshness_ms: float = 5000.0, phone_navigation_topic: str = "/sensors/phone/navigation", phone_navigation_freshness_ms: float = 5000.0, pocket3_image_topic: str = "/sensors/pocket3/image_low_raw", pocket3_image_max_width: int = 0, pocket3_image_jpeg_quality: int = 90, pocket3_image_freshness_ms: float = 2500.0, pocket3_image_hd_topic: str = "/sensors/pocket3/image_hd_raw", pocket3_image_hd_max_width: int = 0, pocket3_image_hd_jpeg_quality: int = 95, pocket3_image_hd_freshness_ms: float = 2500.0, pocket4_image_topic: str = "/sensors/pocket4/image_low_raw", pocket4_image_jpeg_quality: int = 85, pocket4_image_freshness_ms: float = 2500.0, pocket4_image_hd_topic: str = "/sensors/pocket4/image_hd_raw", pocket4_image_hd_jpeg_quality: int = 90, pocket4_image_hd_freshness_ms: float = 3000.0,
+    def __init__(self, joystick_topic: str, color_topic: str = "/sensors/realsense/color/image_raw", color_max_width: int = 640, color_jpeg_quality: int = 80, phone_topic: str = "/sensors/phone/image_raw", phone_freshness_ms: float = 2500.0, color_zmq_addr: str = "tcp://127.0.0.1:5558", phone_image_hd_topic: str = "/sensors/phone/image_hd_raw", phone_image_hd_max_width: int = 0, phone_image_hd_jpeg_quality: int = 95, phone_image_hd_freshness_ms: float = 2500.0, phone_gps_topic: str = "/sensors/phone/gps/fix", phone_gps_freshness_ms: float = 5000.0, phone_navigation_topic: str = "/sensors/phone/navigation", phone_navigation_freshness_ms: float = 5000.0, pocket3_image_topic: str = "/sensors/pocket3/image_low_raw", pocket3_image_max_width: int = 0, pocket3_image_jpeg_quality: int = 90, pocket3_image_freshness_ms: float = 2500.0, pocket3_image_hd_topic: str = "/sensors/pocket3/image_hd_raw", pocket3_image_hd_max_width: int = 0, pocket3_image_hd_jpeg_quality: int = 95, pocket3_image_hd_freshness_ms: float = 2500.0, pocket4_image_topic: str = "/sensors/pocket4/image_low_raw", pocket4_image_jpeg_quality: int = 85, pocket4_image_freshness_ms: float = 2500.0, pocket4_image_hd_topic: str = "/sensors/pocket4/image_hd_raw", pocket4_image_hd_jpeg_quality: int = 90, pocket4_image_hd_freshness_ms: float = 3000.0,
                  *, navigation_observation_only=False):
         if not ROS_AVAILABLE:
             raise RuntimeError("ROS2 dependencies unavailable; source the hiking_deploy_g1 ROS setup first")
         super().__init__("vln_sensor_bridge")
-        self.cloud_topic, self.imu_topic, self.joystick_topic = cloud_topic, imu_topic, joystick_topic
+        self.joystick_topic = joystick_topic
         self.color_topic = color_topic
         self.phone_topic = phone_topic
         self.phone_freshness_ms = phone_freshness_ms
@@ -334,7 +291,7 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
         self._pocket3_hd_jpeg: bytes | None = None
         self._pocket4_jpeg: bytes | None = None
         self._pocket4_hd_jpeg: bytes | None = None
-        self._sensors = {"livox_cloud": None, "livox_imu": None, "joystick": None, "realsense_color": None, "phone_image": None, "phone_image_hd": None, "phone_gps": None, "phone_navigation": None, "pocket3_image": None, "pocket3_image_hd": None, "pocket4_image": None, "pocket4_image_hd": None}
+        self._sensors = {"joystick": None, "realsense_color": None, "phone_image": None, "phone_image_hd": None, "phone_gps": None, "phone_navigation": None, "pocket3_image": None, "pocket3_image_hd": None, "pocket4_image": None, "pocket4_image_hd": None}
         # Existing phone deployments publish BEST_EFFORT; the Codex profile
         # publishes RELIABLE. A BEST_EFFORT reader matches both, whereas a
         # RELIABLE reader never receives images from the former. Keep only the
@@ -356,32 +313,10 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
             self.create_subscription(Image, pocket4_image_hd_topic, self._pocket4_hd_cb, camera_image_qos),
         ]
         if not navigation_observation_only:
-            self._subscriptions.append(self.create_subscription(PointCloud2, cloud_topic, self._cloud_cb, qos_profile_sensor_data))
-            self._subscriptions.append(self.create_subscription(Imu, imu_topic, self._imu_cb, qos_profile_sensor_data))
             self._subscriptions.append(self.create_subscription(WirelessController, joystick_topic, self._joy_cb, 10))
             self._subscriptions.append(self.create_subscription(NavSatFix, phone_gps_topic, self._gps_cb, qos_profile_sensor_data))
             self._subscriptions.append(self.create_subscription(String, phone_navigation_topic, self._phone_navigation_cb, 10))
         self._rgb = RgbZmqSubscriber(color_zmq_addr)
-
-    def _cloud_cb(self, msg):
-        now = time.monotonic_ns()
-        names, points, bounds = _cloud_values(msg)
-        record = {"topic": self.cloud_topic, "frame_id": msg.header.frame_id, "stamp_ns": _stamp_ns(msg),
-                  "receive_time_ns": now, "point_count": int(msg.width) * int(msg.height), "fields": names,
-                  "sample_bounds_xyz_m": bounds, "sample_xyz_m": points, "age_ms": age_ms(now)}
-        with self._lock:
-            self._sensors["livox_cloud"] = record
-
-    def _imu_cb(self, msg):
-        now = time.monotonic_ns()
-        record = {"topic": self.imu_topic, "frame_id": msg.header.frame_id, "stamp_ns": _stamp_ns(msg),
-                  "receive_time_ns": now,
-                  "linear_acceleration_m_s2": [float(msg.linear_acceleration.x), float(msg.linear_acceleration.y), float(msg.linear_acceleration.z)],
-                  "angular_velocity_rad_s": [float(msg.angular_velocity.x), float(msg.angular_velocity.y), float(msg.angular_velocity.z)],
-                  "orientation_xyzw": [float(msg.orientation.x), float(msg.orientation.y), float(msg.orientation.z), float(msg.orientation.w)],
-                  "age_ms": age_ms(now)}
-        with self._lock:
-            self._sensors["livox_imu"] = record
 
     def _joy_cb(self, msg):
         now = time.monotonic_ns()

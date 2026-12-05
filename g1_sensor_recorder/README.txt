@@ -1,17 +1,9 @@
-原始传感器录制
+共享 RealSense 录制
 
-仅在需要保存原始相机/雷达数据时由操作员运行；导航任务不要求开启录制。
+  bash run_record.sh
+  bash run_record.sh --seconds 30 --output /path/to/recordings
 
-在机器人上录制60秒：
-  cd /home/unitree/astra-navigation/g1_sensor_recorder
-  ./record_standalone.sh --seconds 60
+按 Ctrl+C 会关闭相机录制并写入会话状态。等待终端输出 Saved 后再复制会话目录。
+只要其他采集者仍需要共享相机，录制结束后相机服务会继续运行。
 
-只订阅已有雷达数据：
-  ./run_record.sh --livox-only
-
-默认保存到本目录 recordings/，可用 --output 指定目录。
-完整录制会复用或启动共享相机采集，不发送运动指令；不要与另一套独占相机的程序同时启动。
-手动停止用 Ctrl+C，等待 Saved 后再复制整个会话目录。
-
-每个会话自带 README.md、verify_recording.py、实际配置和时间索引。
-读取格式、时间戳和单位以该会话说明为准；原始数据保留在 RealSense bag 与 Livox ROS bag 中。
+会话内的 verify_recording.py 可读取 bag 并对照帧索引。

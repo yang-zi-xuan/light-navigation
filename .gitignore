@@ -100,9 +100,6 @@ navigation_diagnostics/
 /g1_15_*validation.txt
 /g1_15_sensor_check_*.txt
 /g1_15_sensor_integration*.json
-/lidar_navigation/dependencies/livox_sdk_install/
-/lidar_navigation/dependencies/Livox-SDK2-master/build/
-/lidar_navigation/scripts/livox_identity_probe
 **/lddc.cpp.upstream
 *.g1_03_original
 *.keystore
@@ -110,4 +107,6 @@ navigation_diagnostics/
 *.apk
 
 # Canonical entry may be a symlink to an independently validated install.
-/lidar_navigation/install
+/lightnav_navigation/install
+/zixuan.yang-dev/install
+/hiking_deploy_g1/instinct_onboard/cpp/build

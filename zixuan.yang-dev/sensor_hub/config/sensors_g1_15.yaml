@@ -1,14 +1,9 @@
-# G1 15: shared D435, G1/Livox/odometry, phone low/HD image, GPS and navigation. Pocket disabled.
+# G1 #15: shared D435, G1 feedback, phone RGB, GPS and directions. Pocket is optional.
 buffer_manager:
   status_hz: 1.0
   stale_after_sec: 2.0
 drivers:
   unitree:
-    enabled: true
-    required: true
-    command: []
-    startup_timeout_sec: 20
-  livox:
     enabled: true
     required: true
     command: []
@@ -23,11 +18,6 @@ drivers:
     required: true
     command: []
     startup_timeout_sec: 30
-  odometry:
-    enabled: true
-    required: true
-    command: []
-    startup_timeout_sec: 20
   pocket3:
     enabled: false
     required: false
@@ -147,22 +137,12 @@ realsense:
 topics:
   g1_lowstate: /lowstate
   g1_imu: /secondary_imu
-  odometry: /Odometry_to_base_link
-  livox_points: /utlidar/cloud_livox_mid360
-  livox_imu: /utlidar/imu_livox_mid360
 g1:
   family: hg
   lowstate_type: unitree_hg/msg/LowState
   imu_type: unitree_hg/msg/IMUState
   stale_after_sec: 2.0
   joint_names: []
-livox:
-  stale_after_sec: 2.0
-odometry:
-  stale_after_sec: 2.0
-  source_qos:
-    reliability: best_effort
-    depth: 20
 streams:
   pocket3_image:
     enabled: false
@@ -294,32 +274,6 @@ streams:
     qos:
       reliability: reliable
       depth: 10
-  livox_points:
-    driver: livox
-    input_topic: /sensors/livox/points
-    message_type: sensor_msgs/msg/PointCloud2
-    required: true
-    buffer:
-      capacity: 20
-      sample_hz: 10.0
-      drop_policy: drop_oldest
-      copy_values: true
-    qos:
-      reliability: reliable
-      depth: 2
-  livox_imu:
-    driver: livox
-    input_topic: /sensors/livox/imu
-    message_type: sensor_msgs/msg/Imu
-    required: true
-    buffer:
-      capacity: 1000
-      sample_hz: 200.0
-      drop_policy: drop_oldest
-      copy_values: true
-    qos:
-      reliability: reliable
-      depth: 20
   depth_image:
     driver: realsense
     input_topic: /sensors/depth/image_raw
@@ -362,19 +316,6 @@ streams:
     qos:
       reliability: reliable
       depth: 20
-  odometry:
-    driver: odometry
-    input_topic: /sensors/odometry/filtered
-    message_type: nav_msgs/msg/Odometry
-    required: true
-    buffer:
-      capacity: 1000
-      sample_hz: 100.0
-      drop_policy: drop_oldest
-      copy_values: true
-    qos:
-      reliability: reliable
-      depth: 20
   phone_image_hd:
     enabled: true
     driver: phone
@@ -407,9 +348,6 @@ recording:
   - /sensors/phone/gps/fix
   - /sensors/g1/imu
   - /sensors/g1/joint_states
-  - /sensors/livox/points
-  - /sensors/livox/imu
   - /sensors/depth/image_raw
   - /sensors/realsense/color/image_raw
   - /sensors/realsense/imu
-  - /sensors/odometry/filtered

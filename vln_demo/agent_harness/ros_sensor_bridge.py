@@ -70,44 +70,28 @@ def _log_rpc(journal, event, call_id, request, **fields):
         pass
 
 
-def _wrap_deg(angle):
-    return (angle + 180.0) % 360.0 - 180.0
-
-
-def with_robot_pose(frame, navigation, pocket3=None, host_video_ingest=False):
-    """Attach the robot pose corresponding to the image timestamp."""
-    stamp = frame.get("stamp_ns") if isinstance(frame, dict) else None
-    if not frame.get("ok") or isinstance(stamp, bool) or not isinstance(stamp, int) or stamp <= 0:
-        return frame  # Nothing to locate without a capture time.
-    if host_video_ingest:
+def with_ingest_stamp(frame):
+    stamp = frame.get("stamp_ns")
+    if frame.get("ok") and type(stamp) is int and stamp > 0:
         frame["stamp_basis"] = "host_video_ingest"
-    if navigation is None:
-        pose = {"available": False, "reason": "lightnav_unavailable"}
-    else:
-        try:
-            pose = navigation.pose_at(stamp)
-        except Exception as exc:
-            pose = {"available": False, "reason": "pose_lookup_failed", "exception": type(exc).__name__}
-    frame["robot_pose"] = pose
-    pan = tilt = None
-    if pocket3 is not None:
-        try:
-            state = pocket3.state()
-        except Exception as exc:
-            state = {"ok": False, "error": type(exc).__name__}
-        controls = state.get("controls") if isinstance(state.get("controls"), dict) else {}
-        pan = (controls.get("pan_deg") or {}).get("value")
-        tilt = (controls.get("tilt_deg") or {}).get("value")
-        frame["gimbal"] = {"ok": bool(state.get("ok")), "pan_deg": pan, "tilt_deg": tilt,
-                           "zoom_ratio": state.get("zoom_ratio"), "age_ms": state.get("age_ms")}
-        if not isinstance(pan, (int, float)):
-            return frame
-    else:
-        pan = 0.0
-    heading = {"body_bearing_deg": round(-pan, 1)}
-    if pose.get("available"):
-        heading["map_yaw_deg"] = round(_wrap_deg(pose["yaw_deg"] - pan), 1)
-    frame["view_heading"] = heading
+        frame["view_heading"] = {"body_bearing_deg": 0.0}
+    return frame
+
+
+def with_pocket3_heading(frame, pocket3):
+    if not frame.get("ok"):
+        return frame
+    try:
+        state = pocket3.state()
+    except Exception as exc:
+        state = {"ok": False, "error": type(exc).__name__}
+    controls = state.get("controls") if isinstance(state.get("controls"), dict) else {}
+    pan = (controls.get("pan_deg") or {}).get("value")
+    tilt = (controls.get("tilt_deg") or {}).get("value")
+    frame["gimbal"] = {"ok": bool(state.get("ok")), "pan_deg": pan, "tilt_deg": tilt,
+                       "zoom_ratio": state.get("zoom_ratio"), "age_ms": state.get("age_ms")}
+    if isinstance(pan, (int, float)):
+        frame["view_heading"] = {"body_bearing_deg": round(-pan, 1)}
     return frame
 
 
@@ -119,19 +103,19 @@ def dispatch_request(request, node, navigation, pocket3, cfg):
     if request == "realsense_color":
         return node.color_frame()
     if request == "phone_image":
-        frame = with_robot_pose(node.phone_frame(), navigation, host_video_ingest=True)
+        frame = with_ingest_stamp(node.phone_frame())
         return navigation.bind_frame(frame) if navigation is not None else frame
     if request == "phone_image_hd":
-        return with_robot_pose(node.phone_hd_frame(), navigation, host_video_ingest=True)
+        return with_ingest_stamp(node.phone_hd_frame())
     if request == "pocket3_image":
-        return with_robot_pose(node.pocket3_frame(), navigation, pocket3)
+        return with_pocket3_heading(node.pocket3_frame(), pocket3)
     if request == "pocket3_image_hd":
-        return with_robot_pose(node.pocket3_hd_frame(), navigation, pocket3)
+        return with_pocket3_heading(node.pocket3_hd_frame(), pocket3)
     if request == "pocket3_state":
         return pocket3.state()
     if request in ("pocket4_image", "pocket4_image_hd"):
         frame = node.pocket4_frame() if request == "pocket4_image" else node.pocket4_hd_frame()
-        frame = with_robot_pose(frame, navigation, host_video_ingest=True)
+        frame = with_ingest_stamp(frame)
         frame.pop("view_heading", None)  # Pocket 4 pan is relative to the body and left-positive.
         pocket4 = getattr(node, "pocket4", None)
         if pocket4 is not None:
@@ -140,9 +124,6 @@ def dispatch_request(request, node, navigation, pocket3, cfg):
             pan = state.get("pan_deg")
             if state.get("ok") and isinstance(pan, (float, int)):
                 frame["view_heading"] = {"body_bearing_deg": pan}
-                pose = frame.get("robot_pose") or {}
-                if pose.get("available"):
-                    frame["view_heading"]["map_yaw_deg"] = round(_wrap_deg(pose["yaw_deg"] + pan), 1)
         return frame
     if request == "pocket4_state":
         pocket4 = getattr(node, "pocket4", None)
@@ -271,7 +252,7 @@ def main():
     os.environ["ROS_DOMAIN_ID"] = cfg.ros_domain_id
     rclpy.init()
     node = RosSensorNode(
-        cfg.livox_cloud_topic, cfg.livox_imu_topic, cfg.joystick_topic,
+        cfg.joystick_topic,
         cfg.realsense_color_topic, cfg.realsense_color_max_width, cfg.realsense_color_jpeg_quality,
         cfg.phone_image_topic, cfg.phone_image_freshness_ms, cfg.realsense_color_zmq_addr,
         phone_image_hd_topic=cfg.phone_image_hd_topic,
@@ -298,8 +279,7 @@ def main():
         pocket4_image_hd_freshness_ms=cfg.pocket4_image_hd_freshness_ms,
         navigation_observation_only=True,
     )
-    # Separate from the motion backend so direct-mode observations are also
-    # archived. Initialization failure affects only archive metadata.
+    # Initialization failure affects only archive metadata.
     node.information_archive = None
     node.information_archive_error = None
     try:

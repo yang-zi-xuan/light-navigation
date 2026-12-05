@@ -94,7 +94,7 @@ fi
 CODEX_DEPLOY_ROOT="$CODEX_WORKSPACE/hiking_deploy_g1"
 CODEX_ROS_PYTHON="${HIKING_ROS_PYTHON:-$CODEX_DEPLOY_ROOT/.venv/bin/python}"
 CODEX_SENSOR_SETUP="${G1_SENSOR_HUB_SETUP:-$CODEX_WORKSPACE/zixuan.yang-dev/install/local_setup.bash}"
-CODEX_ROS_OVERLAY="${G1_NAV_ROS_SETUP:-$CODEX_WORKSPACE/lidar_navigation/install/local_setup.bash}"
+CODEX_ROS_OVERLAY="${G1_NAV_ROS_SETUP:-$CODEX_WORKSPACE/lightnav_navigation/install/local_setup.bash}"
 for required_path in "$CODEX_DEPLOY_ROOT/setup_g1_foxy.sh" "$CODEX_SENSOR_SETUP" "$CODEX_ROS_OVERLAY"; do
   if [[ ! -f "$required_path" ]]; then
     echo "Missing local setup: $required_path; build this workspace first, or use --attach." >&2

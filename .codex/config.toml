@@ -8,16 +8,6 @@ args = ["/home/unitree/astra-navigation/vln_demo/run_codex.sh", "--backend", "li
 startup_timeout_sec = 20
 tool_timeout_sec = 240
 
-# Read-only geometry plus workstation task marks and full scene images.
-[mcp_servers.g1_spatial_memory]
-command = "bash"
-args = ["/home/unitree/astra-navigation/robot_stack.sh", "spatial-mcp"]
-startup_timeout_sec = 20
-tool_timeout_sec = 120
-
-[mcp_servers.g1_spatial_memory.env]
-G1_SPATIAL_TASK_URL = "http://127.0.0.1:9228"
-
 [mcp_servers.g1_voice]
 command = "bash"
 args = ["/home/unitree/astra-navigation/vln_demo/run_g1_voice.sh", "mcp"]

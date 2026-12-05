@@ -9,11 +9,6 @@ drivers:
     required: true
     command: []
     startup_timeout_sec: 20
-  livox:
-    enabled: true
-    required: true
-    command: []
-    startup_timeout_sec: 20
   realsense:
     enabled: true
     required: true
@@ -85,8 +80,6 @@ topics:
   g1_lowstate: /lowstate
   g1_imu: /secondary_imu
   odometry: /dog_odom
-  livox_points: /utlidar/cloud_livox_mid360
-  livox_imu: /utlidar/imu_livox_mid360
 
 g1:
   family: hg
@@ -95,9 +88,6 @@ g1:
   stale_after_sec: 2.0
   # Fill this list with the robot model's actual motor-name order when known.
   joint_names: []
-
-livox:
-  stale_after_sec: 2.0
 
 odometry:
   stale_after_sec: 2.0
@@ -136,20 +126,6 @@ streams:
     required: true
     buffer: {capacity: 500, sample_hz: 100.0, drop_policy: drop_oldest, copy_values: true}
     qos: {reliability: reliable, depth: 10}
-  livox_points:
-    driver: livox
-    input_topic: /sensors/livox/points
-    message_type: sensor_msgs/msg/PointCloud2
-    required: true
-    buffer: {capacity: 20, sample_hz: 10.0, drop_policy: drop_oldest, copy_values: true}
-    qos: {reliability: reliable, depth: 2}
-  livox_imu:
-    driver: livox
-    input_topic: /sensors/livox/imu
-    message_type: sensor_msgs/msg/Imu
-    required: true
-    buffer: {capacity: 1000, sample_hz: 200.0, drop_policy: drop_oldest, copy_values: true}
-    qos: {reliability: reliable, depth: 20}
   depth_image:
     driver: realsense
     input_topic: /sensors/depth/image_raw
@@ -197,8 +173,6 @@ recording:
     - /sensors/phone/gps/fix
     - /sensors/g1/imu
     - /sensors/g1/joint_states
-    - /sensors/livox/points
-    - /sensors/livox/imu
     - /sensors/depth/image_raw
     - /sensors/realsense/color/image_raw
     - /sensors/realsense/imu

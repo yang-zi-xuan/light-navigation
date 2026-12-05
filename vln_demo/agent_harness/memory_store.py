@@ -598,14 +598,6 @@ class MemoryStore:
                     "header", "topic", "sensor", "frame_id", "encoding", "timestamp_source"):
             if key in frame:
                 historical[key] = frame[key]
-        if source == "observe_lidar" or original.get("sensor") == "lidar_map":
-            # A map image needs its original coordinate projection, including
-            # when read from memory. Archive/read time never replaces sample time.
-            for key in ("map_session_id", "snapshot_id", "view", "views", "pose", "start",
-                        "active_goal", "pending_goal", "last_goal", "observation_stamp_ns",
-                        "pose_stamp_ns", "rendered_stamp_ns", "frame_id"):
-                if key in original:
-                    historical[key] = original[key]
         for key in ("requested_position", "reported_position", "angle_reference"):
             if key in original:
                 historical[key] = original[key]

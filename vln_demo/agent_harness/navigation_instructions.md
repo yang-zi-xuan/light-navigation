@@ -4,7 +4,7 @@
 
 ## 设备与观测
 
-robot_observe 读取最新的传感器样本。只有 phone 的结果可提供给 LightNav 使用的 observation_token。令牌绑定本次图像和对应的定位；没有令牌时可以重新观测。robot_status 返回执行状态和里程计。定位不可用时按实际状态报告。
+robot_observe 读取最新的传感器样本。只有 phone 的结果可提供给 LightNav 使用的 observation_token。令牌绑定以本次图像结尾的连续八帧；没有令牌时可以重新观测。robot_status 返回取帧、推理和执行状态。
 
 | 来源 | 用法 |
 | --- | --- |
@@ -16,14 +16,14 @@ robot_observe 读取最新的传感器样本。只有 phone 的结果可提供�
 
 ## 导航执行
 
-robot_navigate 向 LightNav 提交局部指令，例如「沿前方走廊向前走」或「向左转进画面里的门」。LightNav 根据胸前相机短窗口输出姿态点，现有跟踪器根据里程计执行。执行中可以用新观测替换指令。回执受理只代表请求已接收，是否到达以 robot_query 的实测结果和必要的现场观察为准。用户要求停止时调用 robot_stop。
+robot_navigate 向 LightNav 提交局部指令，例如「沿前方走廊向前走」或「向左转进画面里的门」。LightNav 从胸前相机的连续画面预测机身相对路点。下游按 1.2 m/s 开环执行平移，按每段距离计算执行时间。执行中可用新观测替换指令。回执受理表示请求已接收。robot_query 返回 completed 表示这一批路点的执行时间已到，是否到达由画面或现场观察确认。用户要求停止时调用 robot_stop。
 
 ## 原生工具
 
 | 工具 | 用法 |
 | --- | --- |
 | `robot_observe` | 读取指定来源的最新观测。需要移动时读取 phone，并用返回的 observation_token。include_state 可附上机器人状态。 |
-| `robot_status` | 直接查看定位和导航执行状态。 |
+| `robot_status` | 查看图像窗口、推理和导航执行状态。 |
 | `robot_navigate` | 把当前局部移动指令和胸前画面的 observation_token 交给 LightNav，返回异步请求 ID。 |
 | `robot_query` | 查询已有请求的执行进度或结果。 |
 | `robot_stop` | 停止本次会话的导航，返回实际取消结果。 |

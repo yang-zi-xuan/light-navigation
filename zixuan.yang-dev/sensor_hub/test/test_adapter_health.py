@@ -45,32 +45,6 @@ def status_values(node):
     return node.status.set.call_args[0][2]
 
 
-def test_livox_imu_does_not_mask_stale_points_and_recovers(clock):
-    pytest.importorskip("rclpy")
-    from diagnostic_msgs.msg import DiagnosticStatus
-    from sensor_msgs.msg import Imu, PointCloud2
-    from sensor_hub.livox_node import LivoxNode
-
-    node = SimpleNamespace(
-        _health=StreamHealth(("points", "imu"), 2.0), _points_count=0, _imu_count=0,
-        _points_frame_id="", _points_size=0, points_pub=SimpleNamespace(publish=Mock()),
-        imu_pub=SimpleNamespace(publish=Mock()), status=SimpleNamespace(set=Mock(), publish=Mock()))
-    attach_methods(node, LivoxNode, ("_points_callback", "_imu_callback", "_update_status", "_publish_status"))
-    node._points_callback(PointCloud2())
-    node._imu_callback(Imu())
-    assert node.status.set.call_args[0][1] == DiagnosticStatus.OK
-    clock.seconds += 2.1
-    node._imu_callback(Imu())
-    node._publish_status()
-    assert node.status.set.call_args[0][1] == DiagnosticStatus.WARN
-    assert json.loads(status_values(node)["stale_streams"]) == ["points"]
-    node._points_callback(PointCloud2())
-    assert node.status.set.call_args[0][1] == DiagnosticStatus.OK
-    clock.seconds += 2.1
-    node._publish_status()
-    assert json.loads(status_values(node)["stale_streams"]) == ["points", "imu"]
-
-
 def test_g1_fallback_stays_healthy_but_missing_joint_stream_is_reported(clock, monkeypatch):
     pytest.importorskip("rclpy")
     from builtin_interfaces.msg import Time

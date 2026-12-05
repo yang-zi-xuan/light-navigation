@@ -10,7 +10,6 @@ import threading
 import time
 
 from body_kinematics import pose_json, rotation, transform
-from scene_data import FEEDBACK_HOLD_S
 import numpy as np
 
 
@@ -18,7 +17,7 @@ SIDES = ('left', 'right')
 AXES = ('pinky', 'ring', 'middle', 'index', 'thumb_bend', 'thumb_rotation')
 MAX_AGE_NS = 500_000_000
 PAIR_NS = 130_000_000
-FEEDBACK_HOLD_NS = int(FEEDBACK_HOLD_S * 1_000_000_000)
+FEEDBACK_HOLD_NS = 24 * 60 * 60 * 1_000_000_000
 # These outcomes supply no new sample but leave the last measured angles usable for display.
 TRANSIENT_READ_STATUS = {'cached_feedback', 'serial_busy', 'hand_busy', 'broker_unavailable',
                          'hand_unavailable', 'hand_read_failed', 'serial_timeout', 'serial_disconnected',
@@ -110,7 +109,7 @@ class HandFeedback:
             history.append(((begin_ns+end_ns)//2, received, source, list(positions), end_ns-begin_ns, diagnostics))
 
     def attach(self, body, model, now_ns, steady_ns):
-        target = int(body.get('pose_ns') or body.get('joint_ns') or 0)
+        target = int(body.get('joint_ns') or 0)
         palms = {v['name']:v for v in body['links'] if v['name'].endswith('_hand_base_link')}
         hands = {}
         for side, prefix in zip(SIDES, ('L_', 'R_')):

@@ -13,7 +13,7 @@ import time
 
 NODES = frozenset({
     'phone_camera_node', 'phone_gps_node', 'phone_navigation_node', 'g1_node',
-    'livox_node', 'realsense_node', 'odometry_node', 'pocket3_node', 'pocket4_node',
+    'realsense_node', 'odometry_node', 'pocket3_node', 'pocket4_node',
     'buffer_manager', 'lifecycle_node', 'supervisor_node',
 })
 PHONE_NODES = frozenset({'phone_camera_node', 'phone_gps_node', 'phone_navigation_node'})

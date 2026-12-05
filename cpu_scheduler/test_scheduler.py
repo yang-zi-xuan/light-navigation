@@ -205,19 +205,19 @@ class GroupTests(FakeTree):
             self.groups.prepare()
         delegated = [Path(call.args[0]).name for call in chown.call_args_list
                      if call.args[1] == self.config['uid']]
-        self.assertEqual(delegated.count('cpu.shares'), 5)
-        self.assertEqual(delegated.count('cgroup.procs'), 5)
+        self.assertEqual(delegated.count('cpu.shares'), len(scheduler.NORMAL))
+        self.assertEqual(delegated.count('cgroup.procs'), len(scheduler.NORMAL))
         self.assertEqual(set(delegated), {'cpu.shares', 'cgroup.procs'})
 
     def test_profile_preserves_sensor_and_control_weights_and_unlimited_quotas(self):
         self.groups.set_profile('pressure')
         self.assertEqual(scheduler.read_int(self.groups.root / 'control/cpu.shares'), 8192)
         self.assertEqual(scheduler.read_int(self.groups.root / 'critical-sensors/cpu.shares'), 4096)
-        self.assertLess(scheduler.read_int(self.groups.root / 'radar/cpu.shares'), scheduler.NORMAL['radar'])
+        self.assertLess(scheduler.read_int(self.groups.root / 'phone/cpu.shares'), scheduler.NORMAL['phone'])
         for role in scheduler.NORMAL:
             self.assertEqual(scheduler.read_int(self.groups.root / role / 'cpu.cfs_quota_us'), -1)
         self.groups.set_profile('normal')
-        self.assertEqual(scheduler.read_int(self.groups.root / 'radar/cpu.shares'), 2048)
+        self.assertEqual(scheduler.read_int(self.groups.root / 'phone/cpu.shares'), 1024)
 
     def test_profile_write_is_verified(self):
         with mock.patch.object(scheduler, 'write_int'):

@@ -45,13 +45,6 @@ def transform(xyz, xyzw):
     return m
 
 
-def inverse(matrix):
-    m = np.eye(4)
-    m[:3,:3] = matrix[:3,:3].T
-    m[:3,3] = -m[:3,:3] @ matrix[:3,3]
-    return m
-
-
 def pose_json(matrix):
     return dict(xyz=matrix[:3,3].round(6).tolist(), quat_xyzw=quaternion(matrix))
 
@@ -94,15 +87,10 @@ class G1Model:
             poses[child]=pose
         return poses
 
-    def geometry(self, angles, frame_from_lidar=None):
+    def geometry(self, angles):
         poses=self.forward(angles)
-        if frame_from_lidar is not None:
-            # Anchor at the measured LiDAR. The moving waist is already in pelvis->LiDAR.
-            frame_from_pelvis=frame_from_lidar @ inverse(poses['mid360_link'])
-            poses={name:frame_from_pelvis @ pose for name,pose in poses.items()}
         links=[dict(name=name,parent=self.parents[name],**pose_json(matrix)) for name,matrix in poses.items()]
         segments=[]
-        sole_bottoms=[]
         def origin(name):
             return poses[name][:3,3]
         def add(a,b,r,kind):
@@ -125,15 +113,10 @@ class G1Model:
             # Four URDF collision-contact centres bound each sole.
             ankle=poses[side+'_ankle_roll_link']
             sole=np.asarray(self.soles[side])@ankle[:3,:3].T+ankle[:3,3]
-            # The four official ankle collision spheres each have a 5 mm radius.
-            sole_bottoms.append(float(sole[:,2].min())-.005)
             add(sole[:2].mean(axis=0),sole[2:].mean(axis=0),.029,'foot')
         shoulders=(origin('left_shoulder_pitch_link')+origin('right_shoulder_pitch_link'))/2
         add(origin('pelvis'),shoulders,.093,'trunk')
-        add(shoulders,origin('mid360_link'),.069,'head')
-        sensors=[dict(name=name,link=link,**pose_json(poses[link]),role=role)
-                 for name,link,role in [('Mid-360','mid360_link','map_registration'),
-                                        ('D435i','d435_link','mount_only')]]
+        add(shoulders,origin('head_link'),.069,'head')
+        sensors=[dict(name='D435i',link='d435_link',**pose_json(poses['d435_link']),role='mount_only')]
         return dict(links=links,segments=segments,sensors=sensors,
-                    sole_z_m=min(sole_bottoms) if frame_from_lidar is not None else None,
                     joints_rad=dict(zip(self.names, [round(q,7) for q in angles])))

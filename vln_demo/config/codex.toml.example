@@ -7,7 +7,7 @@
 # local file paths instead and cannot attach an image to a text-only shell result.
 # Navigation agents must use the native MCP tool directly; CLI is for operators
 # and debugging, not a path-plus-view_image observation flow for the model.
-# No API key is needed. Do not enable lidar and direct output servers together.
+# LightNav gateway credentials are configured separately for the bridge.
 # Initial navigation default; no operator effort selection during a task.
 # The agent adjusts analysis depth itself; actual effort is a client setting.
 # Supported reasoning levels depend on the chosen model.
@@ -16,11 +16,9 @@ model_reasoning_effort = "low"
 
 [mcp_servers.longan_robot]
 command = "bash"
-args = ["/home/unitree/astra-navigation/vln_demo/run_codex.sh", "--backend", "lidar", "--attach", "ipc:///tmp/longan_codex_bridge.sock"]
+args = ["/home/unitree/astra-navigation/vln_demo/run_codex.sh", "--backend", "lightnav", "--attach", "ipc:///tmp/longan_codex_bridge.sock"]
 startup_timeout_sec = 20
 tool_timeout_sec = 30
 
 # For a private bridge tied to one MCP client's lifetime, omit --attach and
 # its endpoint. The default CLI continues to use the persistent endpoint.
-# To select direct control, replace the backend with "direct" after releasing
-# the existing automatic output. The launcher never switches a running backend.

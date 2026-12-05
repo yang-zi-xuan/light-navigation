@@ -35,8 +35,6 @@ STREAM_TOPICS = {
     "phone_gps": ("/sensors/phone/gps/fix", "/sensors/phone/gps/status"),
     "g1_joint_states": ("/sensors/g1/joint_states", "/sensors/g1/status"),
     "g1_imu": ("/sensors/g1/imu", "/sensors/g1/status"),
-    "livox_points": ("/sensors/livox/points", "/sensors/livox/status"),
-    "livox_imu": ("/sensors/livox/imu", "/sensors/livox/status"),
     "depth_image": ("/sensors/depth/image_raw", "/sensors/depth/camera_info", "/sensors/realsense/status"),
     "realsense_color": ("/sensors/realsense/color/image_raw", "/sensors/realsense/color/camera_info", "/sensors/realsense/status"),
     "realsense_imu": ("/sensors/realsense/imu", "/sensors/realsense/status"),

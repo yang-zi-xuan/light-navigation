@@ -1,0 +1,84 @@
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+
+path = Path(__file__).resolve().parents[1] / 'scripts/navigation_diagnostics.py'
+spec = importlib.util.spec_from_file_location('navigation_diagnostics', path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class DiagnosticLoggingTest(unittest.TestCase):
+    def test_active_rate_and_idle_transition_heartbeat(self):
+        schedule = module.SnapshotSchedule(1.0, 60.0)
+        self.assertTrue(schedule.due(0, False))
+        self.assertFalse(schedule.due(1, False))
+        self.assertTrue(schedule.due(2, True))
+        self.assertFalse(schedule.due(2.9, True))
+        self.assertTrue(schedule.due(3, True))
+        self.assertTrue(schedule.due(4, False))
+        self.assertFalse(schedule.due(63, False))
+        self.assertTrue(schedule.due(64, False))
+
+    def test_rotation_is_bounded_in_utf8_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            writer = module.BoundedJournal(directory, 1024, 3, 0)
+            for i in range(80):
+                self.assertEqual(writer.write(dict(i=i, reason='诊断' * 20)), 'written')
+            writer.close()
+            files = list(Path(directory).glob('*'))
+            self.assertEqual(len(files), 3)
+            self.assertLessEqual(sum(p.stat().st_size for p in files), 3072)
+            for p in files:
+                self.assertLess(p.stat().st_size, 1024)
+                for line in p.read_text(encoding='utf-8').splitlines():
+                    json.loads(line)
+
+    def test_low_disk_space_does_not_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            writer = module.BoundedJournal(directory, 1024, 3, 100)
+            with patch.object(module.shutil, 'disk_usage', return_value=type('Usage', (), {'free': 99})()):
+                self.assertEqual(writer.write(dict(x=1)), 'low_disk_space')
+            writer.close()
+            self.assertFalse(list(Path(directory).glob('*')))
+
+    def test_oversized_record_does_not_break_file_cap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            writer = module.BoundedJournal(directory, 1024, 3, 0)
+            self.assertEqual(writer.write(dict(x='a' * 1100)), 'record_too_large')
+            writer.close()
+            self.assertFalse(list(Path(directory).glob('*')))
+
+    def test_navigation_excludes_images_and_trajectories(self):
+        output = module.navigation_summary(dict(mode='tracking', reason='waypoint_tracking',
+                                                generation=2, has_path=True, command_vy_m_s=0.3,
+                                                images='secret', trajectory_samples=list(range(100))))
+        self.assertEqual(output, dict(mode='tracking', reason='waypoint_tracking', generation=2,
+                                      has_path=True, command_vy_m_s=0.3))
+
+    def test_nonfinite_numbers_remain_explicit_json_values(self):
+        output = module.finite_json(dict(values=[float('nan'), float('inf'), 1]))
+        self.assertEqual(output['values'], ['nan', 'inf', 1])
+        json.dumps(output, allow_nan=False)
+
+    def test_foxy_diagnostic_byte_level_is_serializable(self):
+        output = module.finite_json(dict(level=b'\x02'))
+        self.assertEqual(output, dict(level=2))
+        json.dumps(output, allow_nan=False)
+
+    def test_bridge_diagnostic_preserves_rejection_details(self):
+        entry = SimpleNamespace(name='navigation_bridge_ros', level=b'\x01', message='command refused',
+                                values=[SimpleNamespace(key='rejected_invalid', value='1')])
+        other = SimpleNamespace(name='other')
+        result = module.diagnostic_entries(SimpleNamespace(status=[other, entry]), 'navigation_bridge_ros')
+        self.assertEqual(module.finite_json(result), [
+            dict(name='navigation_bridge_ros', level=1, message='command refused',
+                 values=dict(rejected_invalid='1'))])
+
+
+if __name__ == '__main__':
+    unittest.main()

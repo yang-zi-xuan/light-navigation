@@ -6,7 +6,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agent_harness.model_projection import compact_tool_outputs, compact_memory_overview, compact_navigation_state
+from agent_harness.model_projection import compact_tool_outputs, compact_memory_overview
 
 
 def project(tool, value, arguments=None):
@@ -20,73 +20,6 @@ def project(tool, value, arguments=None):
 
 
 class ProjectionTests(unittest.TestCase):
-    def test_fused_view_keeps_layer_ages_and_does_not_imply_synchronization(self):
-        geometry = {'xmin': 10.05, 'xmax': 159.95, 'ymin': -4.95, 'ymax': 144.95,
-                    'plot_rect': [0, 0, 1499, 1499], 'pixels_per_metre': 10,
-                    'source_topics': ['/esdf_map', '/dynamic_obstacles']}
-        layers = {'source_topics': ['/esdf_map', '/dynamic_obstacles'],
-                  'source_stamps_ns': {'/esdf_map': 100, '/dynamic_obstacles': 200},
-                  'source_ages_s': {'/esdf_map': 30.0, '/dynamic_obstacles': 0.1},
-                  'source_skew_s': 29.9, 'synchronized': False,
-                  'esdf_snapshot_reused': True,
-                  'freshness_basis': 'live navigation and obstacles; reusable session ESDF',
-                  'layer_legend': {'esdf': 'distance field', 'obstacles': '#e65100'}}
-        payload = {'ok': True, 'fresh': True, 'view': 'fused',
-                   'views': {'grid': {'legacy': True}, 'fused': geometry}, **layers}
-        result, _, _ = project('observe_lidar', payload)
-        self.assertEqual(result['views'], {'fused': geometry})
-        for key, expected in layers.items():
-            self.assertEqual(result[key], expected)
-
-    def test_lidar_selected_view_retains_coordinate_and_health_contract(self):
-        view = {"xmin":-4.5,"xmax":6.0,"ymin":-3.0,"ymax":5.0,
-                "pixels_per_metre":31.2,"plot_rect":[60,65,920,605],
-                "x_right":True,"y_up":True,"width":960,"height":720,
-                "source_grid_width":115,"source_grid_height":115,
-                "source_grid_origin_x":-3.0,"source_grid_bounds":{"xmin":-3},
-                "source_grid_stamp_ns":123,"source_kind":"accumulated_atlas",
-                "source_grid_available":True,"new_external_warning":"not calibrated"}
-        payload = {"ok":True,"view":"local","views":{"overview":view,"local":view},
-                   "pose":{"x":1.1,"y":2.7,"yaw":2.4},"frame_id":"map","units":"m",
-                   "pose_stamp_ns":124,"observation_stamp_ns":123,"stamp_ns":123,
-                   "health":{"map":False,"lio":True},"fresh":False,"ready":False,
-                   "map_session_id":"internal","control_epoch":44,"generation":5,
-                   "owner_id":"task1","snapshot_id":"internal:1","trajectory_samples":1000,
-                   "new_sensor_field":{"ok":False,"message":"keep this"}}
-        result, original, projected = project('observe_lidar', payload, {"view":"overview"})
-        self.assertEqual(set(result['views']), {'local'})
-        self.assertEqual(result['views']['local']['plot_rect'], [60,65,920,605])
-        self.assertEqual(result['views']['local']['pixels_per_metre'], 31.2)
-        self.assertEqual(result['views']['local']['source_grid_stamp_ns'], 123)
-        self.assertEqual(result['views']['local']['new_external_warning'], 'not calibrated')
-        self.assertNotIn('source_grid_width',result['views']['local'])
-        self.assertNotIn('owner_id',result)
-        self.assertNotIn('trajectory_samples',result)
-        self.assertEqual(result['health'],payload['health'])
-        self.assertIs(result['ready'],False)
-        self.assertEqual(result['new_sensor_field'],payload['new_sensor_field'])
-        self.assertEqual(projected[0],original[0])
-        self.assertEqual(json.loads(original[1]['output'][0]['text']),payload)
-
-    def test_lidar_goal_status_endpoint_and_unknown_outcome_are_preserved(self):
-        goal = {'goal_id':'g1','control_epoch':44,'owner_id':'task1','status':'failed',
-                'reason':'blocked','x':-4,'y':8,'has_yaw':True,'yaw':2.35,
-                'endpoint_x':-3.9,'progress':.6,'new_field':'retain'}
-        result, _, _ = project('observe_lidar',{'ok':False,'active_goal':goal,
-            'error':'navigation_service_timeout','command_outcome_unknown':True,
-            'may_have_applied':True,'health':{'map':False}})
-        self.assertNotIn('goal_id',result['active_goal'])
-        for key in ('status','reason','x','y','has_yaw','yaw','endpoint_x','progress','new_field'):
-            self.assertEqual(result['active_goal'][key],goal[key])
-        self.assertTrue(result['command_outcome_unknown'])
-        self.assertTrue(result['may_have_applied'])
-        self.assertEqual(result['error'],'navigation_service_timeout')
-
-    def test_unknown_view_layout_is_not_guessed(self):
-        payload = {'ok':True,'view':'future','views':{'other':{'transform':'special'}}}
-        result, _, _ = project('observe_lidar',payload)
-        self.assertEqual(result,payload)
-
     def test_successful_pocket_keeps_readback_and_post_aim_image_evidence(self):
         position = {'pan_deg':.2,'tilt_deg':0,'roll_deg':0,'zoom_ratio':1,
                     'angle_reference':'device_uncalibrated'}
@@ -188,7 +121,7 @@ class ProjectionTests(unittest.TestCase):
         self.assertIsNot(original[1],projected[1])
 
     def test_images_manual_blocks_and_non_json_text_are_preserved(self):
-        call = {'type':'function_call','call_id':'x','name':'observe_lidar','arguments':'{}'}
+        call = {'type':'function_call','call_id':'x','name':'observe_pocket3_state','arguments':'{}'}
         blocks = [{'type':'input_image','image_url':'data:image/png;base64,aGVsbG8='},
                   {'type':'input_text','text':'not json'},
                   {'type':'input_text','text':json.dumps({'type':'tool_manual','text':'keep all'})}]
@@ -196,66 +129,30 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(compact_tool_outputs(items),items)
 
     def test_mcp_wrapper_and_json_string_transport_are_supported(self):
-        data = {'ok':True,'owner_id':'internal','pose':{'x':1,'y':2,'yaw':0}}
+        data = {'ok':True,'receive_time_ns':123,'stamp_ns':124}
         block = {'type':'text','text':json.dumps(data)}
         wrapper = {'content':[block],'structuredContent':data,'isError':False,'_meta':{'new':'keep'}}
-        items = [{'type':'function_call','call_id':'x','name':'vln/observe_lidar','arguments':'{}'},
+        items = [{'type':'function_call','call_id':'x','name':'vln/observe_pocket3_state','arguments':'{}'},
                  {'type':'function_call_output','call_id':'x','output':json.dumps(wrapper)}]
         projected = compact_tool_outputs(items)
         result = json.loads(projected[1]['output'])
-        self.assertNotIn('owner_id',json.loads(result['content'][0]['text']))
-        self.assertNotIn('owner_id',result['structuredContent'])
+        self.assertNotIn('receive_time_ns',json.loads(result['content'][0]['text']))
+        self.assertNotIn('receive_time_ns',result['structuredContent'])
         self.assertEqual(result['_meta'],{'new':'keep'})
         self.assertFalse(result['isError'])
 
     def test_conflicting_call_ids_are_not_used_for_projection(self):
-        items = [{'type':'function_call','call_id':'same','name':'observe_lidar','arguments':'{}'},
+        items = [{'type':'function_call','call_id':'same','name':'observe_pocket3_state','arguments':'{}'},
                  {'type':'function_call','call_id':'same','name':'memory_read','arguments':'{}'},
                  {'type':'function_call_output','call_id':'same','output':'{"ok":true,"owner_id":"keep"}'}]
         self.assertEqual(compact_tool_outputs(items),items)
 
     def test_large_unknown_business_value_is_preserved_without_any_limit(self):
         payload = {'ok':True,'new_business_note':'original evidence '*2000}
-        result, _, _ = project('observe_lidar',payload)
+        result, _, _ = project('observe_pocket3_state',payload)
         self.assertEqual(result,payload)
 
-    def test_visible_exact_map_snapshot_carries_geometry_once(self):
-        geometry = {'xmin':-5,'xmax':5,'ymin':-4,'ymax':4,'pixels_per_metre':40,
-                    'plot_rect':[60,65,920,605],'x_right':True,'y_up':True}
-        pose = {'x':1.1,'y':2.7,'yaw':2.4}
-        data = {'ok':True,'fresh':True,'view':'overview','map_session_id':'M1',
-                'stamp_ns':100,'pose_stamp_ns':101,'pose':pose,'views':{'overview':geometry}}
-        metadata = {key:copy.deepcopy(data[key]) for key in ('map_session_id','view','stamp_ns','pose_stamp_ns','pose','views')}
-        metadata['sensor'] = 'lidar_map'
-        items = project('observe_lidar',data)[1]
-        images = {'role':'user','content':[
-            {'type':'input_text','text':'本次实际输入图片：'+json.dumps({'metadata':metadata})},
-            {'type':'input_image','image_url':'data:image/png;base64,unchanged'}]}
-        items.append(images)
-        projected = compact_tool_outputs(items)
-        result = json.loads(projected[1]['output'][0]['text'])
-        self.assertNotIn('views',result)
-        self.assertNotIn('pose',result)
-        self.assertNotIn('pose_stamp_ns',result)
-        self.assertEqual(projected[2],images)
-        metadata['stamp_ns'] = 99
-        items[-1]['content'][0]['text'] = '本次实际输入图片：'+json.dumps({'metadata':metadata})
-        result = json.loads(compact_tool_outputs(items)[1]['output'][0]['text'])
-        self.assertEqual(result['views']['overview'],geometry)
-        self.assertEqual(result['pose'],pose)
-
-    def test_success_can_omit_known_empty_fields_but_failure_cannot(self):
-        success = {'ok':True,'fresh':True,'active_goal':None,'pending_goal':None,'last_goal':None,
-                   'distances':{'travelled_m':0,'goal_straight_line_m':None,'active_path_remaining_m':None},
-                   'new_external_empty':None}
-        result, _, _ = project('observe_lidar',success)
-        self.assertNotIn('active_goal',result)
-        self.assertEqual(result['distances'],{'travelled_m':0})
-        self.assertIn('new_external_empty',result)
-        failure = dict(success,ok=False,error='map_not_ready')
-        result, _, _ = project('observe_lidar',failure)
-        self.assertIn('active_goal',result)
-        self.assertIsNone(result['distances']['goal_straight_line_m'])
+    def test_pocket_failure_does_not_omit_known_empty_fields(self):
         pocket = {'ok':False,'stage':'read_images','failure_stage':'read_images',
                   'control_results':[],'state_after':None,'images':{},'frames':{},
                   'command_outcome_unknown':True,'may_have_applied':True}
@@ -277,23 +174,6 @@ class ProjectionTests(unittest.TestCase):
             {'record_id':'r2','kind':'image','cycle':1,'image_ids':['i1']}])
         self.assertEqual(value,original)
         self.assertEqual(compact_memory_overview({}),{})
-
-    def test_navigation_projection_keeps_session_and_model_status_without_raw_payloads(self):
-        value = {'ok':True,'ready':True,'fresh':True,'map_session_id':'M1','control_epoch':44,
-                 'pose':{'x':1,'y':2,'yaw':0},'frame_id':'map','pose_stamp_ns':10,'observation_stamp_ns':9,
-                 'health':{'map':True,'lio':True},'operator_paused':False,
-                 'images':{'raw':'original'},'trajectory':list(range(100)),
-                 'path':[1],'planning_path':[2],'new_external_warning':'keep'}
-        original = copy.deepcopy(value)
-        result = compact_navigation_state(value)
-        self.assertEqual(result['map_session_id'],'M1')
-        self.assertEqual(result['pose'],value['pose'])
-        self.assertEqual(result['health'],value['health'])
-        self.assertEqual(result['new_external_warning'],'keep')
-        self.assertFalse(result['operator_paused'])
-        for name in ('images','trajectory','path','planning_path','control_epoch'):
-            self.assertNotIn(name,result)
-        self.assertEqual(value,original)
 
     def test_successful_pocket_preserves_null_unknown_fields_and_handles_missing_controls(self):
         payload = {'ok':True,'stage':'complete','failure_stage':None,'waiting_axis':None,

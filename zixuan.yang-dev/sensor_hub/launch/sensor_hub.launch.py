@@ -52,7 +52,6 @@ def _load_config(context):
 
     node_specs = [
         ("g1_node", "g1_node", "unitree", True),
-        ("livox_node", "livox_node", "livox", True),
         ("realsense_node", "realsense_node", "realsense", True),
         ("phone_camera_node", "phone_camera_node", "phone", False),
         ("phone_gps_node", "phone_gps_node", "phone", False),
@@ -67,7 +66,6 @@ def _load_config(context):
     enabled_streams = active_streams(config)
     adapter_streams = {
         "g1_node": {"g1_imu", "g1_joint_states"},
-        "livox_node": {"livox_points", "livox_imu"},
         "realsense_node": {"depth_image", "realsense_color", "realsense_imu"},
         "phone_camera_node": {"phone_image", "phone_image_hd"},
         "phone_gps_node": {"phone_gps"},

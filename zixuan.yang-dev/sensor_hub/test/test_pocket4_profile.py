@@ -53,6 +53,7 @@ def test_phone_entrypoint_routes_camera_flag_and_preserves_launch_arguments(tmp_
     if option:
         arguments.append(option)
     result = subprocess.run(arguments + ['extra:=value'], check=True, capture_output=True, text=True)
+    checkout = subprocess.check_output(['bash', '-c', 'cd -- "$1" && pwd', 'bash', str(tmp_path)], text=True).strip()
     assert result.stdout.splitlines() == [
-        f'config:={tmp_path}/zixuan.yang-dev/sensor_hub/config/{profile}', 'extra:=value',
+        f'config:={checkout}/zixuan.yang-dev/sensor_hub/config/{profile}', 'extra:=value',
     ]

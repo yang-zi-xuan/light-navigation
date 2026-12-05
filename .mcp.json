@@ -11,17 +11,6 @@
         "ipc:///tmp/longan_codex_bridge.sock"
       ]
     },
-    "g1_spatial_memory": {
-      "type": "stdio",
-      "command": "bash",
-      "args": [
-        "/home/unitree/astra-navigation/robot_stack.sh",
-        "spatial-mcp"
-      ],
-      "env": {
-        "G1_SPATIAL_TASK_URL": "http://127.0.0.1:9228"
-      }
-    },
     "g1_voice": {
       "type": "stdio",
       "command": "bash",

@@ -33,8 +33,6 @@ STREAM_NODES: Dict[str, tuple[str, ...]] = {
     "phone_gps": ("phone_gps_node",),
     "g1_joint_states": ("g1_node",),
     "g1_imu": ("g1_node",),
-    "livox_points": ("livox_node",),
-    "livox_imu": ("livox_node",),
     "depth_image": ("realsense_node",),
     "realsense_color": ("realsense_node",),
     "realsense_imu": ("realsense_node",),
@@ -46,7 +44,6 @@ ROS_NODE_NAMES = {
     "phone_camera_node": "phone_camera_node",
     "phone_gps_node": "phone_gps_node",
     "g1_node": "g1_sensor_node",
-    "livox_node": "livox_sensor_node",
     "realsense_node": "realsense_sensor_node",
     "odometry_node": "odometry_sensor_node",
     "buffer_manager": "sensor_buffer_manager",
@@ -278,8 +275,6 @@ read_phone_image_hd = _read_entry("phone_image_hd")
 read_phone_gps = _read_entry("phone_gps")
 read_g1_joint_states = _read_entry("g1_joint_states")
 read_g1_imu = _read_entry("g1_imu")
-read_livox_points = _read_entry("livox_points")
-read_livox_imu = _read_entry("livox_imu")
 read_depth_image = _read_entry("depth_image")
 read_realsense_color = _read_entry("realsense_color")
 read_realsense_imu = _read_entry("realsense_imu")
@@ -289,8 +284,6 @@ record_phone_image_hd = _record_entry("phone_image_hd")
 record_phone_gps = _record_entry("phone_gps")
 record_g1_joint_states = _record_entry("g1_joint_states")
 record_g1_imu = _record_entry("g1_imu")
-record_livox_points = _record_entry("livox_points")
-record_livox_imu = _record_entry("livox_imu")
 record_depth_image = _record_entry("depth_image")
 record_realsense_color = _record_entry("realsense_color")
 record_realsense_imu = _record_entry("realsense_imu")

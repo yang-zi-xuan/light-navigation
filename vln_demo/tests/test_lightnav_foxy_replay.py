@@ -16,15 +16,13 @@ TRACKER = os.environ.get("LIGHTNAV_REPLAY_TRACKER")
 @unittest.skipUnless(TRACKER, "requires an isolated ROS Foxy tracker build (LIGHTNAV_REPLAY_TRACKER)")
 class LightNavFoxyReplay(unittest.TestCase):
     def test_consecutive_frames_replace_a_live_path_and_stop(self):
-        # Publish odometry and inspect the command topic in a separate, loopback-only
-        # ROS domain. The replay never starts the SDK bridge or an actuator.
+        # Use synthetic camera samples in a separate, loopback-only ROS domain.
+        # The replay never starts the SDK bridge or an actuator.
         os.environ["ROS_LOCALHOST_ONLY"] = "1"
         os.environ["ROS_DOMAIN_ID"] = "118"
         import rclpy
-        from nav_msgs.msg import Odometry
         from plan_interfaces.msg import CmdVelOri
         from rclpy.executors import SingleThreadedExecutor
-        from rclpy.qos import qos_profile_sensor_data
 
         from agent_harness.lightnav import Pose2D, Prediction
         from agent_harness.lightnav_ros import LightNavRosBridge
@@ -68,17 +66,10 @@ class LightNavFoxyReplay(unittest.TestCase):
         try:
             with patch("agent_harness.lightnav.LightNavClient.predict", predict):
                 bridge = LightNavRosBridge(node)
-            odometry = node.create_publisher(Odometry, "/Odometry_to_base_link", qos_profile_sensor_data)
             command_subscription = node.create_subscription(CmdVelOri, "/g1/cmd_vel_ori", commands.append, 10)
 
             def sample():
                 stamp = node.get_clock().now()
-                message = Odometry()
-                message.header.frame_id = "map"
-                message.header.stamp = stamp.to_msg()
-                message.child_frame_id = "g1_base_link"
-                message.pose.pose.orientation.w = 1.0
-                odometry.publish(message)
                 if enabled.is_set():
                     frame_sequence[0] += 1
                     bridge.add_frame(stamp.nanoseconds, frame_sequence[0].to_bytes(4, 'little'))
@@ -87,8 +78,7 @@ class LightNavFoxyReplay(unittest.TestCase):
             timer = node.create_timer(0.10, sample)
             thread = threading.Thread(target=executor.spin, daemon=True)
             thread.start()
-            wait_for(lambda: bridge.goal.get_subscription_count() and bridge.trajectory.get_subscription_count()
-                     and bridge.cancel.service_is_ready())
+            wait_for(lambda: bridge.trajectory.get_subscription_count() and bridge.cancel.service_is_ready())
             enabled.set()
             wait_for(lambda: bridge.navigation.status()["camera_frames"] >= 8)
             enabled.clear()
@@ -115,11 +105,21 @@ class LightNavFoxyReplay(unittest.TestCase):
             self.assertFalse(any(command.generation >= 2 for command in commands[during_prediction:]))
             release.set()
             wait_for(lambda: any(command.generation == 2 and command.v_y > 0.02 for command in commands))
-            self.assertTrue(all(math.hypot(command.v_x, command.v_y) <= 1.2 + 1e-9 for command in commands))
+            speeds = [math.hypot(command.v_x, command.v_y) for command in commands if command.v_x or command.v_y]
+            self.assertTrue(all(math.isclose(speed, 1.2, abs_tol=1e-6) for speed in speeds))
             stopped = bridge.request({"op": "lightnav_stop", "owner_id": owner, "reason": "offline replay"})
             self.assertTrue(stopped["stopped"], stopped)
             wait_for(lambda: bool(commands and commands[-1].v_x == commands[-1].v_y == commands[-1].v_yaw == 0.0))
             self.assertEqual(bridge.navigation.query(second["request_id"])["state"], "stopped")
+
+            third = bridge.request({
+                "op": "lightnav_navigate", "owner_id": owner, "instruction": "forward",
+                "observation_token": token,
+            })
+            wait_for(lambda: any(command.generation == 3 and command.v_x > 0.02 for command in commands))
+            wait_for(lambda: bridge.navigation.query(third["request_id"])["state"] == "completed")
+            self.assertEqual(bridge.navigation.query(third["request_id"])["reason"], "trajectory_elapsed")
+            self.assertIsNone(bridge.navigation.status()["tracking_request_id"])
             self.assertTrue(command_subscription)
             self.assertTrue(timer)
         finally:

@@ -20,8 +20,6 @@ class Settings:
     d435_addr: str = os.getenv("D435_ZMQ_ADDR", "tcp://127.0.0.1:5556")
     d435_width: int = int(os.getenv("D435_FRAME_WIDTH", "640"))
     d435_height: int = int(os.getenv("D435_FRAME_HEIGHT", "480"))
-    livox_cloud_topic: str = os.getenv("LIVOX_CLOUD_TOPIC", "/utlidar/cloud_livox_mid360")
-    livox_imu_topic: str = os.getenv("LIVOX_IMU_TOPIC", "/utlidar/imu_livox_mid360")
     joystick_topic: str = os.getenv("JOYSTICK_TOPIC", "/wirelesscontroller")
     realsense_color_zmq_addr: str = os.getenv("REALSENSE_COLOR_ZMQ_ADDR", "tcp://127.0.0.1:5558")
     realsense_color_topic: str = os.getenv("REALSENSE_COLOR_TOPIC", "/sensors/realsense/color/image_raw")

@@ -101,9 +101,7 @@ class SchedulingTest(unittest.TestCase):
     def frames(self, first, last):
         for index in range(first, last + 1):
             stamp = index * PERIOD_NS
-            self.navigator.add_odometry(stamp - 1, 10, 20, math.pi / 2)
             self.navigator.add_frame(stamp, str(index).encode())
-            self.navigator.add_odometry(stamp + 1, 10, 20, math.pi / 2)
 
     def bound(self, token, last):
         self.assertTrue(self.navigator.bind_observation(token, last * PERIOD_NS))
@@ -128,9 +126,8 @@ class SchedulingTest(unittest.TestCase):
         first_path = self.trajectories.get(timeout=2)
         self.assertEqual(first_path.request_id, request["request_id"])
         self.assertEqual(first_path.stamp_ns, 8 * PERIOD_NS)
-        self.assertAlmostEqual(first_path.waypoints[0].x, 9.8)
-        self.assertAlmostEqual(first_path.waypoints[0].y, 20.1)
-        self.assertAlmostEqual(first_path.waypoints[0].yaw, 3 * math.pi / 4)
+        self.assertEqual(first_path.waypoints, FORWARD.waypoints)
+        self.assertEqual(first_path.waypoint_dt_s, FORWARD.waypoint_dt_s)
         _, latest = self.calls.get(timeout=2)
         self.assertEqual(latest, tuple(str(i).encode() for i in range(6, 14)))
         self.answers.put(FORWARD)
@@ -176,9 +173,13 @@ class SchedulingTest(unittest.TestCase):
         self.assertEqual(self.navigator.status()["tracking_request_id"], request["request_id"])
         self.navigator.update_tracker_status({
             "request_id": request["request_id"], "trajectory_sequence": tracked.sequence,
-            "reason": "goal_reached",
+            "reason": "trajectory_elapsed",
         })
-        self.assertEqual(self.navigator.query(request["request_id"])["state"], "reached")
+        completed = self.navigator.query(request["request_id"])
+        self.assertEqual(completed["state"], "completed")
+        self.assertEqual(completed["reason"], "trajectory_elapsed")
+        self.assertIsNone(self.navigator.status()["tracking_request_id"])
+        self.assertEqual(self.navigator.status()["active_request_id"], request["request_id"])
         self.frames(10, 10)
         self.calls.get(timeout=2)
         self.answers.put(STOP)
@@ -196,11 +197,11 @@ class SchedulingTest(unittest.TestCase):
         self.assertFalse(self.navigator.stop("operator")["stopped"])
         self.navigator.update_tracker_status({
             "request_id": request["request_id"], "trajectory_sequence": tracked.sequence,
-            "reason": "goal_reached",
+            "reason": "trajectory_elapsed",
         })
         self.assertEqual(self.navigator.query(request["request_id"])["state"], "stop_unconfirmed")
 
-    def test_motion_waits_for_camera_time_pose_and_complete_frame_window(self):
+    def test_continuous_eight_frames_are_sufficient_without_odometry(self):
         self.frames(1, 5)
         self.assertFalse(self.navigator.bind_observation("incomplete", 5 * PERIOD_NS))
         self.frames(12, 18)
@@ -208,9 +209,6 @@ class SchedulingTest(unittest.TestCase):
         stamp = 19 * PERIOD_NS
         self.navigator.add_frame(stamp, b"19")
         self.navigator.navigate("door", self.bound("after-gap", 19))
-        with self.assertRaises(Empty):
-            self.calls.get(timeout=0.08)
-        self.navigator.add_odometry(stamp + PERIOD_NS, 10, 20, math.pi / 2)
         self.assertEqual(self.calls.get(timeout=2)[1][0], b"12")
         self.answers.put(FORWARD)
         self.assertEqual(self.trajectories.get(timeout=2).stamp_ns, stamp)

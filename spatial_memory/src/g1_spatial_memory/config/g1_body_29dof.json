@@ -20,7 +20,6 @@
     {"name": "waist_pitch_joint","parent": "waist_roll_link","child": "torso_link","xyz": [0.0,0.0,0.0],"rpy": [0.0,0.0,0.0],"index": 14,"axis": [0.0,1.0,0.0]},
     {"name": "head_joint","parent": "torso_link","child": "head_link","xyz": [0.0039635,0.0,-0.044],"rpy": [0.0,0.0,0.0]},
     {"name": "d435_joint","parent": "torso_link","child": "d435_link","xyz": [0.0576235,0.01753,0.42987],"rpy": [0.0,0.8307767239493009,0.0]},
-    {"name": "mid360_joint","parent": "torso_link","child": "mid360_link","xyz": [0.0002835,3e-05,0.428434],"rpy": [3.141592653589793,0.05112069379091391,0.0]},
     {"name": "left_shoulder_pitch_joint","parent": "torso_link","child": "left_shoulder_pitch_link","xyz": [0.0039563,0.10022,0.24778],"rpy": [0.27931,5.4949e-05,-0.00019159],"index": 15,"axis": [0.0,1.0,0.0]},
     {"name": "left_shoulder_roll_joint","parent": "left_shoulder_pitch_link","child": "left_shoulder_roll_link","xyz": [0.0,0.038,-0.013831],"rpy": [-0.27925,0.0,0.0],"index": 16,"axis": [1.0,0.0,0.0]},
     {"name": "left_shoulder_yaw_joint","parent": "left_shoulder_roll_link","child": "left_shoulder_yaw_link","xyz": [0.0,0.00624,-0.1032],"rpy": [0.0,0.0,0.0],"index": 17,"axis": [0.0,0.0,1.0]},

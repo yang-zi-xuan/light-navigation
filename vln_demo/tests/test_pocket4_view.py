@@ -153,8 +153,6 @@ class Backend:
 
     def request(self, payload, timeout_ms=0):
         self.calls.append(copy.deepcopy(payload))
-        if payload == "lidar_state" or (isinstance(payload, dict) and payload.get("op") == "lidar_state"):
-            return {"ok": True, "map_session_id": "m", "pose": {"x": 0, "y": 0, "yaw": 0}}
         if isinstance(payload, dict) and payload.get("op") == "pocket4_view":
             return {"ok": True, "accepted": True, "arrived": True, "target": {"pan_deg": 30.0},
                     "state": {"ok": True, "pan_deg": 30.0}, "issued_at_unix_ns": self.settled - 1,

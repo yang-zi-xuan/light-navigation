@@ -40,8 +40,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 return copy.deepcopy(response) if response is not None else {
                     "ok": True, "information_archive": {"status": "queued",
                     "observation_id": payload["observation_id"], "record_path": "/test/record.json"}}
-            return {"ok": True, "map_session_id": "map", "control_epoch": 1,
-                    "bridge_session_id": "bridge"}
+            return {"ok": True, "execution_mode": "open_loop"}
         return RobotRuntime(backend, request=request, task_id=task), calls
 
     async def test_mixed_sources_preserve_original_indices_and_metadata(self):
@@ -164,7 +163,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 return {"ok": True, "fresh": True, "jpeg_base64": "cGhvbmU=", "stamp_ns": 999}
             if isinstance(payload, dict) and payload.get("op") == "archive_information":
                 return {"ok": True, "information_archive": {"status": "queued"}}
-            return {"ok": True, "map_session_id": "map", "control_epoch": 0}
+            return {"ok": True, "execution_mode": "open_loop"}
         runtime = RobotRuntime(request=request)
         data, frames = await runtime.call("robot_observe", {"sources": ["phone"]})
         self.assertEqual(calls.count("phone_image"), 1)
@@ -190,8 +189,6 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
                         source = commands[payload]
                         return {"ok": True, "fresh": True, "stamp_ns": 123,
                                 "jpeg_base64": encoded[source], "mime_type": "image/jpeg"}
-                    if payload["op"] == "lidar_state":
-                        return {"ok": True, "fresh": True, "map_session_id": "map-one", "control_epoch": 2}
                     return dispatch_request(json.dumps(payload), SimpleNamespace(information_archive=archive),
                                             None, None, SimpleNamespace(motion_backend="lightnav"))
 

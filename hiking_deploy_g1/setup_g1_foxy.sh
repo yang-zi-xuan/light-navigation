@@ -16,7 +16,7 @@ fi
 
 export HIKING_DEPLOY_ROOT="$HIKING_SETUP_DIR"
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-export CYCLONEDDS_URI="${G1_DDS_CONFIG:-$HIKING_SETUP_DIR/../lidar_navigation/config/g1_15_cyclonedds.xml}"
+export CYCLONEDDS_URI="${G1_DDS_CONFIG:-$HIKING_SETUP_DIR/../lightnav_navigation/config/g1_15_cyclonedds.xml}"
 
 # ROS entry points may use the system interpreter. Expose the chosen venv's
 # packages as well, including when its prefix contains spaces.

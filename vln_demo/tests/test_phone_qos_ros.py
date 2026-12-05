@@ -31,13 +31,12 @@ class PhoneImageQosRosTests(unittest.TestCase):
         reader = None
         publishers = []
         try:
-            with patch.dict(os.environ, {"VLN_MOTION_BACKEND": "lidar"}), \
-                    patch("agent_harness.ros_subscribers.RgbZmqSubscriber", return_value=Mock()):
+            with patch("agent_harness.ros_subscribers.RgbZmqSubscriber", return_value=Mock()):
                 reader = RosSensorNode(
-                    "/phone_qos_test/cloud", "/phone_qos_test/imu", "/phone_qos_test/remote",
+                    "/phone_qos_test/remote",
                     phone_topic="/phone_qos_test/ordinary",
-                    phone_image_hd_topic="/phone_qos_test/hd")
-            self.assertIsNone(reader._gate)
+                    phone_image_hd_topic="/phone_qos_test/hd",
+                    navigation_observation_only=True)
             executor.add_node(publisher_node)
             executor.add_node(reader)
             # The reader stays alive while publishers disconnect and reconnect

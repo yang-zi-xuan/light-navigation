@@ -359,7 +359,7 @@ def navigation(supervisor):
     return node, clock
 
 
-def publish_navigation(node, clock, streams=("depth_image", "odometry")):
+def publish_navigation(node, clock, streams=("depth_image",)):
     for name in streams:
         node.callback(diagnostic(clock, stream=name))
 
@@ -383,7 +383,7 @@ def test_navigation_can_start_without_phone_and_recover_from_later_disconnect(na
     assert level == supervisor_node.DiagnosticStatus.WARN
     assert values["phase"] == "degraded"
     assert values["missing_streams"] == values["degraded_streams"] == "phone_image,phone_image_hd"
-    assert set(values["required_streams"].split(",")) == {"depth_image", "odometry", "phone_image", "phone_image_hd"}
+    assert set(values["required_streams"].split(",")) == {"phone_image", "phone_image_hd"}
 
     node.phone(phone_diagnostic(clock))
     node.check()
@@ -408,25 +408,24 @@ def test_navigation_can_start_without_phone_and_recover_from_later_disconnect(na
     assert node.status.calls[-1][1] == supervisor_node.DiagnosticStatus.OK
 
 
-@pytest.mark.parametrize("failed,remaining", [("depth_image", "odometry"), ("odometry", "depth_image")])
 @pytest.mark.parametrize("runtime", [False, True])
-def test_navigation_keeps_strict_deadlines_while_phone_is_absent(navigation, failed, remaining, runtime):
+def test_navigation_keeps_strict_deadlines_while_phone_is_absent(navigation, runtime):
     node, clock = navigation
+    node.streams["depth_image"]["required"] = True
+    node.drivers["realsense"]["required"] = True
     if runtime:
         publish_navigation(node, clock)
         node.check()
         advance(clock, 3)
-        publish_navigation(node, clock, [remaining])
         node.check()
         advance(clock, node.recovery_timeout)
     else:
         advance(clock, 21)
-    publish_navigation(node, clock, [remaining])
     with pytest.raises(SystemExit) as error:
         node.check()
     assert error.value.code == 2
     values = node.status.calls[-1][2]
-    assert values["expired_runtime_streams" if runtime else "expired_startup_streams"] == failed
+    assert values["expired_runtime_streams" if runtime else "expired_startup_streams"] == "depth_image"
     assert values["degraded_streams"] == "phone_image,phone_image_hd"
 
 

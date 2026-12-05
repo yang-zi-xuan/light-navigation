@@ -37,25 +37,25 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(payload["images"][0]["data"], "YQ==")
                 return {"ok": True, "information_archive": {"status": "queued"}}
             if payload["op"] == "lightnav_status":
-                return {"ok": True, "odometry": {"x": 1}}
+                return {"ok": True, "execution_mode": "open_loop"}
             if payload["op"] == "lightnav_navigate":
                 self.assertEqual(payload["observation_token"], "sample")
                 return {"ok": True, "request_id": "nav1", "accepted": True}
             if payload["op"] == "lightnav_query":
                 self.assertEqual(payload["request_id"], "nav1")
-                return {"ok": True, "state": "reached"}
+                return {"ok": True, "state": "completed", "reason": "trajectory_elapsed"}
             raise AssertionError(payload)
 
         runtime = RobotRuntime(request=request)
         observed, frames = await runtime.call("robot_observe", {"sources": ["phone"], "include_state": True})
         token = observed["observations"][0]["observation_token"]
-        self.assertEqual(observed["robot"]["odometry"]["x"], 1)
+        self.assertEqual(observed["robot"]["execution_mode"], "open_loop")
         self.assertEqual(frames[0]["data"], "YQ==")
         receipt, _ = await runtime.call("robot_navigate", {"instruction": "向前走", "observation_token": token})
         self.assertTrue(receipt["accepted"])
         restored = RobotRuntime(request=request, saved=runtime.export())
         self.assertEqual(restored.owner, runtime.owner)
-        self.assertEqual((await restored.call("robot_query", {"request_id": receipt["request_id"]}))[0]["state"], "reached")
+        self.assertEqual((await restored.call("robot_query", {"request_id": receipt["request_id"]}))[0]["state"], "completed")
         await restored.close(cancel=False)
         await runtime.close(cancel=False)
 
@@ -146,18 +146,10 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(frame["jpeg_base64"], "YQ==")
         self.assertEqual(frame["navigation_observation_error"], "continuous_camera_observation_unavailable")
 
-    def test_pair_uses_same_command_stamp_and_all_model_poses(self):
-        def create_goal():
-            return SimpleNamespace(
-                header=SimpleNamespace(stamp=SimpleNamespace()),
-                pose=SimpleNamespace(position=SimpleNamespace(), orientation=SimpleNamespace()),
-            )
-
+    def test_publish_transmits_body_relative_model_waypoints(self):
         bridge = self.bridge
-        bridge.PoseStamped = create_goal
-        bridge.Point = SimpleNamespace
-        bridge.MincoTrajectory = SimpleNamespace
-        bridge.goal = Mock()
+        bridge.Pose2D = SimpleNamespace
+        bridge.MincoTrajectory = lambda: SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace()))
         bridge.trajectory = Mock()
         bridge.session_id = "session"
         bridge.last_command_stamp = bridge.last_generation = 0
@@ -166,22 +158,19 @@ class BridgeTests(unittest.TestCase):
         bridge.node = Mock()
         bridge.node.get_clock().now.return_value.nanoseconds = 2_000_000_010
         curve = LightNavTrajectory(
-            request_id="nav1", sequence=1, stamp_ns=10, frame_id="map",
-            origin=Pose2D(0, 0, 0), waypoints=tuple(Pose2D(i, -i, i / 10) for i in range(1, 11)),
+            request_id="nav1", sequence=1, stamp_ns=10,
+            waypoints=tuple(Pose2D(i, -i, i / 10) for i in range(1, 11)),
             waypoint_dt_s=.15,
         )
         bridge.publish(curve)
-        goal = bridge.goal.publish.call_args.args[0]
         path = bridge.trajectory.publish.call_args.args[0]
-        self.assertEqual(goal.header.stamp.sec, 2)
-        self.assertEqual(goal.header.stamp.nanosec, 10)
-        self.assertEqual(goal.header, path.header)
-        self.assertEqual(path.piece_n, 10)
-        self.assertEqual(path.times, [.15] * 10)
-        self.assertEqual([(point.x, point.y) for point in path.points], [(i, -i) for i in range(1, 10)])
-        self.assertEqual(path.waypoint_yaws, [i / 10 for i in range(11)])
-        self.assertEqual(path.tail_position[:2], [goal.pose.position.x, goal.pose.position.y])
-        payload = {"session_id": "session", "generation": 1, "reason": "goal_reached", "has_path": True}
+        self.assertEqual(path.header.stamp.sec, 2)
+        self.assertEqual(path.header.stamp.nanosec, 10)
+        self.assertEqual(path.header.frame_id, "g1_base_link")
+        self.assertEqual(path.waypoint_dt_s, .15)
+        self.assertEqual([(point.x, point.y, point.theta) for point in path.waypoints],
+                         [(i, -i, i / 10) for i in range(1, 11)])
+        payload = {"session_id": "session", "generation": 1, "reason": "trajectory_elapsed", "has_path": False}
         bridge.on_tracker_status(SimpleNamespace(data=json.dumps(payload)))
         bridge.navigation.update_tracker_status.assert_called_once_with(
             {**payload, "request_id": "nav1", "trajectory_sequence": 1})

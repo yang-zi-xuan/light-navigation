@@ -79,7 +79,7 @@ class CodexLauncherTests(unittest.TestCase):
     def local_setups(self):
         for relative in ("hiking_deploy_g1/setup_g1_foxy.sh",
                          "zixuan.yang-dev/install/local_setup.bash",
-                         "lidar_navigation/install/local_setup.bash"):
+                         "lightnav_navigation/install/local_setup.bash"):
             target = self.root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("echo local-setup-banner\nROOT=/deliberately/clobbered\n")

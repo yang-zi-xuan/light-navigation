@@ -56,10 +56,6 @@ def _number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def _angle(yaw):
-    return math.atan2(math.sin(yaw), math.cos(yaw))
-
-
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -116,8 +112,6 @@ class LightNavTrajectory:
     request_id: str
     sequence: int
     stamp_ns: int
-    frame_id: str
-    origin: Pose2D
     waypoints: tuple[Pose2D, ...]
     waypoint_dt_s: float
 
@@ -126,13 +120,6 @@ class LightNavTrajectory:
 class _Frame:
     stamp_ns: int
     jpeg: bytes
-
-
-@dataclass(frozen=True)
-class _Odom:
-    stamp_ns: int
-    frame_id: str
-    pose: Pose2D
 
 
 @dataclass(frozen=True)
@@ -153,7 +140,6 @@ class LightNavNavigation:
             raise ValueError("window_size must be between 2 and 64")
         self._window_size = window_size
         self._frames = deque(maxlen=64)
-        self._odom = deque(maxlen=4096)
         self._observations = OrderedDict()
         self._receipts = OrderedDict()
         self._publish = publish
@@ -185,50 +171,6 @@ class LightNavNavigation:
                     self._frames.clear()
             self._frames.append(_Frame(stamp_ns, bytes(jpeg)))
             self._ready.notify()
-
-    def add_odometry(self, stamp_ns, x, y, yaw, frame_id="map"):
-        if stamp_ns <= 0 or not frame_id or not all(_number(value) for value in (x, y, yaw)):
-            return
-        with self._ready:
-            if self._odom and frame_id != self._odom[-1].frame_id:
-                self._odom.clear()
-                self._observations.clear()
-            if self._odom and stamp_ns <= self._odom[-1].stamp_ns:
-                return
-            self._odom.append(_Odom(stamp_ns, frame_id, Pose2D(x, y, yaw)))
-            self._ready.notify()
-
-    def _find_pose(self, stamp_ns):
-        after = None
-        for sample in reversed(self._odom):
-            if sample.stamp_ns == stamp_ns:
-                return sample
-            if sample.stamp_ns < stamp_ns:
-                if after is None:
-                    return None
-                t = (stamp_ns - sample.stamp_ns) / (after.stamp_ns - sample.stamp_ns)
-                start, end = sample.pose, after.pose
-                return _Odom(stamp_ns, sample.frame_id, Pose2D(
-                    start.x + (end.x - start.x) * t,
-                    start.y + (end.y - start.y) * t,
-                    _angle(start.yaw + _angle(end.yaw - start.yaw) * t),
-                ))
-            after = sample
-        return None
-
-    @staticmethod
-    def _pose_info(odom):
-        if odom is None:
-            return {"available": False}
-        return {
-            "available": True, "pose_stamp_ns": odom.stamp_ns, "frame_id": odom.frame_id,
-            "x": odom.pose.x, "y": odom.pose.y, "yaw": odom.pose.yaw,
-            "yaw_deg": math.degrees(odom.pose.yaw),
-        }
-
-    def pose_at(self, stamp_ns):
-        with self._ready:
-            return self._pose_info(self._find_pose(stamp_ns))
 
     def bind_observation(self, token, stamp_ns):
         with self._ready:
@@ -280,7 +222,7 @@ class LightNavNavigation:
             return {
                 "ok": True, "model": "lightnav-0.5", "state": "closed" if self._closed else "ready",
                 "camera_frames": len(self._frames), "camera_window_size": self._window_size,
-                "odometry": self._pose_info(self._odom[-1] if self._odom else None),
+                "execution_mode": "open_loop",
                 "active_request_id": self._desired.request_id if self._desired else None,
                 "tracking_request_id": self._tracking.request_id if self._tracking else None,
                 "submitted_request_id": self._submitted.request_id if self._submitted else None,
@@ -331,22 +273,24 @@ class LightNavNavigation:
     def update_tracker_status(self, status):
         request_id = status.get("request_id")
         sequence = status.get("trajectory_sequence")
-        reached = status.get("reason") in {"goal_reached", "reached"}
+        elapsed = status.get("reason") == "trajectory_elapsed"
         with self._ready:
             receipt = self._receipts.get(request_id, {})
             if receipt.get("state") in {"stopped", "stop_unconfirmed"}:
                 return
             candidate, tracking = self._submitted, self._tracking
             if candidate and (request_id, sequence) == (candidate.request_id, candidate.sequence):
-                if not status.get("has_path") and not reached:
+                if not status.get("has_path") and not elapsed:
                     return
                 if tracking and tracking.request_id != candidate.request_id:
                     self._receipt(tracking.request_id, "superseded")
                 self._tracking = tracking = candidate
                 self._submitted = None
                 self._receipt(candidate.request_id, "tracking", sequence=candidate.sequence)
-            if reached and tracking and (request_id, sequence) == (tracking.request_id, tracking.sequence):
-                self._receipt(tracking.request_id, "reached", sequence=tracking.sequence)
+            if elapsed and tracking and (request_id, sequence) == (tracking.request_id, tracking.sequence):
+                self._tracking = None
+                self._receipt(tracking.request_id, "completed", sequence=tracking.sequence,
+                              reason="trajectory_elapsed")
 
     def _pending(self):
         task = self._desired
@@ -358,10 +302,7 @@ class LightNavNavigation:
         stamp = window[-1].stamp_ns
         if self._last_sent_ns is not None and stamp <= self._last_sent_ns:
             return None
-        odom = self._find_pose(stamp)
-        if odom is None:
-            return None
-        return task, window, odom
+        return task, window
 
     def _worker(self):
         while True:
@@ -369,7 +310,7 @@ class LightNavNavigation:
                 self._ready.wait_for(lambda: self._closed or self._pending() is not None)
                 if self._closed:
                     return
-                task, window, odom = self._pending()
+                task, window = self._pending()
                 self._last_sent_ns = window[-1].stamp_ns
                 self._inflight = task.request_id
                 if all(item is None or item.request_id != task.request_id
@@ -394,9 +335,9 @@ class LightNavNavigation:
                                for item in (self._tracking, self._submitted)):
                             self._receipt(task.request_id, "prediction_failed", reason=error)
                     continue
-                self._commit(task, odom, prediction)
+                self._commit(task, window[-1].stamp_ns, prediction)
 
-    def _commit(self, task, odom, prediction):
+    def _commit(self, task, stamp_ns, prediction):
         if prediction.stop:
             reply = self._cancel()
             with self._ready:
@@ -410,16 +351,9 @@ class LightNavNavigation:
                 else:
                     self._receipt(task.request_id, "stop_unconfirmed", reason=reply.get("reason", "model_stop"))
             return
-        pose = odom.pose
-        cos_yaw, sin_yaw = math.cos(pose.yaw), math.sin(pose.yaw)
-        points = tuple(
-            Pose2D(pose.x + point.x * cos_yaw - point.y * sin_yaw,
-                   pose.y + point.x * sin_yaw + point.y * cos_yaw, _angle(pose.yaw + point.yaw))
-            for point in prediction.waypoints
-        )
         self._sequence += 1
-        trajectory = LightNavTrajectory(task.request_id, self._sequence, odom.stamp_ns, odom.frame_id,
-                                        pose, points, prediction.waypoint_dt_s)
+        trajectory = LightNavTrajectory(task.request_id, self._sequence, stamp_ns,
+                                        prediction.waypoints, prediction.waypoint_dt_s)
         with self._ready:
             previous = self._submitted
             self._submitted = trajectory

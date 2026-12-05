@@ -53,13 +53,14 @@ def write_profile(config, directory):
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.is_file() and destination.read_bytes() == data:
         return destination
-    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
+            temporary = Path(stream.name)
             stream.write(data)
-            stream.flush()
-            os.replace(temporary, destination)
-        finally:
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
             temporary.unlink(missing_ok=True)
     return destination
 

@@ -17,7 +17,7 @@ from sensor_hub.recording import expand_topics, required_streams, STREAM_TOPICS
 
 ROOT = Path(__file__).resolve().parents[1]
 LEGACY_STREAMS = {"phone_image", "phone_gps", "g1_imu", "g1_joint_states",
-                  "livox_points", "livox_imu", "depth_image", "realsense_color",
+                  "depth_image", "realsense_color",
                   "realsense_imu", "odometry"}
 
 
@@ -27,9 +27,9 @@ def profile(full=False):
 
 def test_default_keeps_all_definitions_but_activates_only_phone_image_and_gps():
     config = profile()
-    assert len(config["streams"]) == 10
+    assert len(config["streams"]) == 8
     assert set(active_streams(config)) == {"phone_image", "phone_gps"}
-    assert all(not config["drivers"][name]["enabled"] for name in ["unitree", "livox", "realsense", "odometry"])
+    assert all(not config["drivers"][name]["enabled"] for name in ["unitree", "realsense", "odometry"])
     assert config["phone_camera"]["width"] == 640 and config["phone_camera"]["height"] == 360
     assert config["phone_camera"]["fps"] == 30
     assert config["phone_camera"]["read_fps"] == 1
@@ -88,9 +88,9 @@ def test_image_buffer_read_fails_explicitly_without_starting_a_second_camera(mon
 
 def test_driver_and_per_stream_switches_both_apply():
     config = profile(True)
-    config["drivers"]["livox"]["enabled"] = False
+    config["drivers"]["unitree"]["enabled"] = False
     config["streams"]["phone_gps"]["enabled"] = False
-    assert not {"livox_imu", "livox_points", "phone_gps"}.intersection(active_streams(config))
+    assert not {"g1_imu", "g1_joint_states", "phone_gps"}.intersection(active_streams(config))
 
 
 @pytest.mark.parametrize("section,name,value", [("drivers", "phone", "false"), ("streams", "phone_image", "false")])
@@ -135,9 +135,9 @@ def test_launch_selects_only_enabled_adapter_groups(tmp_path, full):
     actions = env["_load_config"](None)
     names = {item.executable for item in actions if item.kind == "Node"}
     assert {"phone_camera_node", "phone_gps_node", "phone_navigation_node", "buffer_manager", "lifecycle_node", "supervisor_node"}.issubset(names)
-    assert len(names) == (10 if full else 6)
+    assert len(names) == (9 if full else 6)
     if not full:
-        assert not {"g1_node", "livox_node", "realsense_node", "odometry_node"}.intersection(names)
+        assert not {"g1_node", "realsense_node", "odometry_node"}.intersection(names)
 
 
 def test_disabled_read_never_runs_discovery_or_starts_nodes(monkeypatch):
@@ -157,7 +157,7 @@ def test_record_all_follows_the_selected_profile(monkeypatch, tmp_path, full):
     filename = ROOT / "config" / ("sensors_full.yaml" if full else "sensors.yaml")
     assert record_cli.main(["--all", "--config", str(filename), "-o", str(tmp_path / "out")]) == 0
     topics = calls[0][2]
-    assert len(calls[0][3]) == (10 if full else 2)
+    assert len(calls[0][3]) == (8 if full else 2)
     if not full:
         assert set(topics) == {"/sensors/phone/image_raw", "/sensors/phone/camera_info", "/sensors/phone/status", "/sensors/phone/gps/fix", "/sensors/phone/gps/status"}
 

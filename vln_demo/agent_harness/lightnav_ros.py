@@ -1,8 +1,7 @@
-"""ROS Foxy transport for LightNav and the existing forward tracker."""
+"""ROS Foxy transport for body-relative LightNav trajectories."""
 
 from collections import OrderedDict
 import json
-import math
 import threading
 import uuid
 
@@ -11,19 +10,15 @@ from .lightnav import LightNavNavigation
 
 class LightNavRosBridge:
     def __init__(self, node):
-        from geometry_msgs.msg import Point, PoseStamped
-        from nav_msgs.msg import Odometry
+        from geometry_msgs.msg import Pose2D
         from plan_interfaces.msg import MincoTrajectory
         from plan_interfaces.srv import CancelLightNavTracking
-        from rclpy.qos import qos_profile_sensor_data
         from std_msgs.msg import String
 
         self.node = node
-        self.Point = Point
-        self.PoseStamped = PoseStamped
+        self.Pose2D = Pose2D
         self.MincoTrajectory = MincoTrajectory
         self.CancelLightNavTracking = CancelLightNavTracking
-        self.goal = node.create_publisher(PoseStamped, "/g1/goal_pose", 10)
         self.trajectory = node.create_publisher(MincoTrajectory, "/minco_trajectory", 10)
         self.cancel = node.create_client(CancelLightNavTracking, "/g1/navigation/lightnav_cancel")
         self.session_id = uuid.uuid4().hex
@@ -34,13 +29,8 @@ class LightNavRosBridge:
         self.motion_owner = None
         self.publish_lock = threading.Lock()
         self.navigation = LightNavNavigation(publish=self.publish, cancel_tracker=self.cancel_tracker)
-        self.subscriptions = [
-            node.create_subscription(Odometry, "/Odometry_to_base_link", self.on_odom, qos_profile_sensor_data),
-            node.create_subscription(String, "/g1/controller/status", self.on_tracker_status, 10),
-        ]
-
-    def pose_at(self, stamp_ns):
-        return self.navigation.pose_at(stamp_ns)
+        self.status_subscription = node.create_subscription(
+            String, "/g1/controller/status", self.on_tracker_status, 10)
 
     def add_frame(self, stamp_ns, jpeg):
         self.navigation.add_frame(stamp_ns, jpeg)
@@ -64,17 +54,6 @@ class LightNavRosBridge:
                 frame["navigation_observation_error"] = "continuous_camera_observation_unavailable"
         return frame
 
-    def on_odom(self, message):
-        pose = message.pose.pose
-        q = pose.orientation
-        size = math.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
-        if not math.isfinite(size) or size < 1e-6 or message.child_frame_id != "g1_base_link":
-            return
-        x, y, z, w = (value / size for value in (q.x, q.y, q.z, q.w))
-        yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
-        stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
-        self.navigation.add_odometry(stamp, pose.position.x, pose.position.y, yaw, message.header.frame_id)
-
     def on_tracker_status(self, message):
         try:
             value = json.loads(message.data)
@@ -94,31 +73,20 @@ class LightNavRosBridge:
     def publish(self, curve):
         with self.publish_lock:
             command_stamp = max(self.node.get_clock().now().nanoseconds, self.last_command_stamp + 1)
-            goal, path = self.PoseStamped(), self.MincoTrajectory()
-            goal.header.stamp.sec, goal.header.stamp.nanosec = divmod(command_stamp, 1_000_000_000)
-            goal.header.frame_id = curve.frame_id
-            goal.pose.position.x = curve.waypoints[-1].x
-            goal.pose.position.y = curve.waypoints[-1].y
-            goal.pose.orientation.z = math.sin(curve.waypoints[-1].yaw / 2)
-            goal.pose.orientation.w = math.cos(curve.waypoints[-1].yaw / 2)
-            path.header = goal.header
+            path = self.MincoTrajectory()
+            path.header.stamp.sec, path.header.stamp.nanosec = divmod(command_stamp, 1_000_000_000)
+            path.header.frame_id = "g1_base_link"
             path.navigation_session = self.session_id
             path.navigation_generation = curve.sequence
             path.goal_id = curve.request_id
-            path.head_position = [curve.origin.x, curve.origin.y, 0.]
-            path.tail_position = [goal.pose.position.x, goal.pose.position.y, 0.]
-            path.points = [self.Point(x=point.x, y=point.y) for point in curve.waypoints[:-1]]
-            path.piece_n = len(curve.waypoints)
-            path.times = [curve.waypoint_dt_s] * path.piece_n
-            path.waypoint_yaws = [curve.origin.yaw, *(point.yaw for point in curve.waypoints)]
-            path.terminal_yaw = path.waypoint_yaws[-1]
-            path.has_terminal_yaw = True
+            path.waypoints = [self.Pose2D(x=float(point.x), y=float(point.y), theta=float(point.yaw))
+                              for point in curve.waypoints]
+            path.waypoint_dt_s = curve.waypoint_dt_s
             self.last_command_stamp = command_stamp
             self.last_generation = curve.sequence
             self.generations[curve.sequence] = curve.request_id
             if len(self.generations) > 64:
                 self.generations.popitem(last=False)
-            self.goal.publish(goal)
             self.trajectory.publish(path)
 
     def cancel_tracker(self):

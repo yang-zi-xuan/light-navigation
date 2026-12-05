@@ -5,7 +5,6 @@ import csv
 from datetime import timedelta
 import json
 from pathlib import Path
-import sqlite3
 import threading
 
 
@@ -48,45 +47,6 @@ def camera_index(folder):
             domains.setdefault(name, set()).add(row['timestamp_domain'])
     for name, stats in streams.items():
         stats['timestamp_domains'] = sorted(domains[name])
-    return finish_rates(streams)
-
-
-def livox_bag(folder):
-    from rclpy.serialization import deserialize_message
-    from rosidl_runtime_py.utilities import get_message
-
-    streams = {}
-    files = sorted((folder / 'livox').glob('*.db3'),
-                   key=lambda p: int(p.stem.rsplit('_', 1)[-1]))
-    if not files:
-        raise FileNotFoundError('No livox/*.db3 files')
-    for path in files:
-        with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) as database:
-            topics = {key: (name, msg_type, get_message(msg_type))
-                      for key, name, msg_type in database.execute('SELECT id, name, type FROM topics')}
-            for topic_id, receive_ns, data in database.execute(
-                    'SELECT topic_id, timestamp, data FROM messages ORDER BY timestamp, id'):
-                name, msg_type, message_class = topics[topic_id]
-                message = deserialize_message(data, message_class)
-                stamp = message.header.stamp
-                add_sample(streams, name, int(stamp.sec) * 1000000000 + int(stamp.nanosec))
-                stats = streams[name]
-                stats.setdefault('type', msg_type)
-                stats.setdefault('first_receive_timestamp_ns', receive_ns)
-                stats['last_receive_timestamp_ns'] = receive_ns
-                stats['serialized_bytes'] = stats.get('serialized_bytes', 0) + len(data)
-                if hasattr(message, 'point_step'):
-                    points = int(message.width) * int(message.height)
-                    stats['total_points'] = stats.get('total_points', 0) + points
-                    stats['min_points_per_frame'] = min(stats.get('min_points_per_frame', points), points)
-                    stats['max_points_per_frame'] = max(stats.get('max_points_per_frame', points), points)
-                    stats.setdefault('point_step_bytes', int(message.point_step))
-                    stats.setdefault('fields', [{'name': f.name, 'offset': f.offset,
-                                                  'datatype': f.datatype, 'count': f.count}
-                                                 for f in message.fields])
-    for stats in streams.values():
-        elapsed = stats['last_receive_timestamp_ns'] - stats['first_receive_timestamp_ns']
-        stats['receive_fps'] = (stats['count'] - 1) * 1e9 / elapsed if elapsed > 0 else None
     return finish_rates(streams)
 
 
@@ -159,8 +119,7 @@ def main():
     result = {'session': str(folder), 'total_bytes': sum(files.values()), 'files_bytes': files}
     if (folder / 'camera_calibration.json').exists():
         result['camera_profiles'] = json.loads((folder / 'camera_calibration.json').read_text())['profiles']
-    for name, reader in (('camera_index', camera_index), ('livox_bag', livox_bag),
-                         ('camera_bag', camera_bag)):
+    for name, reader in (('camera_index', camera_index), ('camera_bag', camera_bag)):
         if name == 'camera_bag' and not (folder / 'realsense.bag').exists():
             result[name] = {'status': 'not_present'}
             continue
@@ -169,8 +128,6 @@ def main():
             result[name] = {'status': 'read', 'streams': reader(folder)}
         except Exception as error:
             result[name] = {'status': 'error', 'error': str(error)}
-    if (folder / 'time_alignment.json').exists():
-        result['time_alignment'] = json.loads((folder / 'time_alignment.json').read_text())
     index = result['camera_index'].get('streams', {})
     replay = result['camera_bag'].get('streams', {})
     result['camera_count_comparison'] = {
@@ -180,7 +137,7 @@ def main():
         for name in sorted(set(index) | set(replay))}
     (folder / 'verification.json').write_text(json.dumps(result, indent=2))
     print('Total: {:.3f} GiB'.format(result['total_bytes'] / 2**30))
-    for name in ('camera_index', 'livox_bag', 'camera_bag'):
+    for name in ('camera_index', 'camera_bag'):
         section = result[name]
         if section['status'] != 'read':
             print(name + ': ' + section.get('error', section['status']))
@@ -190,8 +147,6 @@ def main():
             print('{} {}: count={}, fps={}{}'.format(name, stream, stats['count'], fps, gaps))
     print('Camera bag minus index counts: ' + json.dumps(
         {name: values['bag_minus_index'] for name, values in result['camera_count_comparison'].items()}))
-    if 'time_alignment' in result:
-        print('Time alignment valid: ' + str(result['time_alignment'].get('valid')))
     print('Saved: ' + str(folder / 'verification.json'))
 
 

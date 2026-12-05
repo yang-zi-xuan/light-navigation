@@ -1,0 +1,47 @@
+"""Start the optional camera nodes and the open-loop LightNav executor."""
+import os
+
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, EmitEvent, OpaqueFunction, RegisterEventHandler
+from launch.event_handlers import OnProcessExit
+from launch.events import Shutdown
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+
+def _pocket_nodes(context):
+    nodes = []
+    for camera in ("pocket3", "pocket4"):
+        config = LaunchConfiguration(camera + "_config").perform(context)
+        if config:
+            nodes.append(Node(package="sensor_hub", executable=camera + "_node",
+                              name=camera + "_node", arguments=["--config", config],
+                              output="screen", respawn=True, respawn_delay=3.0))
+    return nodes
+
+
+def _tracker_nodes(context):
+    if LaunchConfiguration("actuate").perform(context) != "true":
+        return []
+    if (os.environ.get("G1_CONTROLLER") or "custom") != "custom":
+        raise ValueError("LightNav requires the custom motion controller")
+    share = get_package_share_directory("g1_navigation_bringup")
+    tracker = Node(package="mpc_tracking", executable="forward_path_tracking",
+                   name="forward_path_tracking", output="both")
+    diagnostics = Node(package="g1_navigation_bringup", executable="navigation_diagnostics.py",
+                       name="navigation_diagnostics", parameters=[os.path.join(
+                           share, "config", "diagnostic_logging.yaml")], output="both")
+    shutdown = EmitEvent(event=Shutdown(reason="LightNav tracker exited"))
+    return [RegisterEventHandler(OnProcessExit(target_action=tracker, on_exit=[shutdown])),
+            tracker, diagnostics]
+
+
+def generate_launch_description():
+    return LaunchDescription([
+        DeclareLaunchArgument("actuate", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("pocket3_config", default_value=""),
+        DeclareLaunchArgument("pocket4_config", default_value=""),
+        OpaqueFunction(function=_pocket_nodes),
+        OpaqueFunction(function=_tracker_nodes),
+    ])

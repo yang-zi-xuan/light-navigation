@@ -1,0 +1,28 @@
+/**:
+  ros__parameters:
+    # LightNav tracker command topic. CmdVelOri.v_x/v_y are already in current g1_base_link.
+    input_topic: /g1/cmd_vel_ori
+    # The launch sets this to give the physical handheld priority.
+    fusion_mode: false
+    # Native SDK2 topic consumed by hiking_deploy_g1 robot.vln_stick_topic: /vln/stick.
+    dds_output_topic: rt/vln/stick
+    ipc:
+      # Local bounded transport between the ROS-domain-0 adapter and SDK2 process.
+      socket_path: /tmp/g1_navigation_bridge.sock
+    dds:
+      # Must match the interface passed to run_d435_cpp.sh. The remote controller defaults to eth0.
+      network_interface: eth0
+      domain_id: 0
+    # Must match the Longan controller watchdog in g1_four_policies.yaml.
+    input_timeout_s: 0.2
+    # Header validation uses ROS time. Zero timestamps are accepted for offline unit tests.
+    input_header_max_age_s: 0.25
+    header_future_tolerance_s: 0.05
+    encoder:
+      # The G1 VLN input reverses the same deadband before using these scales.
+      deadband: 0.15
+      # The dedicated VLN lane uses symmetric planar scales in main.cpp.
+      forward_speed_mps: 1.2
+      backward_speed_mps: 1.2
+      lateral_speed_mps: 1.2
+      yaw_speed_rad_s: 1.57

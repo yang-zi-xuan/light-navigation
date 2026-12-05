@@ -11,12 +11,7 @@ import json
 import math
 
 
-_LIDAR_TOOLS = {"observe_lidar", "set_lidar_goal", "query_lidar_goal", "cancel_lidar_goal"}
 _POCKET_TOOLS = {"observe_pocket3_at", "observe_pocket3_state", "set_pocket3_control"}
-_INTERNAL = {"owner_id", "map_session_id", "control_epoch", "generation", "goal_id",
-             "snapshot_id", "replaces_goal_id", "accepted_monotonic", "updated_monotonic"}
-_GRID_DEBUG = {"source_grid_width", "source_grid_height", "source_grid_resolution",
-               "source_grid_origin_x", "source_grid_origin_y", "source_grid_bounds", "source_bounds"}
 _BRIEF_STATE_KEYS = {"ok", "available", "connected", "valid", "fresh", "stamp_ns", "receive_time_ns",
                      "timestamp_source", "timestamp_valid", "age_ms", "source_age_ms", "error", "position"}
 _CONTROL_KEYS = {"control", "requested_value", "request_id", "ok", "success", "outcome",
@@ -31,10 +26,6 @@ def _without(value, names):
     return {key: child for key, child in value.items() if key not in names}
 
 
-def _goal(value):
-    return _without(value, _INTERNAL) if isinstance(value, dict) else value
-
-
 def _successful(value):
     return (value.get("ok") is True and value.get("fresh") is not False
             and not value.get("error") and value.get("outcome") != "unknown"
@@ -45,61 +36,6 @@ def _omit_empty(result, keys):
     for key in keys:
         if key in result and (result[key] is None or result[key] == [] or result[key] == {}):
             result.pop(key)
-
-
-def _lidar(value, arguments, visible=()):
-    if not isinstance(value, dict) or not any(key in value for key in ("ok", "pose", "accepted", "cancelled")):
-        return value
-    result = _without(value, _INTERNAL | {"trajectory_samples", "bridge_age_s"})
-    for key in ("active_goal", "pending_goal", "last_goal"):
-        if key in result:
-            result[key] = _goal(result[key])
-    views = result.get("views")
-    selected = value.get("view", arguments.get("view", "fused"))
-    if isinstance(views, dict) and isinstance(selected, str) and selected in views:
-        # Keep new/unknown view metadata, but omit the other known picture's
-        # coordinate table: it did not accompany this observation.
-        result["views"] = {key: child for key, child in views.items()
-                           if key == selected or key not in {"overview", "local", "grid", "fused"}}
-        metadata = result["views"][selected]
-        if isinstance(metadata, dict):
-            result["views"][selected] = _without(metadata, _GRID_DEBUG)
-    if _successful(value):
-        # These are bridge diagnostics; ready/health/manual state and source
-        # sample times remain explicit. No false/error result is simplified.
-        for key in ("remote_fresh", "sdk_status_fresh", "bridge_reason", "rendered_stamp_ns"):
-            result.pop(key, None)
-        _omit_empty(result, {"active_goal", "pending_goal", "last_goal"})
-        if isinstance(result.get("distances"), dict):
-            result["distances"] = dict(result["distances"])
-            _omit_empty(result["distances"], {"goal_straight_line_m", "active_path_remaining_m"})
-        # Only remove a duplicate coordinate table when that exact observation
-        # is present in the actual visible-image metadata of this request.
-        for image in visible:
-            if (image.get("sensor") != "lidar_map" and image.get("source_tool") != "observe_lidar"):
-                continue
-            stamp = value.get("stamp_ns", value.get("observation_stamp_ns"))
-            if (not isinstance(selected, str) or not isinstance(stamp, int) or stamp <= 0 or image.get("stamp_ns") != stamp
-                    or not value.get("map_session_id") or image.get("map_session_id") != value["map_session_id"]
-                    or image.get("view") != selected):
-                continue
-            image_views = image.get("views")
-            shown = image_views.get(selected) if isinstance(image_views, dict) and isinstance(selected, str) else None
-            remaining = (result.get("views") or {}).get(selected)
-            if isinstance(shown, dict) and isinstance(remaining, dict):
-                remaining = {key: child for key, child in remaining.items() if key not in shown or shown[key] != child}
-                if remaining:
-                    result["views"][selected] = remaining
-                else:
-                    result["views"].pop(selected)
-                    if not result["views"]:
-                        result.pop("views")
-            if ("pose" in value and image.get("pose") == value["pose"]
-                    and image.get("pose_stamp_ns") == value.get("pose_stamp_ns")):
-                result.pop("pose", None)
-                result.pop("pose_stamp_ns", None)
-            break
-    return result
 
 
 def _frame(value):
@@ -231,62 +167,39 @@ def _pocket(value, arguments, tool):
     return result
 
 
-def _business(value, arguments, tool, visible=()):
+def _business(value, arguments, tool):
     if not isinstance(value, dict) or value.get("type") in {
             "image", "input_image", "image_url", "tool_manual", "tool_manual_reference"}:
         return value
-    if tool in _LIDAR_TOOLS:
-        return _lidar(value, arguments, visible)
     return _pocket(value, arguments, tool)
 
 
-def _output(value, arguments, tool, visible=()):
+def _output(value, arguments, tool):
     if isinstance(value, str):
         try:
             parsed = json.loads(value)
         except (ValueError, TypeError):
             return value
-        projected = _output(parsed, arguments, tool, visible)
+        projected = _output(parsed, arguments, tool)
         return json.dumps(projected, ensure_ascii=False, separators=(",", ":")) if projected != parsed else value
     if isinstance(value, list):
         # SDK transport blocks can contain raw image data: only text blocks
         # are eligible, never arbitrary nested content inside business JSON.
-        return [_output(child, arguments, tool, visible) if isinstance(child, dict) else child for child in value]
+        return [_output(child, arguments, tool) if isinstance(child, dict) else child for child in value]
     if not isinstance(value, dict):
         return value
     if value.get("type") in {"text", "input_text"} and isinstance(value.get("text"), str):
         result = dict(value)
-        result["text"] = _output(value["text"], arguments, tool, visible)
+        result["text"] = _output(value["text"], arguments, tool)
         return result
     if (isinstance(value.get("content"), list)
             and any(key in value for key in ("isError", "structuredContent", "_meta"))):
         result = dict(value)
-        result["content"] = _output(value["content"], arguments, tool, visible)
+        result["content"] = _output(value["content"], arguments, tool)
         if isinstance(value.get("structuredContent"), dict):
-            result["structuredContent"] = _business(value["structuredContent"], arguments, tool, visible)
+            result["structuredContent"] = _business(value["structuredContent"], arguments, tool)
         return result
-    return _business(value, arguments, tool, visible)
-
-
-def _visible_image_metadata(items):
-    result = []
-    for item in items:
-        if not isinstance(item, dict) or item.get("role") != "user" or not isinstance(item.get("content"), list):
-            continue
-        blocks = item["content"]
-        for index, block in enumerate(blocks[:-1]):
-            if (not isinstance(block, dict) or block.get("type") != "input_text"
-                    or not isinstance(block.get("text"), str)
-                    or not block["text"].startswith("本次实际输入图片：")
-                    or not isinstance(blocks[index+1], dict) or blocks[index+1].get("type") != "input_image"):
-                continue
-            try:
-                value = json.loads(block["text"].split("：", 1)[1])
-            except (ValueError, TypeError):
-                continue
-            if isinstance(value, dict) and isinstance(value.get("metadata"), dict):
-                result.append(value["metadata"])
-    return result
+    return _business(value, arguments, tool)
 
 
 def compact_tool_outputs(input_items):
@@ -294,7 +207,6 @@ def compact_tool_outputs(input_items):
     result = copy.deepcopy(input_items)
     if not isinstance(result, list):
         return result
-    visible = _visible_image_metadata(result)
     calls = {}
     for item in result:
         if not isinstance(item, dict) or item.get("type") != "function_call":
@@ -318,8 +230,8 @@ def compact_tool_outputs(input_items):
         if not isinstance(item, dict) or item.get("type") != "function_call_output":
             continue
         tool, arguments = calls.get(item.get("call_id"), (None, {}))
-        if tool in _LIDAR_TOOLS | _POCKET_TOOLS and "output" in item:
-            item["output"] = _output(item["output"], arguments, tool, visible)
+        if tool in _POCKET_TOOLS and "output" in item:
+            item["output"] = _output(item["output"], arguments, tool)
     return result
 
 
@@ -340,19 +252,6 @@ def compact_memory_overview(value):
              and child is not None and child != [] and child != {} and child != ""}
             if isinstance(record, dict) else copy.deepcopy(record) for record in value["recent"]
             if not isinstance(record, dict) or record.get("kind") not in inline_kinds]
-    return result
-
-
-def compact_navigation_state(value):
-    """Keep decision state and session identity; the caller binds raw epochs."""
-    if not isinstance(value, dict):
-        return copy.deepcopy(value)
-    source = copy.deepcopy(value)
-    for key in ("images", "trajectory", "path", "planning_path"):
-        source.pop(key, None)
-    result = _lidar(source, {})
-    if "map_session_id" in source:
-        result["map_session_id"] = source["map_session_id"]
     return result
 
 

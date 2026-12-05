@@ -13,11 +13,6 @@ drivers:
     required: true
     command: []
     startup_timeout_sec: 20
-  livox:
-    enabled: false
-    required: true
-    command: []
-    startup_timeout_sec: 20
   realsense:
     enabled: false
     required: true
@@ -87,16 +82,12 @@ topics:
   g1_lowstate: /lowstate
   g1_imu: /secondary_imu
   odometry: /dog_odom
-  livox_points: /utlidar/cloud_livox_mid360
-  livox_imu: /utlidar/imu_livox_mid360
 g1:
   family: hg
   lowstate_type: unitree_hg/msg/LowState
   imu_type: unitree_hg/msg/IMUState
   stale_after_sec: 2.0
   joint_names: []
-livox:
-  stale_after_sec: 2.0
 odometry:
   stale_after_sec: 2.0
 streams:

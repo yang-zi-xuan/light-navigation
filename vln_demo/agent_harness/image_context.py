@@ -49,7 +49,7 @@ IMAGE_CONTEXT_SCHEMA = {
 
 _LIVE_IMAGE_TOOLS = {
     "observe_phone_image", "observe_phone_image_hd", "observe_pocket3_at",
-    "observe_pocket3_image", "observe_pocket3_image_hd", "observe_realsense_color", "observe_d435", "observe_lidar",
+    "observe_pocket3_image", "observe_pocket3_image_hd", "observe_realsense_color", "observe_d435",
 }
 
 
@@ -95,8 +95,7 @@ def decorate_tool(tool, *, include_image_context=True):
             properties.pop("image_context", None)
         name = str(getattr(decorated, "name", "")).replace(":", ".").split(".")[-1]
         # These meanings already appear in the shared short tool descriptions.
-        duplicated = {"observe_lidar": ("include_image", "view"),
-                      "observe_pocket3_at": ("pan_deg", "tilt_deg", "resolution")}
+        duplicated = {"observe_pocket3_at": ("pan_deg", "tilt_deg", "resolution")}
         for parameter in duplicated.get(name, ()):
             entry = schema["properties"].get(parameter)
             if isinstance(entry, dict):

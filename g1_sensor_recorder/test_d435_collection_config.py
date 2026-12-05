@@ -18,7 +18,8 @@ class D435CollectionConfigTests(unittest.TestCase):
                 source = profiles.HUB_ROOT / "config" / basename
                 config = load_yaml(source)
                 self.assertTrue(profiles.uses_d435(config))
-                self.assertIn("depth_image", required_streams(config))
+                self.assertIn("depth_image", active_streams(config))
+                self.assertEqual("depth_image" in required_streams(config), basename == "sensors_g1_15.yaml")
                 program = [sys.executable, profiles.__file__]
                 path = Path(subprocess.check_output(program + [str(source), directory], text=True).strip())
                 self.assertEqual(path.parent, Path(directory))
