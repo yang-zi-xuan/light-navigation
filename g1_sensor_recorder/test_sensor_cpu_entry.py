@@ -12,7 +12,7 @@ WORKSPACE = Path(__file__).resolve().parents[1]
 
 
 class SensorCpuEntryTests(unittest.TestCase):
-    def run_entry(self, name, scheduler_status=0, args=(), camera_status=0, config=None):
+    def run_entry(self, name, scheduler_status=0, args=(), camera_status=0, config=None, replace_existing=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             entry = root / name
@@ -67,11 +67,17 @@ class SensorCpuEntryTests(unittest.TestCase):
             hub.parent.mkdir(parents=True)
             hub.write_text(
                 'echo "hub:$$" >> "$TEST_EVENTS"\n'
+                'if [[ -n "${TEST_REPLACEMENT:-}" ]]; then\n'
+                '  echo "replace:$SENSOR_HUB_REPLACE_EXISTING" >> "$TEST_EVENTS"\n'
+                'fi\n'
                 'printf \'%s\\0\' "$@"\n')
             events = root / 'events'
             environment = dict(os.environ, TEST_EVENTS=str(events), TEST_SCHEDULER_RESULT=str(scheduler_status),
                                TEST_CAMERA_RESULT=str(camera_status), PATH=str(binary) + os.pathsep + os.environ['PATH'])
             environment.pop('G1_SENSOR_CONFIG', None)
+            if replace_existing is not None:
+                environment['SENSOR_HUB_REPLACE_EXISTING'] = replace_existing
+                environment['TEST_REPLACEMENT'] = '1'
             if config is not None:
                 environment['G1_SENSOR_CONFIG'] = str(root / config)
             process = subprocess.Popen(
@@ -107,6 +113,11 @@ class SensorCpuEntryTests(unittest.TestCase):
                 self.assertTrue(forwarded[0].startswith('config:=/'), forwarded[0])
                 self.assertTrue(forwarded[0].endswith(
                     '/zixuan.yang-dev/sensor_hub/config/' + config_name), forwarded[0])
+
+    def test_managed_phone_entry_preserves_check_only_collection(self):
+        code, _, events, _, stderr = self.run_entry('run_phone_sensors.sh', replace_existing='0')
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(events[-1], 'replace:0')
 
     def test_busy_camera_skips_depth_and_uses_the_last_config_override(self):
         forwarded = ('use_sim_time:=false', 'label:=literal $(must_not_run)')

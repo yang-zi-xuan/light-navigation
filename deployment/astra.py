@@ -132,6 +132,8 @@ def start(setup, voice):
         if active(unit):
             raise ValueError(f"{unit} is active; stop it through its owning launcher before starting Astra")
     unit_ctl("start", SENSORS, BRIDGE)
+    if not active(SENSORS):
+        raise ValueError(f"{SENSORS} failed to stay active. Check ./astra logs.")
     if voice:
         unit_ctl("start", VOICE)
 

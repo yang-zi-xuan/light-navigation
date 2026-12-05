@@ -98,7 +98,7 @@ class AstraDeploymentTests(unittest.TestCase):
         setup = config.new_deployment("old-g1")
         with patch.object(Path, "is_file", return_value=True), \
              patch.object(astra, "run") as run, patch.object(astra, "unit_ctl") as ctl, \
-             patch.object(astra, "active", return_value=False) as active:
+             patch.object(astra, "active", side_effect=lambda unit: unit == config.SENSORS) as active:
             astra.start(setup, False)
         run.assert_called_once()
         ctl.assert_called_once_with("start", config.SENSORS, config.BRIDGE)

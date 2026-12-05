@@ -18,7 +18,7 @@ if [[ "${SENSOR_HUB_SKIP_UNITREE_SETUP:-0}" != "1" ]]; then
     source "$UNITREE_SETUP"
 fi
 
-SENSOR_SETUP="\${G1_SENSOR_HUB_SETUP:-$ROOT_DIR/install/local_setup.bash}"
+SENSOR_SETUP="${G1_SENSOR_HUB_SETUP:-$ROOT_DIR/install/local_setup.bash}"
 if [[ ! -f "$SENSOR_SETUP" ]]; then
     echo "找不到 sensor_hub overlay，请先构建：" >&2
     echo "  colcon build --base-paths sensor_hub_msgs sensor_hub --symlink-install" >&2

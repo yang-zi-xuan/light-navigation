@@ -107,4 +107,6 @@ navigation_diagnostics/
 # Canonical entry may be a symlink to an independently validated install.
 /lightnav_navigation/install
 /zixuan.yang-dev/install
+/robot_interfaces_ws/install
+/spatial_memory/install
 /hiking_deploy_g1/instinct_onboard/cpp/build
