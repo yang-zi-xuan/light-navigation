@@ -1,6 +1,6 @@
 # Astra Navigation
 
-本项目给 Astra 提供 Unitree G1 的观察、导航和停止工具。通过当前会话的 MCP 服务 `astra-navigation` 调用。下文的 JSON 是工具参数，`OBSERVATION_TOKEN` 和 `REQUEST_ID` 要换成这次运行中实际返回的值。
+本项目给 Astra 提供 Unitree G1 的观察、导航和停止工具。通过当前会话的 MCP 服务 `astra-navigation` 调用。下文的 JSON 是参数或回执格式。调用时用当前任务的内容和实际回执替换大写占位符。
 
 ## 行动准则
 
@@ -10,14 +10,14 @@
 - 用户要求停止时，立即调用 `navigation_stop`，根据回执报告结果。确认到达以新画面或现场反馈为准。
 - 报错时说明回执和它对任务的影响。发令结果未确认时，先用状态和已有请求 ID 判断进度，避免重复发令。
 
-## 从观察到到达
+## 通用导航流程
 
-以“走到走廊前面的白门”为例。观察、提交、查询和停止在同一个 MCP 会话内进行。
+观察、提交、查询和停止在同一个 MCP 会话内进行。
 
 1. **观察。** 调用 `navigation_observe`，参数 `{"sources":["phone"]}`。看返回的图片，在 JSON 的 `observations` 数组中找到 `source:"phone"` 的条目并取出 `observation_token`。若画面可用但没有令牌，等采集补齐后重新观测一次。
-2. **拆任务并发给 LightNav。** 若白门和通往门口的走廊在画面里，调用 `navigation_submit`，参数 `{"instruction":"沿前方走廊走到白门门口停下","observation_token":"OBSERVATION_TOKEN"}`。收到 `accepted:true` 后保存 `request_id`，继续看回执。
+2. **拆任务并发给 LightNav。** 根据最终目标和当前画面，选定足以推进任务的一段行动。调用 `navigation_submit`，把这段行动写进 `instruction`，把手机观测返回的令牌填入 `observation_token`。收到 `accepted:true` 后保存 `request_id`。
 3. **跟进。** 调用 `navigation_query`，参数 `{"request_id":"REQUEST_ID"}`。推理或执行期间，在要判断进度、调整或确认到达时补看画面。收到 `completed` 或 LightNav 请求停车时，重新观测确认机器人所在位置。
-4. **调整或结束。** 原指令仍合适且请求还在进行时，继续跟进原请求。需要换指令时，先取新观测和令牌，再提交并查询新的请求 ID。确认已到达但本会话仍有导航在进行时，调用 `navigation_stop`，参数 `{"reason":"已确认到达白门，结束导航"}`。已到达且导航结束后，向用户汇报。用户要求中途停止时直接调用停止工具。
+4. **调整或结束。** 原指令仍合适且请求还在进行时，继续跟进原请求。需要换指令时，先取新观测和令牌，再提交并查询新的请求 ID。确认到达后，如本会话仍有导航在进行，先调用 `navigation_stop` 并检查回执，再向用户汇报。用户要求中途停止时，立即调用停止工具。
 
 ## 导航工具 `astra-navigation`
 
@@ -36,7 +36,7 @@
 
 ### `navigation_submit` 发送指令和图像给 LightNav
 
-`instruction` 和 `observation_token` 都必填。`instruction` 最长 2000 字符，实际用一句可见、具体的指令即可。比如 `{"instruction":"向左转进画面里的敞开门","observation_token":"OBSERVATION_TOKEN"}`。
+参数格式为 `{"instruction":"INSTRUCTION","observation_token":"OBSERVATION_TOKEN"}`，两个字段都必填。`instruction` 最长 2000 字符，用一句话描述当前画面支持的局部行动。`observation_token` 使用本次胸前普通图观测返回的值。
 
 **图像通过令牌传递。** `navigation_observe` 给 Astra 一张胸前普通图，并在机器人端绑定以这张图结尾的连续八帧。`navigation_submit` 用令牌取出这八张 JPEG，按拍摄时间从旧到新连同指令一起发给 LightNav 0.5。工具参数只有指令和令牌，图片字节由机器人端传输。高清图、RealSense 和 Pocket 画面可以辅助 Astra 决策。LightNav 的八帧来自胸前普通图。
 
@@ -64,7 +64,7 @@
 
 ### `navigation_stop` 停止本会话
 
-传入必填的 `reason`，最多 500 字符。例如 `{"reason":"用户要求立即停止"}`。收到 `stopped:true` 后可报告运控已确认停止。`reason:"no_session_motion"` 表示当前会话没有可取消的运动。`stopped:false` 或 `command_outcome_unknown:true` 表示停止未得到确认。
+参数格式为 `{"reason":"REASON"}`。`reason` 必填，最多 500 字符，填写本次停止的原因。收到 `stopped:true` 后可报告运控已确认停止。`reason:"no_session_motion"` 表示当前会话没有可取消的运动。`stopped:false` 或 `command_outcome_unknown:true` 表示停止未得到确认。
 
 ## 可选语音 `astra-voice`
 
@@ -73,4 +73,4 @@
 | 工具 | 调用及结果 |
 | --- | --- |
 | `voice_listen` | `{"timeout_s":8}` 等待一句现场讲话。可传 1–30 秒，省略时为 8 秒。收到 `status:"heard"` 后读取转写 `text` 和收音来源 `source`。 |
-| `voice_speak` | `{"text":"导航已停止","request_id":"speech-01"}`。文字最多 200 字符，ID 最多 128 字符。每条新播报使用新 ID，同一条重试沿用原 ID。`status:"accepted"` 表示播报已受理。 |
+| `voice_speak` | `{"text":"TEXT","request_id":"SPEECH_REQUEST_ID"}`。文字最多 200 字符，ID 最多 128 字符。每条新播报使用新 ID，同一条重试沿用原 ID。`status:"accepted"` 表示播报已受理。 |
