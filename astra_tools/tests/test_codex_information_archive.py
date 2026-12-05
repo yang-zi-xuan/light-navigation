@@ -58,7 +58,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["information_archive"]["status"], "queued")
         self.assertEqual(len(calls), 1)
         payload, timeout = calls[0]
-        self.assertEqual(payload["tool"], "robot_observe")
+        self.assertEqual(payload["tool"], "navigation_observe")
         self.assertEqual(timeout, 800)
         self.assertEqual([f["source"] for f in payload["images"]], ["phone", "phone_hd"])
         self.assertEqual([f["image_index"] for f in payload["images"]], [0, 2])

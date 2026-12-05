@@ -6,6 +6,7 @@ import os
 import signal
 import stat
 import sys
+import uuid
 
 from .codex_runtime import RobotRuntime
 
@@ -52,23 +53,34 @@ async def watch_request(runtime, request_id, output, shutdown):
 
 
 async def submit(runtime, instruction, output, shutdown):
-    observed, _ = await runtime.call("navigation_observe", {"sources": ["phone"]})
-    observation = next(iter(observed.get("observations", ())), {})
-    token = observation.get("observation_token")
-    if not observed.get("ok") or not token:
-        cause = (observation.get("navigation_observation_error") or observation.get("error")
-                 or observed.get("error") or "continuous_camera_observation_unavailable")
-        output(f"胸前相机尚无可提交的连续八帧（{cause}）。")
+    input_id = uuid.uuid4().hex
+    runtime.emit("lightnav.console.input", input_id=input_id, instruction=instruction)
+    result = {"outcome": "interrupted"}
+    try:
+        observed, _ = await runtime.call("navigation_observe", {"sources": ["phone"]})
+        if shutdown.is_set():
+            return None
+        observation = next(iter(observed.get("observations", ())), {})
+        token = observation.get("observation_token")
+        if not observed.get("ok") or not token:
+            cause = (observation.get("navigation_observation_error") or observation.get("error")
+                     or observed.get("error") or "continuous_camera_observation_unavailable")
+            result.update(outcome="no_frame", reason=cause)
+            output(f"胸前相机尚无可提交的连续八帧（{cause}）。")
+            return None
+        receipt, _ = await runtime.call("navigation_submit", {"instruction": instruction, "observation_token": token})
+        if receipt.get("accepted"):
+            request_id = receipt.get("request_id")
+            result.update(outcome="accepted", request_id=request_id)
+            show(output, "LightNav 已受理", receipt)
+            return request_id
+        unconfirmed = receipt.get("command_outcome_unknown")
+        result.update(outcome="unconfirmed" if unconfirmed else "failed",
+                      reason=receipt.get("reason") or receipt.get("error"))
+        show(output, "提交结果未确认" if unconfirmed else "提交失败", receipt)
         return None
-    if shutdown.is_set():
-        return None
-    receipt, _ = await runtime.call("navigation_submit", {"instruction": instruction, "observation_token": token})
-    if receipt.get("accepted"):
-        show(output, "LightNav 已受理", receipt)
-        return receipt.get("request_id")
-    label = "提交结果未确认" if receipt.get("command_outcome_unknown") else "提交失败"
-    show(output, label, receipt)
-    return None
+    finally:
+        runtime.emit("lightnav.console.result", input_id=input_id, **result)
 
 
 async def run_console(runtime, read_line, output, shutdown):
@@ -129,6 +141,7 @@ async def stdio_console():
         loop.add_signal_handler(signum, shutdown.set)
 
     transport = None
+    runtime_options = {"source": "lightnav_console", "archive_observations": False}
     try:
         stdin = sys.stdin
         fd = stdin.fileno()
@@ -147,8 +160,10 @@ async def stdio_console():
                         print("lightnav> ", end="", flush=True)
                     return (await reader.readline()).decode(stdin.encoding or "utf-8", errors="replace")
 
-                return await run_console(RobotRuntime(), read_line, lambda line: print(line, flush=True), shutdown)
-        return await run_console(RobotRuntime(), read_line, lambda line: print(line, flush=True), shutdown)
+                return await run_console(RobotRuntime(**runtime_options), read_line,
+                                         lambda line: print(line, flush=True), shutdown)
+        return await run_console(RobotRuntime(**runtime_options), read_line,
+                                 lambda line: print(line, flush=True), shutdown)
     finally:
         if transport is not None:
             transport.close()

@@ -8,7 +8,9 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
+from agent_harness.decision_journal import DecisionJournal
 from agent_harness.lightnav import LightNavClient, LightNavNavigation, Pose2D, Prediction
 
 
@@ -77,9 +79,14 @@ class SchedulingTest(unittest.TestCase):
         self.trajectories = Queue()
         self.stops = []
         self.cancel_ok = True
+        self.events = []
         self.navigator = LightNavNavigation(
-            predict=self.predict, publish=self.publish, cancel_tracker=self.cancel)
+            predict=self.predict, publish=self.publish, cancel_tracker=self.cancel, journal=self)
         self.addCleanup(self.navigator.close)
+
+    def emit(self, event, **fields):
+        self.events.append({"event": event, **fields})
+        return True
 
     def publish(self, trajectory):
         self.navigator.update_tracker_status({
@@ -159,6 +166,14 @@ class SchedulingTest(unittest.TestCase):
         self.assertEqual(self.navigator.query(latest["request_id"])["state"], "stopped")
         self.assertIsNone(self.navigator.status()["tracking_request_id"])
         self.assertTrue(self.trajectories.empty())
+        outdated = self.waiter(lambda: [event for event in self.events
+                                       if event.get("outdated") and event["request_id"] == latest["request_id"]])
+        self.assertEqual(outdated[0]["outcome"], "success")
+        self.assertEqual(len(outdated[0]["waypoints"]), 10)
+        self.assertTrue(any(event.get("outdated") and event["request_id"] == old["request_id"]
+                            for event in self.events))
+        self.assertTrue(any(event.get("state") == "superseded" and event["request_id"] == mid["request_id"]
+                            for event in self.events))
 
     def test_failed_prediction_leaves_path_until_model_stop(self):
         self.frames(1, 8)
@@ -200,6 +215,8 @@ class SchedulingTest(unittest.TestCase):
             "reason": "trajectory_elapsed",
         })
         self.assertEqual(self.navigator.query(request["request_id"])["state"], "stop_unconfirmed")
+        event = next(event for event in self.events if event.get("state") == "stop_unconfirmed")
+        self.assertEqual((event["generation"], event["reason"]), (tracked.sequence, "tracker_unavailable"))
 
     def test_continuous_eight_frames_are_sufficient_without_odometry(self):
         self.frames(1, 5)
@@ -212,6 +229,118 @@ class SchedulingTest(unittest.TestCase):
         self.assertEqual(self.calls.get(timeout=2)[1][0], b"12")
         self.answers.put(FORWARD)
         self.assertEqual(self.trajectories.get(timeout=2).stamp_ns, stamp)
+
+    def test_inference_trace_links_ordered_frames_waypoints_and_tracker_state(self):
+        self.frames(1, 8)
+        request_id = self.navigator.navigate("sensitive instruction", self.bound("sensitive-token", 8))["request_id"]
+        self.calls.get(timeout=2)
+        self.answers.put(FORWARD)
+        trajectory = self.trajectories.get(timeout=2)
+        self.navigator.update_tracker_status({
+            "request_id": request_id, "trajectory_sequence": trajectory.sequence, "reason": "trajectory_elapsed",
+        })
+        self.frames(9, 9)
+        self.calls.get(timeout=2)
+        self.answers.put(STOP)
+        self.waiter(lambda: self.navigator.query(request_id)["state"] == "stopped")
+
+        started, replan = [event for event in self.events if event["event"] == "lightnav.inference.started"]
+        finished, final = [event for event in self.events if event["event"] == "lightnav.inference.finished"]
+        self.assertEqual(finished["request_id"], request_id)
+        self.assertEqual(finished["attempt_id"], started["attempt_id"])
+        self.assertEqual(final["attempt_id"], replan["attempt_id"])
+        self.assertNotEqual(started["attempt_id"], replan["attempt_id"])
+        self.assertEqual(started["model"], "lightnav-0.5")
+        self.assertEqual(started["frame_count"], 8)
+        self.assertEqual(started["frame_stamps_ns"], [i * PERIOD_NS for i in range(1, 9)])
+        self.assertGreaterEqual(finished["elapsed_ms"], 0)
+        self.assertEqual(finished["waypoints"], [[point.x, point.y, point.yaw] for point in FORWARD.waypoints])
+        self.assertEqual(finished["waypoint_dt_s"], FORWARD.waypoint_dt_s)
+        self.assertFalse(finished["outdated"])
+        self.assertFalse(finished["stop"])
+        self.assertTrue(final["stop"])
+        states = [event for event in self.events if event["event"] == "lightnav.request.state"]
+        self.assertEqual([event["state"] for event in states],
+                         ["pending", "predicting", "submitted", "tracking", "completed", "predicting", "stopped"])
+        for event in states[2:5]:
+            self.assertEqual(event["generation"], trajectory.sequence)
+        self.assertEqual(states[4]["reason"], "trajectory_elapsed")
+        self.assertEqual(states[-1]["reason"], "model_stop")
+        serialized = json.dumps(self.events)
+        self.assertNotIn("sensitive", serialized)
+        self.assertNotIn("jpeg", serialized)
+
+    def test_inference_failure_is_sanitized_without_changing_ui_error(self):
+        self.frames(1, 8)
+        request_id = self.navigator.navigate("door", self.bound("obs", 8))["request_id"]
+        self.calls.get(timeout=2)
+        public_reason = "request rejected by https://private.invalid/key"
+        error = RuntimeError(public_reason)
+        error.__cause__ = HTTPError("https://private.invalid/key", 403, "Bearer private", {}, None)
+        self.answers.put(error)
+        self.waiter(lambda: self.navigator.query(request_id)["state"] == "prediction_failed")
+        self.assertEqual(self.navigator.query(request_id)["reason"], public_reason)
+        finished = next(event for event in self.events if event["event"] == "lightnav.inference.finished")
+        self.assertEqual((finished["outcome"], finished["error_type"], finished["http_status"]),
+                         ("error", "HTTPError", 403))
+        self.assertFalse(finished["outdated"])
+        self.assertNotIn("waypoints", finished)
+        self.assertNotIn("private", json.dumps(self.events))
+
+    def test_journal_exceptions_do_not_interrupt_prediction_publish_or_stop(self):
+        with patch.object(self, "emit", side_effect=OSError("journal unavailable")) as emit:
+            self.frames(1, 8)
+            request_id = self.navigator.navigate("door", self.bound("obs", 8))["request_id"]
+            self.calls.get(timeout=2)
+            self.answers.put(FORWARD)
+            self.trajectories.get(timeout=2)
+            self.assertEqual(self.navigator.query(request_id)["state"], "tracking")
+            self.assertTrue(self.navigator.stop("operator")["stopped"])
+            self.assertEqual(self.navigator.query(request_id)["state"], "stopped")
+            self.assertIn("lightnav.inference.finished", [call.args[0] for call in emit.call_args_list])
+
+    def test_blocked_disk_writer_does_not_delay_prediction_publishing_or_stop(self):
+        entered, release = threading.Event(), threading.Event()
+        with tempfile.TemporaryDirectory() as root:
+            journal = DecisionJournal("test_lightnav", root=root)
+            append = journal._append_line
+
+            def blocked_append(line):
+                entered.set()
+                release.wait(5)
+                append(line)
+
+            with patch.object(journal, "_append_line", side_effect=blocked_append):
+                try:
+                    with patch.object(self.navigator, "_journal", journal):
+                        self.frames(1, 8)
+                        self.navigator.navigate("door", self.bound("obs", 8))
+                        self.assertTrue(entered.wait(1))
+                        self.calls.get(timeout=1)
+                        self.answers.put(FORWARD)
+                        self.trajectories.get(timeout=1)
+                        self.assertTrue(self.navigator.stop("operator")["stopped"])
+                    self.assertFalse(any(Path(root).glob("*.jsonl")))
+                finally:
+                    release.set()
+                    self.assertTrue(journal.close())
+            records = [json.loads(line) for path in Path(root).glob("*.jsonl")
+                       for line in path.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(event.get("state") == "stopped" for event in records))
+
+    def test_publish_failure_logs_generation_and_preserves_public_error(self):
+        public_reason = "private transport diagnostics"
+        with patch.object(self.navigator, "_publish", side_effect=RuntimeError(public_reason)):
+            self.frames(1, 8)
+            request_id = self.navigator.navigate("door", self.bound("obs", 8))["request_id"]
+            self.calls.get(timeout=2)
+            self.answers.put(FORWARD)
+            self.waiter(lambda: self.navigator.query(request_id)["state"] == "publish_failed")
+        self.assertEqual(self.navigator.query(request_id)["reason"], public_reason)
+        failed = [event for event in self.events if event.get("state") == "publish_failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual((failed[0]["generation"], failed[0]["reason"]), (1, "publish_failed"))
+        self.assertNotIn(public_reason, json.dumps(self.events))
 
 
 if __name__ == "__main__":

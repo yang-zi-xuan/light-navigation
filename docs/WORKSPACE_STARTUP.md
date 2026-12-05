@@ -27,6 +27,8 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 
 `./astra start` 默认启动相机与导航工具桥。用 `./astra logs --follow` 查看日志，`./astra stop` 关闭服务。若同一机器仍在运行上一版独立的手机采集或工具桥用户服务，先结束导航会话，再按原流程停止旧服务并切换。旧 G1 的 LightNav 网关 SSH 隧道属于网关连接，需保持运行。
 
+导航指令、LightNav 推理和执行回执保存在工作区的 `.runtime/decision_logs/`。可按 `request_id` 追踪一次任务。字段和文件位置见[导航任务日志](../astra_tools/README.md#导航任务日志)。
+
 胸前手机通过 USB 接入 G1，开启 USB 调试并授权，保持手机已解锁。必要时用 `adb install -r releases/phone-gps-helper-latest.apk` 安装辅助应用，并在手机上授予应用和定位权限。胸前普通图为 640×360、10 Hz，`navigation_observe` 可读取普通图、高清图及当前部署配置中的辅助 RGB。G1 #15 使用 [相机配置](../zixuan.yang-dev/sensor_hub/config/sensors_g1_15_navigation.yaml)。Pocket 4 选择网络摄像头模式后通过 USB 接入。
 
 旧 G1 在约 30 秒内收不到必需画面时会退出采集。重新接入并授权胸前手机后，在项目根目录运行 `./astra start`。

@@ -166,6 +166,8 @@ class BridgeTests(unittest.TestCase):
             waypoint_dt_s=.15,
         )
         bridge.publish(curve)
+        bridge.node.decision_journal.emit.assert_called_once_with(
+            "lightnav.request.state", request_id="nav1", generation=1, state="published")
         path = bridge.trajectory.publish.call_args.args[0]
         self.assertEqual(path.header.stamp.sec, 2)
         self.assertEqual(path.header.stamp.nanosec, 10)

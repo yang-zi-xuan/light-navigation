@@ -22,6 +22,7 @@ from .archive_directories import _atomic_write, _safe_name, default_archive_dir,
 
 SOURCES = frozenset({"phone", "phone_hd", "pocket3", "pocket3_hd", "pocket4", "pocket4_hd"})
 MIME_TYPE = "image/jpeg"
+OBSERVATION_TOOL = "navigation_observe"
 
 
 class InformationArchive:
@@ -61,7 +62,7 @@ class InformationArchive:
             task_id = payload.get("task_id")
             if not isinstance(task_id, str) or not task_id or len(task_id) > 4096:
                 return self._error("invalid_task_id", observation_id)
-            if payload.get("tool") != "robot_observe":
+            if payload.get("tool") not in (OBSERVATION_TOOL, "robot_observe"):
                 return self._error("unsupported_information_tool", observation_id)
             if not isinstance(payload.get("arguments"), dict) or not isinstance(payload.get("result"), dict):
                 return self._error("invalid_information_metadata", observation_id)
@@ -172,7 +173,7 @@ class InformationArchive:
             return description
         record = {"version": 2, "kind": "information", "observation_id": payload["observation_id"],
                   "task_id": payload["task_id"], "owner_id": payload.get("owner_id"),
-                  "tool": payload["tool"], "arguments": payload["arguments"], "result": payload["result"],
+                  "tool": OBSERVATION_TOOL, "arguments": payload["arguments"], "result": payload["result"],
                   "requested_ns": payload["requested_ns"], "returned_ns": payload["returned_ns"],
                   "enqueued_ns": job["enqueued_ns"],
                   "timestamp_semantics": "Request/archive times are not sensor capture times; original capture metadata remains in result.",

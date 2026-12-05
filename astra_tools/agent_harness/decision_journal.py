@@ -23,10 +23,13 @@ _REDACTED = "[redacted]"
 _OMITTED = "[omitted image/binary data]"
 _RESERVED = frozenset(("schema_version", "timestamp_ns", "timestamp", "event", "seq",
                        "stream_id", "component", "pid", "journal_health"))
+_CORRELATION_KEYS = frozenset(("call_id", "request_id", "command_id", "task_id", "owner_id",
+                               "snapshot_id", "observation_id", "input_id", "attempt_id", "tool",
+                               "phase", "source"))
 
 
 def default_log_dir():
-    return Path(os.environ.get("LONGAN_DECISION_LOG_DIR") or
+    return Path(os.environ.get("ASTRA_DECISION_LOG_DIR") or os.environ.get("LONGAN_DECISION_LOG_DIR") or
                 (Path(__file__).absolute().parents[2] / ".runtime" / "decision_logs"))
 
 
@@ -137,6 +140,23 @@ def _encode(record):
     return (json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
 
 
+def _bounded_record(record):
+    line = _encode(record)
+    if len(line) <= _CONTENT_BYTES:
+        return record, line
+
+    # Keep correlation fields when dense Unicode or metadata exceeds the budget.
+    reduced = {key: value for key, value in record.items() if key in _RESERVED or key in _CORRELATION_KEYS}
+    reduced.update(truncated=True, truncation_reason="event_byte_limit")
+    line = _encode(reduced)
+    if len(line) <= _CONTENT_BYTES:
+        return reduced, line
+
+    reduced = {key: value for key, value in record.items() if key in _RESERVED}
+    reduced.update(truncated=True, truncation_reason="event_byte_limit")
+    return reduced, _encode(reduced)
+
+
 class DecisionJournal:
     """One process-local stream, retained as at most ``max_files`` JSONL files.
 
@@ -177,16 +197,12 @@ class DecisionJournal:
 
     def _record_locked(self, event, fields):
         self._seq += 1
-        stamp = time.time_ns()
-        record = dict(fields)
-        record.update(schema_version=1, timestamp_ns=stamp,
-                      timestamp=datetime.fromtimestamp(stamp // 1000000000, timezone.utc).strftime(
-                          "%Y-%m-%dT%H:%M:%S") + ".{:09d}Z".format(stamp % 1000000000),
-                      event=event, seq=self._seq, stream_id=self.stream_id, component=self.component, pid=self.pid)
-        return record
+        fields.update(schema_version=1, timestamp_ns=time.time_ns(), event=event, seq=self._seq,
+                      stream_id=self.stream_id, component=self.component, pid=self.pid)
+        return fields
 
     def emit(self, event, **fields):
-        """Snapshot, serialize and put_nowait; never perform filesystem I/O."""
+        """Enqueue a bounded snapshot without serialization or filesystem I/O."""
         try:
             if not isinstance(event, str) or not event:
                 raise ValueError("invalid event")
@@ -203,22 +219,8 @@ class DecisionJournal:
                 if self._closed:
                     self._dropped += 1
                     return False
-                line = _encode(record)
-                if len(line) > _CONTENT_BYTES:
-                    # Keep bounded correlation keys when dense Unicode or metadata exceeds the budget.
-                    keep = {key: record[key] for key in ("call_id", "request_id", "command_id", "task_id",
-                            "owner_id", "snapshot_id", "observation_id", "tool", "phase") if key in record}
-                    for key in _RESERVED:
-                        if key in record:
-                            keep[key] = record[key]
-                    keep.update(truncated=True, truncation_reason="event_byte_limit")
-                    record, line = keep, _encode(keep)
-                    if len(line) > _CONTENT_BYTES:
-                        record = {key: record[key] for key in _RESERVED if key in record}
-                        record.update(truncated=True, truncation_reason="event_byte_limit")
-                        line = _encode(record)
                 try:
-                    self._queue.put_nowait((record, line))
+                    self._queue.put_nowait(record)
                 except queue.Full:
                     self._dropped += 1
                     return False
@@ -285,18 +287,28 @@ class DecisionJournal:
             self._repair_position = offset
             raise
 
-    def _write(self, item, health_only=False):
-        record, line = item
+    def _write(self, record, health_only=False):
         with self._lock:
             health = (self._dropped, self._write_errors)
             previous = self._reported
             last_error = self._last_error
-        if health != previous or health_only:
-            record = dict(record)
-            record["journal_health"] = {"gap": health != previous, "dropped": health[0],
-                "write_errors": health[1], "dropped_since_last_report": health[0] - previous[0],
-                "write_errors_since_last_report": health[1] - previous[1], "last_error": last_error}
-            line = _encode(record)
+        try:
+            seconds, nanos = divmod(record["timestamp_ns"], 1_000_000_000)
+            date = datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            record["timestamp"] = "{}.{:09d}Z".format(date, nanos)
+            record, line = _bounded_record(record)
+            if health != previous or health_only:
+                record["journal_health"] = {"gap": health != previous, "dropped": health[0],
+                    "write_errors": health[1], "dropped_since_last_report": health[0] - previous[0],
+                    "write_errors_since_last_report": health[1] - previous[1], "last_error": last_error}
+                line = _encode(record)
+            if len(line) > MAX_EVENT_BYTES:
+                raise ValueError("journal event exceeds the byte limit")
+        except Exception as exc:
+            with self._lock:
+                self._dropped += int(not health_only)
+                self._last_error = type(exc).__name__
+            return False
         try:
             self._append_line(line)
         except Exception as exc:
@@ -328,8 +340,7 @@ class DecisionJournal:
                             continue
                         closing = self._closed
                         if (self._dropped, self._write_errors) != self._reported:
-                            record = self._record_locked("journal_health", {})
-                            item = record, _encode(record)
+                            item = self._record_locked("journal_health", {})
                         else:
                             item = None
                         self._active = int(item is not None)

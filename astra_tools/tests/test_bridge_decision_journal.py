@@ -1,7 +1,6 @@
 """Public bridge events are observational; no ROS nodes or hardware required."""
 import copy
 import json
-import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -35,30 +34,40 @@ class Journal:
             raise OSError("journal unavailable")
         return True
 
-
-
-
-
-
 class BridgeJournalTests(unittest.TestCase):
-    def test_old_rpc_client_is_logged_with_identity_result_and_timings(self):
+    def test_motion_rpc_logs_public_identity_result_and_timings(self):
         journal = Journal()
-        payload = {"op": "lightnav_navigate", "goal_id": "wire-one", "x": 2, "y": 1,
-                   "archive_context": {"task_id": "walk", "request_id": "one"}}
-        receipt = {"ok": True, "accepted": True, "radar_archive": {"record_path": "/task/one.json"}}
-        lidar = SimpleNamespace(request=Mock(return_value=receipt))
-        with bridge(node=SimpleNamespace(decision_journal=journal), lidar=lidar) as request:
+        arguments = {"op": "lightnav_navigate", "owner_id": "owner-one", "instruction": "向前走",
+                     "observation_token": "view-one"}
+        result = {"ok": True, "accepted": True, "request_id": "request-one"}
+        payload = {**arguments, "authorization": "request-secret", "x": 2}
+        receipt = {**result, "internal_detail": "reply-secret"}
+        navigation = SimpleNamespace(request=Mock(return_value=receipt))
+        with bridge(node=SimpleNamespace(decision_journal=journal), lidar=navigation) as request:
             self.assertEqual(request(payload), receipt)
-        lidar.request.assert_called_once_with(payload)
+        navigation.request.assert_called_once_with(payload)
         self.assertEqual([e["event"] for e in journal.events], ["rpc.started", "rpc.completed"])
         start, end = journal.events
         self.assertEqual(start["call_id"], end["call_id"])
-        self.assertEqual(start["arguments"], payload)
-        self.assertEqual(end["result"], receipt)
+        self.assertEqual(start["arguments"], arguments)
+        self.assertEqual(end["result"], result)
         self.assertEqual(end["operation"], "lightnav_navigate")
         self.assertGreaterEqual(end["queue_wait_ms"], 0)
         self.assertGreaterEqual(end["handler_ms"], 0)
         self.assertGreaterEqual(end["elapsed_ms"], end["handler_ms"])
+
+    def test_status_query_capabilities_and_unsupported_requests_do_not_log(self):
+        journal = Journal()
+        navigation = SimpleNamespace(request=Mock(return_value={"ok": True}))
+        with bridge(node=SimpleNamespace(decision_journal=journal), lidar=navigation) as request:
+            self.assertTrue(request({"op": "capabilities"})["ok"])
+            self.assertTrue(request({"op": "lightnav_status"})["ok"])
+            self.assertTrue(request({"op": "lightnav_query"})["ok"])
+            self.assertEqual(request({"op": "retired_rpc", "password": "sensitive"}),
+                             {"ok": False, "error": "unknown request"})
+            self.assertEqual(request({"op": "phone_image"}), {"ok": False, "error": "unknown request"})
+        self.assertEqual(navigation.request.call_count, 2)
+        self.assertEqual(journal.events, [])
 
     def test_queue_and_handler_time_are_separate(self):
         journal = Journal()
@@ -101,13 +110,33 @@ class BridgeJournalTests(unittest.TestCase):
         self.assertNotIn(pixels, str(journal.events))
         self.assertEqual(journal.events[-1]["result"]["snapshot_id"], "snap-one")
         self.assertTrue(journal.events[-1]["result"]["image_data_omitted"])
-        payload = {"op": "archive_information", "observation_id": "image-one",
-                   "images": [{"source": "phone", "data": pixels, "mime_type": "image/jpeg"}]}
+    def test_archive_decodes_once_and_journals_only_references(self):
+        journal = Journal()
+        image = {"source": "phone", "image_index": 0, "mime_type": "image/jpeg"}
+        payload = {"op": "archive_information", "observation_id": "image-one", "task_id": "task-one",
+                   "arguments": {"private_body": "request-secret"}, "result": {"image_count": 1},
+                   "images": [{**image, "data": "pixels" * 10000, "path": "untrusted-path"}]}
+        wire = json.dumps(payload)
+        wire_bytes = wire.encode("utf-8")
+        parsed = []
+        decode = server.json.loads
+
+        def count_archive_decodes(data, *args, **kwargs):
+            if data == wire or data == wire_bytes:
+                parsed.append(data)
+            return decode(data, *args, **kwargs)
+
         archive = SimpleNamespace(enqueue=Mock(return_value={"status": "queued", "record_path": "/task/image.json"}))
-        server.encode_response(json.dumps(payload), SimpleNamespace(decision_journal=journal,
-                               information_archive=archive), None, None, None)
+        node = SimpleNamespace(decision_journal=journal, information_archive=archive)
+        with patch.object(server.json, "loads", side_effect=count_archive_decodes), bridge(node=node) as request:
+            self.assertTrue(request(wire)["ok"])
         archive.enqueue.assert_called_once_with(payload)
-        self.assertNotIn(pixels, str(journal.events))
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(journal.events[0]["arguments"], {"op": "archive_information", "observation_id": "image-one",
+                                                        "task_id": "task-one", "images": [image]})
+        self.assertNotIn("pixels", str(journal.events))
+        self.assertNotIn("request-secret", str(journal.events))
+        self.assertNotIn("untrusted-path", str(journal.events))
         self.assertEqual(journal.events[-1]["result"]["information_archive"]["record_path"], "/task/image.json")
 
     def test_capabilities_report_health_without_becoming_a_failure(self):
@@ -147,9 +176,5 @@ class BridgeJournalTests(unittest.TestCase):
             else:
                 self.assertTrue(journal.closed)
                 self.assertEqual([e["event"] for e in journal.events], ["bridge.started", "bridge.stopped"])
-
-
-
-
 if __name__ == "__main__":
     unittest.main()

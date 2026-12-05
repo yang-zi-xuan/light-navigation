@@ -60,7 +60,7 @@ async def serve():
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, request_shutdown)
     runtime = RobotRuntime(os.getenv("VLN_MOTION_BACKEND", "lightnav"),
-                           task_id=os.getenv("LONGAN_NAVIGATION_TASK_ID"))
+                           task_id=os.getenv("LONGAN_NAVIGATION_TASK_ID"), source="astra_mcp")
     server = create_server(runtime)
     # MCP's generic AsyncFile reader waits in a non-cancellable readline worker.
     # A pipe that stays open after SIGTERM would delay owner cancellation forever.

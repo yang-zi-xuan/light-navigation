@@ -5,6 +5,7 @@ import json
 import threading
 import uuid
 
+from .decision_journal import safe_emit
 from .lightnav import LightNavNavigation
 
 
@@ -28,7 +29,8 @@ class LightNavRosBridge:
         self.request_owners = OrderedDict()
         self.motion_owner = None
         self.publish_lock = threading.Lock()
-        self.navigation = LightNavNavigation(publish=self.publish, cancel_tracker=self.cancel_tracker)
+        self.navigation = LightNavNavigation(publish=self.publish, cancel_tracker=self.cancel_tracker,
+                                             journal=getattr(node, "decision_journal", None))
         self.status_subscription = node.create_subscription(
             String, "/g1/controller/status", self.on_tracker_status, 10)
 
@@ -88,6 +90,8 @@ class LightNavRosBridge:
             if len(self.generations) > 64:
                 self.generations.popitem(last=False)
             self.trajectory.publish(path)
+            safe_emit(getattr(self.node, "decision_journal", None), "lightnav.request.state",
+                      request_id=curve.request_id, generation=curve.sequence, state="published")
 
     def cancel_tracker(self):
         with self.publish_lock:

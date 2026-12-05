@@ -25,7 +25,7 @@ def image_bytes(kind="JPEG"):
 
 def payload(identifier="observation-one", task="任务/../../doors", sources=("phone",)):
     return {"observation_id": identifier, "task_id": task, "owner_id": "owner-one",
-            "tool": "robot_observe", "arguments": {"sources": list(sources)},
+            "tool": "navigation_observe", "arguments": {"sources": list(sources)},
             "requested_ns": 1000000000, "returned_ns": 2000000000,
             "result": {"ok": True, "observations": [
                 {"source": source, "stamp_ns": 900000000, "image_indices": [index + 1], "fresh": True}
@@ -64,6 +64,7 @@ class InformationArchiveTests(unittest.TestCase):
         saved = self.completed()
         self.assertEqual(saved["status"], "saved")
         record = self.record(saved)
+        self.assertEqual(record["tool"], "navigation_observe")
         self.assertEqual(record["result"], value["result"])
         self.assertEqual(record["arguments"], value["arguments"])
         self.assertEqual(record["requested_ns"], 1000000000)
@@ -76,7 +77,11 @@ class InformationArchiveTests(unittest.TestCase):
         self.assertNotIn('"data":', Path(saved["record_path"]).read_text(encoding="utf-8"))
         self.assertEqual(value, before)
 
-
+    def test_legacy_observation_payload_saves_under_the_current_tool_name(self):
+        self.assertEqual(self.archive.enqueue({**payload(), "tool": "robot_observe"})["status"], "queued")
+        self.assertEqual(self.record(self.completed())["tool"], "navigation_observe")
+        rejected = self.archive.enqueue({**payload("retired"), "tool": "robot_arm_move"})
+        self.assertEqual(rejected["error"], "unsupported_information_tool")
 
     def test_each_call_records_identical_bytes_separately_without_overwrite(self):
         first = payload()

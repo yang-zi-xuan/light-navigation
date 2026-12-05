@@ -1,6 +1,7 @@
 """The public event journal must never couple disk availability to navigation."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -8,6 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from agent_harness import decision_journal
 from agent_harness.decision_journal import DecisionJournal, MAX_EVENT_BYTES, safe_emit
 
 
@@ -35,6 +37,12 @@ class JournalTests(unittest.TestCase):
         journal = DecisionJournal("test", root=self.root, **kwargs)
         self.addCleanup(journal.close)
         return journal
+
+    def test_astra_log_override_takes_precedence_and_legacy_override_still_works(self):
+        with patch.dict(os.environ, {"LONGAN_DECISION_LOG_DIR": "legacy"}, clear=True):
+            self.assertEqual(decision_journal.default_log_dir(), Path("legacy"))
+            os.environ["ASTRA_DECISION_LOG_DIR"] = "astra"
+            self.assertEqual(decision_journal.default_log_dir(), Path("astra"))
 
     def test_concurrent_events_keep_unique_monotonic_sequences_and_correlation(self):
         journal = self.journal()
@@ -73,6 +81,60 @@ class JournalTests(unittest.TestCase):
             release.set()
             self.assertTrue(journal.close())
         self.assertEqual(records(self.root)[0]["result"], {"goal_id": "one", "progress": [0, 1]})
+
+    def test_writer_encodes_snapshots_and_producer_keeps_enqueueing(self):
+        journal = self.journal()
+        entered, release = threading.Event(), threading.Event()
+        encoder_threads = []
+        encode = decision_journal._encode
+
+        def blocked_encode(record):
+            encoder_threads.append(threading.current_thread())
+            entered.set()
+            release.wait(2)
+            return encode(record)
+
+        with patch.object(decision_journal, "_encode", side_effect=blocked_encode):
+            try:
+                with patch.object(decision_journal.time, "time_ns", return_value=1_700_000_000_000_000_123):
+                    self.assertTrue(journal.emit("one"))
+                self.assertTrue(entered.wait(1))
+                self.assertTrue(journal.emit("two"))
+                self.assertEqual(encoder_threads, [journal._worker])
+            finally:
+                release.set()
+            self.assertTrue(journal.close())
+        rows = records(self.root)
+        self.assertEqual([row["event"] for row in rows], ["one", "two"])
+        self.assertEqual(rows[0]["timestamp_ns"], 1_700_000_000_000_000_123)
+        self.assertEqual(rows[0]["timestamp"], "2023-11-14T22:13:20.000000123Z")
+        self.assertEqual(encoder_threads, [journal._worker, journal._worker])
+
+    def test_bad_encoding_drops_one_event_and_worker_recovers(self):
+        journal = self.journal()
+        self.assertTrue(journal.emit("bad", invalid_unicode="\ud800"))
+        self.assertTrue(journal.emit("kept"))
+        self.assertTrue(journal.close())
+        rows = records(self.root)
+        self.assertEqual([row["event"] for row in rows if row["event"] != "journal_health"], ["kept"])
+        report = next(row["journal_health"] for row in rows if "journal_health" in row)
+        self.assertEqual(report["dropped"], 1)
+        self.assertEqual(report["write_errors"], 0)
+        self.assertEqual(report["last_error"], "UnicodeEncodeError")
+
+    def test_worker_truncates_dense_unicode_to_correlation_fields(self):
+        journal = self.journal()
+        self.assertTrue(journal.emit("large", call_id="call-one", input_id="input-one", attempt_id="attempt-one",
+                                     source="lightnav", result=["字" * 4096] * 8))
+        self.assertTrue(journal.close())
+        row = records(self.root)[0]
+        self.assertEqual(row["call_id"], "call-one")
+        self.assertEqual(row["input_id"], "input-one")
+        self.assertEqual(row["attempt_id"], "attempt-one")
+        self.assertEqual(row["source"], "lightnav")
+        self.assertEqual(row["truncation_reason"], "event_byte_limit")
+        self.assertNotIn("result", row)
+        self.assertLessEqual(next(self.root.glob("*.jsonl")).stat().st_size, MAX_EVENT_BYTES)
 
     def test_queue_full_is_nonblocking_and_gap_is_persisted_after_recovery(self):
         journal = self.journal(max_queue=1)
@@ -158,7 +220,8 @@ class JournalTests(unittest.TestCase):
         self.assertTrue(all(path.stat().st_size <= 900 for path in files))
         self.assertEqual(records(self.root)[-1]["number"], 19)
         self.assertEqual(str(files[-1]), journal.status()["path"])
-        self.assertEqual(files[-1].stat().st_mode & 0o777, 0o600)
+        if os.name == "posix":
+            self.assertEqual(files[-1].stat().st_mode & 0o777, 0o600)
 
     def test_streams_do_not_rotate_or_mix_each_others_files(self):
         first = self.journal(max_bytes=400, max_files=1)

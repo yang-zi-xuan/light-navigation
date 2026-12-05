@@ -12,6 +12,9 @@ from .config import bridge_endpoint
 from .decision_journal import DecisionJournal, safe_emit
 
 
+JOURNALED_TOOLS = frozenset({"navigation_observe", "navigation_submit", "navigation_stop"})
+
+
 def failure(error, **details):
     return {"ok": False, "accepted": False, "error": error, **details}
 
@@ -36,13 +39,16 @@ def transport(payload, timeout_ms=4500):
 
 class RobotRuntime:
     def __init__(self, backend="lightnav", request=None, saved=None, checkpoint=None,
-                 clock=time.monotonic, task_id=None, journal=None):
+                 clock=time.monotonic, task_id=None, journal=None, *, source="astra_mcp",
+                 archive_observations=True, journal_enabled=True):
         if backend != "lightnav":
             raise ValueError("backend must be lightnav")
         saved = saved or {}
         if saved and saved.get("backend") != backend:
             raise ValueError("session_backend_changed: use a new --session")
         self.backend = backend
+        self.source = source
+        self.archive_observations = archive_observations
         self.request = request or transport
         self.clock = clock
         self.checkpoint = checkpoint or (lambda _: None)
@@ -51,14 +57,18 @@ class RobotRuntime:
         self.dispatched = saved.get("dispatched", False)
         self.motion_lock = asyncio.Lock()
         self.depth = None
-        self.journal = journal
-        if self.journal is None and request is None:
+        self.journal = journal if journal_enabled else None
+        if journal_enabled and self.journal is None and request is None:
             try:
-                self.journal = DecisionJournal("codex_tools")
+                component = "lightnav_console" if source == "lightnav_console" else "codex_tools"
+                self.journal = DecisionJournal(component)
             except Exception:
                 pass
-        safe_emit(self.journal, "runtime.started", task_id=self.task_id, owner_id=self.owner,
-                  backend=self.backend, restored=bool(saved))
+        self.emit("runtime.started", restored=bool(saved))
+
+    def emit(self, event, **fields):
+        safe_emit(self.journal, event, task_id=self.task_id, owner_id=self.owner,
+                  backend=self.backend, source=self.source, **fields)
 
     def export(self):
         return {"version": 1, "backend": self.backend, "owner": self.owner,
@@ -149,10 +159,9 @@ class RobotRuntime:
             return None
         observation_id = uuid.uuid4().hex
         try:
-            # The bridge protocol identifies this archive record by its existing wire value.
             reply = await asyncio.wait_for(self.rpc({
                 "op": "archive_information", "observation_id": observation_id,
-                "task_id": self.task_id, "owner_id": self.owner, "tool": "robot_observe",
+                "task_id": self.task_id, "owner_id": self.owner, "tool": "navigation_observe",
                 "arguments": copy.deepcopy(args), "result": copy.deepcopy(data),
                 "requested_ns": requested_ns, "returned_ns": time.time_ns(),
                 "images": selected,
@@ -171,34 +180,37 @@ class RobotRuntime:
     async def call(self, name, args):
         started = self.clock()
         requested_ns = time.time_ns()
-        context = {"call_id": uuid.uuid4().hex, "task_id": self.task_id,
-                   "owner_id": self.owner, "backend": self.backend, "tool": name}
-        safe_emit(self.journal, "tool.started", **context, arguments=args)
+        call_id = uuid.uuid4().hex if isinstance(name, str) and name in JOURNALED_TOOLS else None
+        if call_id is not None:
+            self.emit("tool.started", call_id=call_id, tool=name, arguments=args)
         images = []
         try:
             handler = validate(name, args)
             result = await getattr(self, handler)(**args)
             if handler == "observe":
                 data, images = result
-                archive = await self.archive_information(args, data, images, requested_ns)
-                if archive is not None:
-                    data = {**data, "information_archive": archive}
+                if self.archive_observations:
+                    archive = await self.archive_information(args, data, images, requested_ns)
+                    if archive is not None:
+                        data = {**data, "information_archive": archive}
             else:
                 data = result
         except Exception as exc:
             data = failure(str(exc).split("\n")[0][:500])
         data = {**data, "elapsed_ms": round((self.clock() - started) * 1000, 2)}
-        safe_emit(self.journal, "tool.completed", **context, result=data, image_count=len(images),
-                  images=[{"source": frame.get("source"), "mime_type": frame.get("mime_type")} for frame in images],
-                  elapsed_ms=data["elapsed_ms"])
+        if call_id is not None:
+            request_id = data.get("request_id")
+            correlation = {"request_id": request_id} if isinstance(request_id, str) and request_id else {}
+            self.emit("tool.completed", call_id=call_id, tool=name, result=data, image_count=len(images),
+                      images=[{"source": frame.get("source"), "mime_type": frame.get("mime_type")} for frame in images],
+                      elapsed_ms=data["elapsed_ms"], **correlation)
         return data, images
 
     async def close(self, cancel=True):
         try:
             if cancel:
                 result = await self.stop("codex_connection_closed")
-                safe_emit(self.journal, "runtime.shutdown_stop", task_id=self.task_id,
-                          owner_id=self.owner, result=result)
+                self.emit("runtime.shutdown_stop", result=result)
             if self.depth is not None:
                 self.depth.close()
         finally:

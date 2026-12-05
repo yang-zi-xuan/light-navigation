@@ -11,15 +11,24 @@ import os
 from pathlib import Path
 import ssl
 import threading
+import time
 from typing import Callable, Optional
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 import uuid
 
+from .decision_journal import safe_emit
+
 
 HORIZON = 10
 FRAME_GAP_NS = 250_000_000
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
+MODEL_NAME = "lightnav-0.5"
+_CANCEL_REASONS = {
+    "different_session_active", "invalid_session", "invalid_tracker_cancel_reply",
+    "lightnav_tracker_cancel_unavailable", "lightnav_tracker_cancel_timeout",
+    "lightnav_tracker_cancel_failed", "tracker_unavailable", "stop_unconfirmed",
+}
 
 
 @dataclass(frozen=True)
@@ -56,6 +65,19 @@ def _number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def _cancel_log_reason(reply):
+    reason = reply.get("reason")
+    return reason if isinstance(reason, str) and reason in _CANCEL_REASONS else "stop_unconfirmed"
+
+
+def _failure_log_details(failure):
+    cause = failure.__cause__ or failure
+    details = {"error_type": type(cause).__name__}
+    if isinstance(cause, HTTPError) and type(cause.code) is int and 100 <= cause.code <= 599:
+        details["http_status"] = cause.code
+    return details
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -79,7 +101,7 @@ class LightNavClient:
             encoded = base64.b64encode(frame).decode("ascii")
             content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + encoded}})
         body = json.dumps({
-            "model": "lightnav-0.5",
+            "model": MODEL_NAME,
             "messages": [{"role": "user", "content": content}],
             "stream": False,
             "response_format": {"type": "json_object"},
@@ -135,6 +157,7 @@ class LightNavNavigation:
     def __init__(
         self, *, publish: Callable[[LightNavTrajectory], None],
         cancel_tracker: Callable[[], dict], predict: Optional[Callable] = None, window_size: int = 8,
+        journal=None,
     ):
         if not 2 <= window_size <= 64:
             raise ValueError("window_size must be between 2 and 64")
@@ -145,6 +168,7 @@ class LightNavNavigation:
         self._publish = publish
         self._cancel_tracker = cancel_tracker
         self._predict = predict or LightNavClient().predict
+        self._journal = journal
         self._ready = threading.Condition()
         self._motion = threading.Lock()
         self._desired = None
@@ -194,7 +218,8 @@ class LightNavNavigation:
             if window is None:
                 return {"ok": False, "reason": "continuous_camera_observation_unavailable"}
             if self._desired and (self._tracking is None or self._desired.request_id != self._tracking.request_id):
-                self._receipt(self._desired.request_id, "superseded")
+                self._receipt(self._desired.request_id, "superseded", log_reason="request_replaced",
+                              log_generation=self._request_generation(self._desired.request_id))
             task = _Task(uuid.uuid4().hex, instruction, window)
             self._desired = task
             self._last_sent_ns = None
@@ -203,12 +228,17 @@ class LightNavNavigation:
             self._ready.notify()
             return receipt
 
-    def _receipt(self, request_id, state, **extra):
+    def _log_state(self, request_id, state, *, generation=None, reason=None):
+        safe_emit(self._journal, "lightnav.request.state", request_id=request_id, state=state,
+                  generation=generation, reason=reason)
+
+    def _receipt(self, request_id, state, *, log_generation=None, log_reason=None, **extra):
         receipt = {"ok": True, "request_id": request_id, "state": state, **extra}
         self._receipts[request_id] = receipt
         self._receipts.move_to_end(request_id)
         if len(self._receipts) > 128:
             self._receipts.popitem(last=False)
+        self._log_state(request_id, state, generation=extra.get("sequence", log_generation), reason=log_reason)
         return dict(receipt)
 
     def query(self, request_id):
@@ -220,7 +250,7 @@ class LightNavNavigation:
     def status(self):
         with self._ready:
             return {
-                "ok": True, "model": "lightnav-0.5", "state": "closed" if self._closed else "ready",
+                "ok": True, "model": MODEL_NAME, "state": "closed" if self._closed else "ready",
                 "camera_frames": len(self._frames), "camera_window_size": self._window_size,
                 "execution_mode": "open_loop",
                 "active_request_id": self._desired.request_id if self._desired else None,
@@ -250,9 +280,15 @@ class LightNavNavigation:
             reply = self._cancel()
             with self._ready:
                 stopped = reply.get("stopped", False)
-                affected = {item.request_id for item in canceled if item is not None}
-                for request_id in affected:
+                affected = {item.request_id: None for item in canceled if item is not None}
+                for trajectory in canceled[1:]:
+                    if trajectory is not None:
+                        affected[trajectory.request_id] = trajectory.sequence
+                stop_reason = "session_closed" if reason == "session_closed" else "operator_stop"
+                for request_id, generation in affected.items():
                     self._receipt(request_id, "stopped" if stopped else "stop_unconfirmed",
+                                  log_generation=generation,
+                                  log_reason=stop_reason if stopped else _cancel_log_reason(reply),
                                   reason=reason if stopped else reply.get("reason", "stop_unconfirmed"))
                 if stopped:
                     self._tracking = None
@@ -283,14 +319,18 @@ class LightNavNavigation:
                 if not status.get("has_path") and not elapsed:
                     return
                 if tracking and tracking.request_id != candidate.request_id:
-                    self._receipt(tracking.request_id, "superseded")
+                    self._receipt(tracking.request_id, "superseded", log_generation=tracking.sequence,
+                                  log_reason="request_replaced")
+                elif tracking:
+                    self._log_state(tracking.request_id, "superseded", generation=tracking.sequence,
+                                    reason="generation_replaced")
                 self._tracking = tracking = candidate
                 self._submitted = None
                 self._receipt(candidate.request_id, "tracking", sequence=candidate.sequence)
             if elapsed and tracking and (request_id, sequence) == (tracking.request_id, tracking.sequence):
                 self._tracking = None
                 self._receipt(tracking.request_id, "completed", sequence=tracking.sequence,
-                              reason="trajectory_elapsed")
+                              log_reason="trajectory_elapsed", reason="trajectory_elapsed")
 
     def _pending(self):
         task = self._desired
@@ -316,40 +356,78 @@ class LightNavNavigation:
                 if all(item is None or item.request_id != task.request_id
                        for item in (self._tracking, self._submitted)):
                     self._receipt(task.request_id, "predicting")
+            attempt = None
+            if self._journal is not None:
+                attempt = {
+                    "request_id": task.request_id, "attempt_id": uuid.uuid4().hex, "model": MODEL_NAME,
+                    "frame_count": len(window), "frame_stamps_ns": [frame.stamp_ns for frame in window],
+                }
+                safe_emit(self._journal, "lightnav.inference.started", **attempt)
+            started_ns = time.monotonic_ns() if attempt is not None else None
             error = None
+            failure_details = None
             try:
                 prediction = self._predict(task.instruction, tuple(frame.jpeg for frame in window))
             except Exception as failure:
                 prediction = None
                 error = str(failure)
+                if attempt is not None:
+                    failure_details = _failure_log_details(failure)
+            elapsed_ms = None if started_ns is None else (time.monotonic_ns() - started_ns) / 1_000_000
             with self._motion:
                 with self._ready:
                     self._inflight = None
-                    if self._closed or self._desired != task:
-                        continue
-                    self._prediction_error = error
-                    self._model_state = "error" if error is not None else "responding"
+                    outdated = self._closed or self._desired != task
+                    if not outdated:
+                        self._prediction_error = error
+                        self._model_state = "error" if error is not None else "responding"
+                if attempt is not None:
+                    self._log_prediction(attempt, prediction, failure_details, elapsed_ms, outdated)
+                if outdated:
+                    continue
                 if prediction is None:
                     with self._ready:
-                        if all(item is None or item.request_id != task.request_id
-                               for item in (self._tracking, self._submitted)):
-                            self._receipt(task.request_id, "prediction_failed", reason=error)
+                        generation = self._request_generation(task.request_id)
+                        if generation is None:
+                            self._receipt(task.request_id, "prediction_failed", log_reason="prediction_failed",
+                                          reason=error)
+                        else:
+                            self._log_state(task.request_id, "prediction_failed", generation=generation,
+                                            reason="prediction_failed")
                     continue
                 self._commit(task, window[-1].stamp_ns, prediction)
+
+    def _log_prediction(self, attempt, prediction, failure_details, elapsed_ms, outdated):
+        result = failure_details or {}
+        if isinstance(prediction, Prediction):
+            result.update(waypoints=[[point.x, point.y, point.yaw] for point in prediction.waypoints],
+                          waypoint_dt_s=prediction.waypoint_dt_s, stop=prediction.stop)
+        safe_emit(self._journal, "lightnav.inference.finished", **attempt, **result,
+                  elapsed_ms=elapsed_ms, outcome="error" if prediction is None else "success", outdated=outdated)
+
+    def _request_generation(self, request_id):
+        for trajectory in (self._submitted, self._tracking):
+            if trajectory is not None and trajectory.request_id == request_id:
+                return trajectory.sequence
+        return None
 
     def _commit(self, task, stamp_ns, prediction):
         if prediction.stop:
             reply = self._cancel()
             with self._ready:
+                generation = self._request_generation(task.request_id)
                 self._desired = None
                 self._submitted = None
                 if reply.get("stopped", False):
                     if self._tracking and self._tracking.request_id != task.request_id:
-                        self._receipt(self._tracking.request_id, "superseded")
+                        self._receipt(self._tracking.request_id, "superseded", log_generation=self._tracking.sequence,
+                                      log_reason="model_stop")
                     self._tracking = None
-                    self._receipt(task.request_id, "stopped", reason="model_stop")
+                    self._receipt(task.request_id, "stopped", log_generation=generation, log_reason="model_stop",
+                                  reason="model_stop")
                 else:
-                    self._receipt(task.request_id, "stop_unconfirmed", reason=reply.get("reason", "model_stop"))
+                    self._receipt(task.request_id, "stop_unconfirmed", log_generation=generation,
+                                  log_reason=_cancel_log_reason(reply), reason=reply.get("reason", "model_stop"))
             return
         self._sequence += 1
         trajectory = LightNavTrajectory(task.request_id, self._sequence, stamp_ns,
@@ -359,6 +437,8 @@ class LightNavNavigation:
             self._submitted = trajectory
             if self._tracking is None or self._tracking.request_id != task.request_id:
                 self._receipt(task.request_id, "submitted", sequence=self._sequence)
+            else:
+                self._log_state(task.request_id, "submitted", generation=trajectory.sequence)
         try:
             self._publish(trajectory)
         except Exception as error:
@@ -367,4 +447,8 @@ class LightNavNavigation:
                 if self._submitted is trajectory:
                     self._submitted = previous
                     if self._tracking is None or self._tracking.request_id != task.request_id:
-                        self._receipt(task.request_id, "publish_failed", reason=str(error))
+                        self._receipt(task.request_id, "publish_failed", log_generation=trajectory.sequence,
+                                      log_reason="publish_failed", reason=str(error))
+                        return
+                self._log_state(task.request_id, "publish_failed", generation=trajectory.sequence,
+                                reason="publish_failed")

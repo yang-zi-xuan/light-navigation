@@ -11,12 +11,13 @@ from agent_harness.lightnav_console import run_console
 
 class FakeBridge:
     def __init__(self, *, token="phone-window", observation_tokens=None,
-                 stop_confirmed=True, on_submit=None, query_state="tracking"):
+                 stop_confirmed=True, on_observe=None, on_submit=None, query_state="tracking"):
         self.token = token
         self.observation_tokens = iter(observation_tokens) if observation_tokens is not None else None
         self.observations = 0
         self.submissions = 0
         self.stop_confirmed = stop_confirmed
+        self.on_observe = on_observe
         self.on_submit = on_submit
         self.query_state = query_state
         self.requests = []
@@ -24,6 +25,8 @@ class FakeBridge:
     def __call__(self, request, timeout_ms):
         self.requests.append(request)
         if request == "phone_image":
+            if self.on_observe is not None:
+                self.on_observe()
             self.observations += 1
             token = next(self.observation_tokens, None) if self.observation_tokens is not None else self.token
             frame = {"ok": True, "fresh": True, "stamp_ns": 123 + self.observations, "jpeg_base64": "YQ=="}
@@ -52,13 +55,27 @@ class FakeBridge:
         raise AssertionError(f"unexpected bridge operation: {operation}")
 
     def operations(self):
-        return [request if isinstance(request, str) else request["op"]
-                for request in self.requests
-                if not isinstance(request, dict) or request["op"] != "archive_information"]
+        return [request if isinstance(request, str) else request["op"] for request in self.requests]
 
     def request_for(self, operation):
         return next(request for request in self.requests
                     if isinstance(request, dict) and request["op"] == operation)
+
+
+class CapturedJournal:
+    def __init__(self):
+        self.events = []
+        self.closed = False
+
+    def emit(self, event, **fields):
+        self.events.append({"event": event, **fields})
+
+    def close(self, timeout):
+        self.closed = True
+
+
+def console_runtime(bridge, journal=None):
+    return RobotRuntime(request=bridge, journal=journal, source="lightnav_console", archive_observations=False)
 
 
 def read_lines(*lines):
@@ -73,7 +90,8 @@ def read_lines(*lines):
 class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
     async def test_observes_and_submits_exact_instruction_then_queries_and_stops_same_owner(self):
         bridge = FakeBridge()
-        runtime = RobotRuntime(request=bridge)
+        journal = CapturedJournal()
+        runtime = console_runtime(bridge, journal)
         messages = []
         instruction = "向左转  进入画面中「A 区」的门，然后继续向前。"
 
@@ -98,10 +116,27 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("fixture-request", receipts)
         self.assertIn("tracking", receipts)
         self.assertFalse(runtime.dispatched)
+        self.assertEqual([event["event"] for event in journal.events[:3]],
+                         ["runtime.started", "lightnav.console.input", "tool.started"])
+        self.assertTrue(all(event["source"] == "lightnav_console" for event in journal.events))
+        self.assertTrue(all(event["owner_id"] == runtime.owner and event["task_id"] == runtime.task_id
+                            for event in journal.events))
+        recorded_input = journal.events[1]
+        self.assertEqual(recorded_input["instruction"], instruction)
+        recorded_result = next(event for event in journal.events if event["event"] == "lightnav.console.result")
+        self.assertEqual(recorded_result["input_id"], recorded_input["input_id"])
+        self.assertEqual(recorded_result["outcome"], "accepted")
+        self.assertEqual(recorded_result["request_id"], "fixture-request")
+        completed = [event for event in journal.events if event["event"] == "tool.completed"]
+        self.assertEqual([event["tool"] for event in completed],
+                         ["navigation_observe", "navigation_submit", "navigation_stop"])
+        self.assertEqual(completed[1]["request_id"], "fixture-request")
+        self.assertTrue(journal.closed)
 
     async def test_missing_phone_token_does_not_send_a_navigation_request(self):
         bridge = FakeBridge(token=None)
-        runtime = RobotRuntime(request=bridge)
+        journal = CapturedJournal()
+        runtime = console_runtime(bridge, journal)
         messages = []
 
         result = await asyncio.wait_for(run_console(
@@ -113,10 +148,34 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(bridge.operations()), {"phone_image"})
         self.assertFalse(runtime.dispatched)
         self.assertIn("continuous_camera_observation_unavailable", "\n".join(messages))
+        recorded_input, recorded_result = [event for event in journal.events
+                                           if event["event"].startswith("lightnav.console.")]
+        self.assertEqual(recorded_input["instruction"], "沿走廊前进")
+        self.assertEqual(recorded_result["input_id"], recorded_input["input_id"])
+        self.assertEqual(recorded_result["outcome"], "no_frame")
+        self.assertEqual(recorded_result["reason"], "continuous_camera_observation_unavailable")
+        self.assertNotIn("request_id", recorded_result)
+
+    async def test_shutdown_after_observation_is_logged_as_interrupted_without_submit(self):
+        loop = asyncio.get_running_loop()
+        shutdown = asyncio.Event()
+        bridge = FakeBridge(on_observe=lambda: loop.call_soon_threadsafe(shutdown.set))
+        journal = CapturedJournal()
+        runtime = console_runtime(bridge, journal)
+
+        result = await asyncio.wait_for(run_console(
+            runtime, read_lines("向前走\n"), lambda _: None, shutdown,
+        ), timeout=5)
+
+        self.assertEqual(result, 0)
+        self.assertEqual(bridge.operations(), ["phone_image"])
+        self.assertEqual(journal.events[-1]["event"], "lightnav.console.result")
+        self.assertEqual(journal.events[-1]["outcome"], "interrupted")
+        self.assertEqual(journal.events[-1]["input_id"], journal.events[1]["input_id"])
 
     async def test_replacement_uses_a_new_window_and_query_defaults_to_newest_request(self):
         bridge = FakeBridge(observation_tokens=["window-1", "window-2"])
-        runtime = RobotRuntime(request=bridge)
+        runtime = console_runtime(bridge)
         first, second = "向前走到门边", "改为向右转，沿走廊前进"
 
         result = await asyncio.wait_for(run_console(
@@ -142,7 +201,7 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_watch_reports_completed_segment_and_exit_still_stops_the_session(self):
         bridge = FakeBridge(query_state="completed")
-        runtime = RobotRuntime(request=bridge)
+        runtime = console_runtime(bridge)
         published = asyncio.Event()
         pending = iter(("向左转\n", "/watch fixture-request\n"))
 
@@ -169,7 +228,7 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
         for ending, stop_confirmed in (("", True), ("/exit\n", False)):
             with self.subTest(ending=ending, stop_confirmed=stop_confirmed):
                 bridge = FakeBridge(stop_confirmed=stop_confirmed)
-                runtime = RobotRuntime(request=bridge)
+                runtime = console_runtime(bridge)
                 messages = []
 
                 result = await asyncio.wait_for(run_console(
@@ -183,6 +242,24 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
                 if not stop_confirmed:
                     self.assertIn("lightnav_tracker_cancel_timeout", "\n".join(messages))
 
+    async def test_unconfirmed_submit_is_logged_and_exit_requests_one_scoped_stop(self):
+        def lose_reply():
+            raise TimeoutError("simulated lost submit reply")
+
+        bridge = FakeBridge(on_submit=lose_reply)
+        journal = CapturedJournal()
+        runtime = console_runtime(bridge, journal)
+        result = await asyncio.wait_for(run_console(
+            runtime, read_lines("向前走\n"), lambda _: None, asyncio.Event(),
+        ), timeout=5)
+
+        self.assertEqual(result, 0)
+        self.assertEqual(bridge.operations(), ["phone_image", "lightnav_navigate", "lightnav_stop"])
+        recorded = next(event for event in journal.events if event["event"] == "lightnav.console.result")
+        self.assertEqual(recorded["outcome"], "unconfirmed")
+        self.assertNotIn("request_id", recorded)
+        self.assertEqual(bridge.request_for("lightnav_stop")["owner_id"], runtime.owner)
+
     async def test_shutdown_during_submit_stops_that_owner_without_sending_next_line(self):
         loop = asyncio.get_running_loop()
         reached_submit = asyncio.Event()
@@ -194,7 +271,7 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
                 raise TimeoutError("test did not release simulated submit")
 
         bridge = FakeBridge(on_submit=pending_submit)
-        runtime = RobotRuntime(request=bridge)
+        runtime = console_runtime(bridge)
         shutdown = asyncio.Event()
         messages = []
         console = asyncio.create_task(run_console(
@@ -210,6 +287,33 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.request_for("lightnav_navigate")["instruction"], "向前走")
         self.assertEqual(bridge.request_for("lightnav_stop")["owner_id"], runtime.owner)
         self.assertFalse(runtime.dispatched)
+
+
+class RuntimeSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_astra_observations_still_archive_and_polling_or_unknown_tools_do_not_log(self):
+        for source in ("astra_cli", "astra_mcp"):
+            with self.subTest(source=source):
+                bridge = FakeBridge()
+                journal = CapturedJournal()
+                runtime = RobotRuntime(request=bridge, journal=journal, source=source)
+                try:
+                    await runtime.call("navigation_status", {})
+                    await runtime.call("navigation_query", {"request_id": "fixture-request"})
+                    rejected, _ = await runtime.call("robot_move", {})
+                    observed, frames = await runtime.call("navigation_observe", {"sources": ["phone"]})
+                finally:
+                    await runtime.close(cancel=False)
+
+                self.assertEqual(rejected["error"], "unknown_tool")
+                self.assertEqual(observed["information_archive"]["status"], "queued")
+                self.assertEqual(len(frames), 1)
+                self.assertEqual(bridge.request_for("archive_information")["tool"], "navigation_observe")
+                self.assertEqual([(event["event"], event.get("tool")) for event in journal.events], [
+                    ("runtime.started", None),
+                    ("tool.started", "navigation_observe"),
+                    ("tool.completed", "navigation_observe"),
+                ])
+                self.assertTrue(all(event["source"] == source for event in journal.events))
 
 
 if __name__ == "__main__":

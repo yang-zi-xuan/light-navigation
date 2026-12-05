@@ -4,6 +4,7 @@ import json
 import os
 import threading
 import time
+from typing import NamedTuple, Optional
 import uuid
 import zmq
 from .config import Settings, bridge_endpoint
@@ -15,12 +16,55 @@ from .ros_subscribers import RosSensorNode, ROS_AVAILABLE, SingleThreadedExecuto
 ENDPOINT = bridge_endpoint()
 
 MOTION_WRITES = frozenset({"lightnav_navigate", "lightnav_stop"})
-CACHE_READS = frozenset({
-    "snapshot", "realsense_color", "phone_image", "phone_image_hd",
+MOTION_OPS = MOTION_WRITES | {"lightnav_status", "lightnav_query"}
+CAMERA_READS = frozenset({
+    "realsense_color", "phone_image", "phone_image_hd",
     "pocket3_image", "pocket3_image_hd", "pocket3_state",
     "pocket4_image", "pocket4_image_hd", "pocket4_state",
 })
+CACHE_READS = CAMERA_READS | {"snapshot"}
 CACHE_READ_OPS = frozenset({"capabilities", "lightnav_status", "archive_information"})
+LOGGED_OPS = MOTION_WRITES | CAMERA_READS | {"archive_information"}
+_MOTION_ARGUMENTS = {
+    "lightnav_navigate": ("op", "owner_id", "instruction", "observation_token"),
+    "lightnav_stop": ("op", "owner_id", "reason"),
+}
+_RESULT_FIELDS = ("ok", "error", "exception")
+_ARCHIVE_ARGUMENT_FIELDS = ("observation_id", "task_id", "owner_id", "requested_ns", "returned_ns")
+_ARCHIVE_RESULT_FIELDS = ("observation_id", "task_id", "status", "directory", "record_path", "error", "exception")
+_IMAGE_FIELDS = ("source", "image_index", "mime_type")
+_CAMERA_FIELDS = _RESULT_FIELDS + ("sensor", "device", "topic", "snapshot_id", "frame_id",
+    "stamp_ns", "stamp_basis", "receive_time_ns", "sequence", "age_ms", "source_age_ms",
+    "width", "height", "mime_type", "fresh", "available", "connected", "valid", "pan_deg",
+    "tilt_deg", "zoom_ratio", "observation_token", "navigation_observation_error")
+_MOTION_FIELDS = _RESULT_FIELDS + ("accepted", "cancelled", "stopped", "state", "request_id",
+    "sequence", "reason", "command_outcome_unknown")
+
+
+class _RpcRequest(NamedTuple):
+    operation: str
+    payload: Optional[dict] = None
+    error: Optional[str] = None
+
+
+def _parse_request(request):
+    """Decode once so lane selection, dispatch and logging share the same operation."""
+    try:
+        if isinstance(request, bytes):
+            request = request.decode("utf-8")
+        if request in CACHE_READS:
+            return _RpcRequest(request)
+        if request.startswith("{"):
+            payload = json.loads(request)
+            operation = payload.get("op") if isinstance(payload, dict) else None
+            if operation in MOTION_OPS or operation in CACHE_READ_OPS:
+                return _RpcRequest(operation, payload)
+    except json.JSONDecodeError:
+        pass
+    except Exception as exc:
+        return _RpcRequest("", error=type(exc).__name__)
+    return _RpcRequest("")
+
 
 def journal_status(node):
     """Logging availability is diagnostic metadata, never a bridge failure."""
@@ -33,41 +77,46 @@ def journal_status(node):
         return {"available": False, "error": type(exc).__name__}
 
 
-def _without_images(value):
-    """Keep image references and metadata, without copying encoded pixels."""
-    if not isinstance(value, dict):
-        return value
-    result = {key: item for key, item in value.items()
-              if key not in {"image_base64", "jpeg_base64", "png_base64", "images"}}
-    if any(key in value for key in ("image_base64", "jpeg_base64", "png_base64")):
-        result["image_data_omitted"] = True
-    if isinstance(value.get("images"), list):
-        result["images"] = [
-            {key: frame[key] for key in ("source", "image_index", "mime_type", "path", "status")
-             if key in frame}
-            for frame in value["images"][:8] if isinstance(frame, dict)]
+def _metadata(value, keys):
+    return {key: value[key] for key in keys if key in value
+            and type(value[key]) in (str, int, float, bool, type(None))}
+
+
+def _archive_metadata(value, keys, image_keys):
+    result = _metadata(value, keys)
+    images = value.get("images")
+    if isinstance(images, list):
+        result["images"] = [_metadata(frame, image_keys) for frame in images[:8] if isinstance(frame, dict)]
     return result
 
 
-def _log_rpc(journal, event, call_id, request, **fields):
-    # The logger and all metadata preparation are outside the dispatch failure
-    # boundary: even a broken recorder must not change or repeat an operation.
-    if journal is None:
-        return
-    try:
-        if isinstance(request, bytes):
-            request = request.decode("utf-8", errors="replace")
-        try:
-            arguments = json.loads(request)
-        except (ValueError, TypeError):
-            arguments = request
-        operation = arguments.get("op") if isinstance(arguments, dict) else request
-        if "result" in fields:
-            fields["result"] = _without_images(fields["result"])
-        safe_emit(journal, event, call_id=call_id, operation=operation,
-                  arguments=_without_images(arguments), **fields)
-    except Exception:
-        pass
+def _logged_arguments(request):
+    if request.operation == "archive_information":
+        return {"op": request.operation, **_archive_metadata(request.payload, _ARCHIVE_ARGUMENT_FIELDS, _IMAGE_FIELDS)}
+    if request.operation in MOTION_WRITES:
+        return _metadata(request.payload, _MOTION_ARGUMENTS[request.operation])
+    return request.operation
+
+
+def _logged_result(operation, response):
+    if not isinstance(response, dict):
+        return {}
+    if operation in MOTION_WRITES:
+        return _metadata(response, _MOTION_FIELDS)
+    if operation == "archive_information":
+        result = _metadata(response, _RESULT_FIELDS)
+        archive = response.get("information_archive")
+        if isinstance(archive, dict):
+            result["information_archive"] = _archive_metadata(archive, _ARCHIVE_RESULT_FIELDS,
+                                                              _IMAGE_FIELDS + ("path", "status"))
+        return result
+    result = _metadata(response, _CAMERA_FIELDS)
+    if any(key in response for key in ("image_base64", "jpeg_base64", "png_base64")):
+        result["image_data_omitted"] = True
+    heading = response.get("view_heading")
+    if isinstance(heading, dict):
+        result["view_heading"] = _metadata(heading, ("body_bearing_deg",))
+    return result
 
 
 def with_ingest_stamp(frame):
@@ -96,25 +145,28 @@ def with_pocket3_heading(frame, pocket3):
 
 
 def dispatch_request(request, node, navigation, pocket3, cfg):
-    if request == "snapshot":
+    if not isinstance(request, _RpcRequest):
+        request = _parse_request(request)
+    operation, payload, _ = request
+    if operation == "snapshot":
         response = node.snapshot()
         response["sensors"]["pocket3_state"] = pocket3.state()
         return response
-    if request == "realsense_color":
+    if operation == "realsense_color":
         return node.color_frame()
-    if request == "phone_image":
+    if operation == "phone_image":
         frame = with_ingest_stamp(node.phone_frame())
         return navigation.bind_frame(frame) if navigation is not None else frame
-    if request == "phone_image_hd":
+    if operation == "phone_image_hd":
         return with_ingest_stamp(node.phone_hd_frame())
-    if request == "pocket3_image":
+    if operation == "pocket3_image":
         return with_pocket3_heading(node.pocket3_frame(), pocket3)
-    if request == "pocket3_image_hd":
+    if operation == "pocket3_image_hd":
         return with_pocket3_heading(node.pocket3_hd_frame(), pocket3)
-    if request == "pocket3_state":
+    if operation == "pocket3_state":
         return pocket3.state()
-    if request in ("pocket4_image", "pocket4_image_hd"):
-        frame = node.pocket4_frame() if request == "pocket4_image" else node.pocket4_hd_frame()
+    if operation in ("pocket4_image", "pocket4_image_hd"):
+        frame = node.pocket4_frame() if operation == "pocket4_image" else node.pocket4_hd_frame()
         frame = with_ingest_stamp(frame)
         frame.pop("view_heading", None)  # Pocket 4 pan is relative to the body and left-positive.
         pocket4 = getattr(node, "pocket4", None)
@@ -125,84 +177,73 @@ def dispatch_request(request, node, navigation, pocket3, cfg):
             if state.get("ok") and isinstance(pan, (float, int)):
                 frame["view_heading"] = {"body_bearing_deg": pan}
         return frame
-    if request == "pocket4_state":
+    if operation == "pocket4_state":
         pocket4 = getattr(node, "pocket4", None)
         return pocket4.state() if pocket4 is not None else {"ok": False, "error": "pocket4_unavailable"}
-    if request.startswith("{"):
-        try:
-            payload = json.loads(request)
-        except json.JSONDecodeError:
-            payload = {}
-        op = payload.get("op") if isinstance(payload, dict) else None
-        if op == "capabilities":
-            return {"ok": True, "protocol_version": 3, "motion_backend": "lightnav",
-                    "information_archive": getattr(node, "information_archive", None) is not None,
-                    "decision_journal": journal_status(node)}
-        if op in {"lightnav_status", "lightnav_navigate", "lightnav_query", "lightnav_stop"}:
-            return navigation.request(payload) if navigation else {"ok": False, "error": "lightnav_unavailable"}
-        if op == "archive_information":
-            archive = getattr(node, "information_archive", None)
-            if archive is None:
-                description = {"status": "error", "error": "information_archive_unavailable"}
-                if getattr(node, "information_archive_error", None):
-                    description["exception"] = node.information_archive_error
-            else:
-                try:
-                    description = archive.enqueue(payload)
-                except Exception as exc:
-                    description = {"status": "error", "error": "information_archive_enqueue_failed",
-                                   "exception": type(exc).__name__}
-            return {"ok": description.get("status") in {"queued", "saved", "skipped"},
-                    "information_archive": description}
+    if operation == "capabilities":
+        return {"ok": True, "protocol_version": 3, "motion_backend": "lightnav",
+                "information_archive": getattr(node, "information_archive", None) is not None,
+                "decision_journal": journal_status(node)}
+    if operation in MOTION_OPS:
+        return navigation.request(payload) if navigation else {"ok": False, "error": "lightnav_unavailable"}
+    if operation == "archive_information":
+        archive = getattr(node, "information_archive", None)
+        if archive is None:
+            description = {"status": "error", "error": "information_archive_unavailable"}
+            if getattr(node, "information_archive_error", None):
+                description["exception"] = node.information_archive_error
+        else:
+            try:
+                description = archive.enqueue(payload)
+            except Exception as exc:
+                description = {"status": "error", "error": "information_archive_enqueue_failed",
+                               "exception": type(exc).__name__}
+        return {"ok": description.get("status") in {"queued", "saved", "skipped"},
+                "information_archive": description}
     return {"ok": False, "error": "unknown request"}
 
 
 def encode_response(request, node, navigation, pocket3, cfg, received_ns=None):
     """Dispatch once; a bad sample or handler must not break the RPC exchange."""
+    if not isinstance(request, _RpcRequest):
+        request = _parse_request(request)
+    if request.error is not None:
+        return json.dumps({"ok": False, "error": "bridge_request_failed", "exception": request.error},
+                          separators=(",", ":"))
+    operation = request.operation
     journal = getattr(node, "decision_journal", None)
-    call_id = uuid.uuid4().hex
-    started_ns = time.monotonic_ns()
-    queue_wait_ms = (round((started_ns - received_ns) / 1000000, 3)
-                     if received_ns is not None else None)
-    _log_rpc(journal, "rpc.started", call_id, request, queue_wait_ms=queue_wait_ms)
-    handler_started_ns = time.monotonic_ns()
+    context = None
+    if journal is not None and operation in LOGGED_OPS:
+        try:
+            started_ns = time.monotonic_ns()
+            context = {"call_id": uuid.uuid4().hex, "operation": operation,
+                       "arguments": _logged_arguments(request),
+                       "queue_wait_ms": (round((started_ns - received_ns) / 1000000, 3)
+                                         if received_ns is not None else None)}
+            safe_emit(journal, "rpc.started", **context)
+            handler_started_ns = time.monotonic_ns()
+        except Exception:
+            context = None
     try:
-        if isinstance(request, bytes):
-            request = request.decode("utf-8")
         response = dispatch_request(request, node, navigation, pocket3, cfg)
         encoded = json.dumps(response, separators=(",", ":"), allow_nan=False)
     except Exception as exc:
         response = {"ok": False, "error": "bridge_request_failed",
                     "exception": type(exc).__name__}
-        try:
-            payload = json.loads(request)
-        except Exception:
-            payload = None
-        if (isinstance(payload, dict) and isinstance(payload.get("op"), str)
-                and payload["op"] in MOTION_WRITES):
+        if operation in MOTION_WRITES:
             # The handler may have dispatched before failing, or only its
             # reply encoding failed. Never report rejection or retry motion.
             response["command_outcome_unknown"] = True
         encoded = json.dumps(response, separators=(",", ":"), allow_nan=False)
-    completed_ns = time.monotonic_ns()
-    _log_rpc(journal, "rpc.completed", call_id, request, result=response,
-             queue_wait_ms=queue_wait_ms,
-             handler_ms=round((completed_ns - handler_started_ns) / 1000000, 3),
-             elapsed_ms=round((completed_ns - (received_ns if received_ns is not None else started_ns)) / 1000000, 3))
+    if context is not None:
+        try:
+            completed_ns = time.monotonic_ns()
+            safe_emit(journal, "rpc.completed", **context, result=_logged_result(operation, response),
+                      handler_ms=round((completed_ns - handler_started_ns) / 1000000, 3),
+                      elapsed_ms=round((completed_ns - (received_ns if received_ns is not None else started_ns)) / 1000000, 3))
+        except Exception:
+            pass
     return encoded
-
-
-def is_cache_read(request):
-    """Only known cache reads may run alongside the serial ROS service lane."""
-    try:
-        text = request.decode("utf-8") if isinstance(request, bytes) else request
-        if text in CACHE_READS:
-            return True
-        payload = json.loads(text)
-        return (isinstance(payload, dict) and isinstance(payload.get("op"), str)
-                and payload["op"] in CACHE_READ_OPS)
-    except Exception:
-        return False
 
 
 def serve_requests(socket, executor_thread, node, navigation, pocket3, cfg, ros_ok):
@@ -230,8 +271,8 @@ def serve_requests(socket, executor_thread, node, navigation, pocket3, cfg, ros_
             if socket.poll(20 if pending else 250, zmq.POLLIN):
                 frames = socket.recv_multipart()
                 received_ns = time.monotonic_ns()
-                request = frames[-1]
-                pool = readers if is_cache_read(request) else commands
+                request = _parse_request(frames[-1])
+                pool = readers if request.operation in CACHE_READS or request.operation in CACHE_READ_OPS else commands
                 future = pool.submit(encode_response, request, node, navigation, pocket3, cfg, received_ns)
                 # Preserve the REQ identity/delimiter (and optional request ID).
                 # Only this thread touches the ZeroMQ socket.
