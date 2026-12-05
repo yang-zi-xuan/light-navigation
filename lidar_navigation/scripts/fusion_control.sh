@@ -14,6 +14,7 @@ lifecycle_script="$ROOT/scripts/g1_process_lifecycle.py"
 usage() {
   echo "用法：$0 {build|start|restart|shutdown|lifecycle-status|pause|stop|resume|status}"
   echo "start/restart 选项：[--actuate|--no-actuate] [--controller custom] [--pocket3] [--pocket4]"
+  echo "G1_LIO_CONFIG 可指定本机 Point-LIO 参数文件。"
 }
 case "$action" in
   -h|--help) usage; exit 0 ;;
@@ -51,6 +52,13 @@ case "$action" in
     if [[ "$reuse_owned_lio" == true ]]; then
       [[ "$actuate" == false ]] || { echo "--reuse-owned-lio 仅用于观察入口。" >&2; exit 2; }
       localization_arguments=(localization:=false)
+    fi
+    if [[ -n "${G1_LIO_CONFIG:-}" ]]; then
+      [[ -f "$G1_LIO_CONFIG" && -r "$G1_LIO_CONFIG" ]] || {
+        echo "无法读取 Point-LIO 参数文件：$G1_LIO_CONFIG" >&2; exit 2;
+      }
+      lio_config="$(realpath -- "$G1_LIO_CONFIG")"
+      localization_arguments+=("lio_config:=$lio_config")
     fi
     ;;
   pause|stop|resume|status)

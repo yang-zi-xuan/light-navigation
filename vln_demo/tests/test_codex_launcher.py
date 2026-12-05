@@ -129,6 +129,20 @@ class CodexLauncherTests(unittest.TestCase):
         self.assertEqual([e["kind"] for e in self.events()], ["check"])
         self.assertNotIn("/home/unitree/pihai", result.stderr)
 
+    def test_external_ros_overlays_are_sourced_from_paths_with_spaces(self):
+        self.local_setups()
+        for variable, marker in (("G1_SENSOR_HUB_SETUP", "external sensors"),
+                                 ("G1_NAV_ROS_SETUP", "external navigation")):
+            overlay = self.root / marker / "local_setup.bash"
+            overlay.parent.mkdir()
+            overlay.write_text(f"echo '{marker}'\n")
+            self.env[variable] = str(overlay)
+        result = self.run_script(input_text="request\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("external sensors", result.stderr)
+        self.assertIn("external navigation", result.stderr)
+        self.assertEqual(json.loads(result.stdout)["input"], "request\n")
+
     def test_termination_reaps_only_owned_children_and_removes_private_socket(self):
         self.local_setups()
         self.env["FAKE_MCP_WAIT"] = "1"

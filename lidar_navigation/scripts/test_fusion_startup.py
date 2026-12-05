@@ -120,6 +120,9 @@ if sys.argv[1] == 'launch' and sys.argv[2] == 'navigation_bridge':
   if os.environ.get('TEST_BRIDGE_EXIT'): sys.exit(int(os.environ['TEST_BRIDGE_EXIT']))
   while True: time.sleep(.05)
 if sys.argv[1] == 'launch':
+  expected_lio = os.environ.get('TEST_EXPECTED_LIO_CONFIG')
+  if expected_lio:
+    assert 'lio_config:='+expected_lio in sys.argv
   try: os.fstat(9)
   except OSError: pass
   else: raise RuntimeError('launch inherited startup lock')
@@ -402,6 +405,16 @@ if sys.argv[1] == 'launch':
         self.launch()
         self.assertIn('actuate:=false', self.events.read_text())
         self.assertNotIn('navigation_bridge.launch.py', self.events.read_text())
+
+    def test_lio_override_is_validated_and_passed_as_one_launch_argument(self):
+        config = self.root / 'old board settings.yaml'
+        result = self.run_entry('start', G1_LIO_CONFIG=str(config))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse(self.events.exists())
+
+        config.write_text('{}')
+        self.launch(G1_LIO_CONFIG=str(config), TEST_EXPECTED_LIO_CONFIG=str(config.resolve()))
+        self.assertIn('lio_config:='+str(config), self.events.read_text())
 
     def test_old_process_conflict_preserves_existing_launch(self):
         before = self.launch()

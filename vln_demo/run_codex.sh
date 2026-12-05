@@ -25,6 +25,7 @@ Use -- before CLI arguments that overlap launcher options.
 
 VLN_CODEX_PYTHON selects Python >=3.10 with requirements-codex.txt installed.
 HIKING_ROS_PYTHON optionally selects the ROS Foxy Python interpreter.
+G1_SENSOR_HUB_SETUP and G1_NAV_ROS_SETUP can select existing ROS overlays.
 USAGE
 }
 while [[ $# -gt 0 ]]; do
@@ -92,9 +93,9 @@ fi
 
 CODEX_DEPLOY_ROOT="$CODEX_WORKSPACE/hiking_deploy_g1"
 CODEX_ROS_PYTHON="${HIKING_ROS_PYTHON:-$CODEX_DEPLOY_ROOT/.venv/bin/python}"
-CODEX_SENSOR_SETUP="$CODEX_WORKSPACE/zixuan.yang-dev/install/local_setup.bash"
-CODEX_ROS_OVERLAY="$CODEX_WORKSPACE/lidar_navigation/install/local_setup.bash"
-for required_path in "$CODEX_DEPLOY_ROOT/setup_g1_foxy.sh" "$CODEX_SENSOR_SETUP"; do
+CODEX_SENSOR_SETUP="${G1_SENSOR_HUB_SETUP:-$CODEX_WORKSPACE/zixuan.yang-dev/install/local_setup.bash}"
+CODEX_ROS_OVERLAY="${G1_NAV_ROS_SETUP:-$CODEX_WORKSPACE/lidar_navigation/install/local_setup.bash}"
+for required_path in "$CODEX_DEPLOY_ROOT/setup_g1_foxy.sh" "$CODEX_SENSOR_SETUP" "$CODEX_ROS_OVERLAY"; do
   if [[ ! -f "$required_path" ]]; then
     echo "Missing local setup: $required_path; build this workspace first, or use --attach." >&2
     exit 1
@@ -104,19 +105,14 @@ if [[ ! -x "$CODEX_ROS_PYTHON" ]]; then
   echo "ROS Foxy Python not found: $CODEX_ROS_PYTHON" >&2
   exit 1
 fi
-if [[ "$backend" == "lightnav" && ! -f "$CODEX_ROS_OVERLAY" ]]; then
-  echo "Missing local navigation overlay: $CODEX_ROS_OVERLAY; build lidar_navigation first." >&2
-  exit 1
-fi
-# setup_g1_foxy.sh uses ROOT internally. Our paths are deliberately distinct.
+export HIKING_ROS_PYTHON="$CODEX_ROS_PYTHON"
 set +u
 source "$CODEX_DEPLOY_ROOT/setup_g1_foxy.sh" >&2
 source "$CODEX_SENSOR_SETUP" >&2
-if [[ "$backend" == "lightnav" ]]; then source "$CODEX_ROS_OVERLAY" >&2; fi
+source "$CODEX_ROS_OVERLAY" >&2
 set -u
 export PYTHONPATH="$CODEX_VLN_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export HIKING_DEPLOY_ROOT="$CODEX_DEPLOY_ROOT"
-export HIKING_ROS_PYTHON="$CODEX_ROS_PYTHON"
 export ROS_LOG_DIR="${ROS_LOG_DIR:-/tmp/longan_codex_ros_logs_${UID}}"
 mkdir -p -- "$ROS_LOG_DIR"
 CODEX_GOMP="${VLN_LIBGOMP:-/lib/aarch64-linux-gnu/libgomp.so.1}"

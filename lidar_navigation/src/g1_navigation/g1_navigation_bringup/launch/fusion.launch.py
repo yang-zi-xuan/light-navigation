@@ -46,14 +46,17 @@ def _tracker_nodes(context):
 
 def generate_launch_description():
     share = get_package_share_directory("g1_navigation_bringup")
+    lio_share = get_package_share_directory("point_lio_enhance")
     return LaunchDescription([
         DeclareLaunchArgument("actuate", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("localization", default_value="true", choices=["true", "false"]),
+        DeclareLaunchArgument("lio_config", default_value=os.path.join(lio_share, "config", "g1_lio.yaml")),
         DeclareLaunchArgument("pocket3_config", default_value=""),
         DeclareLaunchArgument("pocket4_config", default_value=""),
         OpaqueFunction(function=_pocket_nodes),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(share, "launch", "localization.launch.py")),
+            launch_arguments={"lio_config": LaunchConfiguration("lio_config")}.items(),
             condition=IfCondition(LaunchConfiguration("localization")),
         ),
         OpaqueFunction(function=_tracker_nodes),
