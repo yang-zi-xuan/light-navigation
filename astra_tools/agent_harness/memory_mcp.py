@@ -1,4 +1,4 @@
-"""Read-only MCP access to one navigation run's original records."""
+"""Read-only MCP access to navigation tasks, event logs and recorded images."""
 from __future__ import annotations
 
 import asyncio
@@ -69,7 +69,8 @@ TOOLS = {
         lambda store, **arguments: _result({"ok": True, **store.overview(**arguments)}),
     ),
     "archive_list": _archive_tool(
-        "按 `kind/cycle/source/image_id` 分页列编号。`limit=1–100`，`latest_only` 仅列最新图片总结。",
+        "按 `kind/cycle/source/image_id` 分页列编号。日志可用 `kind=journal` 或 "
+        "`source=codex/lightnav/ros_bridge` 中的单一来源筛选。`latest_only` 仅列最新图片总结。",
         {"kind": _STRING, "cycle": _INDEX, "source": _STRING, "offset": _INDEX,
          "image_id": _STRING, "latest_only": {"type": "boolean"},
          "limit": _PAGE_LIMIT},
@@ -83,7 +84,7 @@ TOOLS = {
         ["record_id"],
     ),
     "archive_read_image": _archive_tool(
-        "`image_id` 读取归档原图及来源和时间。`latest_annotation` 给出总结索引，原图与模型解读分别保留。",
+        "用 `image_id` 读取归档图片及来源和时间。旧版图片总结索引在 `latest_annotation` 中。",
         {"image_id": _STRING},
         _image_result,
         ["image_id"],

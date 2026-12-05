@@ -8,7 +8,7 @@ from typing import NamedTuple, Optional
 import uuid
 import zmq
 from .config import RGB_FRAME_SOURCES, Settings, bridge_endpoint
-from .decision_journal import safe_emit
+from .decision_journal import safe_emit, safe_emit_with_images
 from .pocket3_control import Pocket3Controller
 from .pocket4_control import Pocket4Controller
 from .ros_subscribers import RosSensorNode, ROS_AVAILABLE, SingleThreadedExecutor, rclpy
@@ -20,10 +20,14 @@ MOTION_OPS = MOTION_WRITES | {"lightnav_status", "lightnav_query"}
 CAMERA_READS = frozenset(RGB_FRAME_SOURCES) | {"pocket3_state", "pocket4_state"}
 CACHE_READS = CAMERA_READS | {"snapshot"}
 CACHE_READ_OPS = frozenset({"capabilities", "lightnav_status", "archive_information"})
+JSON_REQUEST_OPS = MOTION_OPS | CACHE_READ_OPS | CACHE_READS
 LOGGED_OPS = MOTION_WRITES | CAMERA_READS | {"archive_information"}
+TASK_LOGGED_OPS = LOGGED_OPS | {"lightnav_status", "lightnav_query", "snapshot"}
+_TASK_FIELDS = ("task_id", "task_started_at_ns", "owner_id", "source", "call_id")
 _MOTION_ARGUMENTS = {
     "lightnav_navigate": ("op", "owner_id", "instruction", "observation_token"),
     "lightnav_stop": ("op", "owner_id", "reason"),
+    "lightnav_query": ("op", "owner_id", "request_id"),
 }
 _RESULT_FIELDS = ("ok", "error", "exception")
 _ARCHIVE_ARGUMENT_FIELDS = ("observation_id", "task_id", "owner_id", "requested_ns", "returned_ns")
@@ -31,10 +35,14 @@ _ARCHIVE_RESULT_FIELDS = ("observation_id", "task_id", "status", "directory", "r
 _IMAGE_FIELDS = ("source", "image_index", "mime_type")
 _CAMERA_FIELDS = _RESULT_FIELDS + ("sensor", "device", "topic", "snapshot_id", "frame_id",
     "stamp_ns", "stamp_basis", "capture_stamp_ns", "receive_time_ns", "sequence", "age_ms", "source_age_ms",
-    "width", "height", "mime_type", "fresh", "available", "connected", "valid", "pan_deg",
+    "width", "height", "jpeg_width", "jpeg_height", "encoding", "mime_type", "freshness_limit_ms",
+    "fresh", "available", "connected", "valid", "pan_deg",
     "tilt_deg", "zoom_ratio", "observation_token", "navigation_observation_error")
 _MOTION_FIELDS = _RESULT_FIELDS + ("accepted", "cancelled", "stopped", "state", "request_id",
     "sequence", "reason", "command_outcome_unknown")
+_STATUS_FIELDS = _RESULT_FIELDS + ("model", "state", "camera_frames", "camera_window_size", "camera_source",
+    "multiview_available", "multiview_max_sync_skew_ns", "execution_mode", "active_request_id",
+    "tracking_request_id", "submitted_request_id", "inference_request_id", "model_state")
 
 
 class _RpcRequest(NamedTuple):
@@ -53,7 +61,7 @@ def _parse_request(request):
         if request.startswith("{"):
             payload = json.loads(request)
             operation = payload.get("op") if isinstance(payload, dict) else None
-            if operation in MOTION_OPS or operation in CACHE_READ_OPS:
+            if isinstance(operation, str) and operation in JSON_REQUEST_OPS:
                 return _RpcRequest(operation, payload)
     except json.JSONDecodeError:
         pass
@@ -89,7 +97,7 @@ def _archive_metadata(value, keys, image_keys):
 def _logged_arguments(request):
     if request.operation == "archive_information":
         return {"op": request.operation, **_archive_metadata(request.payload, _ARCHIVE_ARGUMENT_FIELDS, _IMAGE_FIELDS)}
-    if request.operation in MOTION_WRITES:
+    if request.operation in _MOTION_ARGUMENTS:
         arguments = _metadata(request.payload, _MOTION_ARGUMENTS[request.operation])
         tokens = request.payload.get("observation_tokens")
         if request.operation == "lightnav_navigate" and isinstance(tokens, list):
@@ -101,8 +109,20 @@ def _logged_arguments(request):
 def _logged_result(operation, response):
     if not isinstance(response, dict):
         return {}
-    if operation in MOTION_WRITES:
-        return _metadata(response, _MOTION_FIELDS)
+    if operation in MOTION_WRITES or operation == "lightnav_query":
+        result = _metadata(response, _MOTION_FIELDS)
+        if result.get("state") in {"prediction_failed", "publish_failed", "stop_unconfirmed"}:
+            # The exception text may contain a connection URL or other private details.
+            result["reason"] = result["state"]
+        return result
+    if operation == "lightnav_status":
+        result = _metadata(response, _STATUS_FIELDS)
+        for key in ("camera_sources", "multiview_sources"):
+            if isinstance(response.get(key), list):
+                result[key] = [value for value in response[key][:32] if isinstance(value, str)]
+        result["inference_error_present"] = bool(response.get("inference_error"))
+        result["multiview_config_error_present"] = bool(response.get("multiview_config_error"))
+        return result
     if operation == "archive_information":
         result = _metadata(response, _RESULT_FIELDS)
         archive = response.get("information_archive")
@@ -116,6 +136,9 @@ def _logged_result(operation, response):
     heading = response.get("view_heading")
     if isinstance(heading, dict):
         result["view_heading"] = _metadata(heading, ("body_bearing_deg",))
+    if operation == "snapshot" and isinstance(response.get("sensors"), dict):
+        result["sensors"] = {sensor: _metadata(value, _CAMERA_FIELDS)
+                             for sensor, value in response["sensors"].items() if isinstance(value, dict)}
     return result
 
 
@@ -208,13 +231,21 @@ def encode_response(request, node, navigation, pocket3, cfg, received_ns=None):
     operation = request.operation
     journal = getattr(node, "decision_journal", None)
     context = None
-    if journal is not None and operation in LOGGED_OPS:
+    trace = _metadata(request.payload or {}, _TASK_FIELDS)
+    has_task = (isinstance(trace.get("task_id"), str) and bool(trace["task_id"])
+                and type(trace.get("task_started_at_ns")) is int and trace["task_started_at_ns"] > 0)
+    if journal is not None and (operation in LOGGED_OPS or (has_task and operation in TASK_LOGGED_OPS)):
         try:
             started_ns = time.monotonic_ns()
-            context = {"call_id": uuid.uuid4().hex, "operation": operation,
+            rpc_id = uuid.uuid4().hex
+            context = {**trace, "archive_model": "ros_bridge", "rpc_id": rpc_id,
+                       "call_id": trace.get("call_id") or rpc_id, "operation": operation,
                        "arguments": _logged_arguments(request),
                        "queue_wait_ms": (round((started_ns - received_ns) / 1000000, 3)
                                          if received_ns is not None else None)}
+            request_id = (request.payload or {}).get("request_id")
+            if isinstance(request_id, str) and request_id:
+                context["request_id"] = request_id
             safe_emit(journal, "rpc.started", **context)
             handler_started_ns = time.monotonic_ns()
         except Exception:
@@ -233,9 +264,20 @@ def encode_response(request, node, navigation, pocket3, cfg, received_ns=None):
     if context is not None:
         try:
             completed_ns = time.monotonic_ns()
-            safe_emit(journal, "rpc.completed", **context, result=_logged_result(operation, response),
-                      handler_ms=round((completed_ns - handler_started_ns) / 1000000, 3),
-                      elapsed_ms=round((completed_ns - (received_ns if received_ns is not None else started_ns)) / 1000000, 3))
+            result = _logged_result(operation, response)
+            request_id = result.get("request_id")
+            if isinstance(request_id, str) and request_id:
+                context["request_id"] = request_id
+            arrival_ns = received_ns if received_ns is not None else started_ns
+            context.update(result=result, handler_ms=round((completed_ns - handler_started_ns) / 1_000_000, 3),
+                           elapsed_ms=round((completed_ns - arrival_ns) / 1_000_000, 3))
+            image = (response.get("jpeg_base64")
+                     if has_task and operation in RGB_FRAME_SOURCES and isinstance(response, dict) else None)
+            if isinstance(image, str) and image and response.get("ok") and response.get("fresh", True):
+                safe_emit_with_images(journal, "rpc.completed", (image,), **context,
+                                      observation_id=rpc_id, image_sources=[RGB_FRAME_SOURCES[operation][0]])
+            else:
+                safe_emit(journal, "rpc.completed", **context)
         except Exception:
             pass
     return encoded
@@ -327,7 +369,7 @@ def main():
     node.decision_journal_error = None
     try:
         from .decision_journal import DecisionJournal
-        node.decision_journal = DecisionJournal("ros_bridge")
+        node.decision_journal = DecisionJournal("ros_bridge", archive_model="ros_bridge")
     except Exception as exc:
         node.decision_journal_error = type(exc).__name__
     safe_emit(node.decision_journal, "bridge.started", motion_backend=cfg.motion_backend)

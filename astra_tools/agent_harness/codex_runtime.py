@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+from contextvars import ContextVar
 import json
 import os
 import time
@@ -9,10 +10,13 @@ import uuid
 
 from .codex_tools import ACTIVE_POCKET_CAMERA, validate
 from .config import RGB_CAMERA_OPERATIONS, bridge_endpoint
-from .decision_journal import DecisionJournal, safe_emit
+from .decision_journal import DecisionJournal, safe_emit, safe_emit_with_images
+from .model_projection import compact_codex_result
 
 
-JOURNALED_TOOLS = frozenset({"navigation_observe", "navigation_submit", "navigation_stop"})
+JOURNALED_TOOLS = frozenset({"navigation_observe", "navigation_submit", "navigation_query",
+                             "navigation_status", "navigation_stop"})
+_CALL_ID = ContextVar("navigation_call_id", default=None)
 
 
 def failure(error, **details):
@@ -54,6 +58,8 @@ class RobotRuntime:
         self.checkpoint = checkpoint or (lambda _: None)
         self.owner = saved.get("owner") or "codex_" + uuid.uuid4().hex
         self.task_id = saved.get("task_id") or task_id or os.getenv("LONGAN_NAVIGATION_TASK_ID") or self.owner
+        self.task_started_at_ns = saved.get("task_started_at_ns") or time.time_ns()
+        self.archive_model = "lightnav" if source == "lightnav_console" else "codex"
         self.dispatched = saved.get("dispatched", False)
         self.motion_lock = asyncio.Lock()
         self.depth = None
@@ -61,21 +67,32 @@ class RobotRuntime:
         if journal_enabled and self.journal is None and request is None:
             try:
                 component = "lightnav_console" if source == "lightnav_console" else "codex_tools"
-                self.journal = DecisionJournal(component)
+                self.journal = DecisionJournal(component, archive_model=self.archive_model)
             except Exception:
                 pass
         self.emit("runtime.started", restored=bool(saved))
 
     def emit(self, event, **fields):
-        safe_emit(self.journal, event, task_id=self.task_id, owner_id=self.owner,
-                  backend=self.backend, source=self.source, **fields)
+        safe_emit(self.journal, event, **self.task_context(), backend=self.backend,
+                  archive_model=self.archive_model, **fields)
+
+    def task_context(self):
+        return {"task_id": self.task_id, "task_started_at_ns": self.task_started_at_ns,
+                "owner_id": self.owner, "source": self.source}
 
     def export(self):
         return {"version": 1, "backend": self.backend, "owner": self.owner,
-                "task_id": self.task_id, "dispatched": self.dispatched}
+                "task_id": self.task_id, "task_started_at_ns": self.task_started_at_ns,
+                "dispatched": self.dispatched}
 
     async def rpc(self, payload, timeout_ms=4500):
         try:
+            if isinstance(payload, str):
+                payload = {"op": payload}
+            payload = {**payload, **self.task_context()}
+            call_id = _CALL_ID.get()
+            if call_id is not None:
+                payload["call_id"] = call_id
             return await asyncio.to_thread(self.request, payload, timeout_ms)
         except Exception as error:
             return failure("bridge_exception", detail=str(error), transport_unknown=True)
@@ -93,6 +110,12 @@ class RobotRuntime:
         command = (ACTIVE_POCKET_CAMERA + "_state" if source == "camera_state"
                    else RGB_CAMERA_OPERATIONS[source])
         reply = dict(await self.rpc(command, 1500))
+        if reply.get("error") in ("unknown request", "unknown_operation"):
+            # A tool client can start before the deployed bridge has been upgraded.
+            try:
+                reply = dict(await asyncio.to_thread(self.request, command, 1500))
+            except Exception:
+                pass
         image = reply.pop("jpeg_base64", None)
         mime = reply.pop("mime_type", "image/jpeg")
         frames = ([{"data": image, "mime_type": mime, "source": source}]
@@ -145,18 +168,17 @@ class RobotRuntime:
             return {**result, "scope": "this_session"}
 
     async def archive_information(self, args, data, images, requested_ns):
-        sources = {"phone", "phone_hd", "pocket3", "pocket3_hd", "pocket4", "pocket4_hd"}
         selected = [{**frame, "image_index": index} for index, frame in enumerate(images)
-                    if frame["source"] in sources]
+                    if frame.get("mime_type") in ("image/jpeg", "image/png")]
         if not selected:
             return None
         observation_id = uuid.uuid4().hex
         try:
             reply = await asyncio.wait_for(self.rpc({
                 "op": "archive_information", "observation_id": observation_id,
-                "task_id": self.task_id, "owner_id": self.owner, "tool": "navigation_observe",
+                "archive_model": self.archive_model, "tool": "navigation_observe",
                 "arguments": copy.deepcopy(args), "result": copy.deepcopy(data),
-                "requested_ns": requested_ns, "returned_ns": time.time_ns(),
+                "requested_ns": requested_ns, "returned_ns": max(requested_ns, time.time_ns()),
                 "images": selected,
             }, 800), timeout=0.8)
             description = reply.get("information_archive")
@@ -170,12 +192,39 @@ class RobotRuntime:
                     "exception": type(exc).__name__, "observation_id": observation_id}
         return {"status": "error", "error": error, "observation_id": observation_id}
 
-    async def call(self, name, args):
+    def _complete_call(self, name, args, data, images, context, returned_ns):
+        request_id = data.get("request_id") or (args.get("request_id") if isinstance(args, dict) else None)
+        if isinstance(request_id, str) and request_id:
+            context["request_id"] = request_id
+        fields = {**context, "tool": name, "result": data, "returned_ns": returned_ns,
+                  "elapsed_ms": data["elapsed_ms"], "image_count": len(images),
+                  "image_sources": [frame.get("source") for frame in images],
+                  "image_metadata": [{"source": frame.get("source"), "mime_type": frame.get("mime_type"),
+                                       "image_index": index} for index, frame in enumerate(images)]}
+        if self.source == "astra_mcp" and name == "navigation_observe":
+            projected = compact_codex_result(name, data)
+            if projected != data:
+                fields["returned_result"] = projected
+        archive = data.get("information_archive") or {}
+        if not images or archive.get("status") in ("queued", "saved"):
+            self.emit("tool.completed", **fields)
+            return
+        # The direct terminal and a failed information enqueue still keep the exact returned frames.
+        safe_emit_with_images(self.journal, "tool.completed", tuple(frame["data"] for frame in images),
+                              **self.task_context(),
+                              backend=self.backend, archive_model=self.archive_model,
+                              image_mime_types=tuple(frame["mime_type"] for frame in images), **fields)
+
+    async def call(self, name, args, *, input_id=None):
         started = self.clock()
         requested_ns = time.time_ns()
         call_id = uuid.uuid4().hex if isinstance(name, str) and name in JOURNALED_TOOLS else None
+        trace = _CALL_ID.set(call_id)
+        context = {"call_id": call_id, "requested_ns": requested_ns}
+        if input_id is not None:
+            context["input_id"] = input_id
         if call_id is not None:
-            self.emit("tool.started", call_id=call_id, tool=name, arguments=args)
+            self.emit("tool.started", tool=name, arguments=args, **context)
         images = []
         try:
             handler = validate(name, args)
@@ -188,15 +237,21 @@ class RobotRuntime:
                         data = {**data, "information_archive": archive}
             else:
                 data = result
+        except asyncio.CancelledError:
+            if call_id is not None:
+                self.emit("tool.cancelled", tool=name, elapsed_ms=round((self.clock() - started) * 1000, 2),
+                          **context)
+            raise
         except Exception as exc:
             data = failure(str(exc).split("\n")[0][:500])
+        finally:
+            _CALL_ID.reset(trace)
         data = {**data, "elapsed_ms": round((self.clock() - started) * 1000, 2)}
-        if call_id is not None:
-            request_id = data.get("request_id")
-            correlation = {"request_id": request_id} if isinstance(request_id, str) and request_id else {}
-            self.emit("tool.completed", call_id=call_id, tool=name, result=data, image_count=len(images),
-                      images=[{"source": frame.get("source"), "mime_type": frame.get("mime_type")} for frame in images],
-                      elapsed_ms=data["elapsed_ms"], **correlation)
+        if call_id is not None and self.journal is not None:
+            try:
+                self._complete_call(name, args, data, images, context, time.time_ns())
+            except Exception as exc:
+                self.emit("tool.archive_error", tool=name, error=type(exc).__name__, **context)
         return data, images
 
     async def close(self, cancel=True):

@@ -59,7 +59,7 @@ async def submit(runtime, instruction, output, shutdown, camera_source):
     runtime.emit("lightnav.console.input", input_id=input_id, instruction=instruction, camera_source=camera_source)
     result = {"outcome": "interrupted"}
     try:
-        observed, _ = await runtime.call("navigation_observe", {"sources": [camera_source]})
+        observed, _ = await runtime.call("navigation_observe", {"sources": [camera_source]}, input_id=input_id)
         if shutdown.is_set():
             return None
         observation = next(iter(observed.get("observations", ())), {})
@@ -70,7 +70,8 @@ async def submit(runtime, instruction, output, shutdown, camera_source):
             result.update(outcome="no_frame", reason=cause)
             output(f"相机 {camera_source} 当前没有可提交的画面（{cause}）。")
             return None
-        receipt, _ = await runtime.call("navigation_submit", {"instruction": instruction, "observation_tokens": [token]})
+        receipt, _ = await runtime.call("navigation_submit", {"instruction": instruction, "observation_tokens": [token]},
+                                        input_id=input_id)
         if receipt.get("accepted"):
             request_id = receipt.get("request_id")
             result.update(outcome="accepted", request_id=request_id)

@@ -156,4 +156,5 @@ class LightNavMultiviewClient:
         actions = payload.get("actions")
         if type(payload.get("seq")) is not int or payload["seq"] != 1 or not isinstance(actions, dict):
             raise RuntimeError("Invalid LightNav multiview prediction envelope")
-        return Prediction.from_actions(actions.get("actions"), payload.get("waypoint_dt_s"), payload.get("stop"))
+        return Prediction.from_actions(actions.get("actions"), payload.get("waypoint_dt_s"), payload.get("stop"),
+                                       response_metadata={"seq": payload["seq"], "rc": payload["rc"]})

@@ -47,7 +47,7 @@ async def run(args, directory, saved, checkpoint):
     if saved and saved.get("endpoint") != endpoint:
         raise ValueError("session_endpoint_changed: use a new --session")
     persist = lambda value: checkpoint({**value, "endpoint": endpoint})
-    runtime = RobotRuntime(args.backend, saved=saved, checkpoint=persist, task_id=args.session,
+    runtime = RobotRuntime(args.backend, saved=saved, checkpoint=persist,
                            source="astra_cli", journal_enabled=args.tool in JOURNALED_TOOLS)
     try:
         data, frames = await runtime.call(args.tool, json.load(sys.stdin) if args.arguments == "-" else json.loads(args.arguments))

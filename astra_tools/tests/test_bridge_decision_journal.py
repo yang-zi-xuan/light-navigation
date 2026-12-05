@@ -1,6 +1,9 @@
 """Public bridge events are observational; no ROS nodes or hardware required."""
 import copy
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -65,9 +68,33 @@ class BridgeJournalTests(unittest.TestCase):
             self.assertTrue(request({"op": "lightnav_query"})["ok"])
             self.assertEqual(request({"op": "retired_rpc", "password": "sensitive"}),
                              {"ok": False, "error": "unknown request"})
-            self.assertEqual(request({"op": "phone_image"}), {"ok": False, "error": "unknown request"})
         self.assertEqual(navigation.request.call_count, 2)
         self.assertEqual(journal.events, [])
+
+    def test_structured_camera_and_query_preserve_task_metadata_and_returned_image(self):
+        with TemporaryDirectory() as root:
+            journal = decision_journal.DecisionJournal("ros_bridge", root=root, archive_model="ros_bridge")
+            trace = {"task_id": "chat1", "task_started_at_ns": time.time_ns(), "source": "astra_mcp", "call_id": "tool1"}
+            jpeg = {"ok": True, "jpeg_base64": "YQ==", "stamp_ns": 20, "jpeg_width": 640}
+            node = SimpleNamespace(decision_journal=journal, phone_frame=lambda: jpeg)
+            navigation = SimpleNamespace(bind_frame=lambda _, frame: frame,
+                                         request=lambda _: {"ok": True, "request_id": "r", "state": "tracking"})
+            try:
+                with bridge(node=node, lidar=navigation) as request:
+                    self.assertEqual(request({"op": "phone_image", **trace})["jpeg_base64"], "YQ==")
+                    self.assertEqual(request({"op": "lightnav_query", "request_id": "r", **trace})["state"], "tracking")
+            finally:
+                self.assertTrue(journal.close())
+            task = decision_journal.task_directory(root, "ros_bridge", trace["task_id"], trace["task_started_at_ns"])
+            records = [json.loads(line) for path in task.glob("*.jsonl") for line in path.read_text().splitlines()]
+            camera, query = [row for row in records if row["event"] == "rpc.completed"]
+            self.assertEqual((camera["call_id"], query["call_id"]), ("tool1", "tool1"))
+            self.assertNotEqual(camera["rpc_id"], query["rpc_id"])
+            self.assertEqual(camera["result"]["jpeg_width"], 640)
+            self.assertEqual(camera["image_sources"], ["phone"])
+            self.assertEqual((Path(task) / camera["image_paths"][0]).read_bytes(), b"a")
+            self.assertEqual(query["request_id"], "r")
+            self.assertNotIn("YQ==", str(records))
 
     def test_queue_and_handler_time_are_separate(self):
         journal = Journal()
@@ -168,7 +195,7 @@ class BridgeJournalTests(unittest.TestCase):
                  patch.object(server.zmq.Context, "instance", return_value=MagicMock()), \
                  patch.object(server, "serve_requests", side_effect=KeyboardInterrupt):
                 server.main()
-            constructor.assert_called_once_with("ros_bridge")
+            constructor.assert_called_once_with("ros_bridge", archive_model="ros_bridge")
             node.destroy_node.assert_called_once_with()
             if broken:
                 self.assertIsNone(node.decision_journal)

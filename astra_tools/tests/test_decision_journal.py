@@ -1,4 +1,5 @@
 """The public event journal must never couple disk availability to navigation."""
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -10,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_harness import decision_journal
-from agent_harness.decision_journal import DecisionJournal, MAX_EVENT_BYTES, safe_emit, safe_emit_with_images
+from agent_harness.decision_journal import DecisionJournal, MAX_EVENT_BYTES, safe_emit, safe_emit_with_images, task_directory
 
 
 def records(root):
@@ -43,6 +44,69 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(decision_journal.default_log_dir(), Path("legacy"))
             os.environ["ASTRA_DECISION_LOG_DIR"] = "astra"
             self.assertEqual(decision_journal.default_log_dir(), Path("astra"))
+
+    def test_task_identity_and_start_time_align_across_model_and_bridge_streams(self):
+        started_ns = 1_700_000_000_000_000_123
+        first = {"task_id": "../conversation-one", "task_started_at_ns": started_ns}
+        second = {"task_id": "conversation-two", "task_started_at_ns": started_ns + 1}
+        runtime = self.journal(archive_model="codex")
+        bridge = self.journal(archive_model="ros_bridge")
+        runtime.emit("tool.completed", **first)
+        runtime.emit("runtime.started", **second)
+        bridge.emit("bridge.started")
+        bridge.emit("lightnav.inference.finished", archive_model="lightnav", **first)
+        bridge.emit("lightnav.tracker.report", **first)
+        self.assertTrue(runtime.close())
+        self.assertTrue(bridge.close())
+
+        tasks = {}
+        for model in ("codex", "lightnav", "ros_bridge"):
+            directory = task_directory(self.root, model, **first)
+            self.assertRegex(directory.name, r"^2023-11-15_06-13-20_[0-9a-f]{12}$")
+            self.assertEqual(directory.parent, self.root / model)
+            task, = records(directory)
+            self.assertEqual(task["archive_model"], model)
+            self.assertEqual(task["task_id"], first["task_id"])
+            self.assertEqual(task["task_started_at_ns"], started_ns)
+            tasks[model] = directory.name
+        self.assertEqual(len(set(tasks.values())), 1)
+        self.assertNotEqual(task_directory(self.root, "codex", **second).name, tasks["codex"])
+        self.assertEqual(records(task_directory(self.root, "codex", **second))[0]["event"], "runtime.started")
+        self.assertEqual(records(self.root / "ros_bridge" / "_service")[0]["event"], "bridge.started")
+
+    def test_task_rotation_keeps_other_tasks_and_matches_image_types_to_paths(self):
+        started_ns = 1_700_000_000_000_000_123
+        first = {"task_id": "first", "task_started_at_ns": started_ns}
+        second = {"task_id": "second", "task_started_at_ns": started_ns}
+        journal = self.journal(archive_model="codex", max_files=1, max_part_image_bytes=12)
+        jpeg, png = b"jpeg", b"png-preview"
+        self.assertTrue(journal.emit_with_images("observation", (jpeg,), observation_id="first-view", **first))
+        self.assertTrue(journal.emit_with_images("observation", (jpeg,), call_id="another-call", **second))
+        self.assertTrue(journal.emit_with_images("observation", (jpeg, b64encode(png).decode("ascii")),
+                            observation_id="second-view", image_mime_types=("image/jpeg", "image/png"), **first))
+        self.assertTrue(journal.close())
+
+        first_dir = task_directory(self.root, "codex", **first)
+        first_row, = records(first_dir)
+        self.assertEqual(first_row["observation_id"], "second-view")
+        self.assertEqual(first_row["image_mime_types"], ["image/jpeg", "image/png"])
+        paths = [first_dir / relative for relative in first_row["image_paths"]]
+        self.assertEqual([path.suffix for path in paths], [".jpg", ".png"])
+        self.assertEqual(tuple(path.read_bytes() for path in paths), (jpeg, png))
+        self.assertEqual(set(path for path in first_dir.rglob("*") if path.suffix in {".jpg", ".png"}), set(paths))
+        second_dir = task_directory(self.root, "codex", **second)
+        second_row, = records(second_dir)
+        self.assertEqual(second_row["call_id"], "another-call")
+        self.assertEqual((second_dir / second_row["image_paths"][0]).read_bytes(), jpeg)
+
+    def test_bad_base64_keeps_return_metadata_without_writing_an_image(self):
+        journal = self.journal()
+        journal.emit_with_images("observation", ("bad!base64",), observation_id="view", result={"ok": True})
+        self.assertTrue(journal.close())
+        row, = records(self.root)
+        self.assertEqual(row["result"], {"ok": True})
+        self.assertEqual(row["image_archive_status"], "invalid_images")
+        self.assertNotIn("image_paths", row)
 
     def test_concurrent_events_keep_unique_monotonic_sequences_and_correlation(self):
         journal = self.journal()
@@ -132,12 +196,12 @@ class JournalTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         save = journal._save_images
 
-        def blocked_save(directory, images):
+        def blocked_save(directory, images, mime_types):
             self.assertIs(images, first)
             self.assertIs(threading.current_thread(), journal._worker)
             entered.set()
             release.wait(2)
-            save(directory, images)
+            save(directory, images, mime_types)
 
         first = (b"first",)
         with patch.object(journal, "_save_images", side_effect=blocked_save):
@@ -283,8 +347,8 @@ class JournalTests(unittest.TestCase):
         def partial_append(line):
             if not damaged.is_set():
                 damaged.set()
-                journal._path.write_bytes(line[:15])
-                journal._repair_position = 0
+                journal._part.path.write_bytes(line[:15])
+                journal._part.repair_position = 0
                 raise OSError("short write")
             original(line)
 

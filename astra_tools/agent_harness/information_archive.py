@@ -18,10 +18,11 @@ import time
 from PIL import Image
 
 from .archive_directories import _atomic_write, _safe_name, default_archive_dir, task_directories
+from .decision_journal import default_log_dir, task_directory
 
 
-SOURCES = frozenset({"phone", "phone_hd", "pocket3", "pocket3_hd", "pocket4", "pocket4_hd"})
-MIME_TYPE = "image/jpeg"
+SOURCES = frozenset({"phone", "phone_hd", "pocket3", "pocket3_hd", "pocket4", "pocket4_hd", "color", "depth"})
+IMAGE_FORMATS = {"image/jpeg": (".jpg", "JPEG"), "image/png": (".png", "PNG")}
 OBSERVATION_TOOL = "navigation_observe"
 
 
@@ -31,6 +32,7 @@ class InformationArchive:
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(name + " must be a positive integer")
         self.root = Path(root if root is not None else default_archive_dir()).expanduser().absolute()
+        self.decision_root = Path(root if root is not None else default_log_dir()).expanduser().absolute()
         self._directories = task_directories(self.root)
         self.max_jobs, self.max_bytes, self.max_completed = max_jobs, max_bytes, max_completed
         self._condition = threading.Condition()
@@ -62,6 +64,16 @@ class InformationArchive:
             task_id = payload.get("task_id")
             if not isinstance(task_id, str) or not task_id or len(task_id) > 4096:
                 return self._error("invalid_task_id", observation_id)
+            archive_model = payload.get("archive_model")
+            if archive_model is not None:
+                if archive_model not in ("codex", "lightnav"):
+                    return self._error("invalid_archive_model", observation_id)
+                task_path = task_directory(self.decision_root, archive_model, task_id,
+                                           payload.get("task_started_at_ns"))
+                if task_path.name == "_service":
+                    return self._error("invalid_task_timestamp", observation_id)
+            else:
+                task_path = self._directories.directory_for(task_id)
             if payload.get("tool") not in (OBSERVATION_TOOL, "robot_observe"):
                 return self._error("unsupported_information_tool", observation_id)
             if not isinstance(payload.get("arguments"), dict) or not isinstance(payload.get("result"), dict):
@@ -83,7 +95,7 @@ class InformationArchive:
             indices = set()
             for frame in frames:
                 if (not isinstance(frame, dict) or frame.get("source") not in SOURCES or
-                        frame.get("mime_type") != MIME_TYPE or not isinstance(frame.get("data"), str)):
+                        frame.get("mime_type") not in IMAGE_FORMATS or not isinstance(frame.get("data"), str)):
                     return self._error("invalid_information_image", observation_id)
                 index = frame.get("image_index")
                 if isinstance(index, bool) or not isinstance(index, int) or index < 0 or index in indices:
@@ -93,11 +105,11 @@ class InformationArchive:
             stamp = payload["returned_ns"]
             date = datetime.fromtimestamp(stamp // 1000000000, timezone.utc).strftime("%Y%m%dT%H%M%S")
             basename = "{}.{:09d}Z_{}".format(date, stamp % 1000000000, _safe_name(observation_id))
-            directory = self._directories.directory_for(task_id) / "提取信息"
+            directory = task_path / "提取信息"
             descriptions = [{"source": frame["source"], "image_index": frame["image_index"],
                              "mime_type": frame["mime_type"], "status": "queued",
                              "path": str(directory / (basename + "_{:02d}_{}".format(
-                                 frame["image_index"], frame["source"]) + ".jpg"))}
+                                 frame["image_index"], frame["source"]) + IMAGE_FORMATS[frame["mime_type"]][0]))}
                             for frame in frames]
             description = {"status": "queued", "observation_id": observation_id, "task_id": task_id,
                            "directory": str(directory), "record_path": str(directory / (basename + ".json")),
@@ -166,11 +178,12 @@ class InformationArchive:
     def _save(self, job):
         payload = job["payload"]
         description = copy.deepcopy(job["description"])
-        try:
-            self._directories.persist(payload["task_id"], _atomic_write)
-        except Exception as exc:
-            description.update(status="error", error="archive_record_write_failed", exception=type(exc).__name__)
-            return description
+        if payload.get("archive_model") is None:
+            try:
+                self._directories.persist(payload["task_id"], _atomic_write)
+            except Exception as exc:
+                description.update(status="error", error="archive_record_write_failed", exception=type(exc).__name__)
+                return description
         record = {"version": 2, "kind": "information", "observation_id": payload["observation_id"],
                   "task_id": payload["task_id"], "owner_id": payload.get("owner_id"),
                   "tool": OBSERVATION_TOOL, "arguments": payload["arguments"], "result": payload["result"],
@@ -178,12 +191,15 @@ class InformationArchive:
                   "enqueued_ns": job["enqueued_ns"],
                   "timestamp_semantics": "Request/archive times are not sensor capture times; original capture metadata remains in result.",
                   "images": description["images"]}
+        for key in ("archive_model", "task_started_at_ns", "call_id", "source"):
+            if key in payload:
+                record[key] = payload[key]
         failed = False
         for frame, details in zip(payload["images"], description["images"]):
             try:
                 raw = base64.b64decode(frame["data"], validate=True)
                 with Image.open(io.BytesIO(raw)) as image:
-                    if image.format != "JPEG":
+                    if image.format != IMAGE_FORMATS[details["mime_type"]][1]:
                         raise ValueError("image format differs from declared MIME type")
                     details.update(width=image.width, height=image.height)
                     image.verify()

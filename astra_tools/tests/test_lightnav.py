@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
-from agent_harness.decision_journal import DecisionJournal
+from agent_harness.decision_journal import DecisionJournal, task_directory
 from agent_harness.lightnav import LightNavClient, LightNavNavigation, Pose2D, Prediction
 
 
@@ -51,10 +51,11 @@ class ClientTest(unittest.TestCase):
         return patcher.start()
 
     def response(self, status=200):
-        response = BytesIO(json.dumps({"choices": [{"message": {
-            "content": json.dumps({"waypoints": [[0.2, 0.1, 0.3]] * 10,
-                                   "waypoint_dt_s": 0.12, "stop": False})
-        }}]}).encode("utf-8"))
+        response = BytesIO(json.dumps({"id": "reply1", "usage": {"total_tokens": 42}, "choices": [{
+            "finish_reason": "stop", "message": {"reasoning_content": "hidden", "content": json.dumps({
+                "waypoints": [[0.2, 0.1, 0.3]] * 10, "waypoint_dt_s": 0.12, "stop": False,
+            })},
+        }]}).encode("utf-8"))
         response.status = status
         response.reason = "fixture status"
         response.headers = {"Location": "https://other.invalid/"} if status == 302 else {}
@@ -91,6 +92,8 @@ class ClientTest(unittest.TestCase):
                          ["data:image/jpeg;base64,YQ==", "data:image/jpeg;base64,Yg=="])
         self.assertEqual(len(result.waypoints), 10)
         self.assertEqual(result.waypoint_dt_s, 0.12)
+        self.assertEqual(result.response_metadata,
+                         {"id": "reply1", "finish_reason": "stop", "usage": {"total_tokens": 42}})
         client.close()
         connection.close.assert_called_once()
 
@@ -554,13 +557,15 @@ class SchedulingTest(unittest.TestCase):
         self.enable_multiview()
         calibrated_frames = (b"color snapshot", b"phone snapshot")
         rolling_frames = (b"live color", b"live phone")
+        context = {"task_id": "session", "task_started_at_ns": time.time_ns()}
         with tempfile.TemporaryDirectory() as root:
             journal = DecisionJournal("test_multiview", root=root)
             try:
                 with patch.object(self.navigator, "_journal", journal):
                     self.assertTrue(self.navigator.bind_observation("phone", "phone", 10, calibrated_frames[1], 103))
                     self.assertTrue(self.navigator.bind_observation("color", "color", 11, calibrated_frames[0], 100))
-                    request_id = self.navigator.navigate("door", ["phone", "color"])["request_id"]
+                    request_id = self.navigator.navigate("door", ["phone", "color"], **context,
+                                                         source="astra_mcp", call_id="call1")["request_id"]
                     self.assertEqual(self.calls.get(timeout=2)[1], calibrated_frames)
                     self.answers.put(FORWARD)
                     self.assertEqual(self.trajectories.get(timeout=2).request_id, request_id)
@@ -575,21 +580,33 @@ class SchedulingTest(unittest.TestCase):
             finally:
                 self.assertTrue(journal.close())
 
-            records = [json.loads(line) for path in Path(root).glob("*.jsonl")
+            model_root = task_directory(root, "lightnav", **context)
+            bridge_root = task_directory(root, "ros_bridge", **context)
+            self.assertEqual(model_root.name, bridge_root.name)
+            records = [json.loads(line) for path in model_root.glob("*.jsonl")
                        for line in path.read_text(encoding="utf-8").splitlines()]
+            bridge_records = [json.loads(line) for path in bridge_root.glob("*.jsonl")
+                              for line in path.read_text(encoding="utf-8").splitlines()]
             started = [event for event in records if event["event"] == "lightnav.inference.started"]
             finished = [event for event in records if event["event"] == "lightnav.inference.finished"]
             self.assertEqual(len(finished), 2)
             self.assertEqual([row["attempt_id"] for row in finished], [row["attempt_id"] for row in started])
             self.assertEqual([row["outcome"] for row in finished], ["success", "error"])
             self.assertEqual(finished[0]["waypoints"], [[point.x, point.y, point.yaw] for point in FORWARD.waypoints])
+            self.assertEqual(finished[0]["position_kind"], "model_prediction")
             self.assertNotIn("waypoints", finished[1])
+            feedback = next(row for row in bridge_records if row["event"] == "ros_bridge.tracker.feedback")
+            self.assertEqual(feedback["attempt_id"], finished[0]["attempt_id"])
+            self.assertEqual(feedback["position_kind"], "open_loop_reference")
+            self.assertIsNone(feedback["measured_position"])
             for row, images, stamps in zip(finished, (calibrated_frames, rolling_frames), ([100, 103], [201, 200])):
                 self.assertEqual(row["request_id"], request_id)
                 self.assertEqual(row["camera_sources"], ["color", "phone"])
+                self.assertEqual(row["image_sources"], row["camera_sources"])
                 self.assertEqual(row["frame_capture_stamps_ns"], stamps)
+                self.assertEqual((row["source"], row["call_id"], row["instruction"]), ("astra_mcp", "call1", "door"))
                 self.assertEqual(row["image_archive_status"], "saved")
-                self.assertEqual(tuple((Path(root) / path).read_bytes() for path in row["image_paths"]), images)
+                self.assertEqual(tuple((model_root / path).read_bytes() for path in row["image_paths"]), images)
 
     def test_inference_failure_is_sanitized_without_changing_ui_error(self):
         self.frames(1, 8)
@@ -641,16 +658,17 @@ class SchedulingTest(unittest.TestCase):
                         self.answers.put(FORWARD)
                         self.trajectories.get(timeout=1)
                         self.assertTrue(self.navigator.stop("operator")["stopped"])
-                    self.assertFalse(any(Path(root).glob("*.jsonl")))
+                    self.assertFalse(any(Path(root).rglob("*.jsonl")))
                 finally:
                     release.set()
                     self.assertTrue(journal.close())
-            records = [json.loads(line) for path in Path(root).glob("*.jsonl")
+            records = [json.loads(line) for path in Path(root).rglob("*.jsonl")
                        for line in path.read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any(event.get("state") == "stopped" for event in records))
             finished = next(event for event in records if event["event"] == "lightnav.inference.finished")
             self.assertEqual(finished["image_archive_status"], "saved")
-            self.assertEqual([(Path(root) / path).read_bytes() for path in finished["image_paths"]], [b"8"])
+            model_root = Path(root) / "lightnav" / "_service"
+            self.assertEqual([(model_root / path).read_bytes() for path in finished["image_paths"]], [b"8"])
 
     def test_publish_failure_logs_generation_and_preserves_public_error(self):
         public_reason = "private transport diagnostics"

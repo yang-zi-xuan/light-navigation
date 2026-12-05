@@ -62,15 +62,16 @@ class Backend:
 
     def request(self, payload, timeout_ms=0):
         self.calls.append(copy.deepcopy(payload))
-        if payload == "pocket4_state":
+        operation = payload["op"]
+        if operation == "pocket4_state":
             return {"ok": True, "sensor": "pocket4_state", "pan_deg": 30.0}
-        if payload in ("pocket4_image", "pocket4_image_hd"):
+        if operation in ("pocket4_image", "pocket4_image_hd"):
             self.frames += 1
             stamp = time.time_ns()
             return {"ok": True, "fresh": True, "stamp_ns": stamp, "jpeg_width": 640, "jpeg_height": 360,
                     "jpeg_base64": base64.b64encode(b"frame%d" % self.frames).decode(), "mime_type": "image/jpeg",
                     "gimbal": {"ok": True, "pan_deg": 30.0}}
-        if isinstance(payload, dict) and payload.get("op") == "archive_information":
+        if operation == "archive_information":
             return {"ok": True, "information_archive": {"status": "queued"}}
         return {"ok": False, "error": "unexpected"}
 

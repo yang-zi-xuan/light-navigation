@@ -25,7 +25,8 @@ class FakeBridge:
 
     def __call__(self, request, timeout_ms):
         self.requests.append(request)
-        if request == self.observation_op:
+        operation = request["op"]
+        if operation == self.observation_op:
             if self.on_observe is not None:
                 self.on_observe()
             self.observations += 1
@@ -36,7 +37,6 @@ class FakeBridge:
             else:
                 frame["observation_token"] = token
             return frame
-        operation = request["op"]
         if operation == "archive_information":
             return {"ok": True, "information_archive": {"status": "queued"}}
         if operation == "lightnav_navigate":
@@ -70,6 +70,9 @@ class CapturedJournal:
 
     def emit(self, event, **fields):
         self.events.append({"event": event, **fields})
+
+    def emit_with_images(self, event, images, **fields):
+        self.emit(event, archived_images=images, **fields)
 
     def close(self, timeout):
         self.closed = True
@@ -105,14 +108,13 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.operations(), [
             "phone_image", "lightnav_navigate", "lightnav_status", "lightnav_query", "lightnav_stop",
         ])
-        self.assertEqual(bridge.request_for("lightnav_navigate"), {
-            "op": "lightnav_navigate", "owner_id": runtime.owner,
-            "observation_tokens": ["phone-frame"], "instruction": instruction,
-        })
-        self.assertEqual(bridge.request_for("lightnav_query"), {
-            "op": "lightnav_query", "owner_id": runtime.owner, "request_id": "fixture-request",
-        })
-        self.assertEqual(bridge.request_for("lightnav_stop")["owner_id"], runtime.owner)
+        navigate = bridge.request_for("lightnav_navigate")
+        self.assertEqual(navigate["observation_tokens"], ["phone-frame"])
+        self.assertEqual(navigate["instruction"], instruction)
+        self.assertEqual(bridge.request_for("lightnav_query")["request_id"], "fixture-request")
+        for request in bridge.requests:
+            self.assertEqual({key: request[key] for key in runtime.task_context()}, runtime.task_context())
+            self.assertTrue(request["call_id"])
         receipts = "\n".join(messages)
         self.assertIn("fixture-request", receipts)
         self.assertIn("tracking", receipts)
@@ -130,7 +132,11 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recorded_result["request_id"], "fixture-request")
         completed = [event for event in journal.events if event["event"] == "tool.completed"]
         self.assertEqual([event["tool"] for event in completed],
-                         ["navigation_observe", "navigation_submit", "navigation_stop"])
+                         ["navigation_observe", "navigation_submit", "navigation_status", "navigation_query",
+                          "navigation_stop"])
+        self.assertEqual(completed[0]["input_id"], completed[1]["input_id"])
+        self.assertEqual(completed[0]["archived_images"], ("YQ==",))
+        self.assertEqual(completed[0]["archive_model"], "lightnav")
         self.assertEqual(completed[1]["request_id"], "fixture-request")
         self.assertTrue(journal.closed)
 
@@ -190,15 +196,9 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
         ])
         submissions = [request for request in bridge.requests
                        if isinstance(request, dict) and request["op"] == "lightnav_navigate"]
-        self.assertEqual(submissions, [
-            {"op": "lightnav_navigate", "owner_id": runtime.owner,
-             "observation_tokens": ["frame-1"], "instruction": first},
-            {"op": "lightnav_navigate", "owner_id": runtime.owner,
-             "observation_tokens": ["frame-2"], "instruction": second},
-        ])
-        self.assertEqual(bridge.request_for("lightnav_query"), {
-            "op": "lightnav_query", "owner_id": runtime.owner, "request_id": "fixture-request-2",
-        })
+        self.assertEqual([(request["observation_tokens"], request["instruction"]) for request in submissions],
+                         [(["frame-1"], first), (["frame-2"], second)])
+        self.assertEqual(bridge.request_for("lightnav_query")["request_id"], "fixture-request-2")
 
     async def test_selected_camera_is_used_instead_of_the_phone(self):
         bridge = FakeBridge(token="color-frame", observation_op="realsense_color")
@@ -299,7 +299,7 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RuntimeSourceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_astra_observations_still_archive_and_polling_or_unknown_tools_do_not_log(self):
+    async def test_astra_archives_observations_and_logs_polling_but_not_unknown_tools(self):
         for source in ("astra_cli", "astra_mcp"):
             with self.subTest(source=source):
                 bridge = FakeBridge()
@@ -319,6 +319,10 @@ class RuntimeSourceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(bridge.request_for("archive_information")["tool"], "navigation_observe")
                 self.assertEqual([(event["event"], event.get("tool")) for event in journal.events], [
                     ("runtime.started", None),
+                    ("tool.started", "navigation_status"),
+                    ("tool.completed", "navigation_status"),
+                    ("tool.started", "navigation_query"),
+                    ("tool.completed", "navigation_query"),
                     ("tool.started", "navigation_observe"),
                     ("tool.completed", "navigation_observe"),
                 ])

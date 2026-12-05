@@ -37,17 +37,21 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 
 ## 自动归档和导航日志
 
-程序自动将 Astra 观测的胸前手机和 Pocket 4 图像归入 `.runtime/navigation_maps/<任务>/提取信息/`。导航日志由后台线程写入 `.runtime/decision_logs/`，格式为 JSONL。队列满或写入失败时累计丢失计数，导航继续运行。可用 `ASTRA_DECISION_LOG_DIR` 设置日志目录，已有 `LONGAN_DECISION_LOG_DIR` 配置继续有效。
+新任务默认写入 `.runtime/decision_logs/<来源>/<任务目录>/`。任务目录以北京时间的实际会话启动时间命名，格式为 `YYYY-MM-DD_HH-MM-SS_<任务短标识>`。同一任务在各来源目录下使用同一个目录名、`task_id` 和 `task_started_at_ns`。可通过 `ASTRA_DECISION_LOG_DIR` 设置根目录，已有 `LONGAN_DECISION_LOG_DIR` 配置继续有效。
 
-| 文件前缀 | 内容 |
+使用自定义目录时，为工具桥、导航客户端和归档查询服务设置同一个绝对路径。
+
+| 来源目录 | 保存内容 |
 | --- | --- |
-| `codex_tools-` | Astra 的观测、导航提交与停止回执 |
-| `lightnav_console-` | 直连终端的指令、提交结果与停止回执，含取图失败的指令 |
-| `ros_bridge-` | LightNav 推理尝试、实际输入图片、帧时间戳、耗时、航点、换轨和执行回执 |
+| `codex/` | Astra 工具的调用参数、结果、回执和返回的相机图像。图片与详细取图记录位于任务目录下的 `提取信息/`。 |
+| `lightnav/` | 直连终端的指令、取图、提交和停止回执，以及模型的实际输入图、帧时间戳、响应、耗时和预测航点。 |
+| `ros_bridge/` | 桥接请求与回执、下发航点、换轨和执行状态。开环参考位置和存在新鲜定位数据时的实测位置分别标记。 |
 
-用 `request_id` 关联提交、推理和执行事件。每轮的 `lightnav.inference.finished` 记录用 `attempt_id` 标识该次推理，包含模型返回的航点和输入图片的 `image_paths`。路径相对于日志目录，顺序与帧时间戳一致。图片随对应的 JSONL 分片轮转，`image_archive_status` 记录图片归档结果。
+每次新的导航 MCP 会话或 `./astra lightnav` 进程对应一个任务。宿主复用同一 MCP 连接时，该连接内的工具调用会继续写入同一任务。`./astra call --session` 会复用该会话文件记录的任务。工具桥的服务事件归入 `_service/`。
 
-操作员可读取原目录，或按需用 `bash astra mcp archive` 启动独立的只读历史查询服务。该服务支持当前归档和旧版 SQLite 归档，可通过 `ASTRA_TASK_ARCHIVE_ROOT` 设置归档目录，已有 `VLN_MEMORY_DIR` 和 `VLN_MEMORY_TASK_ID` 配置继续有效。Codex 和 Claude Code 的对话记录见[对话自动归档](../operations/conversation_archive/README.md)。
+JSONL 日志由后台线程写入。用 `call_id` 关联工具调用和桥接回执，用 `request_id` 查同一条指令的提交、推理和执行事件，用 `attempt_id` 查单轮推理。`archive_model` 标记记录来源。`lightnav.inference.finished` 中的 `image_paths` 相对于该 JSONL 所在的任务目录，顺序和该轮帧时间戳一致。日志附带的图片随对应 JSONL 分片轮转，`image_archive_status` 记录归档结果。队列满或写入失败时累计丢失计数，导航继续运行。历史平铺日志可直接在 `.runtime/decision_logs/*.jsonl` 查看。
+
+可直接查看文件，也可用 `./astra mcp archive` 启动只读历史查询服务。`archive_overview` 列出任务，`archive_list` 用 `source` 筛选单个来源，`archive_read` 分页读取记录原文，`archive_read_image` 返回归档图片。服务也可读取原有 `.runtime/navigation_maps/` 中的观测及旧版 SQLite。`ASTRA_TASK_ARCHIVE_ROOT` 可指定旧版归档根目录，已有 `VLN_MEMORY_DIR` 和 `VLN_MEMORY_TASK_ID` 配置继续有效。Codex 和 Claude Code 的对话记录见[对话自动归档](../operations/conversation_archive/README.md)。
 
 ## 开环执行和停止
 

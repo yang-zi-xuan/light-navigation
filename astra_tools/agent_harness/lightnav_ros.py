@@ -124,10 +124,26 @@ class LightNavRosBridge:
         if type(generation) is not int:
             return
         with self.publish_lock:
-            request_id = self.generations.get(generation)
-        if request_id:
-            self.navigation.update_tracker_status({**value, "request_id": request_id,
-                                                   "trajectory_sequence": generation})
+            curve = self.generations.get(generation)
+        if curve is not None:
+            status = {**value, "request_id": curve.request_id, "trajectory_sequence": generation}
+            if curve.archive_context.get("task_id") and value.get("has_path") is True:
+                position = self._cached_position()
+                if position is not None:
+                    status["measured_position"] = position
+            self.navigation.update_tracker_status(status)
+
+    def _cached_position(self):
+        try:
+            fix = self.node.gps_fix()
+            if isinstance(fix, dict) and fix.get("ok") is True:
+                return {"source": "phone_gps", **{key: fix[key] for key in (
+                    "coordinate_system", "latitude", "longitude", "altitude", "altitude_unit", "stamp_ns",
+                    "receive_time_ns", "fix_age_ms", "position_covariance", "position_covariance_type",
+                ) if key in fix}}
+        except Exception:
+            pass
+        return None
 
     def on_manual_status(self, message):
         try:
@@ -192,12 +208,18 @@ class LightNavRosBridge:
             path.waypoint_dt_s = curve.waypoint_dt_s
             self.last_command_stamp = command_stamp
             self.last_generation = curve.sequence
-            self.generations[curve.sequence] = curve.request_id
+            self.generations[curve.sequence] = curve
             if len(self.generations) > 64:
                 self.generations.popitem(last=False)
             self.trajectory.publish(path)
             safe_emit(getattr(self.node, "decision_journal", None), "lightnav.request.state",
-                      request_id=curve.request_id, generation=curve.sequence, state="published")
+                      archive_model="ros_bridge", request_id=curve.request_id, attempt_id=curve.attempt_id,
+                      generation=curve.sequence, state="published", topic="/minco_trajectory",
+                      command_stamp_ns=command_stamp, frame_stamp_ns=curve.stamp_ns,
+                      waypoint_source="lightnav", waypoint_frame=path.header.frame_id,
+                      waypoint_dt_s=curve.waypoint_dt_s,
+                      waypoints=[[point.x, point.y, point.yaw] for point in curve.waypoints],
+                      **curve.archive_context)
 
     def cancel_tracker(self):
         with self.publish_lock:
@@ -231,7 +253,9 @@ class LightNavRosBridge:
             tokens = payload.get("observation_tokens")
             if "observation_tokens" not in payload and "observation_token" in payload:
                 tokens = [payload["observation_token"]]
-            result = self.navigation.navigate(payload["instruction"], tokens)
+            context = {key: payload[key] for key in ("task_id", "task_started_at_ns", "source", "call_id")
+                       if key in payload}
+            result = self.navigation.navigate(payload["instruction"], tokens, **context)
             request_id = result.get("request_id")
             if request_id:
                 self.request_owners[request_id] = owner

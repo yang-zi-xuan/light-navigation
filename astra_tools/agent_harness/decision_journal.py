@@ -5,7 +5,10 @@ inference images. This module does not inspect reasoning or credentials. Only
 the daemon writer touches the filesystem. Queue or disk failures must never
 change whether a robot command is sent or cause a command to be retried.
 """
-from datetime import datetime, timezone
+from base64 import b64decode
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import math
 import os
@@ -16,27 +19,61 @@ import shutil
 import tempfile
 import threading
 import time
+from typing import Optional
 import uuid
 
 
 MAX_EVENT_BYTES = 64 * 1024
 MAX_QUEUED_IMAGE_BYTES = 32 * 1024 * 1024
 MAX_PART_IMAGE_BYTES = 64 * 1024 * 1024
-_MAX_IMAGES_PER_ATTEMPT = 64
+_MAX_IMAGES_PER_EVENT = 64
 _CONTENT_BYTES = MAX_EVENT_BYTES - 2048
 _REDACTED = "[redacted]"
 _OMITTED = "[omitted image/binary data]"
 _RESERVED = frozenset(("schema_version", "timestamp_ns", "timestamp", "event", "seq",
                        "stream_id", "component", "pid", "journal_health"))
-_IMAGE_FIELDS = frozenset(("image_paths", "image_archive_status"))
+_IMAGE_FIELDS = frozenset(("image_paths", "image_archive_status", "image_mime_types"))
 _CORRELATION_KEYS = frozenset(("call_id", "request_id", "command_id", "task_id", "owner_id",
                                "snapshot_id", "observation_id", "input_id", "attempt_id", "tool",
-                               "phase", "source"))
+                               "phase", "source", "archive_model", "task_started_at_ns"))
+_ARCHIVE_MODELS = ("codex", "lightnav", "ros_bridge")
+_ARCHIVE_TIMEZONE = timezone(timedelta(hours=8))
+_IMAGE_BATCH_KEYS = ("attempt_id", "observation_id", "call_id")
+_PRIORITY_FIELDS = ("archive_model", "task_id", "task_started_at_ns") + _IMAGE_BATCH_KEYS
+_IMAGE_EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png"}
+_IMAGE_BATCH_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 
 
 def default_log_dir():
     return Path(os.environ.get("ASTRA_DECISION_LOG_DIR") or os.environ.get("LONGAN_DECISION_LOG_DIR") or
                 (Path(__file__).absolute().parents[2] / ".runtime" / "decision_logs"))
+
+
+def task_directory(root, model, task_id=None, task_started_at_ns=None):
+    """Share a real task start time and directory name across logging processes."""
+    if model not in _ARCHIVE_MODELS:
+        raise ValueError("unknown archive model")
+    directory = Path(root) / model
+    if not isinstance(task_id, str) or not task_id or type(task_started_at_ns) is not int or task_started_at_ns <= 0:
+        return directory / "_service"
+    try:
+        date = datetime.fromtimestamp(task_started_at_ns // 1000000000, _ARCHIVE_TIMEZONE)
+    except (OverflowError, OSError, ValueError):
+        return directory / "_service"
+    digest = hashlib.sha256(task_id.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+    return directory / (date.strftime("%Y-%m-%d_%H-%M-%S") + "_" + digest)
+
+
+def _image_name(index, mime_type):
+    return "{:02d}{}".format(index, _IMAGE_EXTENSIONS[mime_type])
+
+
+def _image_batch_id(fields):
+    for key in _IMAGE_BATCH_KEYS:
+        value = fields.get(key)
+        if isinstance(value, str) and _IMAGE_BATCH_ID.fullmatch(value):
+            return value
+    return None
 
 
 class _Snapshot:
@@ -163,15 +200,26 @@ def _bounded_record(record):
     return reduced, _encode(reduced)
 
 
+@dataclass
+class _TaskParts:
+    path: Path
+    index: int = 0
+    paths: list = field(default_factory=list)
+    size: int = 0
+    image_bytes: int = 0
+    repair_position: Optional[int] = None
+
+
 class DecisionJournal:
-    """One process-local stream, retained as at most ``max_files`` JSONL files.
+    """One process-local stream with up to ``max_files`` JSONL parts per task.
 
     Each JSONL part owns its referenced images. Metadata and images have
     separate byte targets for rotation. A single event exceeding a smaller
     target occupies its own part. Health events expose loss.
     """
     def __init__(self, component, root=None, max_queue=512, max_bytes=16 * 1024 * 1024, max_files=8, *,
-                 max_queued_image_bytes=MAX_QUEUED_IMAGE_BYTES, max_part_image_bytes=MAX_PART_IMAGE_BYTES):
+                 max_queued_image_bytes=MAX_QUEUED_IMAGE_BYTES, max_part_image_bytes=MAX_PART_IMAGE_BYTES,
+                 archive_model=None):
         for name, value in (("max_queue", max_queue), ("max_bytes", max_bytes), ("max_files", max_files),
                             ("max_queued_image_bytes", max_queued_image_bytes),
                             ("max_part_image_bytes", max_part_image_bytes)):
@@ -179,7 +227,10 @@ class DecisionJournal:
                 raise ValueError(name + " must be a positive integer")
         if not isinstance(component, str) or not component:
             raise ValueError("component must be a nonempty string")
+        if archive_model is not None and archive_model not in _ARCHIVE_MODELS:
+            raise ValueError("unknown archive model")
         self.component = component[:128]
+        self.archive_model = archive_model
         self.root = Path(root if root is not None else default_log_dir()).expanduser().absolute()
         self.pid = os.getpid()
         self.stream_id = uuid.uuid4().hex
@@ -187,14 +238,11 @@ class DecisionJournal:
         self._prefix = "{}-{}-{}".format(safe_component, self.pid, self.stream_id)
         self.max_bytes, self.max_files = max_bytes, max_files
         self.max_queued_image_bytes, self.max_part_image_bytes = max_queued_image_bytes, max_part_image_bytes
-        self._index = 0
-        self._path = self.root / (self._prefix + ".000000.jsonl")
-        self._paths = []
+        directory = task_directory(self.root, archive_model) if archive_model else self.root
+        self._part = _TaskParts(directory / (self._prefix + ".000000.jsonl"))
+        self._streams = {directory: self._part}
         self._file = None
-        self._size = 0
-        self._part_image_bytes = 0
         self._pending_image_bytes = 0
-        self._repair_position = None
         self._queue = queue.Queue(maxsize=max_queue)
         self._lock = threading.Lock()
         self._closed = False
@@ -209,6 +257,10 @@ class DecisionJournal:
 
     def _record_locked(self, event, fields):
         self._seq += 1
+        if fields.get("archive_model") not in _ARCHIVE_MODELS:
+            fields.pop("archive_model", None)
+            if self.archive_model:
+                fields["archive_model"] = self.archive_model
         fields.update(schema_version=1, timestamp_ns=time.time_ns(), event=event, seq=self._seq,
                       stream_id=self.stream_id, component=self.component, pid=self.pid)
         return fields
@@ -218,27 +270,36 @@ class DecisionJournal:
         return self._emit(event, fields)
 
     def emit_with_images(self, event, images, **fields):
-        """Keep references to immutable JPEGs in the same order as the event sources."""
-        attempt = fields.get("attempt_id")
-        valid = (type(images) is tuple and 0 < len(images) <= _MAX_IMAGES_PER_ATTEMPT
-                 and all(type(image) is bytes and image for image in images)
-                 and isinstance(attempt, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", attempt))
-        return self._emit(event, fields, images if valid else (), None if valid else "invalid_images")
+        """Enqueue ordered JPEG/PNG payloads as raw bytes or base64 strings."""
+        mime_types = fields.get("image_mime_types")
+        valid = (type(images) is tuple and 0 < len(images) <= _MAX_IMAGES_PER_EVENT
+                 and all((type(image) is bytes or type(image) is str and image.isascii()) and image for image in images)
+                 and _image_batch_id(fields) is not None
+                 and (mime_types is None or isinstance(mime_types, (list, tuple))
+                      and len(mime_types) == len(images)
+                      and all(isinstance(mime, str) and mime in _IMAGE_EXTENSIONS for mime in mime_types)))
+        if not valid:
+            return self._emit(event, fields, image_status="invalid_images")
+        return self._emit(event, fields, images=images,
+                          mime_types=tuple(mime_types) if mime_types is not None else ("image/jpeg",) * len(images))
 
-    def _emit(self, event, fields, images=(), image_status=None):
+    def _emit(self, event, fields, images=(), mime_types=(), image_status=None):
         try:
             if not isinstance(event, str) or not event:
                 raise ValueError("invalid event")
             snapshot = _Snapshot()
-            clean = snapshot.take(fields)
+            context = {key: fields[key] for key in _PRIORITY_FIELDS if key in fields}
+            clean = snapshot.take({**context, **fields})
             for key in _RESERVED | _IMAGE_FIELDS:
                 clean.pop(key, None)
             if snapshot.truncated or len(event) > 128:
                 clean["truncated"] = True
             if snapshot.redacted or snapshot.omitted:
                 clean["sanitization"] = {"redacted_fields": snapshot.redacted, "omitted_fields": snapshot.omitted}
-            if images and "attempt_id" not in clean:
+            if images and _image_batch_id(clean) is None:
                 images, image_status = (), "invalid_images"
+            if images:
+                clean["image_mime_types"] = mime_types
             image_bytes = sum(map(len, images))
             with self._lock:
                 record = self._record_locked(event[:128], clean)
@@ -266,7 +327,7 @@ class DecisionJournal:
 
     def status(self):
         with self._lock:
-            return {"path": str(self._path), "stream_id": self.stream_id, "component": self.component,
+            return {"path": str(self._part.path), "stream_id": self.stream_id, "component": self.component,
                     "pid": self.pid, "dropped": self._dropped, "write_errors": self._write_errors,
                     "pending": self._queue.qsize() + self._active, "closed": self._closed,
                     "pending_image_bytes": self._pending_image_bytes,
@@ -281,24 +342,40 @@ class DecisionJournal:
         self._worker.join(max(0, timeout))
         return not self._worker.is_alive()
 
+    def _select_task(self, record):
+        model = record.get("archive_model")
+        directory = (task_directory(self.root, model, record.get("task_id"), record.get("task_started_at_ns"))
+                     if model else self.root)
+        if directory == self._part.path.parent:
+            return
+        self._close_file()
+        with self._lock:
+            if directory not in self._streams:
+                self._streams[directory] = _TaskParts(directory / (self._prefix + ".000000.jsonl"))
+            self._part = self._streams[directory]
+
+    def _close_file(self):
+        if self._file is not None:
+            stream, self._file = self._file, None
+            stream.close()
+
     def _prepare_part(self, line_bytes, image_bytes=0):
-        self.root.mkdir(parents=True, exist_ok=True)
-        if self._repair_position is not None:
-            with open(str(self._path), "r+b") as repair:
-                repair.truncate(self._repair_position)
-            self._size = self._repair_position
-            self._repair_position = None
-        metadata_limit = self._size + line_bytes > self.max_bytes
-        image_limit = image_bytes and self._part_image_bytes + image_bytes > self.max_part_image_bytes
-        if self._size and (metadata_limit or image_limit):
-            if self._file is not None:
-                self._file.close()
-                self._file = None
-            self._index += 1
+        part = self._part
+        part.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if part.repair_position is not None:
+            with open(str(part.path), "r+b") as repair:
+                repair.truncate(part.repair_position)
+            part.size = part.repair_position
+            part.repair_position = None
+        metadata_limit = part.size + line_bytes > self.max_bytes
+        image_limit = image_bytes and part.image_bytes + image_bytes > self.max_part_image_bytes
+        if part.size and (metadata_limit or image_limit):
+            self._close_file()
+            part.index += 1
             with self._lock:
-                self._path = self.root / (self._prefix + ".{:06d}.jsonl".format(self._index))
-            self._size = 0
-            self._part_image_bytes = 0
+                part.path = part.path.parent / (self._prefix + ".{:06d}.jsonl".format(part.index))
+            part.size = 0
+            part.image_bytes = 0
 
     @staticmethod
     def _remove_tree(path):
@@ -308,22 +385,22 @@ class DecisionJournal:
             pass
 
     def _append_line(self, line):
-        """Worker only. Recover a partial write before appending another JSON line."""
-        self._prepare_part(len(line))
+        """Append to the part already selected by the worker."""
+        part = self._part
         if self._file is None:
-            descriptor = os.open(str(self._path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            descriptor = os.open(str(part.path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             self._file = os.fdopen(descriptor, "ab", buffering=0)
-            if self._path not in self._paths:
-                self._paths.append(self._path)
+            if not part.paths or part.path != part.paths[-1]:
+                part.paths.append(part.path)
         # Retry failed pruning before writing further data, bounding retained files.
-        while len(self._paths) > self.max_files:
+        while len(part.paths) > self.max_files:
             try:
-                self._paths[0].unlink()
+                part.paths[0].unlink()
             except FileNotFoundError:
                 pass
-            self._remove_tree(self._paths[0].with_suffix(".images"))
-            self._paths.pop(0)
-        offset = self._size
+            self._remove_tree(part.paths[0].with_suffix(".images"))
+            part.paths.pop(0)
+        offset = part.size
         try:
             remaining = memoryview(line)
             while remaining:
@@ -331,25 +408,25 @@ class DecisionJournal:
                 if not written:
                     raise OSError("short journal write")
                 remaining = remaining[written:]
-            self._size += len(line)
+            part.size += len(line)
         except Exception:
-            self._repair_position = offset
+            part.repair_position = offset
             raise
 
     def _image_directory(self, record):
-        name = "{}-{}".format(record["seq"], record["attempt_id"])
-        return self._path.with_suffix(".images") / name
+        name = "{}-{}".format(record["seq"], _image_batch_id(record))
+        return self._part.path.with_suffix(".images") / name
 
-    def _image_paths(self, directory, count):
-        return [(directory / ("{:02d}.jpg".format(index))).relative_to(self.root).as_posix()
-                for index in range(1, count + 1)]
+    def _image_paths(self, directory, mime_types):
+        return [(directory / _image_name(index, mime)).relative_to(self._part.path.parent).as_posix()
+                for index, mime in enumerate(mime_types, start=1)]
 
-    def _save_images(self, directory, images):
+    def _save_images(self, directory, images, mime_types):
         directory.parent.mkdir(mode=0o700, exist_ok=True)
         pending = Path(tempfile.mkdtemp(prefix=".pending-", dir=str(directory.parent)))
         try:
-            for index, image in enumerate(images, start=1):
-                path = pending / ("{:02d}.jpg".format(index))
+            for index, (image, mime) in enumerate(zip(images, mime_types), start=1):
+                path = pending / _image_name(index, mime)
                 descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(descriptor, "wb") as stream:
                     if stream.write(image) != len(image):
@@ -386,10 +463,23 @@ class DecisionJournal:
     def _write(self, record, health_only=False, images=(), image_bytes=0):
         saved = None
         try:
+            self._select_task(record)
+            if any(type(image) is str for image in images):
+                try:
+                    images = tuple(b64decode(image, validate=True) if type(image) is str else image for image in images)
+                except ValueError:
+                    images = ()
+                if not images or not all(images):
+                    self._image_lost()
+                    images = ()
+                    record["image_archive_status"] = "invalid_images"
+                else:
+                    image_bytes = sum(map(len, images))
             if images:
                 directory = self._image_directory(record)
+                mime_types = record["image_mime_types"]
                 record["image_archive_status"] = "saved"
-                record["image_paths"] = self._image_paths(directory, len(images))
+                record["image_paths"] = self._image_paths(directory, mime_types)
             record, line, health = self._format_record(record, health_only)
             if images and "image_paths" not in record:
                 self._image_lost()
@@ -400,9 +490,9 @@ class DecisionJournal:
                     self._prepare_part(len(line), image_bytes)
                     target = self._image_directory(record)
                     if target != directory:
-                        record["image_paths"] = self._image_paths(target, len(images))
+                        record["image_paths"] = self._image_paths(target, mime_types)
                         record, line, health = self._format_record(record, health_only)
-                    self._save_images(target, images)
+                    self._save_images(target, images, mime_types)
                     saved = target
                 except OSError as exc:
                     self._image_lost(exc)
@@ -415,6 +505,8 @@ class DecisionJournal:
                 self._last_error = type(exc).__name__
             return False
         try:
+            if saved is None:
+                self._prepare_part(len(line))
             self._append_line(line)
         except Exception as exc:
             if saved is not None:
@@ -427,15 +519,13 @@ class DecisionJournal:
                 if not health_only:
                     self._dropped += 1
                 self._last_error = type(exc).__name__
-            if self._file is not None:
-                try:
-                    self._file.close()
-                except Exception:
-                    pass
-                self._file = None
+            try:
+                self._close_file()
+            except Exception:
+                pass
             return False
         if saved is not None:
-            self._part_image_bytes += image_bytes
+            self._part.image_bytes += image_bytes
         with self._lock:
             self._reported = health
         return True
@@ -474,12 +564,10 @@ class DecisionJournal:
                         self._pending_image_bytes -= image_bytes
                     self._queue.task_done()
         finally:
-            if self._file is not None:
-                try:
-                    self._file.close()
-                except Exception:
-                    pass
-                self._file = None
+            try:
+                self._close_file()
+            except Exception:
+                pass
 
 
 def safe_emit(journal, event, **fields):
@@ -491,7 +579,7 @@ def safe_emit(journal, event, **fields):
 
 
 def safe_emit_with_images(journal, event, images, **fields):
-    """Archive exact inference JPEGs when supported by the journal."""
+    """Archive exact image bytes when supported by the journal."""
     try:
         archive = getattr(journal, "emit_with_images", None)
         return safe_emit(journal, event, **fields) if archive is None else bool(archive(event, images, **fields))

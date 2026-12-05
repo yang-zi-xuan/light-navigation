@@ -32,7 +32,7 @@ class ToolSchemaTests(unittest.TestCase):
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_observe_submit_query_and_cli_restore(self):
         def request(payload, _timeout):
-            if payload == "phone_image":
+            if payload["op"] == "phone_image":
                 return {"ok": True, "stamp_ns": 15, "observation_token": "sample", "jpeg_base64": "YQ=="}
             if payload["op"] == "archive_information":
                 self.assertEqual(payload["images"][0]["data"], "YQ==")
@@ -97,7 +97,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         from agent_harness.codex_mcp import create_server
 
         def request(payload, _timeout):
-            if payload == "phone_image":
+            if payload["op"] == "phone_image":
                 return {"ok": True, "observation_token": "sample", "jpeg_base64": "YQ=="}
             if payload["op"] == "archive_information":
                 return {"ok": True, "information_archive": {"status": "queued"}}
@@ -231,14 +231,18 @@ class BridgeTests(unittest.TestCase):
         bridge.generations = OrderedDict()
         bridge.node = Mock()
         bridge.node.get_clock().now.return_value.nanoseconds = 2_000_000_010
+        context = {"task_id": "chat1", "task_started_at_ns": 123, "source": "astra_mcp"}
         curve = LightNavTrajectory(
             request_id="nav1", sequence=1, stamp_ns=10,
             waypoints=tuple(Pose2D(i, -i, i / 10) for i in range(1, 11)),
-            waypoint_dt_s=.15,
+            waypoint_dt_s=.15, archive_context=context, attempt_id="attempt1",
         )
         bridge.publish(curve)
         bridge.node.decision_journal.emit.assert_called_once_with(
-            "lightnav.request.state", request_id="nav1", generation=1, state="published")
+            "lightnav.request.state", archive_model="ros_bridge", request_id="nav1", attempt_id="attempt1",
+            generation=1, state="published", topic="/minco_trajectory", command_stamp_ns=2_000_000_010,
+            frame_stamp_ns=10, waypoint_source="lightnav", waypoint_frame="g1_base_link", waypoint_dt_s=.15,
+            waypoints=[[i, -i, i / 10] for i in range(1, 11)], **context)
         path = bridge.trajectory.publish.call_args.args[0]
         self.assertEqual(path.header.stamp.sec, 2)
         self.assertEqual(path.header.stamp.nanosec, 10)
@@ -250,6 +254,16 @@ class BridgeTests(unittest.TestCase):
         bridge.on_tracker_status(SimpleNamespace(data=json.dumps(payload)))
         bridge.navigation.update_tracker_status.assert_called_once_with(
             {**payload, "request_id": "nav1", "trajectory_sequence": 1})
+        bridge.node.gps_fix.assert_not_called()
+
+        position = {"coordinate_system": "WGS84", "latitude": 12.34, "longitude": 56.78, "stamp_ns": 100}
+        bridge.node.gps_fix.return_value = {"ok": True, **position}
+        active = {**payload, "reason": "waypoint_tracking", "has_path": True, "progress_m": .25}
+        bridge.on_tracker_status(SimpleNamespace(data=json.dumps(active)))
+        bridge.navigation.update_tracker_status.assert_called_with({
+            **active, "request_id": "nav1", "trajectory_sequence": 1,
+            "measured_position": {"source": "phone_gps", **position},
+        })
 
 
 if __name__ == "__main__":

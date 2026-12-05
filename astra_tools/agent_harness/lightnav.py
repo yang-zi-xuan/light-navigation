@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import gzip
 from http.client import HTTPException, HTTPSConnection, RemoteDisconnected
 import json
@@ -34,6 +34,11 @@ _CANCEL_REASONS = {
     "lightnav_tracker_cancel_unavailable", "lightnav_tracker_cancel_timeout",
     "lightnav_tracker_cancel_failed", "tracker_unavailable", "stop_unconfirmed",
 }
+_PREDICTION_VALIDATION_ERRORS = {
+    "invalid LightNav timing or stop field",
+    "LightNav must return ten waypoints",
+    "invalid LightNav waypoint",
+}
 
 
 @dataclass(frozen=True)
@@ -48,15 +53,24 @@ class Prediction:
     waypoints: tuple[Pose2D, ...]
     waypoint_dt_s: float
     stop: bool
+    response_metadata: Optional[dict] = field(default=None, compare=False, repr=False)
 
     @classmethod
     def from_response(cls, value):
-        content = value["choices"][0]["message"]["content"]
-        data = json.loads(content)
-        return cls.from_actions(data["waypoints"], data["waypoint_dt_s"], data["stop"])
+        choice = value["choices"][0]
+        data = json.loads(choice["message"]["content"])
+        metadata = {key: value[key] for key in ("id", "model", "created") if type(value.get(key)) in (str, int)}
+        if isinstance(choice.get("finish_reason"), str):
+            metadata["finish_reason"] = choice["finish_reason"]
+        usage = value.get("usage")
+        if isinstance(usage, dict):
+            metadata["usage"] = {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                                 if type(usage.get(key)) is int}
+        return cls.from_actions(data["waypoints"], data["waypoint_dt_s"], data["stop"],
+                                response_metadata=metadata)
 
     @classmethod
-    def from_actions(cls, waypoints, waypoint_dt_s, stop):
+    def from_actions(cls, waypoints, waypoint_dt_s, stop, *, response_metadata=None):
         if not _number(waypoint_dt_s) or waypoint_dt_s <= 0 or type(stop) is not bool:
             raise ValueError("invalid LightNav timing or stop field")
         if not isinstance(waypoints, (list, tuple)) or len(waypoints) != HORIZON:
@@ -64,7 +78,7 @@ class Prediction:
         for point in waypoints:
             if not isinstance(point, (list, tuple)) or len(point) != 3 or not all(_number(item) for item in point):
                 raise ValueError("invalid LightNav waypoint")
-        return cls(tuple(Pose2D(*point) for point in waypoints), float(waypoint_dt_s), stop)
+        return cls(tuple(Pose2D(*point) for point in waypoints), float(waypoint_dt_s), stop, response_metadata)
 
 
 def _number(value):
@@ -81,6 +95,10 @@ def _failure_log_details(failure):
     details = {"error_type": type(cause).__name__}
     if isinstance(cause, HTTPError) and type(cause.code) is int and 100 <= cause.code <= 599:
         details["http_status"] = cause.code
+    elif isinstance(cause, json.JSONDecodeError):
+        details["json_error_position"] = {"line": cause.lineno, "column": cause.colno, "offset": cause.pos}
+    elif isinstance(cause, ValueError) and str(cause) in _PREDICTION_VALIDATION_ERRORS:
+        details["validation_error"] = str(cause)
     return details
 
 
@@ -181,6 +199,8 @@ class LightNavTrajectory:
     stamp_ns: int
     waypoints: tuple[Pose2D, ...]
     waypoint_dt_s: float
+    archive_context: dict = field(default_factory=dict, compare=False, repr=False)
+    attempt_id: Optional[str] = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -205,6 +225,7 @@ class _Task:
     request_id: str
     instruction: str
     first_frames: tuple[_Frame, ...]
+    archive_context: dict
 
     @property
     def sources(self):
@@ -230,6 +251,7 @@ class LightNavNavigation:
         self._latest_frames = {}
         self._observations = OrderedDict()
         self._receipts = OrderedDict()
+        self._request_contexts = {}
         self._publish = publish
         self._cancel_tracker = cancel_tracker
         self._http_client = LightNavClient() if predict is None else None
@@ -294,7 +316,8 @@ class LightNavNavigation:
             return "multiview_capture_skew_exceeded"
         return None
 
-    def navigate(self, instruction, observation_tokens):
+    def navigate(self, instruction, observation_tokens, *, task_id=None, task_started_at_ns=None,
+                 source=None, call_id=None):
         instruction = instruction.strip()
         if not instruction:
             return {"ok": False, "reason": "empty_instruction"}
@@ -326,7 +349,15 @@ class LightNavNavigation:
             if self._desired and (self._tracking is None or self._desired.request_id != self._tracking.request_id):
                 self._receipt(self._desired.request_id, "superseded", log_reason="request_replaced",
                               log_generation=self._request_generation(self._desired.request_id))
-            task = _Task(uuid.uuid4().hex, instruction, frames)
+            context = {}
+            if isinstance(task_id, str) and task_id and type(task_started_at_ns) is int and task_started_at_ns > 0:
+                context.update(task_id=task_id, task_started_at_ns=task_started_at_ns)
+            if isinstance(source, str) and source:
+                context["source"] = source
+            if isinstance(call_id, str) and call_id:
+                context["call_id"] = call_id
+            task = _Task(uuid.uuid4().hex, instruction, frames, context)
+            self._request_contexts[task.request_id] = context
             self._desired = task
             self._last_sent_stamps = None
             self._prediction_error = None
@@ -335,15 +366,18 @@ class LightNavNavigation:
             return receipt
 
     def _log_state(self, request_id, state, *, generation=None, reason=None):
+        model = "lightnav" if state in {"pending", "predicting", "prediction_failed"} else "ros_bridge"
         safe_emit(self._journal, "lightnav.request.state", request_id=request_id, state=state,
-                  generation=generation, reason=reason)
+                  generation=generation, reason=reason, archive_model=model,
+                  **self._request_contexts.get(request_id, {}))
 
     def _receipt(self, request_id, state, *, log_generation=None, log_reason=None, **extra):
         receipt = {"ok": True, "request_id": request_id, "state": state, **extra}
         self._receipts[request_id] = receipt
         self._receipts.move_to_end(request_id)
         if len(self._receipts) > 128:
-            self._receipts.popitem(last=False)
+            expired, _ = self._receipts.popitem(last=False)
+            self._request_contexts.pop(expired, None)
         self._log_state(request_id, state, generation=extra.get("sequence", log_generation), reason=log_reason)
         return dict(receipt)
 
@@ -455,6 +489,10 @@ class LightNavNavigation:
             if receipt.get("state") in {"stopped", "stop_unconfirmed"}:
                 return
             candidate, tracking = self._submitted, self._tracking
+            for trajectory in (candidate, tracking):
+                if trajectory and (request_id, sequence) == (trajectory.request_id, trajectory.sequence):
+                    self._log_tracker_feedback(trajectory, status)
+                    break
             if candidate and (request_id, sequence) == (candidate.request_id, candidate.sequence):
                 if not status.get("has_path") and not elapsed:
                     return
@@ -471,6 +509,18 @@ class LightNavNavigation:
                 self._tracking = None
                 self._receipt(tracking.request_id, "completed", sequence=tracking.sequence,
                               log_reason="trajectory_elapsed", reason="trajectory_elapsed")
+
+    def _log_tracker_feedback(self, trajectory, status):
+        metrics = {key: status[key] for key in (
+            "has_goal", "has_path", "mode", "reason", "progress_m", "reference_yaw", "command_vx_m_s",
+            "command_vy_m_s", "command_yaw_rad_s", "speed_limit_m_s",
+        ) if key in status}
+        safe_emit(self._journal, "ros_bridge.tracker.feedback", archive_model="ros_bridge",
+                  request_id=trajectory.request_id, attempt_id=trajectory.attempt_id,
+                  generation=trajectory.sequence, position_kind="open_loop_reference",
+                  reference_frame="g1_base_link", measured_position=status.get("measured_position"),
+                  feedback=metrics,
+                  **trajectory.archive_context)
 
     def _pending(self):
         task = self._desired
@@ -507,12 +557,17 @@ class LightNavNavigation:
             attempt = None
             if self._journal is not None:
                 attempt = {
-                    "request_id": task.request_id, "attempt_id": uuid.uuid4().hex, "model": MODEL_NAME,
+                    **task.archive_context, "archive_model": "lightnav", "request_id": task.request_id,
+                    "attempt_id": uuid.uuid4().hex, "model": MODEL_NAME,
                     "camera_source": frames[0].source if len(frames) == 1 else None,
-                    "camera_sources": list(task.sources), "frame_count": len(frames),
+                    "camera_sources": list(task.sources), "image_sources": list(task.sources),
+                    "frame_count": len(frames),
                     "frame_stamps_ns": [frame.stamp_ns for frame in frames],
                     "frame_capture_stamps_ns": [frame.capture_stamp_ns for frame in frames],
+                    "transport": "https" if len(frames) == 1 else "websocket",
                 }
+                if task.archive_context.get("task_id"):
+                    attempt["instruction"] = task.instruction
                 safe_emit(self._journal, "lightnav.inference.started", **attempt)
             started_ns = time.monotonic_ns() if attempt is not None else None
             error = None
@@ -548,13 +603,17 @@ class LightNavNavigation:
                             self._log_state(task.request_id, "prediction_failed", generation=generation,
                                             reason="prediction_failed")
                     continue
-                self._commit(task, max(frame.stamp_ns for frame in frames), prediction)
+                self._commit(task, max(frame.stamp_ns for frame in frames), prediction,
+                             attempt_id=attempt["attempt_id"] if attempt else None)
 
     def _log_prediction(self, attempt, prediction, failure_details, elapsed_ms, outdated, images):
         result = failure_details or {}
         if isinstance(prediction, Prediction):
             result.update(waypoints=[[point.x, point.y, point.yaw] for point in prediction.waypoints],
-                          waypoint_dt_s=prediction.waypoint_dt_s, stop=prediction.stop)
+                          waypoint_dt_s=prediction.waypoint_dt_s, stop=prediction.stop,
+                          waypoint_frame="g1_base_link", position_kind="model_prediction")
+            if prediction.response_metadata:
+                result["response_metadata"] = prediction.response_metadata
         safe_emit_with_images(self._journal, "lightnav.inference.finished", images, **attempt, **result,
                               elapsed_ms=elapsed_ms, outcome="error" if prediction is None else "success",
                               outdated=outdated)
@@ -565,7 +624,7 @@ class LightNavNavigation:
                 return trajectory.sequence
         return None
 
-    def _commit(self, task, stamp_ns, prediction):
+    def _commit(self, task, stamp_ns, prediction, *, attempt_id=None):
         if prediction.stop:
             reply = self._cancel()
             with self._ready:
@@ -585,7 +644,8 @@ class LightNavNavigation:
             return
         self._sequence += 1
         trajectory = LightNavTrajectory(task.request_id, self._sequence, stamp_ns,
-                                        prediction.waypoints, prediction.waypoint_dt_s)
+                                        prediction.waypoints, prediction.waypoint_dt_s,
+                                        task.archive_context, attempt_id)
         with self._ready:
             previous = self._submitted
             self._submitted = trajectory

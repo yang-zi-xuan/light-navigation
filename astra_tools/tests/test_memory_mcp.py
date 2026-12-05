@@ -1,4 +1,5 @@
 import base64
+import hashlib
 from io import BytesIO
 import json
 import os
@@ -111,6 +112,7 @@ class HistoricalArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(archive_root.name)
         environment = patch.dict(os.environ, {
             "ASTRA_TASK_ARCHIVE_ROOT": str(self.root),
+            "ASTRA_DECISION_LOG_DIR": str(self.root / "decision-logs"),
             "VLN_MEMORY_TASK_ID": "",
             "VLN_MEMORY_DIR": "",
         })
@@ -167,6 +169,85 @@ class HistoricalArchiveTests(unittest.IsolatedAsyncioTestCase):
         metadata, images = await self.read("archive_read_image", task_id=task["task_id"], image_id=row["image_ids"][0])
         self.assertEqual(metadata["source"], "phone")
         self.assertEqual(base64.b64decode(images[0].data), image)
+
+    async def test_journal_history_groups_models_and_observations_by_task(self):
+        task_id = "conversation-with-navigation"
+        started_at = 1796478121000000000
+        suffix = hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:12]
+        folder = f"2026-12-05_21-42-01_{suffix}"
+        png = BytesIO()
+        Image.new("L", (3, 2), 37).save(png, format="PNG")
+        original_png = png.getvalue()
+
+        def save_observation(directory, observation_id, returned_ns):
+            directory.mkdir(parents=True)
+            (directory / "depth.png").write_bytes(original_png)
+            record = {
+                "kind": "information", "observation_id": observation_id, "task_id": task_id,
+                "task_started_at_ns": started_at, "returned_ns": returned_ns, "tool": "navigation_observe",
+                "images": [{"source": "depth", "mime_type": "image/png", "image_index": 0,
+                            "path": str(directory / "depth.png"), "status": "saved"}],
+            }
+            (directory / "observation.json").write_text(json.dumps(record), encoding="utf-8")
+
+        root = self.root / "decision-logs"
+        save_observation(root / "codex" / folder / "提取信息", "observation-new", started_at + 1)
+        save_observation(self.root / "old-task-folder" / "提取信息", "observation-old", started_at - 1)
+        events = {}
+        for sequence, (model, event) in enumerate((
+            ("codex", "tool.completed"), ("lightnav", "lightnav.inference.finished"),
+            ("ros_bridge", "lightnav.request.state"),
+        ), start=2):
+            directory = root / model / folder
+            directory.mkdir(parents=True, exist_ok=True)
+            record = {"task_id": task_id, "task_started_at_ns": started_at, "timestamp_ns": started_at + sequence,
+                      "request_id": "request-1", "archive_model": model, "seq": sequence, "stream_id": f"stream-{model}",
+                      "event": event}
+            if model in ("codex", "lightnav"):
+                (directory / "part.images").mkdir()
+                (directory / "part.images" / "01.png").write_bytes(original_png)
+                record.update(image_archive_status="saved", image_paths=["part.images/01.png"],
+                              image_mime_types=["image/png"])
+            if model == "codex":
+                record["images"] = [{"source": "depth", "mime_type": "image/png", "image_index": 0}]
+            if model == "lightnav":
+                record.update(image_sources=["depth"], frame_stamps_ns=[58])
+            events[model] = json.dumps(record)
+            (directory / "part.jsonl").write_text(events[model] + "\n" + '{"incomplete":', encoding="utf-8")
+
+        overview, _ = await self.read("archive_overview")
+        self.assertEqual(overview["tasks"], [{
+            "task_id": task_id, "name": folder, "format": "journal", "models": ["codex", "lightnav", "ros_bridge"],
+            "task_started_at_ns": started_at,
+        }])
+        recent, _ = await self.read("archive_overview", task_id=task_id)
+        self.assertEqual(recent["counts"], {"records": 5, "images": 4, "by_kind": {"information": 2, "journal": 3}})
+        listing, _ = await self.read("archive_list", task_id="old-task-folder", source="lightnav")
+        row, = listing["records"]
+        self.assertEqual((row["event"], row["archive_model"], row["request_id"]),
+                         ("lightnav.inference.finished", "lightnav", "request-1"))
+        logged, _ = await self.read("archive_read", task_id=folder, record_id=row["record_id"])
+        self.assertEqual(logged["text"], events["lightnav"])
+        image, content = await self.read("archive_read_image", task_id=folder, image_id=row["image_ids"][0])
+        self.assertEqual((image["archive_model"], image["source"], image["stamp_ns"]), ("lightnav", "depth", 58))
+        self.assertEqual(content[0].model_dump(by_alias=True)["mimeType"], "image/png")
+        self.assertEqual(base64.b64decode(content[0].data), original_png)
+        image, content = await self.read("archive_read_image", task_id=folder, image_id="observation-new:0")
+        self.assertEqual(image["archive_model"], "codex")
+        self.assertEqual(base64.b64decode(content[0].data), original_png)
+        image, _ = await self.read("archive_read_image", task_id=folder, image_id="journal:stream-codex:2:0")
+        self.assertEqual(image["source"], "depth")
+
+        # A journal path is local to its task, even when it looks like an archived image.
+        directory = root / "lightnav" / folder
+        (directory.parent / "other.png").write_bytes(original_png)
+        record = json.loads(events["lightnav"])
+        record.update(seq=99, image_paths=["../other.png"])
+        (directory / "other.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+        invalid = await memory_mcp.call_tool(None, SimpleNamespace(name="archive_read_image", arguments={
+            "task_id": task_id, "image_id": "journal:stream-lightnav:99:0",
+        }))
+        self.assertTrue(invalid.is_error)
 
 
 if __name__ == "__main__":

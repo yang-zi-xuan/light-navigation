@@ -14,6 +14,7 @@ from PIL import Image
 
 from agent_harness.codex_runtime import RobotRuntime
 from agent_harness.codex_tools import catalogue
+from agent_harness.decision_journal import DecisionJournal, task_directory
 from agent_harness.information_archive import InformationArchive
 from agent_harness.ros_sensor_bridge import dispatch_request
 
@@ -60,11 +61,14 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         payload, timeout = calls[0]
         self.assertEqual(payload["tool"], "navigation_observe")
         self.assertEqual(timeout, 800)
-        self.assertEqual([f["source"] for f in payload["images"]], ["phone", "phone_hd"])
-        self.assertEqual([f["image_index"] for f in payload["images"]], [0, 2])
+        self.assertEqual([f["source"] for f in payload["images"]], ["phone", "depth", "phone_hd"])
+        self.assertEqual([f["image_index"] for f in payload["images"]], [0, 1, 2])
         self.assertEqual(payload["result"], before_data)
         self.assertEqual(payload["arguments"], before_args)
         self.assertEqual(payload["task_id"], "task-one")
+        self.assertEqual(payload["task_started_at_ns"], runtime.task_started_at_ns)
+        self.assertEqual(payload["archive_model"], "codex")
+        self.assertTrue(payload["call_id"])
         self.assertGreater(payload["requested_ns"], 0)
         self.assertGreaterEqual(payload["returned_ns"], payload["requested_ns"])
         self.assertEqual((args, original, frames, images), (before_args, before_data, before_frames, before_frames))
@@ -82,8 +86,8 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0][0]["result"]["observations"][1]["error"], "timeout")
         self.assertEqual(result["information_archive"]["status"], "queued")
 
-    async def test_no_images_or_unrelated_images_do_not_enqueue(self):
-        for frames in ([], [picture("depth")], [picture("color")]):
+    async def test_no_images_or_unsupported_format_do_not_enqueue(self):
+        for frames in ([], [picture("color", mime="image/gif")]):
             runtime, calls = self.runtime()
             runtime.observe = AsyncMock(return_value=({"ok": True}, frames))
             data, returned = await runtime.call("navigation_observe", {"sources": ["depth"]})
@@ -153,6 +157,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             restored.observe = AsyncMock(return_value=({"ok": True}, [picture("phone")]))
             await restored.call("navigation_observe", {"sources": ["phone"]})
             self.assertEqual(calls[-1][0]["task_id"], "task-one")
+            self.assertEqual(calls[-1][0]["task_started_at_ns"], first["task_started_at_ns"])
             self.assertEqual(calls[-1][0]["owner_id"], "rotated-owner")
 
 
@@ -160,18 +165,34 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         calls = []
         def request(payload, timeout_ms):
             calls.append(copy.deepcopy(payload))
-            if payload == "phone_image":
+            if payload["op"] == "phone_image":
                 return {"ok": True, "fresh": True, "jpeg_base64": "cGhvbmU=", "stamp_ns": 999}
             if isinstance(payload, dict) and payload.get("op") == "archive_information":
                 return {"ok": True, "information_archive": {"status": "queued"}}
             return {"ok": True, "execution_mode": "open_loop"}
         runtime = RobotRuntime(request=request)
         data, frames = await runtime.call("navigation_observe", {"sources": ["phone"]})
-        self.assertEqual(calls.count("phone_image"), 1)
-        self.assertEqual([p["op"] for p in calls if isinstance(p, dict)], ["archive_information"])
+        self.assertEqual([p["op"] for p in calls], ["phone_image", "archive_information"])
+        self.assertEqual(calls[0]["call_id"], calls[1]["call_id"])
         self.assertEqual(frames[0]["data"], "cGhvbmU=")
         self.assertEqual(data["observations"][0]["stamp_ns"], 999)
 
+    async def test_old_bridge_camera_protocol_falls_back_after_unsupported_response(self):
+        requests = []
+
+        def request(payload, _timeout):
+            requests.append(payload)
+            if isinstance(payload, dict):
+                return {"ok": False, "error": "unknown request"}
+            self.assertEqual(payload, "phone_image")
+            return {"ok": True, "jpeg_base64": "cGhvbmU="}
+
+        runtime = RobotRuntime(request=request, archive_observations=False)
+        result, images = await runtime.call("navigation_observe", {"sources": ["phone"]})
+        self.assertTrue(result["ok"])
+        self.assertEqual(images[0]["source"], "phone")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0]["op"], "phone_image")
 
     async def test_pocket_reads_save_exact_camera_images_beside_phone_images(self):
         encoded = {}
@@ -186,8 +207,8 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             try:
                 def request(payload, timeout_ms):
                     calls.append(copy.deepcopy(payload))
-                    if isinstance(payload, str) and payload in commands:
-                        source = commands[payload]
+                    if payload["op"] in commands:
+                        source = commands[payload["op"]]
                         return {"ok": True, "fresh": True, "stamp_ns": 123,
                                 "jpeg_base64": encoded[source], "mime_type": "image/jpeg"}
                     return dispatch_request(json.dumps(payload), SimpleNamespace(information_archive=archive),
@@ -223,9 +244,10 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(set(paths)), 3)
             self.assertEqual(len({path.parent for path in paths}), 1)
             self.assertEqual(paths[0].parent.name, "提取信息")
-            self.assertEqual(calls.count("phone_image"), 1)
-            self.assertEqual(calls.count("pocket4_image"), 1)
-            self.assertEqual(calls.count("pocket4_image_hd"), 1)
+            operations = [call["op"] for call in calls]
+            self.assertEqual(operations.count("phone_image"), 1)
+            self.assertEqual(operations.count("pocket4_image"), 1)
+            self.assertEqual(operations.count("pocket4_image_hd"), 1)
             self.assertEqual(len(calls), 5)  # Three camera reads, two archive enqueues.
 
     async def test_pocket_without_returned_image_never_enqueues_archive(self):
@@ -242,7 +264,38 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     archive = await runtime.archive_information(
                         {"sources": [source]}, data, frames, 1)
                     self.assertIsNone(archive)
-                    self.assertEqual(calls, [command])
+                    self.assertEqual([call["op"] for call in calls], [command])
+
+    async def test_depth_png_saved_exactly_in_shared_task_folder_with_full_receipt(self):
+        raw = io.BytesIO()
+        Image.new("L", (8, 5), 64).save(raw, format="PNG")
+        frame = picture("depth", base64.b64encode(raw.getvalue()).decode("ascii"))
+        observed = {"ok": True, "observations": [{"source": "depth", "image_indices": [0], "stamp_ns": 123}]}
+        with tempfile.TemporaryDirectory() as directory:
+            archive = InformationArchive(directory)
+            journal = DecisionJournal("codex_tools", root=directory, archive_model="codex")
+            runtime = RobotRuntime(request=lambda payload, _: {"ok": True,
+                                   "information_archive": archive.enqueue(payload)}, journal=journal)
+            runtime.observe = AsyncMock(return_value=(observed, [frame]))
+            try:
+                data, _ = await runtime.call("navigation_observe", {"sources": ["depth"]})
+            finally:
+                await runtime.close(cancel=False)
+                await asyncio.to_thread(archive.close)
+            task_path = task_directory(Path(directory), "codex", runtime.task_id, runtime.task_started_at_ns)
+            receipt = data["information_archive"]
+            saved = archive.lookup(receipt["observation_id"])
+            image = Path(saved["images"][0]["path"])
+            record = json.loads(Path(saved["record_path"]).read_text())
+            self.assertEqual(image.parent.parent, task_path)
+            self.assertEqual(image.suffix, ".png")
+            self.assertEqual(image.read_bytes(), raw.getvalue())
+            events = [json.loads(line) for logfile in task_path.glob("*.jsonl")
+                      for line in logfile.read_text().splitlines()]
+            returned = next(event for event in events if event["event"] == "tool.completed")
+            self.assertEqual(returned["call_id"], record["call_id"])
+            self.assertEqual(returned["result"], data)
+            self.assertNotIn("image_paths", returned)
 
 
     async def test_transport_mutation_does_not_mutate_model_result(self):

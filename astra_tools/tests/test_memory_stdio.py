@@ -44,7 +44,8 @@ def process_for(**archive_environment):
 class MemoryStdioTests(unittest.IsolatedAsyncioTestCase):
     async def test_service_starts_and_lists_tasks_without_pinned_task_environment(self):
         with tempfile.TemporaryDirectory() as temporary:
-            process = process_for(ASTRA_TASK_ARCHIVE_ROOT=temporary, VLN_MEMORY_TASK_ID="")
+            process = process_for(ASTRA_TASK_ARCHIVE_ROOT=temporary, ASTRA_DECISION_LOG_DIR=temporary,
+                                  VLN_MEMORY_TASK_ID="")
             async with stdio_client(process) as (read, write), ClientSession(
                 read, write, read_timeout_seconds=20.0,
             ) as client:
