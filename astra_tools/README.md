@@ -2,7 +2,7 @@
 
 Astra 的导航工具使用胸前手机相机和 LightNav。G1 按模型预测的机身相对路点开环执行平移，速度为 1.2 m/s，每段时长按距离计算。设备的启动与运行方式见[仓库启动指南](../docs/WORKSPACE_STARTUP.md)。
 
-连接导航 MCP 后会收到[导航说明](agent_harness/navigation_instructions.md)和当前工具定义。先用 navigation_observe 读取 phone，再把其 observation_token 与当前移动指令交给 navigation_submit。navigation_status 查看取帧、推理和执行状态。navigation_query 的 completed 表示一批路点的执行时间已到，是否到达以画面或现场观察为准。navigation_stop 取消本会话的导航。
+导航 MCP 提供[导航说明](agent_harness/navigation_instructions.md)和当前工具定义。navigation_submit 的参数包括局部导航指令及 navigation_observe 的 phone 条目提供的 observation_token。navigation_status 返回取帧、推理和执行状态。navigation_query 的 completed 表示一批航点的执行计时结束。navigation_stop 取消本会话的导航。
 
 JSON CLI 与 MCP 使用相同的五个工具。连续调用时使用同一个 session，以便查询或取消该会话的请求。单次 CLI 调用退出后，已提交的导航仍由桥接进程执行。
 

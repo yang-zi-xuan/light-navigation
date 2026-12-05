@@ -101,7 +101,7 @@ def create_server(socket_path: str) -> Server:
     return Server(
         "astra-voice",
         version="1.0.0",
-        instructions="先用 voice_listen 读取这次收音的转写。用 voice_speak 播报给现场人员听的文字。",
+        instructions="voice_listen 返回限时收音的讲话转写。voice_speak 通过 G1 扬声器播报指定文字。",
         get_tool_input_schema=lambda name: TOOLS.get(name, {}).get("inputSchema"),
         on_list_tools=list_tools,
         on_call_tool=call_tool,
