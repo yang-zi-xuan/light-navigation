@@ -1,6 +1,7 @@
 """Check startup diagnostics without ZMQ, camera hardware, or child processes."""
 
 import importlib.util
+import os
 import sys
 import tempfile
 import unittest
@@ -219,6 +220,27 @@ class CameraLogTests(unittest.TestCase):
 
 
 class CameraCpuSchedulingTests(unittest.TestCase):
+    def test_capture_uses_configured_python_when_checkout_has_no_venv(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / 'Astra Navigation'
+            config = root / 'instinct_onboard/configs/camera.yaml'
+            config.parent.mkdir(parents=True)
+            config.write_text('')
+            script = root / 'instinct_onboard/scripts/stream_depth_history.py'
+            script.parent.mkdir()
+            script.write_text('')
+            python = base / 'old g1/venv/bin/python'
+            python.parent.mkdir(parents=True)
+            python.touch()
+            with patch.object(camera_control, 'ROOT', root), patch.dict(
+                os.environ, {'HIKING_ROS_PYTHON': str(python)}
+            ):
+                deploy, command, environment = camera_control._capture_launch(config)
+            self.assertEqual(deploy, root)
+            self.assertEqual(command[5:8], [str(python), '-u', str(script)])
+            self.assertEqual(environment['HIKING_ROS_PYTHON'], str(python))
+
     def test_capture_runs_in_critical_sensors_independent_of_owner_role(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -236,7 +258,9 @@ class CameraCpuSchedulingTests(unittest.TestCase):
                 with self.subTest(installed=installed):
                     if installed:
                         marker.write_text('{}')
-                    with patch.object(camera_control, 'CPU_SCHEDULER_CONFIG', marker):
+                    with patch.object(camera_control, 'CPU_SCHEDULER_CONFIG', marker), patch.dict(
+                        os.environ, {'HIKING_ROS_PYTHON': str(root / 'other/python')}
+                    ):
                         deploy, command, environment = camera_control._capture_launch(config)
                     scheduler = (camera_control.INSTALLED_CPU_SCHEDULER if installed
                                  else camera_control.WORKSPACE_CPU_SCHEDULER)

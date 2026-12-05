@@ -163,9 +163,13 @@ def _capture_launch(capture_config, if_free=False):
     if not script.is_file():
         deploy = ROOT
         script = ROOT / 'instinct_onboard/scripts/stream_depth_history.py'
+    environment = os.environ.copy()
+    configured_python = environment.get('HIKING_ROS_PYTHON')
     python = deploy / '.venv/bin/python'
+    if deploy == ROOT or not python.is_file():
+        python = Path(configured_python) if configured_python else ROOT / '.venv/bin/python'
     if not python.is_file():
-        python = ROOT / '.venv/bin/python'
+        raise FileNotFoundError('Shared camera Python not found: ' + str(python))
     color_bind = 'tcp://127.0.0.1:5558'
     for line in capture_config.read_text().splitlines():
         stripped = line.strip()
@@ -182,7 +186,6 @@ def _capture_launch(capture_config, if_free=False):
         command.append('--if-free')
     if '--color-bind' in source:
         command.extend(['--color-bind', color_bind])
-    environment = os.environ.copy()
     environment['PYTHONPATH'] = str(deploy / 'instinct_onboard') + os.pathsep + environment.get('PYTHONPATH', '')
     # The shared stream must not inherit the first phone/controller owner's
     # priority. The scheduler execs in place, preserving the tracked child PID.
