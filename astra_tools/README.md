@@ -26,25 +26,3 @@ JSON CLI 与 MCP 使用相同的五个工具。连续调用时使用同一个 se
 ## LightNav 服务配置
 
 用户服务读取 ~/.config/astra/lightnav.env。参考 [配置示例](config/lightnav.env.example)，指定 HTTPS 地址、CA 文件路径和 API 密钥文件路径。将实际密钥保存在配置指向的独立文件中。
-
-## 导航任务日志
-
-日志保存在项目的 `.runtime/decision_logs/`，格式为 JSONL。可用 `ASTRA_DECISION_LOG_DIR` 设置目录，已有 `LONGAN_DECISION_LOG_DIR` 配置也可继续使用。
-
-| 文件前缀 | 内容 |
-| --- | --- |
-| `codex_tools-` | Astra 的观测、导航提交与停止回执，按 `source` 区分 MCP 和 CLI |
-| `lightnav_console-` | 直连终端的原始指令、提交结果与停止回执，取图失败的指令也会记录 |
-| `ros_bridge-` | LightNav 推理尝试和执行状态，包含帧时间戳、推理耗时、航点、换轨和停止结果 |
-
-用 `request_id` 串联提交、推理和执行事件。同一请求的多次推理由尝试 ID 区分。`completed` 表示本次轨迹的发令计时结束。状态轮询和已移除的工具调用省略。推理日志只记录采集时间和结构化航点。Astra 显式观测的原图由任务归档保存。
-
-日志通过有界队列交给后台线程写入。队列拥塞或写入失败时记录丢失计数，导航继续处理。历史日志和原图可在原目录读取。
-
-需要查看 Codex 或 Claude Code 对话的持续归档时，参见[对话自动归档](../operations/conversation_archive/README.md)。
-
-## 任务归档
-
-可选的 `astra-task-archive` 使用 `bash astra mcp archive` 启动。调用 `archive_overview({})` 列出任务，然后通过返回的任务 ID 或目录名调用 `archive_list`。`archive_read` 分页读取原文，`archive_read_image` 返回原始图片。
-
-默认查找当前信息归档和旧版轨迹目录中的 SQLite 归档。可在服务环境中用 `ASTRA_TASK_ARCHIVE_ROOT` 指定归档根目录。原有 `VLN_MEMORY_DIR` 和 `VLN_MEMORY_TASK_ID` 配置可继续将服务限制在一个已存在的 SQLite 任务。

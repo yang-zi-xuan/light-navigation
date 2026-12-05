@@ -1,3 +1,4 @@
+from dataclasses import asdict
 import io
 import json
 import os
@@ -35,15 +36,15 @@ class AstraDeploymentTests(unittest.TestCase):
         self.assertEqual(Path(g1.environment()["G1_SENSOR_CONFIG"]).name, "sensors_g1_15_navigation.yaml")
         self.assertTrue(Path(g1.dds_config).is_absolute())
 
-    def test_optional_mcp_and_voice_socket_from_same_profile(self):
+    def test_generated_mcp_and_voice_socket_from_same_profile(self):
         default = config.new_deployment("g1-15")
         _, plain = config.mcp_manifests(default)
         self.assertEqual(set(json.loads(plain)["mcpServers"]), {"astra-navigation"})
-        setup = config.new_deployment("g1-15", voice=True, archive=True, voice_socket="/tmp/shared voice.sock")
+        setup = config.new_deployment("g1-15", voice=True, voice_socket="/tmp/shared voice.sock")
         codex, claude = config.mcp_manifests(setup)
-        self.assertEqual(
-            set(json.loads(claude)["mcpServers"]), {"astra-navigation", "astra-voice", "astra-task-archive"})
-        for name in ("astra-navigation", "astra-voice", "astra-task-archive"):
+        self.assertEqual(set(json.loads(claude)["mcpServers"]), {"astra-navigation", "astra-voice"})
+        self.assertNotIn("astra-task-archive", codex)
+        for name in ("astra-navigation", "astra-voice"):
             self.assertIn(f'[mcp_servers."{name}"]', codex)
         with patch.object(astra, "exec_process") as execute:
             astra.service(setup, "voice")
@@ -66,7 +67,7 @@ class AstraDeploymentTests(unittest.TestCase):
                 result_code = astra.main([
                     "install", "--profile", "old-g1", "--render-only", "--output-dir", str(result),
                     "--lightnav-env", str(lightnav), "--mcp-python", str(python),
-                    "--ros-domain", "24", "--with-archive",
+                    "--ros-domain", "24",
                 ])
             self.assertEqual(result_code, 0)
             board.assert_not_called()
@@ -75,6 +76,7 @@ class AstraDeploymentTests(unittest.TestCase):
             self.assertEqual(state["lightnav_env"], str(lightnav))
             self.assertEqual(state["mcp_python"], str(python))
             self.assertEqual(state["ros_domain"], 24)
+            self.assertNotIn("archive_enabled", state)
             unit = (result / "config/systemd/user" / config.BRIDGE).read_text(encoding="utf-8")
             self.assertIn("EnvironmentFile=-" + str(lightnav).replace("%", "%%"), unit.splitlines())
             self.assertIn("WorkingDirectory=" + str(root).replace("%", "%%"), unit.splitlines())
@@ -82,6 +84,56 @@ class AstraDeploymentTests(unittest.TestCase):
             self.assertFalse((result / "config/systemd/user" / config.VOICE).exists())
             args = json.loads((result / "project/.mcp.json").read_text(encoding="utf-8"))["mcpServers"]
             self.assertEqual(args["astra-navigation"]["args"], [str(root / "astra"), "mcp", "navigation"])
+
+    def test_install_refreshes_legacy_manifests_without_changing_active_service_settings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            root = folder / "Astra Navigation"
+            home = folder / "xdg"
+            with patch.object(config, "ROOT", root), patch.object(astra, "ROOT", root), \
+                 patch.object(config, "config_home", return_value=home), \
+                 patch.object(astra, "config_home", return_value=home), \
+                 patch.object(config, "board_serial", return_value="1424325092443"), \
+                 patch.object(astra, "active", return_value=True) as active, patch.object(astra, "unit_ctl") as ctl, \
+                 patch("sys.stdout", new=io.StringIO()):
+                setup = config.new_deployment("old-g1", voice=True)
+                files = config.generated_files(setup)
+                for path, content in files.items():
+                    config.write_atomic(path, content)
+                codex = root / ".codex/config.toml"
+                claude = root / ".mcp.json"
+                archive_args = [str(root / "astra"), "mcp", "archive"]
+                legacy_json = json.loads(files[claude])
+                legacy_json["mcpServers"]["astra-task-archive"] = {
+                    "type": "stdio", "command": "/bin/bash", "args": archive_args,
+                }
+                legacy_toml = (files[codex] + '\n[mcp_servers."astra-task-archive"]\n'
+                               'command = "/bin/bash"\nargs = ' + json.dumps(archive_args) + "\n")
+                config.write_atomic(claude, json.dumps(legacy_json))
+                config.write_atomic(codex, legacy_toml)
+                legacy_state = json.dumps({**asdict(setup), "archive_enabled": True})
+                config.write_atomic(config.state_path(), legacy_state)
+                args = ["install", "--profile", "old-g1", "--with-voice"]
+                self.assertEqual(astra.main(args), 0)
+                self.assertEqual(claude.read_text(encoding="utf-8"), files[claude])
+                self.assertEqual(codex.read_text(encoding="utf-8"), files[codex])
+                self.assertEqual(config.read_deployment(), setup)
+                self.assertEqual(config.state_path().read_text(encoding="utf-8"), legacy_state)
+                active.assert_not_called()
+                with patch("sys.stderr", new=io.StringIO()) as stderr:
+                    self.assertEqual(astra.main([*args, "--ros-domain", str((setup.ros_domain + 1) % 233)]), 1)
+                self.assertIn("before updating it", stderr.getvalue())
+                self.assertEqual(config.state_path().read_text(encoding="utf-8"), legacy_state)
+            ctl.assert_called_once_with("daemon-reload")
+
+    def test_install_rejects_custom_legacy_archive_command(self):
+        setup = config.new_deployment("old-g1")
+        _, generated = config.mcp_manifests(setup)
+        manifest = json.loads(generated)
+        manifest["mcpServers"]["astra-task-archive"] = {
+            "type": "stdio", "command": "/bin/bash", "args": ["custom-script", "mcp", "archive"],
+        }
+        self.assertFalse(astra.established_manifest(Path(".mcp.json"), json.dumps(manifest)))
 
     def test_scheduler_failure_leaves_existing_camera_and_tool_units_alone(self):
         setup = config.new_deployment("g1-15")
@@ -154,13 +206,24 @@ class AstraDeploymentTests(unittest.TestCase):
         self.assertEqual(argv, [setup.mcp_python, "-m", "agent_harness.lightnav_console"])
         self.assertEqual(env["VLN_SENSOR_BRIDGE_ENDPOINT"], setup.endpoint)
 
-    def test_optional_voice_and_archive_use_background_scheduling(self):
-        setup = config.new_deployment("old-g1", voice=True, archive=True)
+    def test_optional_voice_uses_background_scheduling(self):
+        setup = config.new_deployment("old-g1", voice=True)
         with patch.object(astra, "exec_enrolled") as execute:
             astra.service(setup, "voice")
             astra.launch_tool(setup, "voice")
-            astra.launch_tool(setup, "archive")
-        self.assertEqual([call.args[0] for call in execute.call_args_list], ["background"] * 3)
+        self.assertEqual([call.args[0] for call in execute.call_args_list], ["background"] * 2)
+
+    def test_archive_reader_remains_explicitly_available_with_an_installed_profile(self):
+        setup = config.new_deployment("old-g1")
+        with patch.object(astra, "read_deployment", return_value=setup) as read, \
+             patch.object(astra, "select_profile") as select, patch.object(astra, "exec_enrolled") as execute:
+            self.assertEqual(astra.main(["mcp", "archive"]), 0)
+        read.assert_called_once()
+        select.assert_called_once_with("old-g1")
+        role, argv, env = execute.call_args.args
+        self.assertEqual(role, "background")
+        self.assertEqual(argv, [setup.mcp_python, "-m", "agent_harness.memory_mcp"])
+        self.assertEqual(env["VLN_SENSOR_BRIDGE_ENDPOINT"], setup.endpoint)
 
     def test_cpu_status_samples_without_requiring_a_deployment(self):
         with patch.object(astra, "exec_process") as execute, patch.object(astra, "read_deployment") as read:

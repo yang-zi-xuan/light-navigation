@@ -21,19 +21,29 @@ LIGHTNAV_API_KEY_FILE=/path/to/authorized-key
 LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 ```
 
-`./astra install` 从同一台机器人配置生成 `.mcp.json`、`.codex/config.toml` 和用户服务定义。重新连接 Astra 后加载新的服务名称。导航默认可用，安装时用 `--with-voice` 和 `--with-archive` 启用语音和任务归档。归档入口 `archive_overview` 可查找原任务 ID 和目录名。
+`./astra install` 从同一台机器人配置生成 `.mcp.json`、`.codex/config.toml` 和用户服务定义。重新连接 Astra 后加载已配置的工具。导航默认可用，安装时可用 `--with-voice` 启用语音。
 
 ## 相机与工具桥
 
 `./astra start` 默认启动相机与导航工具桥。用 `./astra logs --follow` 查看日志，`./astra stop` 关闭服务。若同一机器仍在运行上一版独立的手机采集或工具桥用户服务，先结束导航会话，再按原流程停止旧服务并切换。旧 G1 的 LightNav 网关 SSH 隧道属于网关连接，需保持运行。
-
-导航指令、LightNav 推理和执行回执保存在工作区的 `.runtime/decision_logs/`。可按 `request_id` 追踪一次任务。字段和文件位置见[导航任务日志](../astra_tools/README.md#导航任务日志)。
 
 胸前手机通过 USB 接入 G1，开启 USB 调试并授权，保持手机已解锁。必要时用 `adb install -r releases/phone-gps-helper-latest.apk` 安装辅助应用，并在手机上授予应用和定位权限。胸前普通图为 640×360、10 Hz，`navigation_observe` 可读取普通图、高清图及当前部署配置中的辅助 RGB。G1 #15 使用 [相机配置](../zixuan.yang-dev/sensor_hub/config/sensors_g1_15_navigation.yaml)。Pocket 4 选择网络摄像头模式后通过 USB 接入。
 
 旧 G1 在约 30 秒内收不到必需画面时会退出采集。重新接入并授权胸前手机后，在项目根目录运行 `./astra start`。
 
 机体诊断使用 `bash spatial_memory/run_body.sh`，见[只读关节和指尖反馈](../spatial_memory/README.md)。用 `./astra cpu status --sample-seconds 10` 查看各核负载与角色调度。安装和策略见[动态 CPU 调度](../operations/cpu_scheduler/README.md)。
+
+## 自动归档和导航日志
+
+程序自动将 Astra 观测的胸前手机和 Pocket 4 图像归入 `.runtime/navigation_maps/<任务>/提取信息/`。导航日志由后台线程写入 `.runtime/decision_logs/`，格式为 JSONL。队列满或写入失败时累计丢失计数，导航继续运行。可用 `ASTRA_DECISION_LOG_DIR` 设置日志目录，已有 `LONGAN_DECISION_LOG_DIR` 配置继续有效。
+
+| 文件前缀 | 内容 |
+| --- | --- |
+| `codex_tools-` | Astra 的观测、导航提交与停止回执 |
+| `lightnav_console-` | 直连终端的指令、提交结果与停止回执，含取图失败的指令 |
+| `ros_bridge-` | LightNav 推理尝试、帧时间戳、耗时、航点、换轨和执行回执 |
+
+用 `request_id` 关联提交、推理和执行事件。操作员可读取原目录，或按需用 `bash astra mcp archive` 启动独立的只读历史查询服务。该服务支持当前归档和旧版 SQLite 归档，可通过 `ASTRA_TASK_ARCHIVE_ROOT` 设置归档目录，已有 `VLN_MEMORY_DIR` 和 `VLN_MEMORY_TASK_ID` 配置继续有效。Codex 和 Claude Code 的对话记录见[对话自动归档](../operations/conversation_archive/README.md)。
 
 ## 开环执行和停止
 

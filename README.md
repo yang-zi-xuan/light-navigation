@@ -27,12 +27,3 @@
 | --- | --- |
 | `voice_listen` | `{"timeout_s":8}` 等待一句现场讲话，返回转写文本。 |
 | `voice_speak` | `{"text":"导航已停止","request_id":"speech-01"}` 播报文字。每条新播报使用新 ID，同一条重试沿用原 ID。 |
-
-### 可选任务归档 `astra-task-archive`
-
-| 工具 | 调用及结果 |
-| --- | --- |
-| `archive_overview` | `{}` 查找已有任务。传入 `task_id` 可看单个任务概况。 |
-| `archive_list` | `{"task_id":"任务ID","limit":5}` 列出记录和图片 ID。`task_id` 可填返回的任务 ID 或目录名。 |
-| `archive_read` | `{"task_id":"任务ID","record_id":"记录ID"}` 读取归档原文，按 `next_offset` 翻页。 |
-| `archive_read_image` | `{"task_id":"任务ID","image_id":"图片ID"}` 读取归档原图。 |

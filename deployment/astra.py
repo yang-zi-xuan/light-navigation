@@ -11,7 +11,7 @@ import time
 
 from configuration import (BRIDGE, MARKER, MCP_NAMES, PROFILES, ROOT, SENSORS, TOOLS, UNITS,
                            config_home,
-                           VOICE, generated_files, new_deployment, read_deployment,
+                           VOICE, generated_files, new_deployment, parse_deployment, read_deployment,
                            select_profile, state_path, write_atomic)
 
 
@@ -37,21 +37,26 @@ def established_manifest(path, old_content):
         try:
             document = json.loads(old_content)
             servers = document["mcpServers"]
-            known = {name for name, _, _ in MCP_NAMES.values()}
-            if "astra-navigation" not in servers or not set(servers) <= known:
+            known = {name: component for component, (name, _, _) in MCP_NAMES.items()}
+            known["astra-task-archive"] = "archive"  # Allow existing generated manifests to be updated.
+            if not isinstance(servers, dict) or "astra-navigation" not in servers or not set(servers) <= known.keys():
                 return False
-            for component, (name, _, _) in MCP_NAMES.items():
-                if name not in servers:
-                    continue
-                server = servers[name]
+            for name, server in servers.items():
                 args = server["args"]
                 if (server.get("command") != "/bin/bash" or server.get("type") != "stdio" or
-                        len(args) != 3 or Path(args[0]).name != "astra" or args[1:] != ["mcp", component]):
+                        len(args) != 3 or Path(args[0]).name != "astra" or args[1:] != ["mcp", known[name]]):
                     return False
             return True
         except (ValueError, TypeError, KeyError):
             return False
     return old_content.startswith(MARKER + "\n") or path == state_path()
+
+
+def unchanged_deployment(path, previous, setup):
+    try:
+        return parse_deployment(previous, path) == setup
+    except (TypeError, ValueError):
+        return False
 
 
 def install(args):
@@ -62,7 +67,7 @@ def install(args):
         profile, args.ros_domain, args.lightnav_env, args.mcp_python, ros_python=args.ros_python,
         robot_interfaces_setup=args.robot_interfaces_setup, sensor_setup=args.sensor_setup,
         navigation_setup=args.navigation_setup, dds_setup=args.dds_setup, dds_config=args.dds_config,
-        voice_socket=args.voice_socket, voice=args.with_voice, archive=args.with_archive,
+        voice_socket=args.voice_socket, voice=args.with_voice,
     )
     output = (args.output_dir or ROOT / ".runtime/astra-render").resolve() if args.render_only else None
     files = generated_files(setup, output)
@@ -71,22 +76,26 @@ def install(args):
                     and voice_unit.read_text(encoding="utf-8").startswith(MARKER + "\n"))
     if remove_voice and not output and active(VOICE):
         raise ValueError(f"Stop {VOICE} before removing voice from the profile")
+    state_file = state_path() if output is None else None
+    changes = {}
     for path, content in files.items():
         if path.is_symlink():
             raise ValueError(f"Refusing to replace a symlink: {path}")
         previous = path.read_text(encoding="utf-8") if path.exists() else None
         if previous == content:
             continue
+        if path == state_file and previous is not None and unchanged_deployment(path, previous, setup):
+            continue
         if not output and previous is not None and not established_manifest(path, previous):
             raise ValueError(f"Existing file is not managed by Astra: {path}")
         if not output:
-            affected = UNITS if path == state_path() else (path.name,) if path.name in UNITS else ()
+            affected = UNITS if path == state_file else (path.name,) if path.name in UNITS else ()
             for unit in affected:
                 if active(unit):
                     raise ValueError(f"Stop {unit} in its owning deployment before updating it")
-    for path, content in files.items():
-        if not path.exists() or path.read_text(encoding="utf-8") != content:
-            write_atomic(path, content)
+        changes[path] = content
+    for path, content in changes.items():
+        write_atomic(path, content)
     if remove_voice:
         voice_unit.unlink()
     if not args.render_only:
@@ -212,7 +221,7 @@ def wait_bridge(setup):
 
 
 def launch_tool(setup, name, arguments=()):
-    if name not in {"call", "lightnav"} and name not in setup.mcp_components:
+    if name not in {"archive", "call", "lightnav"} and name not in setup.mcp_components:
         raise ValueError(f"Astra MCP {name} is not installed; rerun install with --with-{name}")
     env = tools_env(setup)
     modules = {"navigation": "codex_mcp", "voice": "g1_voice_mcp",
@@ -239,7 +248,6 @@ def parser():
         installer.add_argument(option, type=Path)
     installer.add_argument("--voice-socket", type=Path)
     installer.add_argument("--with-voice", action="store_true")
-    installer.add_argument("--with-archive", action="store_true")
     installer.add_argument("--render-only", action="store_true")
     installer.add_argument("--output-dir", type=Path)
     start_parser = commands.add_parser("start", help="start camera capture and the Astra tool bridge")
@@ -257,7 +265,7 @@ def parser():
     for name in ("pause", "resume", "shutdown", "status"):
         actions.add_parser(name)
     mcp = commands.add_parser("mcp")
-    mcp.add_argument("server", choices=MCP_NAMES)
+    mcp.add_argument("server", choices=(*MCP_NAMES, "archive"))
     commands.add_parser("call", help="run one JSON navigation tool call using a durable session")
     commands.add_parser("lightnav", help="open a terminal session for direct LightNav navigation")
     cpu = commands.add_parser("cpu", help="inspect CPU workload and scheduling")
