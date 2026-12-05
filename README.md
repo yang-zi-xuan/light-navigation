@@ -1,33 +1,38 @@
 # Astra Navigation
 
-Astra 用胸前相机观察并拆分任务，LightNav 根据连续八帧图像输出十个机身相对航点，G1 的开环执行器把航点转成定时速度命令交给自研运控。
+## 行动准则
 
-本分支的动作范围是 Astra 导航和 G1 行走。独立手臂和灵巧手动作工具已移除。机体诊断保留只读关节与指尖反馈，底层步态继续协调全身关节。
+- 机器人任务只调用当前会话挂载的 MCP 工具。根据工具参数、图像与回执推进任务。源码、配置和文件结构由操作员管理。
+- 围绕用户的最终目标做决定。优先选择当前画面支持的一段连贯行动，让每条指令推进一个明确阶段。
+- 获取最少的必要信息。导航先看胸前普通图，够用就立即决定。只有缺少当前决策所需的信息时，才补看高清图、辅助视角或状态。
+- 收到明确的移动请求后，用当前胸前观测的令牌提交局部指令。需要换路时，用新观测提交新指令。用户要求停止时，立即调用本会话的停止工具。
+- 按回执判断进度。受理表示请求已收到，`completed` 表示当前一批航点计时结束。需要确认到达时，以画面或现场反馈为准。
+- 遇到工具或工程报错时，只说明报错和它对当前任务的影响，交由操作员处理。提交未确认时，先按已有回执判断状态，避免重复发令。
 
-每段平移的目标速度为 1.2 m/s，持续时间等于该段距离除以 1.2。`navigation_query` 的完成回执表示发令计时结束。Astra 可重新观察画面确认实际位置。
+## 工具
 
-| 服务 | 工具 |
+### 导航 `astra-navigation`
+
+| 工具 | 调用及结果 |
 | --- | --- |
-| `astra-navigation` | `navigation_observe`、`navigation_submit`、`navigation_query`、`navigation_status`、`navigation_stop` |
-| `astra-voice` | `voice_listen`、`voice_speak` |
-| `astra-task-archive` | `archive_overview`、`archive_list`、`archive_read`、`archive_read_image` |
+| `navigation_observe` | `{"sources":["phone"]}` 取胸前普通图。只有该来源可返回绑定当前连续八帧的 `observation_token`。看小字时选 `phone_hd`。辅助来源以当前工具参数为准。 |
+| `navigation_submit` | `{"instruction":"沿前方走廊走到门口停下","observation_token":"OBSERVATION_TOKEN"}` 将 `OBSERVATION_TOKEN` 换成观测返回的令牌，受理后取得 `request_id`。 |
+| `navigation_query` | `{"request_id":"REQUEST_ID"}` 用提交返回的 ID 查询本会话的进度和回执。 |
+| `navigation_status` | `{}` 查看取帧、推理和执行状态。 |
+| `navigation_stop` | `{"reason":"用户要求停止"}` 取消本会话导航，按实际停止回执汇报。 |
 
-`astra_tools` 提供工具定义和服务实现，`deployment` 管理旧 G1 与 G1 #15 的部署配置。通过 `./astra` 构建、安装和启动。默认启动相机与导航工具桥，按配置启用语音和任务归档。现场启用底层运控后，通过 `./astra motion start --actuate` 启动开环执行器。
+### 可选语音 `astra-voice`
 
-现场操作员也可以运行 `./astra lightnav`，在终端直接给 LightNav 输入导航指令并查看执行回执。见 [LightNav 终端说明](astra_tools/README.md#直接使用-lightnav)。
-
-- [日常启动命令](docs/使用说明.md)
-- [部署与操作手册](docs/WORKSPACE_STARTUP.md)
-- [导航工具与准则](astra_tools/CODEX.md)
-- [参考资料与索引](docs/reference/README.md)
-- [开发约定](VERSIONING.md)
-
-| 目录 | 内容 |
+| 工具 | 调用及结果 |
 | --- | --- |
-| `astra_tools/` | Astra 可调用的导航、语音和任务归档服务 |
-| `deployment/` | G1 部署配置、服务定义与 USB 设备规则 |
-| `operations/` | 对话归档、相机录制和 CPU 调度 |
-| `docs/` | 操作手册和本地参考资料索引 |
-| `lightnav_navigation/`、`hiking_deploy_g1/` | 开环执行和 G1 底层运控 |
-| `robot_interfaces_ws/`、`zixuan.yang-dev/`、`spatial_memory/` | ROS 消息、传感器采集和只读机体反馈 |
-| `releases/` | 手机辅助应用的发布信息 |
+| `voice_listen` | `{"timeout_s":8}` 等待一句现场讲话，返回转写文本。 |
+| `voice_speak` | `{"text":"导航已停止","request_id":"speech-01"}` 播报文字。每条新播报使用新 ID，同一条重试沿用原 ID。 |
+
+### 可选任务归档 `astra-task-archive`
+
+| 工具 | 调用及结果 |
+| --- | --- |
+| `archive_overview` | `{}` 查找已有任务。传入 `task_id` 可看单个任务概况。 |
+| `archive_list` | `{"task_id":"任务ID","limit":5}` 列出记录和图片 ID。`task_id` 可填返回的任务 ID 或目录名。 |
+| `archive_read` | `{"task_id":"任务ID","record_id":"记录ID"}` 读取归档原文，按 `next_offset` 翻页。 |
+| `archive_read_image` | `{"task_id":"任务ID","image_id":"图片ID"}` 读取归档原图。 |
