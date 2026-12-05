@@ -148,8 +148,20 @@ async def stdio_console(camera_source):
         stdin = sys.stdin
         fd = stdin.fileno()
         mode = os.fstat(fd).st_mode
-        interactive = stdin.isatty()
-        if stat.S_ISREG(mode) or (stat.S_ISCHR(mode) and not interactive):
+        if stdin.isatty() and sys.stdout.isatty():
+            from prompt_toolkit import PromptSession
+
+            session = PromptSession()
+
+            async def read_line():
+                try:
+                    return await session.prompt_async("lightnav> ", handle_sigint=False) + "\n"
+                except EOFError:
+                    return ""
+                except KeyboardInterrupt:
+                    shutdown.set()
+                    return ""
+        elif stat.S_ISREG(mode) or (stat.S_ISCHR(mode) and not stdin.isatty()):
             async def read_line():
                 return stdin.readline()
         else:
@@ -158,8 +170,6 @@ async def stdio_console(camera_source):
                 transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), stream)
 
                 async def read_line():
-                    if interactive:
-                        print("lightnav> ", end="", flush=True)
                     return (await reader.readline()).decode(stdin.encoding or "utf-8", errors="replace")
 
                 return await run_console(RobotRuntime(**runtime_options), read_line,

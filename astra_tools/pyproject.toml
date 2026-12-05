@@ -3,7 +3,7 @@ name = "astra-tools"
 version = "0.1.0"
 description = "Astra navigation, voice, and task archive tools"
 requires-python = ">=3.10"
-dependencies = ["mcp>=2.3.0,<3", "numpy", "pyzmq", "pillow", "jsonschema>=4,<5"]
+dependencies = ["mcp>=2.3.0,<3", "numpy", "pyzmq", "pillow", "jsonschema>=4,<5", "prompt-toolkit>=3.0.43,<4"]
 
 [project.scripts]
 astra-navigation = "agent_harness.codex_cli:main"

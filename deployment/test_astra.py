@@ -233,6 +233,19 @@ class AstraDeploymentTests(unittest.TestCase):
         self.assertEqual(env["VLN_SENSOR_BRIDGE_ENDPOINT"], setup.endpoint)
         self.assertEqual(execute.call_args.args[1], [*argv, "--source", "color"])
 
+    def test_local_line_editor_packages_are_only_visible_to_the_console(self):
+        setup = config.new_deployment("old-g1")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packages = root / ".runtime/lightnav-console-python"
+            packages.mkdir(parents=True)
+            with patch.object(astra, "ROOT", root), patch.object(astra, "exec_enrolled") as execute:
+                astra.launch_tool(setup, "lightnav")
+                astra.launch_tool(setup, "navigation")
+        console_env, navigation_env = [result.args[2] for result in execute.call_args_list]
+        self.assertEqual(console_env["PYTHONPATH"].split(os.pathsep)[0], str(packages))
+        self.assertNotIn(str(packages), navigation_env["PYTHONPATH"].split(os.pathsep))
+
     def test_optional_voice_uses_background_scheduling(self):
         setup = config.new_deployment("old-g1", voice=True)
         with patch.object(astra, "exec_enrolled") as execute:

@@ -225,6 +225,9 @@ def launch_tool(setup, name, arguments=()):
     if name not in {"archive", "call", "lightnav"} and name not in setup.mcp_components:
         raise ValueError(f"Astra MCP {name} is not installed; rerun install with --with-{name}")
     env = tools_env(setup)
+    console_packages = ROOT / ".runtime/lightnav-console-python"
+    if name == "lightnav" and console_packages.is_dir():
+        env["PYTHONPATH"] = os.pathsep.join((str(console_packages), env["PYTHONPATH"]))
     modules = {"navigation": "codex_mcp", "voice": "g1_voice_mcp",
                "archive": "memory_mcp", "call": "codex_cli", "lightnav": "lightnav_console"}
     args = ["--socket", setup.voice_socket] if name == "voice" else list(arguments)

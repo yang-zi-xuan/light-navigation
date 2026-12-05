@@ -5,3 +5,4 @@ numpy
 pyzmq
 pillow
 jsonschema>=4,<5
+prompt-toolkit>=3.0.43,<4
