@@ -269,7 +269,8 @@ def parser():
     mcp = commands.add_parser("mcp")
     mcp.add_argument("server", choices=(*MCP_NAMES, "archive"))
     commands.add_parser("call", help="run one JSON navigation tool call using a durable session")
-    commands.add_parser("lightnav", help="open a terminal session for direct LightNav navigation")
+    lightnav = commands.add_parser("lightnav", help="open a terminal session for direct LightNav navigation")
+    lightnav.add_argument("--source", help="select the RGB camera source (default: phone)")
     cpu = commands.add_parser("cpu", help="inspect CPU workload and scheduling")
     cpu_actions = cpu.add_subparsers(dest="operation", required=True)
     cpu_status = cpu_actions.add_parser("status", help="show CPU usage for each online core and scheduling roles")
@@ -327,7 +328,7 @@ def main(argv=None):
         elif args.command == "mcp":
             launch_tool(setup, args.server)
         elif args.command == "lightnav":
-            launch_tool(setup, "lightnav")
+            launch_tool(setup, "lightnav", ["--source", args.source] if args.source is not None else ())
         elif args.command == "_service":
             service(setup, args.component)
         elif args.command == "_wait-bridge":

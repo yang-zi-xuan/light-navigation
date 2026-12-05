@@ -10,9 +10,10 @@ from agent_harness.lightnav_console import run_console
 
 
 class FakeBridge:
-    def __init__(self, *, token="phone-window", observation_tokens=None,
+    def __init__(self, *, token="phone-frame", observation_tokens=None, observation_op="phone_image",
                  stop_confirmed=True, on_observe=None, on_submit=None, query_state="tracking"):
         self.token = token
+        self.observation_op = observation_op
         self.observation_tokens = iter(observation_tokens) if observation_tokens is not None else None
         self.observations = 0
         self.submissions = 0
@@ -24,14 +25,14 @@ class FakeBridge:
 
     def __call__(self, request, timeout_ms):
         self.requests.append(request)
-        if request == "phone_image":
+        if request == self.observation_op:
             if self.on_observe is not None:
                 self.on_observe()
             self.observations += 1
             token = next(self.observation_tokens, None) if self.observation_tokens is not None else self.token
             frame = {"ok": True, "fresh": True, "stamp_ns": 123 + self.observations, "jpeg_base64": "YQ=="}
             if token is None:
-                frame["navigation_observation_error"] = "continuous_camera_observation_unavailable"
+                frame["navigation_observation_error"] = "camera_observation_unavailable"
             else:
                 frame["observation_token"] = token
             return frame
@@ -45,7 +46,7 @@ class FakeBridge:
             request_id = "fixture-request" if self.submissions == 1 else f"fixture-request-{self.submissions}"
             return {"ok": True, "accepted": True, "request_id": request_id, "state": "pending"}
         if operation == "lightnav_status":
-            return {"ok": True, "state": "ready", "camera_frames": 8}
+            return {"ok": True, "state": "ready", "camera_frames": 1}
         if operation == "lightnav_query":
             return {"ok": True, "request_id": request["request_id"], "state": self.query_state}
         if operation == "lightnav_stop":
@@ -106,7 +107,7 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(bridge.request_for("lightnav_navigate"), {
             "op": "lightnav_navigate", "owner_id": runtime.owner,
-            "observation_token": "phone-window", "instruction": instruction,
+            "observation_tokens": ["phone-frame"], "instruction": instruction,
         })
         self.assertEqual(bridge.request_for("lightnav_query"), {
             "op": "lightnav_query", "owner_id": runtime.owner, "request_id": "fixture-request",
@@ -147,13 +148,13 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bridge.operations())
         self.assertEqual(set(bridge.operations()), {"phone_image"})
         self.assertFalse(runtime.dispatched)
-        self.assertIn("continuous_camera_observation_unavailable", "\n".join(messages))
+        self.assertIn("camera_observation_unavailable", "\n".join(messages))
         recorded_input, recorded_result = [event for event in journal.events
                                            if event["event"].startswith("lightnav.console.")]
         self.assertEqual(recorded_input["instruction"], "沿走廊前进")
         self.assertEqual(recorded_result["input_id"], recorded_input["input_id"])
         self.assertEqual(recorded_result["outcome"], "no_frame")
-        self.assertEqual(recorded_result["reason"], "continuous_camera_observation_unavailable")
+        self.assertEqual(recorded_result["reason"], "camera_observation_unavailable")
         self.assertNotIn("request_id", recorded_result)
 
     async def test_shutdown_after_observation_is_logged_as_interrupted_without_submit(self):
@@ -173,8 +174,8 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(journal.events[-1]["outcome"], "interrupted")
         self.assertEqual(journal.events[-1]["input_id"], journal.events[1]["input_id"])
 
-    async def test_replacement_uses_a_new_window_and_query_defaults_to_newest_request(self):
-        bridge = FakeBridge(observation_tokens=["window-1", "window-2"])
+    async def test_replacement_uses_a_new_observation_and_query_defaults_to_newest_request(self):
+        bridge = FakeBridge(observation_tokens=["frame-1", "frame-2"])
         runtime = console_runtime(bridge)
         first, second = "向前走到门边", "改为向右转，沿走廊前进"
 
@@ -191,13 +192,21 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
                        if isinstance(request, dict) and request["op"] == "lightnav_navigate"]
         self.assertEqual(submissions, [
             {"op": "lightnav_navigate", "owner_id": runtime.owner,
-             "observation_token": "window-1", "instruction": first},
+             "observation_tokens": ["frame-1"], "instruction": first},
             {"op": "lightnav_navigate", "owner_id": runtime.owner,
-             "observation_token": "window-2", "instruction": second},
+             "observation_tokens": ["frame-2"], "instruction": second},
         ])
         self.assertEqual(bridge.request_for("lightnav_query"), {
             "op": "lightnav_query", "owner_id": runtime.owner, "request_id": "fixture-request-2",
         })
+
+    async def test_selected_camera_is_used_instead_of_the_phone(self):
+        bridge = FakeBridge(token="color-frame", observation_op="realsense_color")
+        runtime = console_runtime(bridge)
+        await run_console(runtime, read_lines("向前走\n"), lambda _: None, asyncio.Event(),
+                          camera_source="color")
+        self.assertEqual(bridge.operations(), ["realsense_color", "lightnav_navigate", "lightnav_stop"])
+        self.assertEqual(bridge.request_for("lightnav_navigate")["observation_tokens"], ["color-frame"])
 
     async def test_watch_reports_completed_segment_and_exit_still_stops_the_session(self):
         bridge = FakeBridge(query_state="completed")

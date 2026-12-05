@@ -4,6 +4,7 @@ import math
 import os
 import threading
 import time
+from .config import RGB_FRAME_SOURCES
 from .realsense_color import RgbZmqSubscriber
 from .schemas import age_ms
 from .phone_navigation import navigation_record_from_message, navigation_observation
@@ -352,7 +353,7 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
 
     def _store_image(self, sensor_key: str, topic: str, jpeg_attr: str, msg, max_width=None, quality=None):
         now = time.monotonic_ns()
-        pocket3 = sensor_key in {"pocket3_image", "pocket3_image_hd", "pocket4_image", "pocket4_image_hd"}
+        pocket_image = sensor_key in {"pocket3_image", "pocket3_image_hd", "pocket4_image", "pocket4_image_hd"}
         try:
             jpeg, jpeg_width, jpeg_height = jpeg_from_ros_image(
                 int(msg.width), int(msg.height), str(msg.encoding), int(msg.step), msg.data,
@@ -362,24 +363,28 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
                       "receive_time_ns": now, "width": int(msg.width), "height": int(msg.height),
                       "encoding": str(msg.encoding), "jpeg_width": jpeg_width, "jpeg_height": jpeg_height,
                       "age_ms": age_ms(now)}
-            if pocket3:
+            if pocket_image:
                 record["device"] = "dji_osmo_pocket_4" if sensor_key.startswith("pocket4") else "dji_osmo_pocket_3"
                 record["header"] = {"frame_id": str(msg.header.frame_id),
                                     "stamp": {"sec": int(msg.header.stamp.sec), "nanosec": int(msg.header.stamp.nanosec)}}
         except Exception as exc:
             with self._lock:
-                if pocket3 or getattr(self, jpeg_attr) is None:
+                if pocket_image or getattr(self, jpeg_attr) is None:
                     self._sensors[sensor_key] = {"topic": topic, "receive_time_ns": now, "age_ms": age_ms(now), "error": str(exc)}
-                if pocket3:
+                if pocket_image:
                     setattr(self, jpeg_attr, None)
             return
-        if sensor_key == "phone_image":
-            lightnav_frame = getattr(self, "lightnav_frame", None)
-            if lightnav_frame is not None:
-                lightnav_frame(record["stamp_ns"], jpeg)
         with self._lock:
             self._sensors[sensor_key] = record
             setattr(self, jpeg_attr, jpeg)
+        lightnav_frame = getattr(self, "lightnav_frame", None)
+        if lightnav_frame is not None and sensor_key in RGB_FRAME_SOURCES and sensor_key != "realsense_color":
+            if pocket_image:
+                freshness_ms = getattr(self, sensor_key + "_freshness_ms")
+                if not _pocket3_image_observation(record, sensor_key, topic, freshness_ms, True)["ok"]:
+                    return
+            source, _ = RGB_FRAME_SOURCES[sensor_key]
+            lightnav_frame(source, now, jpeg)
 
     def _color_cb(self, msg):
         self._store_image("realsense_color", self.color_topic, "_color_jpeg", msg)

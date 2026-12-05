@@ -15,11 +15,18 @@ TRACKER = os.environ.get("LIGHTNAV_REPLAY_TRACKER")
 
 @unittest.skipUnless(TRACKER, "requires an isolated ROS Foxy tracker build (LIGHTNAV_REPLAY_TRACKER)")
 class LightNavFoxyReplay(unittest.TestCase):
-    def test_consecutive_frames_replace_a_live_path_and_stop(self):
+    def test_single_images_replace_a_live_path_and_stop(self):
         # Use synthetic camera samples in a separate, loopback-only ROS domain.
         # The replay never starts the SDK bridge or an actuator.
-        os.environ["ROS_LOCALHOST_ONLY"] = "1"
         os.environ["ROS_DOMAIN_ID"] = "118"
+        # Foxy may force a CycloneDDS interface named localhost for this flag.
+        os.environ["ROS_LOCALHOST_ONLY"] = "0"
+        os.environ["CYCLONEDDS_URI"] = (
+            "<CycloneDDS><Domain><General><NetworkInterfaceAddress>lo</NetworkInterfaceAddress>"
+            "<AllowMulticast>false</AllowMulticast></General><Discovery>"
+            '<Peers><Peer address="127.0.0.1"/></Peers><ParticipantIndex>auto</ParticipantIndex>'
+            "</Discovery></Domain></CycloneDDS>"
+        )
         import rclpy
         from plan_interfaces.msg import CmdVelOri
         from rclpy.executors import SingleThreadedExecutor
@@ -51,16 +58,17 @@ class LightNavFoxyReplay(unittest.TestCase):
                 time.sleep(0.02)
             self.fail("replay did not receive the expected state")
 
-        tracker = subprocess.Popen([TRACKER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         rclpy.init()
         node = rclpy.create_node("lightnav_offline_replay")
+        tracker = subprocess.Popen([TRACKER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         executor = SingleThreadedExecutor()
         executor.add_node(node)
         thread = None
         bridge = None
         commands = []
         enabled = threading.Event()
-        latest_frame = [0]
+        sample_lock = threading.Lock()
+        latest_frame = {}
         frame_sequence = [0]
         owner = uuid.uuid4().hex
         try:
@@ -69,36 +77,42 @@ class LightNavFoxyReplay(unittest.TestCase):
             command_subscription = node.create_subscription(CmdVelOri, "/g1/cmd_vel_ori", commands.append, 10)
 
             def sample():
-                stamp = node.get_clock().now()
-                if enabled.is_set():
-                    frame_sequence[0] += 1
-                    bridge.add_frame(stamp.nanoseconds, frame_sequence[0].to_bytes(4, 'little'))
-                    latest_frame[0] = stamp.nanoseconds
+                with sample_lock:
+                    if enabled.is_set():
+                        stamp = node.get_clock().now().nanoseconds
+                        frame_sequence[0] += 1
+                        for source in ("phone", "color"):
+                            jpeg = source.encode() + frame_sequence[0].to_bytes(4, 'little')
+                            latest_frame[source] = (stamp, jpeg)
+                            bridge.add_frame(source, stamp, jpeg)
 
             timer = node.create_timer(0.10, sample)
             thread = threading.Thread(target=executor.spin, daemon=True)
             thread.start()
             wait_for(lambda: bridge.trajectory.get_subscription_count() and bridge.cancel.service_is_ready())
             enabled.set()
-            wait_for(lambda: bridge.navigation.status()["camera_frames"] >= 8)
-            enabled.clear()
+            wait_for(lambda: "color" in latest_frame)
+            with sample_lock:
+                enabled.clear()
             token = "recorded-chest-frame"
-            self.assertTrue(bridge.navigation.bind_observation(token, latest_frame[0]))
+            self.assertTrue(bridge.navigation.bind_observation(token, "phone", *latest_frame["phone"]))
             first = bridge.request({
                 "op": "lightnav_navigate", "owner_id": owner, "instruction": "forward",
-                "observation_token": token,
+                "observation_tokens": [token],
             })
             self.assertTrue(first["ok"])
             wait_for(lambda: any(command.generation == 1 and command.v_x > 0.02 for command in commands))
-            self.assertEqual(len(frames_seen[0]), 8)
-            self.assertEqual(len(set(frames_seen[0])), 8)
+            self.assertEqual(frames_seen[0], (latest_frame["phone"][1],))
 
+            second_token = "recorded-other-frame"
+            self.assertTrue(bridge.navigation.bind_observation(second_token, "color", *latest_frame["color"]))
             second = bridge.request({
                 "op": "lightnav_navigate", "owner_id": owner, "instruction": "left",
-                "observation_token": token,
+                "observation_tokens": [second_token],
             })
             self.assertTrue(second["ok"])
             self.assertTrue(waiting.wait(3))
+            self.assertEqual(frames_seen[1], (latest_frame["color"][1],))
             during_prediction = len(commands)
             wait_for(lambda: any(command.generation == 1 and command.v_x > 0.02
                                  for command in commands[during_prediction:]))
@@ -114,7 +128,7 @@ class LightNavFoxyReplay(unittest.TestCase):
 
             third = bridge.request({
                 "op": "lightnav_navigate", "owner_id": owner, "instruction": "forward",
-                "observation_token": token,
+                "observation_tokens": [token],
             })
             wait_for(lambda: any(command.generation == 3 and command.v_x > 0.02 for command in commands))
             wait_for(lambda: bridge.navigation.query(third["request_id"])["state"] == "completed")

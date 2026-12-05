@@ -8,7 +8,7 @@ import time
 import uuid
 
 from .codex_tools import ACTIVE_POCKET_CAMERA, validate
-from .config import bridge_endpoint
+from .config import RGB_CAMERA_OPERATIONS, bridge_endpoint
 from .decision_journal import DecisionJournal, safe_emit
 
 
@@ -90,16 +90,8 @@ class RobotRuntime:
             if self.depth is None:
                 self.depth = CodexDepthReader()
             return await self.depth.read()
-        command = {
-            "phone": "phone_image",
-            "phone_hd": "phone_image_hd",
-            "pocket3": "pocket3_image",
-            "pocket3_hd": "pocket3_image_hd",
-            "pocket4": "pocket4_image",
-            "pocket4_hd": "pocket4_image_hd",
-            "camera_state": ACTIVE_POCKET_CAMERA + "_state",
-            "color": "realsense_color",
-        }[source]
+        command = (ACTIVE_POCKET_CAMERA + "_state" if source == "camera_state"
+                   else RGB_CAMERA_OPERATIONS[source])
         reply = dict(await self.rpc(command, 1500))
         image = reply.pop("jpeg_base64", None)
         mime = reply.pop("mime_type", "image/jpeg")
@@ -122,13 +114,14 @@ class RobotRuntime:
             result["robot"] = results[-1]
         return result, images
 
-    async def navigate(self, instruction, observation_token):
+    async def navigate(self, instruction, observation_tokens=None, observation_token=None):
+        tokens = observation_tokens if observation_tokens is not None else [observation_token]
         async with self.motion_lock:
             previous_dispatch = self.dispatched
             self.dispatched = True
             self.checkpoint(self.export())
             result = await self.rpc({"op": "lightnav_navigate", "owner_id": self.owner,
-                                     "instruction": instruction, "observation_token": observation_token})
+                                     "instruction": instruction, "observation_tokens": tokens})
             if result.get("transport_unknown"):
                 result["command_outcome_unknown"] = True
             elif not result.get("accepted") and not result.get("command_outcome_unknown"):

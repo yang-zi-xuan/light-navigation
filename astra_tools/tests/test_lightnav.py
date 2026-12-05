@@ -105,13 +105,13 @@ class SchedulingTest(unittest.TestCase):
         self.stops.append(True)
         return {"stopped": self.cancel_ok, "reason": "stopped" if self.cancel_ok else "tracker_unavailable"}
 
-    def frames(self, first, last):
+    def frames(self, first, last, source="phone"):
         for index in range(first, last + 1):
             stamp = index * PERIOD_NS
-            self.navigator.add_frame(stamp, str(index).encode())
+            self.navigator.add_frame(source, stamp, str(index).encode())
 
-    def bound(self, token, last):
-        self.assertTrue(self.navigator.bind_observation(token, last * PERIOD_NS))
+    def bound(self, token, index, source="phone"):
+        self.assertTrue(self.navigator.bind_observation(token, source, index * PERIOD_NS, str(index).encode()))
         return token
 
     def waiter(self, check):
@@ -125,9 +125,9 @@ class SchedulingTest(unittest.TestCase):
 
     def test_frame_updates_coalesce_while_active_result_can_commit(self):
         self.frames(1, 9)
-        request = self.navigator.navigate("door", self.bound("obs", 8))
+        request = self.navigator.navigate("door", [self.bound("obs", 8)])
         text, first = self.calls.get(timeout=2)
-        self.assertEqual((text, first), ("door", tuple(str(i).encode() for i in range(1, 9))))
+        self.assertEqual((text, first), ("door", (b"8",)))
         self.frames(10, 13)
         self.answers.put(FORWARD)
         first_path = self.trajectories.get(timeout=2)
@@ -136,7 +136,7 @@ class SchedulingTest(unittest.TestCase):
         self.assertEqual(first_path.waypoints, FORWARD.waypoints)
         self.assertEqual(first_path.waypoint_dt_s, FORWARD.waypoint_dt_s)
         _, latest = self.calls.get(timeout=2)
-        self.assertEqual(latest, tuple(str(i).encode() for i in range(6, 14)))
+        self.assertEqual(latest, (b"13",))
         self.answers.put(FORWARD)
         replacement = self.trajectories.get(timeout=2)
         self.assertEqual(replacement.stamp_ns, 13 * PERIOD_NS)
@@ -144,18 +144,30 @@ class SchedulingTest(unittest.TestCase):
         with self.assertRaises(Empty):
             self.calls.get(timeout=0.08)
 
+    def test_binding_an_older_observation_preserves_the_newer_live_frame(self):
+        self.navigator.add_frame("phone", 2 * PERIOD_NS, b"newer")
+        self.assertTrue(self.navigator.bind_observation("obs", "phone", PERIOD_NS, b"snapshot"))
+        self.navigator.navigate("door", ["obs"])
+        self.assertEqual(self.calls.get(timeout=2)[1], (b"snapshot",))
+        self.answers.put(FORWARD)
+        self.assertEqual(self.trajectories.get(timeout=2).stamp_ns, PERIOD_NS)
+        self.assertEqual(self.calls.get(timeout=2)[1], (b"newer",))
+        self.answers.put(FORWARD)
+        self.assertEqual(self.trajectories.get(timeout=2).stamp_ns, 2 * PERIOD_NS)
+
     def test_latest_instruction_and_explicit_stop_fence_late_results(self):
         self.frames(1, 8)
-        old = self.navigator.navigate("first", self.bound("obs-a", 8))
+        old = self.navigator.navigate("first", [self.bound("obs-a", 8)])
         self.assertEqual(self.calls.get(timeout=2)[0], "first")
         self.answers.put(FORWARD)
         self.trajectories.get(timeout=2)
         self.frames(9, 9)
         self.assertEqual(self.calls.get(timeout=2)[0], "first")
-        mid = self.navigator.navigate("second", self.bound("obs-b", 9))
-        latest = self.navigator.navigate("third", self.bound("obs-c", 9))
+        mid = self.navigator.navigate("second", [self.bound("obs-b", 9)])
+        latest = self.navigator.navigate("third", [self.bound("obs-c", 9, source="color")])
         self.assertEqual(self.navigator.query(mid["request_id"])["state"], "superseded")
         self.assertEqual(self.navigator.status()["tracking_request_id"], old["request_id"])
+        self.assertEqual(self.navigator.active_source(), "color")
         self.answers.put(FORWARD)
         self.assertEqual(self.calls.get(timeout=2)[0], "third")
         with self.assertRaises(Empty):
@@ -165,6 +177,7 @@ class SchedulingTest(unittest.TestCase):
         self.waiter(lambda: self.navigator.status()["inference_request_id"] is None)
         self.assertEqual(self.navigator.query(latest["request_id"])["state"], "stopped")
         self.assertIsNone(self.navigator.status()["tracking_request_id"])
+        self.assertIsNone(self.navigator.active_source())
         self.assertTrue(self.trajectories.empty())
         outdated = self.waiter(lambda: [event for event in self.events
                                        if event.get("outdated") and event["request_id"] == latest["request_id"]])
@@ -177,7 +190,7 @@ class SchedulingTest(unittest.TestCase):
 
     def test_failed_prediction_leaves_path_until_model_stop(self):
         self.frames(1, 8)
-        request = self.navigator.navigate("door", self.bound("obs", 8))
+        request = self.navigator.navigate("door", [self.bound("obs", 8)])
         self.calls.get(timeout=2)
         self.answers.put(FORWARD)
         tracked = self.trajectories.get(timeout=2)
@@ -204,7 +217,7 @@ class SchedulingTest(unittest.TestCase):
 
     def test_late_status_does_not_overwrite_unconfirmed_stop(self):
         self.frames(1, 8)
-        request = self.navigator.navigate("door", self.bound("obs", 8))
+        request = self.navigator.navigate("door", [self.bound("obs", 8)])
         self.calls.get(timeout=2)
         self.answers.put(FORWARD)
         tracked = self.trajectories.get(timeout=2)
@@ -218,21 +231,56 @@ class SchedulingTest(unittest.TestCase):
         event = next(event for event in self.events if event.get("state") == "stop_unconfirmed")
         self.assertEqual((event["generation"], event["reason"]), (tracked.sequence, "tracker_unavailable"))
 
-    def test_continuous_eight_frames_are_sufficient_without_odometry(self):
-        self.frames(1, 5)
-        self.assertFalse(self.navigator.bind_observation("incomplete", 5 * PERIOD_NS))
-        self.frames(12, 18)
-        self.assertFalse(self.navigator.bind_observation("gap", 18 * PERIOD_NS))
-        stamp = 19 * PERIOD_NS
-        self.navigator.add_frame(stamp, b"19")
-        self.navigator.navigate("door", self.bound("after-gap", 19))
-        self.assertEqual(self.calls.get(timeout=2)[1][0], b"12")
-        self.answers.put(FORWARD)
-        self.assertEqual(self.trajectories.get(timeout=2).stamp_ns, stamp)
+    def test_only_new_frames_from_the_selected_source_trigger_inference(self):
+        self.assertFalse(self.navigator.bind_observation("invalid", "color", 0, b"first"))
+        self.assertFalse(self.navigator.bind_observation("invalid", "color", PERIOD_NS, b""))
+        self.assertEqual(self.navigator.navigate("door", ["invalid"]),
+                         {"ok": False, "reason": "camera_observation_unavailable"})
+        self.assertEqual(self.navigator.status()["camera_frames"], 0)
 
-    def test_inference_trace_links_ordered_frames_waypoints_and_tracker_state(self):
+        self.navigator.navigate("door", [self.bound("obs", 12, source="color")])
+        self.assertEqual(self.calls.get(timeout=2)[1], (b"12",))
+        self.assertEqual(self.navigator.active_source(), "color")
+        status = self.navigator.status()
+        self.assertEqual((status["camera_frames"], status["camera_window_size"], status["camera_source"]),
+                         (1, 1, "color"))
+        self.frames(13, 14, source="phone")
+        self.frames(11, 12, source="color")
+        self.answers.put(FORWARD)
+        self.assertEqual(self.trajectories.get(timeout=2).stamp_ns, 12 * PERIOD_NS)
+        with self.assertRaises(Empty):
+            self.calls.get(timeout=0.08)
+
+        self.frames(30, 30, source="color")
+        self.assertEqual(self.calls.get(timeout=2)[1], (b"30",))
+        self.answers.put(FORWARD)
+        self.assertEqual(self.trajectories.get(timeout=2).stamp_ns, 30 * PERIOD_NS)
+
+    def test_rejected_multiview_submission_leaves_the_active_request_unchanged(self):
+        phone = self.bound("phone", 12)
+        other_phone = self.bound("other-phone", 12)
+        color = self.bound("color", 12, source="color")
+        request = self.navigator.navigate("door", [phone])
+        self.assertEqual(self.calls.get(timeout=2), ("door", (b"12",)))
+        self.answers.put(FORWARD)
+        path = self.trajectories.get(timeout=2)
+
+        for tokens, reason in (([phone, color], "multiview_backend_unavailable"),
+                               ([phone, other_phone], "duplicate_camera_source"),
+                               ([phone, "unknown"], "camera_observation_unavailable"),
+                               ([], "invalid_observation_tokens")):
+            with self.subTest(tokens=tokens):
+                self.assertEqual(self.navigator.navigate("new route", tokens), {"ok": False, "reason": reason})
+                self.assertEqual(self.navigator.status()["active_request_id"], request["request_id"])
+                self.assertEqual(self.navigator.query(request["request_id"])["state"], "tracking")
+        self.assertEqual(path.request_id, request["request_id"])
+        self.assertEqual(self.navigator.active_source(), "phone")
+        self.assertTrue(self.calls.empty())
+        self.assertEqual(self.stops, [])
+
+    def test_inference_trace_links_single_frames_waypoints_and_tracker_state(self):
         self.frames(1, 8)
-        request_id = self.navigator.navigate("sensitive instruction", self.bound("sensitive-token", 8))["request_id"]
+        request_id = self.navigator.navigate("sensitive instruction", [self.bound("sensitive-token", 8)])["request_id"]
         self.calls.get(timeout=2)
         self.answers.put(FORWARD)
         trajectory = self.trajectories.get(timeout=2)
@@ -251,8 +299,10 @@ class SchedulingTest(unittest.TestCase):
         self.assertEqual(final["attempt_id"], replan["attempt_id"])
         self.assertNotEqual(started["attempt_id"], replan["attempt_id"])
         self.assertEqual(started["model"], "lightnav-0.5")
-        self.assertEqual(started["frame_count"], 8)
-        self.assertEqual(started["frame_stamps_ns"], [i * PERIOD_NS for i in range(1, 9)])
+        self.assertEqual(started["camera_source"], "phone")
+        self.assertEqual(started["frame_count"], 1)
+        self.assertEqual(started["frame_stamps_ns"], [8 * PERIOD_NS])
+        self.assertEqual(replan["frame_stamps_ns"], [9 * PERIOD_NS])
         self.assertGreaterEqual(finished["elapsed_ms"], 0)
         self.assertEqual(finished["waypoints"], [[point.x, point.y, point.yaw] for point in FORWARD.waypoints])
         self.assertEqual(finished["waypoint_dt_s"], FORWARD.waypoint_dt_s)
@@ -272,7 +322,7 @@ class SchedulingTest(unittest.TestCase):
 
     def test_inference_failure_is_sanitized_without_changing_ui_error(self):
         self.frames(1, 8)
-        request_id = self.navigator.navigate("door", self.bound("obs", 8))["request_id"]
+        request_id = self.navigator.navigate("door", [self.bound("obs", 8)])["request_id"]
         self.calls.get(timeout=2)
         public_reason = "request rejected by https://private.invalid/key"
         error = RuntimeError(public_reason)
@@ -290,7 +340,7 @@ class SchedulingTest(unittest.TestCase):
     def test_journal_exceptions_do_not_interrupt_prediction_publish_or_stop(self):
         with patch.object(self, "emit", side_effect=OSError("journal unavailable")) as emit:
             self.frames(1, 8)
-            request_id = self.navigator.navigate("door", self.bound("obs", 8))["request_id"]
+            request_id = self.navigator.navigate("door", [self.bound("obs", 8)])["request_id"]
             self.calls.get(timeout=2)
             self.answers.put(FORWARD)
             self.trajectories.get(timeout=2)
@@ -314,7 +364,7 @@ class SchedulingTest(unittest.TestCase):
                 try:
                     with patch.object(self.navigator, "_journal", journal):
                         self.frames(1, 8)
-                        self.navigator.navigate("door", self.bound("obs", 8))
+                        self.navigator.navigate("door", [self.bound("obs", 8)])
                         self.assertTrue(entered.wait(1))
                         self.calls.get(timeout=1)
                         self.answers.put(FORWARD)
@@ -332,7 +382,7 @@ class SchedulingTest(unittest.TestCase):
         public_reason = "private transport diagnostics"
         with patch.object(self.navigator, "_publish", side_effect=RuntimeError(public_reason)):
             self.frames(1, 8)
-            request_id = self.navigator.navigate("door", self.bound("obs", 8))["request_id"]
+            request_id = self.navigator.navigate("door", [self.bound("obs", 8)])["request_id"]
             self.calls.get(timeout=2)
             self.answers.put(FORWARD)
             self.waiter(lambda: self.navigator.query(request_id)["state"] == "publish_failed")

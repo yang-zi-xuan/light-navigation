@@ -7,7 +7,7 @@ import time
 from typing import NamedTuple, Optional
 import uuid
 import zmq
-from .config import Settings, bridge_endpoint
+from .config import RGB_FRAME_SOURCES, Settings, bridge_endpoint
 from .decision_journal import safe_emit
 from .pocket3_control import Pocket3Controller
 from .pocket4_control import Pocket4Controller
@@ -17,11 +17,7 @@ ENDPOINT = bridge_endpoint()
 
 MOTION_WRITES = frozenset({"lightnav_navigate", "lightnav_stop"})
 MOTION_OPS = MOTION_WRITES | {"lightnav_status", "lightnav_query"}
-CAMERA_READS = frozenset({
-    "realsense_color", "phone_image", "phone_image_hd",
-    "pocket3_image", "pocket3_image_hd", "pocket3_state",
-    "pocket4_image", "pocket4_image_hd", "pocket4_state",
-})
+CAMERA_READS = frozenset(RGB_FRAME_SOURCES) | {"pocket3_state", "pocket4_state"}
 CACHE_READS = CAMERA_READS | {"snapshot"}
 CACHE_READ_OPS = frozenset({"capabilities", "lightnav_status", "archive_information"})
 LOGGED_OPS = MOTION_WRITES | CAMERA_READS | {"archive_information"}
@@ -94,7 +90,11 @@ def _logged_arguments(request):
     if request.operation == "archive_information":
         return {"op": request.operation, **_archive_metadata(request.payload, _ARCHIVE_ARGUMENT_FIELDS, _IMAGE_FIELDS)}
     if request.operation in MOTION_WRITES:
-        return _metadata(request.payload, _MOTION_ARGUMENTS[request.operation])
+        arguments = _metadata(request.payload, _MOTION_ARGUMENTS[request.operation])
+        tokens = request.payload.get("observation_tokens")
+        if request.operation == "lightnav_navigate" and isinstance(tokens, list):
+            arguments["observation_tokens"] = [token for token in tokens[:32] if isinstance(token, str)]
+        return arguments
     return request.operation
 
 
@@ -152,31 +152,26 @@ def dispatch_request(request, node, navigation, pocket3, cfg):
         response = node.snapshot()
         response["sensors"]["pocket3_state"] = pocket3.state()
         return response
-    if operation == "realsense_color":
-        return node.color_frame()
-    if operation == "phone_image":
-        frame = with_ingest_stamp(node.phone_frame())
-        return navigation.bind_frame(frame) if navigation is not None else frame
-    if operation == "phone_image_hd":
-        return with_ingest_stamp(node.phone_hd_frame())
-    if operation == "pocket3_image":
-        return with_pocket3_heading(node.pocket3_frame(), pocket3)
-    if operation == "pocket3_image_hd":
-        return with_pocket3_heading(node.pocket3_hd_frame(), pocket3)
+    if operation in RGB_FRAME_SOURCES:
+        source, read_frame = RGB_FRAME_SOURCES[operation]
+        frame = getattr(node, read_frame)()
+        if source in ("phone", "phone_hd"):
+            frame = with_ingest_stamp(frame)
+        elif source in ("pocket3", "pocket3_hd"):
+            frame = with_pocket3_heading(frame, pocket3)
+        elif source in ("pocket4", "pocket4_hd"):
+            frame = with_ingest_stamp(frame)
+            frame.pop("view_heading", None)  # Pocket 4 pan is relative to the body and left-positive.
+            pocket4 = getattr(node, "pocket4", None)
+            if pocket4 is not None:
+                frame["gimbal"] = pocket4.state()
+                state = frame["gimbal"]
+                pan = state.get("pan_deg")
+                if state.get("ok") and isinstance(pan, (float, int)):
+                    frame["view_heading"] = {"body_bearing_deg": pan}
+        return navigation.bind_frame(source, frame) if navigation is not None else frame
     if operation == "pocket3_state":
         return pocket3.state()
-    if operation in ("pocket4_image", "pocket4_image_hd"):
-        frame = node.pocket4_frame() if operation == "pocket4_image" else node.pocket4_hd_frame()
-        frame = with_ingest_stamp(frame)
-        frame.pop("view_heading", None)  # Pocket 4 pan is relative to the body and left-positive.
-        pocket4 = getattr(node, "pocket4", None)
-        if pocket4 is not None:
-            frame["gimbal"] = pocket4.state()
-            state = frame["gimbal"]
-            pan = state.get("pan_deg")
-            if state.get("ok") and isinstance(pan, (float, int)):
-                frame["view_heading"] = {"body_bearing_deg": pan}
-        return frame
     if operation == "pocket4_state":
         pocket4 = getattr(node, "pocket4", None)
         return pocket4.state() if pocket4 is not None else {"ok": False, "error": "pocket4_unavailable"}
@@ -339,6 +334,7 @@ def main():
     from .lightnav_ros import LightNavRosBridge
     navigation = LightNavRosBridge(node)
     node.lightnav_frame = navigation.add_frame
+    node.create_timer(0.1, navigation.poll_color_frame)
     pocket3 = Pocket3Controller(node, cfg)
     node.pocket4 = Pocket4Controller(node, cfg)
     executor = SingleThreadedExecutor()

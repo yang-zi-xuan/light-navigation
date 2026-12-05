@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import base64
-from collections import OrderedDict, deque
+from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 import math
@@ -21,7 +22,6 @@ from .decision_journal import safe_emit
 
 
 HORIZON = 10
-FRAME_GAP_NS = 250_000_000
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 MODEL_NAME = "lightnav-0.5"
 _CANCEL_REASONS = {
@@ -140,15 +140,23 @@ class LightNavTrajectory:
 
 @dataclass(frozen=True)
 class _Frame:
+    source: str
     stamp_ns: int
     jpeg: bytes
+
+    @classmethod
+    def from_image(cls, source, stamp_ns, jpeg):
+        if (not isinstance(source, str) or not source or type(stamp_ns) is not int or stamp_ns <= 0
+                or not isinstance(jpeg, (bytes, bytearray, memoryview)) or not jpeg):
+            return None
+        return cls(source, stamp_ns, bytes(jpeg))
 
 
 @dataclass(frozen=True)
 class _Task:
     request_id: str
     instruction: str
-    first_window: tuple[_Frame, ...]
+    first_frame: _Frame
 
 
 class LightNavNavigation:
@@ -156,13 +164,9 @@ class LightNavNavigation:
 
     def __init__(
         self, *, publish: Callable[[LightNavTrajectory], None],
-        cancel_tracker: Callable[[], dict], predict: Optional[Callable] = None, window_size: int = 8,
-        journal=None,
+        cancel_tracker: Callable[[], dict], predict: Optional[Callable] = None, journal=None,
     ):
-        if not 2 <= window_size <= 64:
-            raise ValueError("window_size must be between 2 and 64")
-        self._window_size = window_size
-        self._frames = deque(maxlen=64)
+        self._latest_frames = {}
         self._observations = OrderedDict()
         self._receipts = OrderedDict()
         self._publish = publish
@@ -183,44 +187,61 @@ class LightNavNavigation:
         self._thread = threading.Thread(target=self._worker, name="lightnav-inference", daemon=True)
         self._thread.start()
 
-    def add_frame(self, stamp_ns, jpeg):
-        if not jpeg or stamp_ns <= 0:
+    def _update_latest_frame(self, frame):
+        previous = self._latest_frames.get(frame.source)
+        if previous is not None and frame.stamp_ns <= previous.stamp_ns:
             return
-        with self._ready:
-            if self._frames:
-                delta = stamp_ns - self._frames[-1].stamp_ns
-                if delta <= 0:
-                    return
-                if delta > FRAME_GAP_NS:
-                    self._frames.clear()
-            self._frames.append(_Frame(stamp_ns, bytes(jpeg)))
+        self._latest_frames[frame.source] = frame
+        if self._desired is not None and self._desired.first_frame.source == frame.source:
             self._ready.notify()
 
-    def bind_observation(self, token, stamp_ns):
+    def add_frame(self, source, stamp_ns, jpeg):
+        frame = _Frame.from_image(source, stamp_ns, jpeg)
+        if frame is None:
+            return
         with self._ready:
-            window = tuple(frame for frame in self._frames if frame.stamp_ns <= stamp_ns)[-self._window_size:]
-            if len(window) != self._window_size or window[-1].stamp_ns != stamp_ns:
-                return False
-            self._observations[token] = window
+            self._update_latest_frame(frame)
+
+    def bind_observation(self, token, source, stamp_ns, jpeg):
+        frame = _Frame.from_image(source, stamp_ns, jpeg)
+        if frame is None:
+            return False
+        with self._ready:
+            self._update_latest_frame(frame)
+            self._observations[token] = frame
             self._observations.move_to_end(token)
             if len(self._observations) > 32:
                 self._observations.popitem(last=False)
             return True
 
-    def navigate(self, instruction, observation_token):
+    def active_source(self):
+        with self._ready:
+            return self._desired.first_frame.source if self._desired else None
+
+    def navigate(self, instruction, observation_tokens):
         instruction = instruction.strip()
         if not instruction:
             return {"ok": False, "reason": "empty_instruction"}
+        if not isinstance(observation_tokens, Sequence) or isinstance(observation_tokens, (str, bytes, bytearray)):
+            return {"ok": False, "reason": "invalid_observation_tokens"}
+        tokens = tuple(observation_tokens)
+        if not tokens or any(not isinstance(token, str) or not token for token in tokens):
+            return {"ok": False, "reason": "invalid_observation_tokens"}
         with self._motion, self._ready:
             if self._closed:
                 return {"ok": False, "reason": "closed"}
-            window = self._observations.get(observation_token)
-            if window is None:
-                return {"ok": False, "reason": "continuous_camera_observation_unavailable"}
+            frames = tuple(self._observations.get(token) for token in tokens)
+            if any(frame is None for frame in frames):
+                return {"ok": False, "reason": "camera_observation_unavailable"}
+            if len({frame.source for frame in frames}) != len(frames):
+                return {"ok": False, "reason": "duplicate_camera_source"}
+            if len(frames) > 1:
+                return {"ok": False, "reason": "multiview_backend_unavailable"}
+            frame, = frames
             if self._desired and (self._tracking is None or self._desired.request_id != self._tracking.request_id):
                 self._receipt(self._desired.request_id, "superseded", log_reason="request_replaced",
                               log_generation=self._request_generation(self._desired.request_id))
-            task = _Task(uuid.uuid4().hex, instruction, window)
+            task = _Task(uuid.uuid4().hex, instruction, frame)
             self._desired = task
             self._last_sent_ns = None
             self._prediction_error = None
@@ -251,7 +272,8 @@ class LightNavNavigation:
         with self._ready:
             return {
                 "ok": True, "model": MODEL_NAME, "state": "closed" if self._closed else "ready",
-                "camera_frames": len(self._frames), "camera_window_size": self._window_size,
+                "camera_frames": int(bool(self._latest_frames)), "camera_window_size": 1,
+                "camera_source": self._desired.first_frame.source if self._desired else None,
                 "execution_mode": "open_loop",
                 "active_request_id": self._desired.request_id if self._desired else None,
                 "tracking_request_id": self._tracking.request_id if self._tracking else None,
@@ -336,13 +358,12 @@ class LightNavNavigation:
         task = self._desired
         if task is None:
             return None
-        window = task.first_window if self._last_sent_ns is None else tuple(self._frames)[-self._window_size:]
-        if len(window) != self._window_size:
+        if self._last_sent_ns is None:
+            return task, task.first_frame
+        frame = self._latest_frames[task.first_frame.source]
+        if frame.stamp_ns <= self._last_sent_ns:
             return None
-        stamp = window[-1].stamp_ns
-        if self._last_sent_ns is not None and stamp <= self._last_sent_ns:
-            return None
-        return task, window
+        return task, frame
 
     def _worker(self):
         while True:
@@ -350,8 +371,8 @@ class LightNavNavigation:
                 self._ready.wait_for(lambda: self._closed or self._pending() is not None)
                 if self._closed:
                     return
-                task, window = self._pending()
-                self._last_sent_ns = window[-1].stamp_ns
+                task, frame = self._pending()
+                self._last_sent_ns = frame.stamp_ns
                 self._inflight = task.request_id
                 if all(item is None or item.request_id != task.request_id
                        for item in (self._tracking, self._submitted)):
@@ -360,14 +381,14 @@ class LightNavNavigation:
             if self._journal is not None:
                 attempt = {
                     "request_id": task.request_id, "attempt_id": uuid.uuid4().hex, "model": MODEL_NAME,
-                    "frame_count": len(window), "frame_stamps_ns": [frame.stamp_ns for frame in window],
+                    "camera_source": frame.source, "frame_count": 1, "frame_stamps_ns": [frame.stamp_ns],
                 }
                 safe_emit(self._journal, "lightnav.inference.started", **attempt)
             started_ns = time.monotonic_ns() if attempt is not None else None
             error = None
             failure_details = None
             try:
-                prediction = self._predict(task.instruction, tuple(frame.jpeg for frame in window))
+                prediction = self._predict(task.instruction, (frame.jpeg,))
             except Exception as failure:
                 prediction = None
                 error = str(failure)
@@ -395,7 +416,7 @@ class LightNavNavigation:
                             self._log_state(task.request_id, "prediction_failed", generation=generation,
                                             reason="prediction_failed")
                     continue
-                self._commit(task, window[-1].stamp_ns, prediction)
+                self._commit(task, frame.stamp_ns, prediction)
 
     def _log_prediction(self, attempt, prediction, failure_details, elapsed_ms, outdated):
         result = failure_details or {}

@@ -1,5 +1,7 @@
 """ROS Foxy transport for body-relative LightNav trajectories."""
 
+import base64
+import binascii
 from collections import OrderedDict
 import json
 import threading
@@ -34,27 +36,51 @@ class LightNavRosBridge:
         self.status_subscription = node.create_subscription(
             String, "/g1/controller/status", self.on_tracker_status, 10)
 
-    def add_frame(self, stamp_ns, jpeg):
-        self.navigation.add_frame(stamp_ns, jpeg)
+    def add_frame(self, source, stamp_ns, jpeg):
+        self.navigation.add_frame(source, stamp_ns, jpeg)
 
-    def bind_frame(self, frame):
-        if not frame.get("ok"):
-            return frame
-        stamp = frame.get("stamp_ns")
+    @staticmethod
+    def _image_data(frame):
+        # Order refreshed frames on the same host clock used by the sensor cache.
+        stamp = frame.get("receive_time_ns")
         if type(stamp) is not int or stamp <= 0:
-            frame["navigation_observation_error"] = "image_stamp_missing"
+            stamp = frame.get("stamp_ns")
+        if type(stamp) is not int or stamp <= 0:
+            raise ValueError("image_stamp_missing")
+        encoded = frame.get("jpeg_base64")
+        if not isinstance(encoded, str) or not encoded:
+            raise ValueError("navigation_image_unavailable")
+        try:
+            return stamp, base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError) as error:
+            raise ValueError("invalid_navigation_image") from error
+
+    def bind_frame(self, source, frame):
+        if not frame.get("ok") or not frame.get("fresh", True):
             return frame
         token = uuid.uuid4().hex
         try:
-            ready = self.navigation.bind_observation(token, stamp)
+            stamp, jpeg = self._image_data(frame)
+            ready = self.navigation.bind_observation(token, source, stamp, jpeg)
         except ValueError as error:
             frame["navigation_observation_error"] = str(error)
         else:
             if ready:
                 frame["observation_token"] = token
             else:
-                frame["navigation_observation_error"] = "continuous_camera_observation_unavailable"
+                frame["navigation_observation_error"] = "navigation_image_unavailable"
         return frame
+
+    def poll_color_frame(self):
+        if self.navigation.active_source() != "color":
+            return
+        frame = self.node.color_frame()
+        if frame.get("ok") and frame.get("fresh", True):
+            try:
+                stamp, jpeg = self._image_data(frame)
+            except ValueError:
+                return
+            self.add_frame("color", stamp, jpeg)
 
     def on_tracker_status(self, message):
         try:
@@ -119,7 +145,10 @@ class LightNavRosBridge:
         if not isinstance(owner, str) or not owner:
             return {"ok": False, "error": "session_owner_missing"}
         if operation == "lightnav_navigate":
-            result = self.navigation.navigate(payload["instruction"], payload["observation_token"])
+            tokens = payload.get("observation_tokens")
+            if "observation_tokens" not in payload and "observation_token" in payload:
+                tokens = [payload["observation_token"]]
+            result = self.navigation.navigate(payload["instruction"], tokens)
             request_id = result.get("request_id")
             if request_id:
                 self.request_owners[request_id] = owner

@@ -40,7 +40,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             if payload["op"] == "lightnav_status":
                 return {"ok": True, "execution_mode": "open_loop"}
             if payload["op"] == "lightnav_navigate":
-                self.assertEqual(payload["observation_token"], "sample")
+                self.assertEqual(payload["observation_tokens"], ["sample"])
                 return {"ok": True, "request_id": "nav1", "accepted": True}
             if payload["op"] == "lightnav_query":
                 self.assertEqual(payload["request_id"], "nav1")
@@ -77,6 +77,18 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await runtime.close()
         self.assertEqual([payload["op"] for payload in requests], ["lightnav_navigate", "lightnav_stop"])
         self.assertEqual(requests[0]["owner_id"], requests[1]["owner_id"])
+
+    async def test_submit_preserves_all_selected_observations(self):
+        request = Mock(return_value={"ok": False, "reason": "multiview_backend_unavailable"})
+        runtime = RobotRuntime(request=request)
+        selected = ["phone-token", "other-view-token"]
+        result, _ = await runtime.call("navigation_submit", {
+            "instruction": "向前走", "observation_tokens": selected,
+        })
+        self.assertEqual(request.call_args.args[0]["observation_tokens"], selected)
+        self.assertEqual(result["reason"], "multiview_backend_unavailable")
+        self.assertFalse(runtime.dispatched)
+        await runtime.close()
 
 
 class McpTests(unittest.IsolatedAsyncioTestCase):
@@ -142,12 +154,58 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(reply, {"ok": False, "error": "unknown request"})
         self.bridge.navigation.navigate.assert_not_called()
 
-    def test_missing_window_keeps_picture_but_offers_no_navigation_token(self):
+    def test_unbound_rgb_frame_keeps_picture_without_navigation_token(self):
         self.bridge.navigation.bind_observation.return_value = False
-        frame = self.bridge.bind_frame({"ok": True, "stamp_ns": 10, "jpeg_base64": "YQ=="})
+        frame = self.bridge.bind_frame("phone", {"ok": True, "stamp_ns": 10, "jpeg_base64": "YQ=="})
         self.assertNotIn("observation_token", frame)
         self.assertEqual(frame["jpeg_base64"], "YQ==")
-        self.assertEqual(frame["navigation_observation_error"], "continuous_camera_observation_unavailable")
+        self.assertEqual(frame["navigation_observation_error"], "navigation_image_unavailable")
+
+    def test_rgb_tool_binds_the_exact_snapshot_for_each_source(self):
+        self.bridge.navigation.bind_observation.return_value = True
+        readers = {
+            "phone_image": ("phone", "phone_frame"),
+            "phone_image_hd": ("phone_hd", "phone_hd_frame"),
+            "realsense_color": ("color", "color_frame"),
+            "pocket3_image": ("pocket3", "pocket3_frame"),
+            "pocket3_image_hd": ("pocket3_hd", "pocket3_hd_frame"),
+            "pocket4_image": ("pocket4", "pocket4_frame"),
+            "pocket4_image_hd": ("pocket4_hd", "pocket4_hd_frame"),
+        }
+        for operation, (source, reader) in readers.items():
+            with self.subTest(source=source):
+                image = {"ok": True, "stamp_ns": 10, "receive_time_ns": 20, "jpeg_base64": "YQ=="}
+                node = SimpleNamespace(**{reader: Mock(return_value=image)})
+                camera = SimpleNamespace(state=Mock(return_value={"ok": True}))
+                observed = dispatch_request(operation, node, self.bridge, camera, None)
+                self.bridge.navigation.bind_observation.assert_called_with(
+                    observed["observation_token"], source, 20, b"a")
+        camera = SimpleNamespace(state=Mock(return_value={"ok": True}))
+        self.bridge.navigation.bind_observation.reset_mock()
+        observed = dispatch_request("pocket3_state", SimpleNamespace(), self.bridge, camera, None)
+        self.assertNotIn("observation_token", observed)
+        self.bridge.navigation.bind_observation.assert_not_called()
+
+    def test_stale_or_invalid_image_does_not_issue_a_token(self):
+        for values in (
+            {"fresh": False},
+            {"ok": False},
+            {"jpeg_base64": "invalid base64"},
+        ):
+            with self.subTest(values=values):
+                frame = {"ok": True, "stamp_ns": 10, "jpeg_base64": "YQ==", **values}
+                self.assertNotIn("observation_token", self.bridge.bind_frame("phone", frame))
+        self.bridge.navigation.bind_observation.assert_not_called()
+
+    def test_realsense_refresh_only_reads_active_color(self):
+        self.bridge.node = SimpleNamespace(
+            color_frame=Mock(return_value={"ok": True, "receive_time_ns": 20, "jpeg_base64": "YQ=="}))
+        self.bridge.navigation.active_source.return_value = "phone"
+        self.bridge.poll_color_frame()
+        self.bridge.node.color_frame.assert_not_called()
+        self.bridge.navigation.active_source.return_value = "color"
+        self.bridge.poll_color_frame()
+        self.bridge.navigation.add_frame.assert_called_once_with("color", 20, b"a")
 
     def test_publish_transmits_body_relative_model_waypoints(self):
         bridge = self.bridge

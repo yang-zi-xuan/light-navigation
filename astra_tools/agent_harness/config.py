@@ -3,6 +3,19 @@ import os
 from dataclasses import dataclass
 
 
+# Bridge operation: (public observation source, cached frame accessor).
+RGB_FRAME_SOURCES = {
+    "phone_image": ("phone", "phone_frame"),
+    "phone_image_hd": ("phone_hd", "phone_hd_frame"),
+    "realsense_color": ("color", "color_frame"),
+    "pocket3_image": ("pocket3", "pocket3_frame"),
+    "pocket3_image_hd": ("pocket3_hd", "pocket3_hd_frame"),
+    "pocket4_image": ("pocket4", "pocket4_frame"),
+    "pocket4_image_hd": ("pocket4_hd", "pocket4_hd_frame"),
+}
+RGB_CAMERA_OPERATIONS = {source: operation for operation, (source, _) in RGB_FRAME_SOURCES.items()}
+
+
 def bridge_endpoint():
     return os.getenv("VLN_SENSOR_BRIDGE_ENDPOINT", "ipc:///tmp/astra-navigation-bridge.sock")
 

@@ -222,10 +222,12 @@ class AstraDeploymentTests(unittest.TestCase):
         with patch.object(astra, "read_deployment", return_value=setup), \
              patch.object(astra, "select_profile"), patch.object(astra, "exec_enrolled") as execute:
             self.assertEqual(astra.main(["lightnav"]), 0)
-        role, argv, env = execute.call_args.args
+            self.assertEqual(astra.main(["lightnav", "--source", "color"]), 0)
+        role, argv, env = execute.call_args_list[0].args
         self.assertEqual(role, "navigation")
         self.assertEqual(argv, [setup.mcp_python, "-m", "agent_harness.lightnav_console"])
         self.assertEqual(env["VLN_SENSOR_BRIDGE_ENDPOINT"], setup.endpoint)
+        self.assertEqual(execute.call_args.args[1], [*argv, "--source", "color"])
 
     def test_optional_voice_uses_background_scheduling(self):
         setup = config.new_deployment("old-g1", voice=True)

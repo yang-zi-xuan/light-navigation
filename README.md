@@ -19,23 +19,23 @@
 
 | 来源 | 返回内容 |
 | --- | --- |
-| `phone` | 胸前手机普通图。参数为 `{"sources":["phone"]}`。连续帧齐备时，条目附带 `observation_token`。 |
+| `phone` | 胸前手机普通图。参数为 `{"sources":["phone"]}`。 |
 | `phone_hd` | 胸前手机同一机位的高清图。参数为 `{"sources":["phone_hd"]}`。 |
 | `color`、`depth` | RealSense 脚前彩色图和深度预览图。参数 `{"sources":["color","depth"]}` 请求两种画面。 |
 | `pocket3`、`pocket3_hd` 或 `pocket4`、`pocket4_hd` | 已启用的 Pocket 相机普通图和高清图。可用来源由部署配置决定。 |
 | `camera_state` | 当前已启用的 Pocket 相机状态。 |
 
-返回内容包括 JSON 和可用的图片。JSON 的 `observations` 数组按来源给出结果。`ok` 表示该来源是否成功，`image_indices` 是对应图片在返回图片列表中的索引，从 0 开始。多来源调用可返回部分成功的图片。带导航令牌的回执片段形如 `{"observations":[{"source":"phone","ok":true,"image_indices":[0],"observation_token":"OBSERVATION_TOKEN"}]}`。`error` 表示该来源的读取错误，`navigation_observation_error` 表示该画面无法绑定导航令牌的原因。
+返回内容包括 JSON 和可用的图片。JSON 的 `observations` 数组按来源给出结果。`ok` 表示该来源是否成功，`image_indices` 是对应图片在返回图片列表中的索引，从 0 开始。多来源调用可返回部分成功的图片。每张可用的 RGB 观测可返回自己的 `observation_token`。回执片段形如 `{"observations":[{"source":"color","ok":true,"image_indices":[0],"observation_token":"OBSERVATION_TOKEN"}]}`。`error` 表示该来源的读取错误，`navigation_observation_error` 表示该画面无法绑定令牌的原因。
 
 ### `navigation_submit` 发送指令和图像给 LightNav
 
-参数格式为 `{"instruction":"INSTRUCTION","observation_token":"OBSERVATION_TOKEN"}`。两个字段均为必填字符串。`instruction` 是最多 2000 字符的非空局部导航指令。`observation_token` 是 `navigation_observe` 回执中 `source:"phone"` 条目提供的令牌。
+参数格式为 `{"instruction":"INSTRUCTION","observation_tokens":["OBSERVATION_TOKEN"]}`。`instruction` 是最多 2000 字符的非空局部导航指令。`observation_tokens` 是非空数组，元素来自 `navigation_observe` 中所选的 RGB 图像条目。多个令牌表示同一时刻由不同相机取得的一组视角。
 
-**图像通过令牌传递。** 令牌关联以返回的胸前普通图结尾的连续八帧 JPEG。`navigation_submit` 将指令和这八张按拍摄时间排列的图像交给 LightNav 0.5。MCP 接收指令和令牌，图片字节由机器人端传输。
+**图像通过令牌传递。** 当前 HTTP 后端执行单视角推理。一个令牌对应一张 JPEG，图片字节由机器人端传输。多个相机的令牌需要支持多视角的后端，当前会返回 `multiview_backend_unavailable`。轨迹仍以 G1 机身坐标解释，用于导航的相机视角需与机身前向对齐。侧向或后向安装还需要处理相机到机身的坐标变换。
 
-受理回执形如 `{"ok":true,"accepted":true,"state":"pending","request_id":"REQUEST_ID"}`。LightNav 异步生成机身相对航点，由 G1 运控执行。活跃请求会使用最新的连续八帧更新航点。替换指令时，仍在执行的旧航点可延续到新请求的有效航点接替。
+受理回执形如 `{"ok":true,"accepted":true,"state":"pending","request_id":"REQUEST_ID"}`。LightNav 异步生成机身相对航点，由 G1 运控执行。请求持续期间，后续推理使用同一来源的最新一张图。替换指令时，仍在执行的旧航点可延续到新请求的有效航点接替。
 
-`reason:"continuous_camera_observation_unavailable"` 表示该令牌无法取得连续帧。`command_outcome_unknown:true` 表示工具的通信结果无法确认指令是否受理。
+`reason:"camera_observation_unavailable"` 表示该令牌找不到对应的图像。`command_outcome_unknown:true` 表示工具的通信结果无法确认指令是否受理。
 
 ### `navigation_query` 查询一条请求
 
@@ -53,7 +53,7 @@
 
 ### `navigation_status` 查询整体状态
 
-参数为 `{}`。返回整体状态，包含 `camera_frames` 和 `camera_window_size` 表示取帧数量与窗口大小，以及 `model_state` 和 `inference_error` 表示模型状态与最近的推理错误。`active_request_id` 是当前导航请求，`inference_request_id` 是正在推理的请求，`submitted_request_id` 是航点已下发且在等待运控回执的请求，`tracking_request_id` 是运控正在执行的请求。整体状态可能包含其他 MCP 会话的请求 ID。
+参数为 `{}`。返回整体状态。`camera_source` 是当前请求的相机来源，`camera_frames` 表示是否已收到图像，`camera_window_size` 为 1。`model_state` 和 `inference_error` 表示模型状态与最近的推理错误。`active_request_id` 是当前导航请求，`inference_request_id` 是正在推理的请求，`submitted_request_id` 是航点已下发且在等待运控回执的请求，`tracking_request_id` 是运控正在执行的请求。整体状态可能包含其他 MCP 会话的请求 ID。
 
 ### `navigation_stop` 停止本会话
 

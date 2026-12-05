@@ -2,6 +2,7 @@
 
 from jsonschema import Draft202012Validator
 
+from .config import RGB_CAMERA_OPERATIONS
 from .navigation_manual import tool_description
 from .pocket_camera import active_pocket_camera
 
@@ -39,16 +40,22 @@ def catalogue(camera=None):
         "navigation_status": spec("navigation_status", "status", {}, read_only=True),
         "navigation_submit": spec("navigation_submit", "navigate", {
             "instruction": {"type": "string", "minLength": 1, "maxLength": 2000},
+            "observation_tokens": {"type": "array", "items": ID, "minItems": 1, "uniqueItems": True},
             "observation_token": ID,
-        }, ["instruction", "observation_token"]),
+        }, ["instruction"]),
         "navigation_query": spec("navigation_query", "query", {"request_id": ID}, ["request_id"], read_only=True),
         "navigation_stop": spec("navigation_stop", "stop", {"reason": REASON}, ["reason"]),
     }
+    tools["navigation_submit"]["inputSchema"]["oneOf"] = [
+        {"required": ["observation_tokens"]},
+        {"required": ["observation_token"]},
+    ]
     return sources, tools
 
 
 ACTIVE_POCKET_CAMERA = active_pocket_camera()
 SOURCES, TOOLS = catalogue(ACTIVE_POCKET_CAMERA)
+NAVIGATION_IMAGE_SOURCES = tuple(source for source in SOURCES if source in RGB_CAMERA_OPERATIONS)
 
 
 def validate(name, arguments):

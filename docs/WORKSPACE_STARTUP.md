@@ -54,7 +54,7 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 ./astra motion status
 ```
 
-`navigation_observe` 的胸前普通图提供观测 token，`navigation_submit` 用 token 提交局部导航指令。LightNav 返回十个 `[前向, 左移, 航向]` 航点，执行器以 1.2 m/s 发送各段平移目标，发送时长为距离除以 1.2。原地转向使用模型航点的时间间隔。新结果返回后接替正在执行的轨迹。`navigation_query` 的完成回执表示发令计时结束，Astra 可复查画面确认实际位置。
+`navigation_observe` 的 RGB 图像条目提供观测令牌。当前 HTTP 后端用 `navigation_submit` 接收包含一个令牌的数组和指令，执行单帧推理。LightNav 返回十个 `[前向, 左移, 航向]` 航点，执行器以 1.2 m/s 发送各段平移目标，发送时长为距离除以 1.2。原地转向使用模型航点的时间间隔。新结果返回后接替正在执行的轨迹。`navigation_query` 的完成回执表示发令计时结束，Astra 可复查画面确认实际位置。
 
 任务停止使用同一会话的 `navigation_stop`。用 `./astra motion pause` 和 `./astra motion resume` 暂停和恢复运动出口，用 `./astra motion shutdown` 退出执行器。底层运控由现场操作员退出。
 
