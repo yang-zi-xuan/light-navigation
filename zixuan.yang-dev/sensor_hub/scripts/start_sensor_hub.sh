@@ -18,14 +18,15 @@ if [[ "${SENSOR_HUB_SKIP_UNITREE_SETUP:-0}" != "1" ]]; then
     source "$UNITREE_SETUP"
 fi
 
-if [[ ! -f "$ROOT_DIR/install/local_setup.bash" ]]; then
+SENSOR_SETUP="\${G1_SENSOR_HUB_SETUP:-$ROOT_DIR/install/local_setup.bash}"
+if [[ ! -f "$SENSOR_SETUP" ]]; then
     echo "找不到 sensor_hub overlay，请先构建：" >&2
     echo "  colcon build --base-paths sensor_hub_msgs sensor_hub --symlink-install" >&2
     exit 1
 fi
 
 # shellcheck disable=SC1091
-source "$ROOT_DIR/install/local_setup.bash"
+source "$SENSOR_SETUP"
 
 command -v ros2 >/dev/null 2>&1 || { echo "找不到 ros2，请检查 ROS 环境。" >&2; exit 1; }
 ROS_DOMAIN="${ROS_DOMAIN_ID:-0}"

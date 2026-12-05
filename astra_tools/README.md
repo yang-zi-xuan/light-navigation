@@ -1,0 +1,25 @@
+# 机器人任务接口
+
+Astra 的导航工具使用胸前手机相机和 LightNav。G1 按模型预测的机身相对路点开环执行平移，速度为 1.2 m/s，每段时长按距离计算。设备的启动与运行方式见[仓库启动指南](../WORKSPACE_STARTUP.md)。
+
+连接导航 MCP 后会收到[导航说明](agent_harness/navigation_instructions.md)和当前工具定义。先用 navigation_observe 读取 phone，再把其 observation_token 与当前移动指令交给 navigation_submit。navigation_status 查看取帧、推理和执行状态。navigation_query 的 completed 表示一批路点的执行时间已到，是否到达以画面或现场观察为准。navigation_stop 取消本会话的导航。
+
+JSON CLI 与 MCP 使用相同的五个工具。连续调用时使用同一个 session，以便查询或取消该会话的请求。单次 CLI 调用退出后，已提交的导航仍由桥接进程执行。
+
+在仓库根目录执行 `bash astra call --session <名称> navigation_status '{}'` 可查询执行状态。支持 stdio 的客户端使用 `bash astra mcp navigation` 加载 `astra-navigation`。
+
+## LightNav 服务配置
+
+用户服务读取 ~/.config/astra/lightnav.env。参考 [配置示例](config/lightnav.env.example)，指定 HTTPS 地址、CA 文件路径和 API 密钥文件路径。将实际密钥保存在配置指向的独立文件中。
+
+## 公开事件日志
+
+MCP、CLI 与常驻桥接进程启动后自动记录 JSONL，默认目录为仓库的 .runtime/decision_logs/，可用 LONGAN_DECISION_LOG_DIR 更改。每个进程生成独立的 codex_tools-*.jsonl 或 ros_bridge-*.jsonl。日志记录公开的工具参数、回执及耗时，图片另行归档。
+
+需要查看 Codex 或 Claude Code 对话的持续归档时，参见[对话自动归档](../conversation_archive/README.md)。
+
+## 任务归档
+
+可选的 `astra-task-archive` 使用 `bash astra mcp archive` 启动。调用 `archive_overview({})` 列出任务，然后通过返回的任务 ID 或目录名调用 `archive_list`。`archive_read` 分页读取原文，`archive_read_image` 返回原始图片。
+
+默认查找当前信息归档和旧版轨迹目录中的 SQLite 归档。可在服务环境中用 `ASTRA_TASK_ARCHIVE_ROOT` 指定归档根目录。原有 `VLN_MEMORY_DIR` 和 `VLN_MEMORY_TASK_ID` 配置可继续将服务限制在一个已存在的 SQLite 任务。

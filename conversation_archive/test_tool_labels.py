@@ -34,6 +34,17 @@ class ToolLabelTests(unittest.TestCase):
         self.assertEqual([call['name'] for call in tool['calls']], ['robot_status'])
         self.assertIn('传感器健康状态', call_text(tool))
 
+    def test_astra_service_names_preserve_tool_name_and_readable_observation(self):
+        name = 'mcp__astra-navigation__navigation_observe'
+        arguments = {'sources': ['phone'], 'include_state': True}
+        direct = describe_call(name, arguments)
+        source = f'await tools["{name}"]({{sources:["phone"],include_state:true}});'
+        wrapped = describe_call('exec', script=source)
+        self.assertEqual(direct['calls'], wrapped['calls'])
+        self.assertEqual(wrapped['calls'][0]['name'], name)
+        self.assertIn('手机画面', call_text(wrapped))
+        self.assertIn('同时读取导航状态', call_text(wrapped))
+
     def test_dynamic_calls_are_explicitly_unknown_not_guessed(self):
         source = '''const name = "robot_stop"; await tools[name]({reason:"dynamic"});'''
         tool = describe_call('exec', script=source)

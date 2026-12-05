@@ -27,7 +27,7 @@ sudo /usr/bin/python3 cpu_scheduler/install.py --user unitree
 | control | 自研运控和 `fusion_control.sh start --actuate` 的 LightNav 执行器及桥 | 8192 | 8192 |
 | critical-sensors | 共享 D435 采集进程 | 4096 | 4096 |
 | phone | `run_phone_sensors.sh`、`run_g1_15_sensors.sh` 的采集进程 | 1024 | 512 |
-| background | `run_codex.sh --bridge-only` 常驻工具桥、调度器自身及联合启动入口 | 512 | 128 |
+| background | Astra 常驻导航工具桥、调度器自身及联合启动入口 | 512 | 128 |
 
 这些值是同级组竞争时的相对权重，不是 CPU 百分比、核心数或时延保证。空闲资源可以被其他组使用。父组 `/sys/fs/cgroup/cpu/astra-1000` 权重为 1024，与系统其他顶层资源组继续竞争；未经过这些入口启动的程序不受本方案归组。MCP 自带的临时工具桥仍继承调用方资源组。
 

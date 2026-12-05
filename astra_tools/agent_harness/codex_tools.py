@@ -1,0 +1,61 @@
+"""Model-facing LightNav tool schemas shared by the MCP server and CLI."""
+
+from jsonschema import Draft202012Validator
+
+from .navigation_manual import tool_description
+from .pocket_camera import active_pocket_camera
+
+
+POCKET_SOURCES = {
+    "pocket3": ["pocket3", "pocket3_hd", "camera_state"],
+    "pocket4": ["pocket4", "pocket4_hd", "camera_state"],
+    "none": [],
+}
+ID = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}
+REASON = {"type": "string", "minLength": 1, "maxLength": 500}
+
+
+def spec(name, handler, properties, required=(), *, read_only=False):
+    return {
+        "description": tool_description(name),
+        "read_only": read_only,
+        "handler": handler,
+        "inputSchema": {
+            "type": "object", "properties": properties,
+            "required": list(required), "additionalProperties": False,
+        },
+    }
+
+
+def catalogue(camera=None):
+    camera = camera or active_pocket_camera()
+    sources = ["phone", "phone_hd", "depth", "color", *POCKET_SOURCES[camera]]
+    tools = {
+        "navigation_observe": spec("navigation_observe", "observe", {
+            "sources": {"type": "array", "items": {"type": "string", "enum": sources},
+                        "minItems": 1, "maxItems": 3, "uniqueItems": True},
+            "include_state": {"type": "boolean", "default": False},
+        }, ["sources"], read_only=True),
+        "navigation_status": spec("navigation_status", "status", {}, read_only=True),
+        "navigation_submit": spec("navigation_submit", "navigate", {
+            "instruction": {"type": "string", "minLength": 1, "maxLength": 2000},
+            "observation_token": ID,
+        }, ["instruction", "observation_token"]),
+        "navigation_query": spec("navigation_query", "query", {"request_id": ID}, ["request_id"], read_only=True),
+        "navigation_stop": spec("navigation_stop", "stop", {"reason": REASON}, ["reason"]),
+    }
+    return sources, tools
+
+
+ACTIVE_POCKET_CAMERA = active_pocket_camera()
+SOURCES, TOOLS = catalogue(ACTIVE_POCKET_CAMERA)
+
+
+def validate(name, arguments):
+    if name not in TOOLS:
+        raise ValueError("unknown_tool")
+    definition = TOOLS[name]
+    Draft202012Validator(definition["inputSchema"]).validate(arguments)
+    if any(isinstance(value, str) and not value.strip() for value in arguments.values()):
+        raise ValueError("empty_argument")
+    return definition["handler"]

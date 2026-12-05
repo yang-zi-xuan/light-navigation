@@ -175,31 +175,6 @@ class SensorCpuEntryTests(unittest.TestCase):
                 self.assertEqual(code, 71)
                 self.assertEqual(events, ['cpu:phone'])
 
-    def test_stack_scheduler_failure_preserves_the_phone_service(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            serial = root / 'serial'
-            serial.write_text('1421426022480\n')
-            entry = root / 'robot_stack.sh'
-            entry.write_text((WORKSPACE / 'robot_stack.sh').read_text().replace(
-                '/sys/firmware/devicetree/base/serial-number', str(serial)))
-            scheduler = root / 'cpu_scheduler'
-            scheduler.mkdir()
-            (scheduler / 'enroll.sh').write_text('astra_cpu_enroll() { return 71; }\n')
-            binaries = root / 'bin'
-            binaries.mkdir()
-            events = root / 'events'
-            for name in ('systemctl', 'systemd-run'):
-                executable = binaries / name
-                executable.write_text('#!/bin/bash\necho touched >> "$TEST_EVENTS"\nexit 99\n')
-                executable.chmod(0o755)
-            result = subprocess.run(
-                ['bash', str(entry), 'start'], text=True, capture_output=True, timeout=5,
-                env=dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ['PATH'],
-                         TEST_EVENTS=str(events)))
-            self.assertEqual(result.returncode, 71, result.stderr)
-            self.assertFalse(events.exists())
-
 
 if __name__ == '__main__':
     unittest.main()

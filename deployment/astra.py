@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Astra deployment and lifecycle entry point for G1."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+
+from configuration import (BRIDGE, MARKER, MCP_NAMES, PROFILES, ROOT, SENSORS, TOOLS, UNITS,
+                           config_home,
+                           VOICE, generated_files, new_deployment, read_deployment,
+                           select_profile, state_path, write_atomic)
+
+
+FUSION = ROOT / "lightnav_navigation/scripts/fusion_control.sh"
+
+
+def run(args, *, env=None, cwd=None, check=True, quiet=False):
+    return subprocess.run([str(arg) for arg in args], env=env, cwd=cwd, check=check,
+                          stdout=subprocess.DEVNULL if quiet else None,
+                          stderr=subprocess.DEVNULL if quiet else None)
+
+
+def unit_ctl(*args, **kwargs):
+    return run(["systemctl", "--user", *args], **kwargs)
+
+
+def active(unit):
+    return unit_ctl("is-active", "--quiet", unit, check=False, quiet=True).returncode == 0
+
+
+def established_manifest(path, old_content):
+    if path.suffix == ".json" and path.name == ".mcp.json":
+        try:
+            document = json.loads(old_content)
+            servers = document["mcpServers"]
+            known = {name for name, _, _ in MCP_NAMES.values()}
+            if "astra-navigation" not in servers or not set(servers) <= known:
+                return False
+            for component, (name, _, _) in MCP_NAMES.items():
+                if name not in servers:
+                    continue
+                server = servers[name]
+                args = server["args"]
+                if (server.get("command") != "/bin/bash" or server.get("type") != "stdio" or
+                        len(args) != 3 or Path(args[0]).name != "astra" or args[1:] != ["mcp", component]):
+                    return False
+            return True
+        except (ValueError, TypeError, KeyError):
+            return False
+    return old_content.startswith(MARKER + "\n") or path == state_path()
+
+
+def install(args):
+    profile = select_profile(args.profile, verify=not args.render_only)
+    if args.output_dir and not args.render_only:
+        raise ValueError("--output-dir requires --render-only")
+    setup = new_deployment(
+        profile, args.ros_domain, args.lightnav_env, args.mcp_python, ros_python=args.ros_python,
+        robot_interfaces_setup=args.robot_interfaces_setup, sensor_setup=args.sensor_setup,
+        navigation_setup=args.navigation_setup, dds_setup=args.dds_setup, dds_config=args.dds_config,
+        voice_socket=args.voice_socket, voice=args.with_voice, archive=args.with_archive,
+    )
+    output = (args.output_dir or ROOT / ".runtime/astra-render").resolve() if args.render_only else None
+    files = generated_files(setup, output)
+    voice_unit = (output / "config" if output else config_home()) / "systemd/user" / VOICE
+    remove_voice = (not setup.voice_enabled and not voice_unit.is_symlink() and voice_unit.is_file()
+                    and voice_unit.read_text(encoding="utf-8").startswith(MARKER + "\n"))
+    if remove_voice and not output and active(VOICE):
+        raise ValueError(f"Stop {VOICE} before removing voice from the profile")
+    for path, content in files.items():
+        if path.is_symlink():
+            raise ValueError(f"Refusing to replace a symlink: {path}")
+        previous = path.read_text(encoding="utf-8") if path.exists() else None
+        if previous == content:
+            continue
+        if not output and previous is not None and not established_manifest(path, previous):
+            raise ValueError(f"Existing file is not managed by Astra: {path}")
+        if not output:
+            affected = UNITS if path == state_path() else (path.name,) if path.name in UNITS else ()
+            for unit in affected:
+                if active(unit):
+                    raise ValueError(f"Stop {unit} in its owning deployment before updating it")
+    for path, content in files.items():
+        if not path.exists() or path.read_text(encoding="utf-8") != content:
+            write_atomic(path, content)
+    if remove_voice:
+        voice_unit.unlink()
+    if not args.render_only:
+        unit_ctl("daemon-reload")
+    print(json.dumps({"profile": profile, "render_only": args.render_only,
+                      "files": [str(path) for path in files]}, ensure_ascii=False, indent=2))
+
+
+def build(args):
+    persisted = read_deployment() if state_path().is_file() else None
+    profile = select_profile(args.profile or (persisted.profile if persisted else None))
+    env = (persisted or new_deployment(profile)).environment()
+    interfaces = ROOT / "robot_interfaces_ws"
+    run(["/bin/bash", "-c",
+         'set -e; source /opt/ros/foxy/setup.bash; source "$1"; '
+         'exec colcon build --base-paths src --symlink-install',
+         "astra", env["G1_DDS_SETUP"]],
+        cwd=interfaces, env=env)
+    run(["/bin/bash", "-c",
+         'set -e; source "$1"; export SENSOR_HUB_SKIP_UNITREE_SETUP=1; exec /bin/bash "$2"',
+         "astra", ROOT / "hiking_deploy_g1/setup_g1_foxy.sh",
+         ROOT / "zixuan.yang-dev/sensor_hub/scripts/build_sensor_hub.sh"], env=env)
+    run(["/bin/bash", ROOT / "lightnav_navigation/scripts/build_g1_workspace.sh"], env=env)
+    if args.voice:
+        build_dir = Path(env.get("G1_VOICE_RUNTIME", ROOT / ".runtime/g1-voice")) / "build"
+        sdk = env.get("UNITREE_SDK2_ROOT") or ROOT / ".runtime/third_party/unitree_sdk2"
+        run(["cmake", "-S", TOOLS / "g1_voice", "-B", build_dir,
+             "-DCMAKE_BUILD_TYPE=Release", f"-DUNITREE_SDK2_ROOT={sdk}"], env=env)
+        run(["cmake", "--build", build_dir, "-j2"], env=env)
+
+
+def start(setup, voice):
+    if voice and not setup.voice_enabled:
+        raise ValueError("Astra voice is not installed; rerun install with --with-voice")
+    for path in (setup.mcp_python, setup.ros_python, setup.robot_interfaces_setup, setup.sensor_setup,
+                 setup.navigation_setup, setup.dds_setup, setup.dds_config):
+        if not Path(path).is_file():
+            raise ValueError(f"Astra runtime path missing: {path}; run astra build or check the installed paths")
+    run(["/bin/bash", "-c", 'set -e; source "$1"; astra_cpu_enroll background',
+         "astra", ROOT / "cpu_scheduler/enroll.sh"], env=setup.environment())
+    for unit in ("astra-phone-sensors.service", "robot-navigation-bridge.service",
+                 "astra-lightnav-old-g1-phone.service", "astra-lightnav-old-g1-bridge.service"):
+        if active(unit):
+            raise ValueError(f"{unit} is active; stop it through its owning launcher before starting Astra")
+    unit_ctl("start", SENSORS, BRIDGE)
+    if voice:
+        unit_ctl("start", VOICE)
+
+
+def native(setup, *args, check=True):
+    return run(["/bin/bash", FUSION, *args], env=setup.environment(), check=check).returncode
+
+
+def voice_runtime(env):
+    return Path(env.get("G1_VOICE_RUNTIME") or ROOT / ".runtime/g1-voice")
+
+
+def tools_env(setup):
+    env = setup.environment()
+    previous = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(TOOLS) + (os.pathsep + previous if previous else "")
+    return env
+
+
+def exec_process(argv, env):
+    os.execvpe(str(argv[0]), [str(arg) for arg in argv], env)
+
+
+def service(setup, component):
+    env = tools_env(setup)
+    if component == "sensors":
+        board = setup.board
+        env["SENSOR_HUB_REPLACE_EXISTING"] = "0"
+        config = ROOT / "zixuan.yang-dev/sensor_hub/config" / board["sensor_config"]
+        exec_process(["/bin/bash", ROOT / board["sensor_launcher"], f"config:={config}"], env)
+    elif component == "bridge":
+        exec_process(["/bin/bash", ROOT / "deployment/run_bridge.sh"], env)
+    else:
+        runtime = voice_runtime(env)
+        arguments = [
+            env.get("G1_VOICE_PYTHON") or runtime / "venv/bin/python",
+            "-m", "agent_harness.g1_voice_service",
+            "--socket", setup.voice_socket,
+            "--model-dir", env.get("G1_VOICE_MODEL_DIR") or runtime / "model",
+            "--speaker-helper", env.get("G1_VOICE_SPEAKER") or runtime / "build/g1_voice_speaker",
+            "--interface", env.get("G1_VOICE_INTERFACE") or setup.sdk_interface,
+        ]
+        if env.get("G1_VOICE_USB_DEVICE"):
+            arguments.extend(["--usb-device", env["G1_VOICE_USB_DEVICE"]])
+        exec_process(arguments, env)
+
+
+def wait_bridge(setup):
+    import zmq
+
+    context = zmq.Context.instance()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        with context.socket(zmq.REQ) as socket:
+            socket.setsockopt(zmq.LINGER, 0)
+            socket.setsockopt(zmq.IMMEDIATE, 1)
+            socket.setsockopt(zmq.SNDTIMEO, 300)
+            socket.setsockopt(zmq.RCVTIMEO, 300)
+            socket.connect(setup.endpoint)
+            try:
+                socket.send_json({"op": "capabilities"})
+                ready = socket.recv_json()
+            except (ValueError, zmq.ZMQError):
+                ready = None
+        if isinstance(ready, dict) and ready.get("ok"):
+            if ready.get("motion_backend") != "lightnav":
+                raise ValueError("Astra endpoint answered with a different motion backend")
+            return
+        time.sleep(0.1)
+    raise ValueError("Astra tool bridge did not answer capabilities within 20 seconds")
+
+
+def launch_tool(setup, name, arguments=()):
+    if name != "call" and name not in setup.mcp_components:
+        raise ValueError(f"Astra MCP {name} is not installed; rerun install with --with-{name}")
+    env = tools_env(setup)
+    modules = {"navigation": "codex_mcp", "voice": "g1_voice_mcp",
+               "archive": "memory_mcp", "call": "codex_cli"}
+    args = ["--socket", setup.voice_socket] if name == "voice" else list(arguments)
+    exec_process([setup.mcp_python, "-m", "agent_harness." + modules[name], *args], env)
+
+
+def parser():
+    top = argparse.ArgumentParser(description=__doc__)
+    commands = top.add_subparsers(dest="command", required=True,
+                                 metavar="{build,install,start,status,stop,logs,motion,mcp,call}")
+    build_parser = commands.add_parser("build", help="build the Astra ROS packages")
+    build_parser.add_argument("--profile", choices=PROFILES)
+    build_parser.add_argument("--voice", action="store_true", help="also build the voice speaker helper")
+    installer = commands.add_parser("install", help="generate the selected board configuration and units")
+    installer.add_argument("--profile", required=True, choices=PROFILES)
+    installer.add_argument("--ros-domain")
+    installer.add_argument("--lightnav-env", type=Path)
+    installer.add_argument("--mcp-python", type=Path)
+    for option in ("--ros-python", "--robot-interfaces-setup", "--sensor-setup",
+                   "--navigation-setup", "--dds-setup", "--dds-config"):
+        installer.add_argument(option, type=Path)
+    installer.add_argument("--voice-socket", type=Path)
+    installer.add_argument("--with-voice", action="store_true")
+    installer.add_argument("--with-archive", action="store_true")
+    installer.add_argument("--render-only", action="store_true")
+    installer.add_argument("--output-dir", type=Path)
+    start_parser = commands.add_parser("start", help="start camera capture and the Astra tool bridge")
+    start_parser.add_argument("--voice", action="store_true")
+    for name in ("status", "stop"):
+        commands.add_parser(name)
+    log_parser = commands.add_parser("logs")
+    log_parser.add_argument("--follow", "-f", action="store_true")
+    motion = commands.add_parser("motion")
+    actions = motion.add_subparsers(dest="operation", required=True)
+    motion_start = actions.add_parser("start")
+    motion_start.add_argument("--actuate", action="store_true", required=True)
+    motion_start.add_argument("--pocket3", action="store_true")
+    motion_start.add_argument("--pocket4", action="store_true")
+    for name in ("pause", "resume", "shutdown", "status"):
+        actions.add_parser(name)
+    mcp = commands.add_parser("mcp")
+    mcp.add_argument("server", choices=MCP_NAMES)
+    commands.add_parser("call", help="run one JSON navigation tool call using a durable session")
+    for name in ("_service", "_wait-bridge"):
+        internal = commands.add_parser(name)
+        internal.add_argument("--state-file", type=Path, required=True)
+        if name == "_service":
+            internal.add_argument("component", choices=("sensors", "bridge", "voice"))
+    return top
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if argv[:1] == ["call"]:
+            setup = read_deployment()
+            select_profile(setup.profile)
+            launch_tool(setup, "call", argv[1:])
+            return 0
+        args = parser().parse_args(argv)
+        if args.command == "install":
+            install(args)
+            return 0
+        if args.command == "build":
+            build(args)
+            return 0
+        setup = read_deployment(getattr(args, "state_file", None))
+        select_profile(setup.profile)
+        if args.command == "start":
+            start(setup, args.voice)
+        elif args.command == "status":
+            status = unit_ctl("show", *setup.units, "-p", "Id", "-p", "ActiveState", "-p", "MainPID").returncode
+            return native(setup, "lifecycle-status", check=False) or status
+        elif args.command == "logs":
+            options = ["-f"] if args.follow else []
+            return run(["journalctl", "--user", *(f"--unit={unit}" for unit in setup.units),
+                        "-n", "80", *options], check=False).returncode
+        elif args.command == "stop":
+            native(setup, "shutdown")
+            unit_ctl("stop", BRIDGE, *((VOICE,) if setup.voice_enabled else ()), SENSORS)
+        elif args.command == "motion":
+            if args.operation == "start":
+                options = [name for name in ("--pocket3", "--pocket4") if getattr(args, name[2:])]
+                return native(setup, "start", "--actuate", *options, check=False)
+            operation = "lifecycle-status" if args.operation == "status" else args.operation
+            return native(setup, operation, check=False)
+        elif args.command == "mcp":
+            launch_tool(setup, args.server)
+        elif args.command == "_service":
+            service(setup, args.component)
+        elif args.command == "_wait-bridge":
+            wait_bridge(setup)
+        return 0
+    except subprocess.CalledProcessError as error:
+        print("Astra command failed: " + shlex.join(error.cmd), file=sys.stderr)
+        return error.returncode
+    except (ImportError, OSError, TypeError, ValueError) as error:
+        print(f"Astra: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

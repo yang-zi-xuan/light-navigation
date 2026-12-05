@@ -6,10 +6,8 @@
 .aws/
 .ssh/
 .codex/
-# Track only the shared project MCP configuration; keep local agent state private.
-!/.codex/
-/.codex/*
-!/.codex/config.toml
+# Generated Astra MCP client configuration.
+/.mcp.json
 .agents/
 .backups/
 .workspace-backups/

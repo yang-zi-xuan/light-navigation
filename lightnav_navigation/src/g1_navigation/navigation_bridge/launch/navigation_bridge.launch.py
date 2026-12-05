@@ -70,7 +70,7 @@ def sdk_command(executable, values, fusion):
         executable,
         "--socket", str(values["ipc"]["socket_path"]),
         "--domain", str(dds["domain_id"]),
-        "--interface", str(dds["network_interface"]),
+        "--interface", os.environ.get("G1_SDK_INTERFACE") or str(dds["network_interface"]),
         "--topic", str(values["dds_output_topic"]),
         "--timeout", str(values["input_timeout_s"]),
         "--fusion", str(fusion).lower(),

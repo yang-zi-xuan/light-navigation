@@ -1,15 +1,11 @@
-"""Read RH56DFQ feedback without starting a broker, actuator or control session."""
+"""Timestamp RH56DFQ read-only position samples and estimate finger geometry."""
 from collections import deque
-import hashlib
 import json
-import os
-import socket
-import struct
-import sys
 import threading
 import time
 
 from body_kinematics import pose_json, rotation, transform
+from dfq_serial import DFQReadError, read_positions
 import numpy as np
 
 
@@ -19,9 +15,9 @@ MAX_AGE_NS = 500_000_000
 PAIR_NS = 130_000_000
 FEEDBACK_HOLD_NS = 24 * 60 * 60 * 1_000_000_000
 # These outcomes supply no new sample but leave the last measured angles usable for display.
-TRANSIENT_READ_STATUS = {'cached_feedback', 'serial_busy', 'hand_busy', 'broker_unavailable',
-                         'hand_unavailable', 'hand_read_failed', 'serial_timeout', 'serial_disconnected',
-                         'serial_open_failed', 'serial_io_failed'}
+TRANSIENT_READ_STATUS = {'serial_busy', 'serial_timeout', 'serial_disconnected',
+                         'serial_open_failed', 'serial_io_failed', 'serial_unexpected_input'}
+INACTIVE_STATUS = {'hand_port_unconfigured', 'serial_reads_disabled'}
 
 
 class FingerModel:
@@ -67,7 +63,7 @@ class FingerModel:
 
 
 class HandFeedback:
-    """Only direct samples enter history. A cached response never renews a measurement."""
+    """Only validated serial measurements enter the pose-pairing history."""
     def __init__(self):
         self.samples = {side: deque(maxlen=16) for side in SIDES}
         self.status = {side: 'waiting_for_hand' for side in SIDES}
@@ -79,17 +75,15 @@ class HandFeedback:
             self.reset_steady_ns = steady_ns
             for side in SIDES:
                 self.samples[side].clear()
-                if self.status[side] != 'hand_port_unconfigured':
+                if self.status[side] not in INACTIVE_STATUS:
                     self.status[side] = 'waiting_for_hand'
 
     def observe(self, side, source, data, begin_ns, end_ns, received, started=None):
         status = data.get('status','ok')
         positions = data.get('positions')
         if status == 'ok':
-            if data.get('cached'):
-                status = 'cached_feedback'
-            elif (not isinstance(positions,(tuple,list)) or len(positions)!=6 or
-                  any(type(v) is not int or not 0<=v<=1000 for v in positions)):
+            if (not isinstance(positions, (tuple, list)) or len(positions) != 6 or
+                    any(type(v) is not int or not 0 <= v <= 1000 for v in positions)):
                 status = 'invalid_feedback'
             elif not 0 <= end_ns-begin_ns <= 250_000_000:
                 status = 'read_time_unbounded'
@@ -104,9 +98,7 @@ class HandFeedback:
                 if status not in TRANSIENT_READ_STATUS:
                     history.clear()
                 return
-            diagnostics = {key: data[key] for key in ('force_actual_raw','current_ma','errors','statuses','temperatures_c')
-                           if isinstance(data.get(key),list) and len(data[key]) == 6}
-            history.append(((begin_ns+end_ns)//2, received, source, list(positions), end_ns-begin_ns, diagnostics))
+            history.append(((begin_ns+end_ns)//2, received, source, list(positions), end_ns-begin_ns))
 
     def attach(self, body, model, now_ns, steady_ns):
         target = int(body.get('joint_ns') or 0)
@@ -137,11 +129,11 @@ class HandFeedback:
                 if sample is None:
                     hand['status']='hand_pose_unaligned'
                     continue
-            stamp, received, source, positions, span, diagnostics = sample
+            stamp, received, source, positions, span = sample
             measured_age = max(now_ns-stamp, steady_ns-received)
             within_age = measured_age<=MAX_AGE_NS
             hand.update(source=source, sample_ns=str(stamp), age_ms=round(measured_age/1e6,2),
-                        read_span_ms=round(span/1e6,2), positions_raw=positions, **diagnostics)
+                        read_span_ms=round(span/1e6,2), positions_raw=positions)
             palm = palms.get(prefix+'hand_base_link')
             if not palm or not target:
                 hand['fresh'] = status=='ok' and within_age
@@ -161,84 +153,39 @@ class HandFeedback:
 
 
 class HandObserver:
-    """Use an existing same-UID broker when present. Optionally read one idle-port register per poll."""
-    def __init__(self, feedback, driver_dir, ports, state_dir, idle_serial, ros_now):
-        self.feedback, self.ports, self.ros_now = feedback, ports, ros_now
+    """Poll one idle serial port per explicitly enabled hand."""
+
+    def __init__(self, feedback, ports, idle_serial, ros_now):
+        self.feedback = feedback
+        self.ros_now = ros_now
         self.stop = threading.Event()
         self.threads = []
-        self.idle_serial = idle_serial
-        self.state_dir = os.path.realpath(os.path.expanduser(state_dir))
-        self.address = '\0inspire-dfq-{}-{}'.format(os.getuid(),hashlib.sha256(os.fsencode(self.state_dir)).hexdigest()) if any(ports.values()) else None
-        self.protocol = self.transport = None
-        self.read_errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError)
-        if idle_serial and driver_dir:
-            sys.path.insert(0, os.path.abspath(os.path.expanduser(driver_dir)))
-            try:
-                from agent_harness.inspire_dfq_protocol import DFQModbusTransport, InspireDFQProtocol
-                from agent_harness.inspire_hand_protocol import InspireHandError
-                self.transport, self.protocol = DFQModbusTransport, InspireDFQProtocol
-                self.read_errors += (InspireHandError,)
-            except (ImportError, OSError):
-                pass
-            finally:
-                sys.path.pop(0)
         for side in SIDES:
             if not ports[side]:
                 feedback.status[side] = 'hand_port_unconfigured'
                 continue
-            thread = threading.Thread(target=self.run,args=(side,),name='dfq-feedback-'+side,daemon=True)
+            if not idle_serial:
+                feedback.status[side] = 'serial_reads_disabled'
+                continue
+            feedback.status[side] = 'waiting_for_hand'
+            thread = threading.Thread(target=self.run, args=(side, ports[side]),
+                                      name='dfq-feedback-' + side, daemon=True)
             self.threads.append(thread)
             thread.start()
 
-    def broker_read(self, side):
-        # Do not use BrokerClient.call: on a missing endpoint it starts an actuating controller.
-        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
-            conn.settimeout(.7)
-            try:
-                conn.connect(self.address)
-            except (ConnectionRefusedError, FileNotFoundError):
-                return None
-            if struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))[1] != os.getuid():
-                return {'status':'unexpected_broker_uid'}
-            config = dict(state_dir=self.state_dir, left_port=self.ports['left'] or None,
-                          right_port=self.ports['right'] or None, left_id=1,right_id=1,actuate=False)
-            conn.sendall(json.dumps([config,'inspire_dfq_state',{'side':side}]).encode()+b'\n')
-            with conn.makefile('rb') as reader:
-                raw = reader.readline(65537)
-            if len(raw)>65536 or not raw.endswith(b'\n'):
-                return {'status':'broker_response_invalid'}
-            result = json.loads(raw)
-            sample = result.get('hands',{}).get(side,{})
-            return sample if sample.get('available') else {'status':sample.get('error') or result.get('error') or 'hand_unavailable'}
-
-    def read(self, side):
-        sample = self.broker_read(side)
-        if sample is not None:
-            return 'dfq_broker_state',sample
-        if not self.idle_serial or self.transport is None:
-            return 'dfq_broker_state',{'status':'broker_unavailable'}
-        # The existing driver arbitrates the same device by major/minor nonblocking flock + TIOCEXCL.
-        # Acquire for exactly one FC03 read. An active owner always wins; release before sleeping.
-        port = self.transport(self.ports[side], baudrate=115200, timeout_s=.09)
-        try:
-            protocol = self.protocol(port.open(),hand_id=1)
-            return 'dfq_fc03_1546',{'positions':protocol.read_positions()}
-        finally:
-            port.close()
-
-    def run(self, side):
+    def run(self, side, port):
         while not self.stop.is_set():
             started = time.monotonic_ns()
             begin = self.ros_now()
             try:
-                source,sample = self.read(side)
-            except self.read_errors as error:
-                source,sample = 'dfq_feedback',{'status':str(getattr(error,'code','hand_read_failed'))}
-            self.feedback.observe(side,source,sample,begin,self.ros_now(),time.monotonic_ns(),started)
-            self.stop.wait(.15 if self.feedback.status[side]=='ok' else .4)
+                sample = {'positions': read_positions(port)}
+            except DFQReadError as error:
+                sample = {'status': error.code}
+            self.feedback.observe(side, 'dfq_fc03_1546', sample, begin, self.ros_now(),
+                                  time.monotonic_ns(), started)
+            self.stop.wait(.15 if self.feedback.status[side] == 'ok' else .4)
 
     def close(self):
         self.stop.set()
         for thread in self.threads:
             thread.join(1.)
-

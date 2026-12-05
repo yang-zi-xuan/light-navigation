@@ -7,7 +7,13 @@ import re
 
 
 LABELS = {
+    'navigation_observe': '观察周围环境', 'navigation_submit': '提交导航子任务',
+    'navigation_query': '查询导航指令执行情况', 'navigation_status': '查看机器人状态和导航进度',
+    'navigation_stop': '停止机器人运动', 'voice_listen': '听取语音', 'voice_speak': '播报语音',
+    'archive_overview': '查看任务归档概况', 'archive_list': '列出归档条目',
+    'archive_read': '读取归档条目', 'archive_read_image': '读取归档图片',
     'robot_observe': '观察周围环境', 'robot_status': '查看机器人状态和导航进度',
+    'robot_navigate': '提交导航子任务',
     'robot_get_state': '查看机器人状态', 'robot_goal': '设置导航目标',
     'robot_move': '直接控制机器人移动', 'robot_stop': '停止机器人运动',
     'robot_query': '查询导航指令执行情况', 'robot_camera': '转动云台并拍摄画面',
@@ -41,6 +47,7 @@ SOURCES = {
 }
 NUMBER = re.compile(r'(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?')
 IDENTIFIER = re.compile(r'[A-Za-z_$][A-Za-z0-9_$]*')
+TOOL_KEY = re.compile(r'[A-Za-z_$][A-Za-z0-9_$-]*')
 UNKNOWN = object()
 
 
@@ -223,13 +230,21 @@ def _static_calls(source):
     tokens = _tokens(source)
     calls = []
     for index in range(len(tokens) - 3):
-        if tokens[index] != ('identifier', 'tools') or tokens[index + 1] != ('punctuation', '.'):
+        if tokens[index] != ('identifier', 'tools'):
             continue
         if index and tokens[index - 1] == ('punctuation', '.'):
             continue  # object.tools is not the global tool binding.
-        if tokens[index + 2][0] != 'identifier' or tokens[index + 3] != ('punctuation', '('):
+        accessor, (kind, name), following = tokens[index + 1:index + 4]
+        if accessor == ('punctuation', '.') and kind == 'identifier':
+            opening = index + 3
+        elif (accessor == ('punctuation', '[') and kind == 'string' and isinstance(name, str)
+              and TOOL_KEY.fullmatch(name) and following == ('punctuation', ']')):
+            opening = index + 4
+        else:
             continue
-        depth, end = 1, index + 4
+        if opening >= len(tokens) or tokens[opening] != ('punctuation', '('):
+            continue
+        depth, end = 1, opening + 1
         while end < len(tokens):
             if tokens[end] == ('punctuation', '('):
                 depth += 1
@@ -238,9 +253,9 @@ def _static_calls(source):
                 if not depth:
                     break
             end += 1
-        args = _parts(tokens[index + 4:end])
+        args = _parts(tokens[opening + 1:end])
         value = _literal(args[0]) if args and not depth else UNKNOWN
-        calls.append((tokens[index + 2][1], value if isinstance(value, dict) else {}))
+        calls.append((name, value if isinstance(value, dict) else {}))
     return calls
 
 
@@ -258,15 +273,15 @@ def _description(name, arguments):
     details = result['details']
     if isinstance(args.get('reason'), str) and args['reason'].strip():
         result['reason'] = args['reason']
-    if short == 'robot_observe':
+    if short in ('navigation_observe', 'robot_observe'):
         sources = args.get('sources')
         if isinstance(sources, list):
             known = [SOURCES[source] for source in sources if isinstance(source, str) and source in SOURCES]
             if known:
                 details.append('观察来源：' + '、'.join(known))
         if args.get('include_state') is True:
-            details.append('同时读取机器人位姿、队列和进度')
-    if short == 'robot_status' and args.get('detail') is True:
+            details.append('同时读取导航状态' if short == 'navigation_observe' else '同时读取机器人位姿、队列和进度')
+    if short in ('navigation_status', 'robot_status') and args.get('detail') is True:
         details.append('包含传感器健康状态')
     if short in ('robot_goal', 'robot_set_final', 'robot_append_final', 'robot_add_waypoint'):
         if _number(args.get('x')) and _number(args.get('y')):

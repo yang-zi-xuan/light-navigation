@@ -1,0 +1,147 @@
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import astra
+import configuration as config
+
+
+class AstraDeploymentTests(unittest.TestCase):
+    def test_real_profile_actions_require_matching_board(self):
+        with patch.object(config, "board_serial", return_value=None):
+            with self.assertRaisesRegex(ValueError, "serial unavailable"):
+                config.select_profile("old-g1")
+            self.assertEqual(config.select_profile("old-g1", verify=False), "old-g1")
+        with patch.object(config, "board_serial", return_value="1421426022480"):
+            self.assertEqual(config.select_profile(), "g1-15")
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                config.select_profile("old-g1")
+
+    def test_profiles_resolve_sensor_and_transport(self):
+        home = str(Path.home())
+        with patch.dict(os.environ, {"USERPROFILE": home, "HOME": home}, clear=True):
+            old = config.new_deployment("old-g1")
+            g1 = config.new_deployment("g1-15")
+        self.assertEqual(old.board["serial"], "1424325092443")
+        self.assertEqual(old.ros_domain, 0)
+        self.assertEqual(old.environment()["G1_SDK_INTERFACE"], "eth0")
+        self.assertEqual(old.dds_config, str(Path.home() / "cyclonedds_ws/cyclonedds.xml"))
+        self.assertEqual(Path(old.environment()["G1_SENSOR_CONFIG"]).name, "sensors_phone.yaml")
+        self.assertEqual(Path(g1.environment()["G1_SENSOR_CONFIG"]).name, "sensors_g1_15_navigation.yaml")
+        self.assertTrue(Path(g1.dds_config).is_absolute())
+
+    def test_optional_mcp_and_voice_socket_from_same_profile(self):
+        default = config.new_deployment("g1-15")
+        _, plain = config.mcp_manifests(default)
+        self.assertEqual(set(json.loads(plain)["mcpServers"]), {"astra-navigation"})
+        setup = config.new_deployment("g1-15", voice=True, archive=True, voice_socket="/tmp/shared voice.sock")
+        codex, claude = config.mcp_manifests(setup)
+        self.assertEqual(
+            set(json.loads(claude)["mcpServers"]), {"astra-navigation", "astra-voice", "astra-task-archive"})
+        for name in ("astra-navigation", "astra-voice", "astra-task-archive"):
+            self.assertIn(f'[mcp_servers."{name}"]', codex)
+        with patch.object(astra, "exec_process") as execute:
+            astra.service(setup, "voice")
+            service_args = execute.call_args.args[0]
+            astra.launch_tool(setup, "voice")
+            client_args = execute.call_args.args[0]
+        self.assertEqual(service_args[service_args.index("--socket") + 1], setup.voice_socket)
+        self.assertEqual(client_args[-1], setup.voice_socket)
+
+    def test_render_in_spaces_skips_systemd_and_preserves_credential_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            root = path / "Astra Navigation 25%"
+            result = path / "candidate output"
+            lightnav = root / ".runtime/old-g1/lightnav.env"
+            python = root / "mcp env/bin/python"
+            with patch.object(config, "ROOT", root), patch.object(astra, "ROOT", root), \
+                 patch.object(config, "board_serial") as board, patch.object(astra, "unit_ctl") as ctl, \
+                 patch("sys.stdout", new=io.StringIO()):
+                result_code = astra.main([
+                    "install", "--profile", "old-g1", "--render-only", "--output-dir", str(result),
+                    "--lightnav-env", str(lightnav), "--mcp-python", str(python),
+                    "--ros-domain", "24", "--with-archive",
+                ])
+            self.assertEqual(result_code, 0)
+            board.assert_not_called()
+            ctl.assert_not_called()
+            state = json.loads((result / "config/astra/deployment.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["lightnav_env"], str(lightnav))
+            self.assertEqual(state["mcp_python"], str(python))
+            self.assertEqual(state["ros_domain"], 24)
+            unit = (result / "config/systemd/user" / config.BRIDGE).read_text(encoding="utf-8")
+            self.assertIn("EnvironmentFile=-" + str(lightnav).replace("%", "%%"), unit.splitlines())
+            self.assertIn("WorkingDirectory=" + str(root).replace("%", "%%"), unit.splitlines())
+            self.assertIn(config.unit_quote(root / "deployment/astra.py", command=True), unit)
+            self.assertFalse((result / "config/systemd/user" / config.VOICE).exists())
+            args = json.loads((result / "project/.mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+            self.assertEqual(args["astra-navigation"]["args"], [str(root / "astra"), "mcp", "navigation"])
+
+    def test_scheduler_failure_leaves_existing_camera_and_tool_units_alone(self):
+        setup = config.new_deployment("g1-15")
+        failure = subprocess.CalledProcessError(1, ["astra-cpu"])
+        with patch.object(Path, "is_file", return_value=True), \
+             patch.object(astra, "run", side_effect=failure) as run, \
+             patch.object(astra, "unit_ctl") as ctl:
+            with self.assertRaises(subprocess.CalledProcessError):
+                astra.start(setup, False)
+        self.assertIn("astra_cpu_enroll background", run.call_args.args[0][2])
+        ctl.assert_not_called()
+
+    def test_observation_start_only_selects_owned_units(self):
+        setup = config.new_deployment("old-g1")
+        with patch.object(Path, "is_file", return_value=True), \
+             patch.object(astra, "run") as run, patch.object(astra, "unit_ctl") as ctl, \
+             patch.object(astra, "active", return_value=False) as active:
+            astra.start(setup, False)
+        run.assert_called_once()
+        ctl.assert_called_once_with("start", config.SENSORS, config.BRIDGE)
+        self.assertIn("astra-lightnav-old-g1-bridge.service", [call.args[0] for call in active.call_args_list])
+        self.assertNotIn("astra-lightnav-pro6000-control.service", [call.args[0] for call in active.call_args_list])
+
+    def test_managed_old_g1_capture_never_replaces_other_owners(self):
+        setup = config.new_deployment("old-g1")
+        with patch.object(astra, "exec_process") as execute:
+            astra.service(setup, "sensors")
+        args, env = execute.call_args.args
+        self.assertEqual(Path(args[1]).name, "run_phone_sensors.sh")
+        self.assertTrue(args[-1].endswith("sensors_phone.yaml"))
+        self.assertEqual(env["SENSOR_HUB_REPLACE_EXISTING"], "0")
+
+    def test_motion_requires_explicit_actuate_and_forwards_existing_controls(self):
+        with patch("sys.stderr", new=io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                astra.parser().parse_args(["motion", "start"])
+        self.assertEqual(error.exception.code, 2)
+        setup = config.new_deployment("g1-15")
+        with patch.object(astra, "read_deployment", return_value=setup), \
+             patch.object(astra, "select_profile"), patch.object(astra, "native", return_value=0) as native:
+            self.assertEqual(astra.main(["motion", "start", "--actuate", "--pocket4"]), 0)
+        native.assert_called_once_with(setup, "start", "--actuate", "--pocket4", check=False)
+
+    def test_motion_status_is_bounded_lifecycle_query(self):
+        setup = config.new_deployment("g1-15")
+        with patch.object(astra, "read_deployment", return_value=setup), \
+             patch.object(astra, "select_profile"), patch.object(astra, "native", return_value=0) as native:
+            self.assertEqual(astra.main(["motion", "status"]), 0)
+        native.assert_called_once_with(setup, "lifecycle-status", check=False)
+
+    def test_call_keeps_tool_session_and_json_arguments(self):
+        setup = config.new_deployment("old-g1")
+        args = ["--session", "task-one", "navigation_status", "{}"]
+        with patch.object(astra, "read_deployment", return_value=setup), \
+             patch.object(astra, "select_profile"), patch.object(astra, "exec_process") as execute:
+            self.assertEqual(astra.main(["call", *args]), 0)
+        argv, env = execute.call_args.args
+        self.assertEqual(argv, [setup.mcp_python, "-m", "agent_harness.codex_cli", *args])
+        self.assertEqual(env["VLN_SENSOR_BRIDGE_ENDPOINT"], setup.endpoint)
+
+
+if __name__ == "__main__":
+    unittest.main()

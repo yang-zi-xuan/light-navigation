@@ -11,7 +11,7 @@ sys.path.insert(0,str(PACKAGE/'scripts'))
 from body_kinematics import G1Model, quaternion, rotation, transform
 from g1_body_model import BodyState
 from dfq_feedback import FingerModel, HandFeedback, HandObserver
-from unittest.mock import Mock
+from unittest.mock import patch
 
 
 class BodyTests(unittest.TestCase):
@@ -50,10 +50,10 @@ class BodyTests(unittest.TestCase):
         self.assertEqual(left['model_joints_rad']['L_index_proximal_joint'],1.7)
         self.assertEqual(left['model_joints_rad']['L_thumb_distal_joint'],1.2)
         self.assertEqual(right['model_joints_rad']['R_thumb_proximal_yaw_joint'],-.1)
-        feedback.observe('left','dfq_broker_state',dict(cached=True,positions=[0]*6),now,now,now)
+        feedback.observe('left','dfq_fc03_1546',dict(status='serial_busy'),now,now,now)
         newer=snapshot(now+50_000_000)
         self.assertEqual(newer['hands']['left']['status'],'held_feedback')
-        self.assertEqual(newer['hands']['left']['read_status'],'cached_feedback')
+        self.assertEqual(newer['hands']['left']['read_status'],'serial_busy')
         self.assertFalse(newer['hands']['left']['fresh'])
         self.assertTrue(newer['hands']['left']['held'])
         self.assertEqual(newer['hands']['left']['sample_ns'],left['sample_ns'])
@@ -77,24 +77,22 @@ class BodyTests(unittest.TestCase):
         feedback.observe('right','dfq_fc03_1546',dict(positions=[10]*6),now,now+3,now+3,started=now)
         self.assertFalse(snapshot(now+3)['hands']['right']['geometry_available'])
 
-    def test_hand_observer_respects_existing_owner_and_releases_failed_read(self):
-        observer=object.__new__(HandObserver)
-        observer.broker_read=Mock(return_value={'positions':[20]*6})
-        observer.transport=Mock()
-        observer.protocol=Mock()
-        observer.ports={'left':'if02','right':'if01'}
-        observer.idle_serial=True
-        self.assertEqual(observer.read('left')[0],'dfq_broker_state')
-        observer.transport.assert_not_called()
-        observer.broker_read.return_value=None
-        observer.protocol.return_value.read_positions.side_effect=OSError('unplugged')
-        with self.assertRaises(OSError):
-            observer.read('right')
-        observer.transport.return_value.close.assert_called_once()
-        observer.idle_serial=False
-        observer.transport.reset_mock()
-        self.assertEqual(observer.read('right')[1]['status'],'broker_unavailable')
-        observer.transport.assert_not_called()
+    def test_hand_observer_requires_explicit_port_and_serial_opt_in(self):
+        ports = {'left': '', 'right': '/dev/confirmed-idle-port'}
+        feedback = HandFeedback()
+        with patch('dfq_feedback.threading.Thread') as thread:
+            observer = HandObserver(feedback, ports, False, lambda: 0)
+            observer.close()
+            feedback.reset(1)
+            thread.assert_not_called()
+            self.assertEqual(feedback.status, {'left': 'hand_port_unconfigured', 'right': 'serial_reads_disabled'})
+
+        with patch('dfq_feedback.threading.Thread') as thread:
+            observer = HandObserver(feedback, ports, True, lambda: 0)
+            observer.close()
+            self.assertEqual(thread.call_args.kwargs['args'], ('right', ports['right']))
+            thread.return_value.start.assert_called_once()
+            thread.return_value.join.assert_called_once()
 
     def test_quaternion_pi(self):
         for axis in np.vstack((np.eye(3),[1./np.sqrt(3)]*3)):

@@ -1,0 +1,16 @@
+{
+  "old-g1": {
+    "serial": "1424325092443",
+    "sdk_interface": "eth0",
+    "sensor_launcher": "run_phone_sensors.sh",
+    "sensor_config": "sensors_phone.yaml",
+    "legacy_lightnav_env": ".runtime/old-g1/lightnav.env",
+    "dds_config_home": "cyclonedds_ws/cyclonedds.xml"
+  },
+  "g1-15": {
+    "serial": "1421426022480",
+    "sdk_interface": "eth0",
+    "sensor_launcher": "run_g1_15_sensors.sh",
+    "sensor_config": "sensors_g1_15_navigation.yaml"
+  }
+}

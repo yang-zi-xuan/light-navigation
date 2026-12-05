@@ -86,9 +86,7 @@ def main():
                    for side in ('left','right')}
             if ports['left'] and ports['right'] and os.path.realpath(ports['left'])==os.path.realpath(ports['right']):
                 raise ValueError('left and right DFQ hands must use separate ports')
-            self.observer=HandObserver(self.hands,
-                self.declare_parameter('dfq_driver_dir',os.getenv('G1_DFQ_DRIVER_DIR','')).value,ports,
-                self.declare_parameter('dfq_state_dir','~/.local/state/astra-navigation/inspire-dfq').value,
+            self.observer=HandObserver(self.hands, ports,
                 self.declare_parameter('dfq_read_idle_serial',os.getenv('G1_DFQ_READ_IDLE_SERIAL')=='1').value,
                 lambda:self.get_clock().now().nanoseconds)
             self.out=self.create_publisher(String,'/spatial_memory/body',1)

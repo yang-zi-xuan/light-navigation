@@ -1,0 +1,23 @@
+[project]
+name = "astra-tools"
+version = "0.1.0"
+description = "Astra navigation, voice, and task archive tools"
+requires-python = ">=3.10"
+dependencies = ["mcp>=2.3.0,<3", "numpy", "pyzmq", "pillow", "jsonschema>=4,<5"]
+
+[project.scripts]
+astra-navigation = "agent_harness.codex_cli:main"
+astra-navigation-mcp = "agent_harness.codex_mcp:main"
+astra-sensor-bridge = "agent_harness.ros_sensor_bridge:main"
+astra-voice-mcp = "agent_harness.g1_voice_mcp:main"
+astra-task-archive-mcp = "agent_harness.memory_mcp:main"
+
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["agent_harness*"]
+
+[tool.setuptools.package-data]
+agent_harness = ["navigation_instructions.md"]

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" ?>
-<!-- G1 15 LiDAR DDS: 16 MiB receive buffer covers fragmented 440 kB clouds. -->
+<!-- G1 #15 ROS 2 transport on the wired interface. -->
 <CycloneDDS xmlns="https://cdds.io/config">
   <Domain Id="any">
     <General><Interfaces><NetworkInterface name="eth0" priority="default" multicast="default" /></Interfaces><AllowMulticast>spdp</AllowMulticast></General>

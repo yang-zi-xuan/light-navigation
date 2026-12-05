@@ -13,7 +13,7 @@ import numpy as np
 import zmq
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "vln_demo"), str(ROOT / "zixuan.yang-dev/sensor_hub")]
+sys.path[:0] = [str(ROOT / "astra_tools"), str(ROOT / "zixuan.yang-dev/sensor_hub")]
 import rgbd_preview
 
 
