@@ -11,15 +11,16 @@ import unittest
 from agent_harness.memory_store import MemoryStore
 
 try:
-    from agents.mcp import MCPServerStdio
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
     from PIL import Image
 except ModuleNotFoundError as exc:
-    if exc.name not in {"agents", "mcp", "openai", "PIL"}:
+    if exc.name not in {"mcp", "PIL"}:
         raise
-    MCPServerStdio = None
+    stdio_client = None
 
 
-ROOT = Path(__file__).parents[1]
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def protocol(result):
@@ -30,7 +31,7 @@ def text_payload(result):
     return json.loads(next(part["text"] for part in protocol(result)["content"] if part["type"] == "text"))
 
 
-@unittest.skipIf(MCPServerStdio is None, "Agents MCP SDK/Pillow are unavailable in this environment")
+@unittest.skipIf(stdio_client is None, "MCP SDK/Pillow are unavailable in this environment")
 class MemoryStdioTests(unittest.IsolatedAsyncioTestCase):
     async def test_actual_stdio_preserves_pages_images_and_current_task_boundary(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -59,19 +60,19 @@ class MemoryStdioTests(unittest.IsolatedAsyncioTestCase):
                 # Pass only process essentials and this task's memory identity.
                 # No API key, robot address, camera configuration, or parent
                 # credential environment is supplied to the subprocess.
-                essentials = ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LD_LIBRARY_PATH")
+                essentials = ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "PYTHONPATH")
                 child_env = {name: os.environ[name] for name in essentials if name in os.environ}
                 child_env.update({"VLN_MEMORY_DIR": str(directory), "VLN_MEMORY_TASK_ID": writer.task_id,
                                   "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"})
                 self.assertNotIn("OPENAI_API_KEY", child_env)
 
-                async with MCPServerStdio(
-                    params={"command": sys.executable, "args": ["-m", "agent_harness.memory_mcp"],
-                            "cwd": str(ROOT), "env": child_env},
-                    name="offline-memory-stdio-integration", client_session_timeout_seconds=20,
-                    require_approval="never",
+                process = StdioServerParameters(command=sys.executable, args=["-m", "agent_harness.memory_mcp"],
+                                                cwd=str(ROOT), env=child_env)
+                async with stdio_client(process) as (read, write), ClientSession(
+                    read, write, read_timeout_seconds=20.0,
                 ) as server:
-                    tools = await server.list_tools()
+                    await server.initialize()
+                    tools = (await server.list_tools()).tools
                     self.assertEqual({tool.name for tool in tools},
                                      {"memory_overview", "memory_list", "memory_read", "memory_read_image"})
                     overview = text_payload(await server.call_tool("memory_overview", {}))

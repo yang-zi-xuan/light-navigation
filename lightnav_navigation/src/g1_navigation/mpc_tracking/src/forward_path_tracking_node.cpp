@@ -1,18 +1,13 @@
 #include "mpc_tracking/forward_tracker.hpp"
 
-#include <geometry_msgs/msg/point.hpp>
-#include <geometry_msgs/msg/pose_stamped.hpp>
-#include <nav_msgs/msg/path.hpp>
 #include <plan_interfaces/msg/cmd_vel_ori.hpp>
 #include <plan_interfaces/msg/minco_trajectory.hpp>
 #include <plan_interfaces/navigation_identity.hpp>
 #include <plan_interfaces/srv/cancel_light_nav_tracking.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
-#include <visualization_msgs/msg/marker.hpp>
 
 #include <chrono>
-#include <cmath>
 #include <iomanip>
 #include <memory>
 #include <sstream>
@@ -26,12 +21,6 @@ public:
   : Node("forward_path_tracking", options) {
     cmd_pub_ = create_publisher<plan_interfaces::msg::CmdVelOri>("/g1/cmd_vel_ori", 10);
     status_pub_ = create_publisher<std_msgs::msg::String>("/g1/controller/status", 10);
-    const auto display_qos = rclcpp::QoS(1).reliable().transient_local();
-    path_pub_ = create_publisher<nav_msgs::msg::Path>("/g1/controller/reference_path", display_qos);
-    received_pub_ = create_publisher<visualization_msgs::msg::Marker>(
-      "/g1/controller/received_trajectory", display_qos);
-    planned_pub_ = create_publisher<visualization_msgs::msg::Marker>(
-      "/g1/controller/planned_trajectory", display_qos);
     traj_sub_ = create_subscription<plan_interfaces::msg::MincoTrajectory>("/minco_trajectory", 10,
       [this](plan_interfaces::msg::MincoTrajectory::ConstSharedPtr path) {onTrajectory(*path);});
     cancel_ = create_service<plan_interfaces::srv::CancelLightNavTracking>("/g1/navigation/lightnav_cancel",
@@ -59,7 +48,7 @@ private:
     std::vector<g1_forward::Waypoint> waypoints;
     waypoints.reserve(msg.waypoints.size());
     for (const auto &point : msg.waypoints) waypoints.push_back({point.x, point.y, point.theta});
-    if (!tracker_.setPath(std::move(waypoints), msg.waypoint_dt_s)) {
+    if (!tracker_.setPath(waypoints, msg.waypoint_dt_s)) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Rejected invalid LightNav trajectory");
       return;
     }
@@ -70,7 +59,6 @@ private:
     navigation_generation_ = msg.navigation_generation;
     reason_ = "waypoint_tracking";
     last_status_ = {};
-    publishPath();
     started_ = Clock::now();
     output_ = tracker_.sample(0.0);
     publish();
@@ -110,10 +98,7 @@ private:
   }
 
   void finish(const char *reason) {
-    if (tracker_.hasPath()) {
-      tracker_.clear();
-      publishPath();
-    }
+    tracker_.clear();
     reason_ = reason;
     last_status_ = {};
   }
@@ -153,43 +138,6 @@ private:
     status_pub_->publish(status);
   }
 
-  void publishPath() {
-    nav_msgs::msg::Path path;
-    path.header.stamp = now();
-    path.header.frame_id = kBodyFrame;
-    visualization_msgs::msg::Marker marker;
-    marker.header = path.header;
-    marker.ns = "received_trajectory";
-    marker.id = 0;
-    marker.type = visualization_msgs::msg::Marker::LINE_STRIP;
-    marker.action = tracker_.hasPath() ?
-      visualization_msgs::msg::Marker::ADD : visualization_msgs::msg::Marker::DELETE;
-    marker.pose.orientation.w = 1;
-    marker.scale.x = 0.04;
-    marker.color.r = 0.1;
-    marker.color.g = 0.8;
-    marker.color.b = 0.8;
-    marker.color.a = 1;
-    const auto append = [&](const g1_forward::Waypoint &point) {
-      geometry_msgs::msg::PoseStamped pose;
-      pose.header = path.header;
-      pose.pose.position.x = point.x;
-      pose.pose.position.y = point.y;
-      pose.pose.orientation.z = std::sin(point.yaw / 2);
-      pose.pose.orientation.w = std::cos(point.yaw / 2);
-      path.poses.push_back(pose);
-      marker.points.push_back(pose.pose.position);
-    };
-    if (tracker_.hasPath()) {
-      append({});
-      for (const auto &point : tracker_.path()) append(point);
-    }
-    path_pub_->publish(path);
-    received_pub_->publish(marker);
-    marker.ns = "planned_trajectory";
-    planned_pub_->publish(marker);
-  }
-
   g1_forward::Tracker tracker_;
   g1_forward::Output output_;
   plan_interfaces::NavigationIdentityGate identity_gate_;
@@ -200,8 +148,6 @@ private:
 
   rclcpp::Service<plan_interfaces::srv::CancelLightNavTracking>::SharedPtr cancel_;
   rclcpp::Publisher<plan_interfaces::msg::CmdVelOri>::SharedPtr cmd_pub_;
-  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
-  rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr received_pub_, planned_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
   rclcpp::Subscription<plan_interfaces::msg::MincoTrajectory>::SharedPtr traj_sub_;
   rclcpp::TimerBase::SharedPtr timer_;

@@ -63,15 +63,9 @@ if [[ "$mode" != "cli" && $# -gt 0 ]]; then
 fi
 export VLN_MOTION_BACKEND="$backend"
 export PYTHONPATH="$CODEX_VLN_DIR${PYTHONPATH:+:$PYTHONPATH}"
-export LONGAN_CONTROLLER=custom
-# Neither environment/profile files nor the API harness are loaded here.
-export D435_AUTO_ACQUIRE=0
 
 if [[ "$mode" != "bridge" ]]; then
   CODEX_PYTHON="${VLN_CODEX_PYTHON:-$CODEX_VLN_DIR/.venv-codex/bin/python}"
-  if [[ ! -x "$CODEX_PYTHON" && -z "${VLN_CODEX_PYTHON:-}" ]]; then
-    CODEX_PYTHON="$CODEX_VLN_DIR/.venv-agent/bin/python"
-  fi
   if [[ ! -x "$CODEX_PYTHON" ]]; then
     echo "Codex Python not found: $CODEX_PYTHON" >&2
     echo "Create .venv-codex with Python >=3.10 and install requirements-codex.txt." >&2

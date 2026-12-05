@@ -1,101 +1,34 @@
-"""Pocket 4 view path: validation, arrival wait, post-move image."""
-import asyncio
+"""Offline tests for Pocket 4 state and images."""
 import base64
 import copy
-import math
-import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import Mock, patch
 
 from agent_harness import pocket4_control as control
 from agent_harness.codex_runtime import RobotRuntime
-from agent_harness.codex_tools import catalogue, validate
-
-
-STATE = {"ok": True, "pan_deg": 10.0, "tilt_deg": -5.0, "zoom_ratio": 2.0}
-
-
-class ViewRequestTests(unittest.TestCase):
-    def test_validation_needs_one_axis_and_rejects_bad_values(self):
-        self.assertEqual(control.validate_view_request({"pan_deg": 30})["pan_deg"], 30.0)
-        for bad in ({}, {"zoom": 0}, {"pan_deg": "left"}, {"tilt_deg": math.nan}, {"relative": 1, "pan_deg": 1},
-                    {"pan_deg": 1, "speed": 2}, {"pan_deg": 1, "settle_timeout_s": 20}):
-            with self.assertRaises(ValueError):
-                control.validate_view_request(bad)
-
-    def test_relative_moves_add_angles_and_multiply_zoom(self):
-        absolute = control.resolve_targets(control.validate_view_request({"pan_deg": 30, "zoom": 1}), STATE)
-        self.assertEqual(absolute, {"pan_deg": 30.0, "zoom_ratio": 1.0})
-        relative = control.resolve_targets(control.validate_view_request(
-            {"pan_deg": -12, "tilt_deg": 5, "zoom": 1.5, "relative": True}), STATE)
-        self.assertEqual(relative, {"pan_deg": -2.0, "tilt_deg": 0.0, "zoom_ratio": 3.0})
-
-    def test_arrival_uses_angle_and_zoom_tolerances(self):
-        for axis in ("pan_deg", "tilt_deg"):
-            for error in (-10.0, -6.0, 6.0, 10.0):
-                with self.subTest(axis=axis, error=error):
-                    self.assertTrue(control.arrived({axis: error}, {axis: 0.0}))
-            for error in (-10.01, 10.01):
-                with self.subTest(axis=axis, error=error):
-                    self.assertFalse(control.arrived({axis: error}, {axis: 0.0}))
-        self.assertTrue(control.arrived({"zoom_ratio": 2.04}, STATE))
-        self.assertFalse(control.arrived({"zoom_ratio": 2.06}, STATE))
-        self.assertFalse(control.arrived({"tilt_deg": 0.0}, {"tilt_deg": None}))
+from agent_harness.codex_tools import catalogue
+from agent_harness.ros_sensor_bridge import dispatch_request
 
 
 class FakeState:
     def __init__(self, **values):
         base = dict(connected=True, valid=True, zoom_source="device", last_error="", pan_deg=0.0, tilt_deg=0.0,
                     pan_min_deg=-200.0, pan_max_deg=40.0, tilt_min_deg=-90.0, tilt_max_deg=90.0, zoom_ratio=1.0,
-                    zoom_min_ratio=1.0, zoom_max_ratio=4.0, hfov_deg=80.0, pan_writable=True, tilt_writable=True,
-                    zoom_writable=True)
+                    zoom_min_ratio=1.0, zoom_max_ratio=4.0, hfov_deg=80.0)
         base.update(values)
         self.__dict__.update(base)
         now = time.time_ns()
         self.header = SimpleNamespace(stamp=SimpleNamespace(sec=now // 1000000000, nanosec=now % 1000000000))
 
 
-class FakeFuture:
-    def __init__(self, response):
-        self.response = response
-
-    def add_done_callback(self, callback):
-        callback(self)
-
-    def result(self):
-        return self.response
-
-
-class FakeClient:
-    def __init__(self, controller):
-        self.controller, self.requests = controller, []
-
-    def service_is_ready(self):
-        return True
-
-    def call_async(self, request):
-        self.requests.append(request)
-        response = SimpleNamespace(success=True, message="accepted", clamped=False,
-                                   pan_deg=request.pan_deg, tilt_deg=request.tilt_deg, zoom_ratio=request.zoom_ratio)
-        # The gimbal reports arrival a little later, from another thread.
-        target = {name: value for name, value in (("pan_deg", request.pan_deg), ("tilt_deg", request.tilt_deg),
-                                                   ("zoom_ratio", request.zoom_ratio)) if not math.isnan(value)}
-        threading.Timer(0.15, lambda: self.controller._state_cb(FakeState(**target))).start()
-        return FakeFuture(response)
-
-
 class ControllerTests(unittest.TestCase):
-    def controller(self):
-        made = object.__new__(control.Pocket4Controller)
-        made.topic, made.service = "/sensors/pocket4/state", "/sensors/pocket4/set_view"
-        made.freshness_ms, made.timeout_ms = 1500.0, 1500.0
-        made._node, made._error, made._record, made._subscription = None, None, None, None
-        made._lock = threading.Lock()
-        made._updated = threading.Condition(made._lock)
-        made._client = FakeClient(made)
-        return made
+    def controller(self, message_type=FakeState):
+        self.node = Mock(spec=["create_subscription", "destroy_subscription"])
+        config = SimpleNamespace(pocket4_state_topic="/sensors/pocket4/state", pocket4_state_freshness_ms=1500)
+        with patch.object(control, "Pocket4State", message_type):
+            return control.Pocket4Controller(self.node, config)
 
     def test_state_reports_angles_ranges_and_errors(self):
         pocket = self.controller()
@@ -105,64 +38,35 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(state["ok"])
         self.assertEqual(state["pan_deg"], 12.35)
         self.assertEqual(state["range"]["pan_deg"], [-200.0, 40.0])
+        node = SimpleNamespace(
+            pocket4=pocket,
+            pocket4_frame=lambda: {"ok": True, "stamp_ns": time.time_ns(), "jpeg_base64": "YQ=="},
+        )
+        frame = dispatch_request("pocket4_image", node, None, None, None)
+        self.assertEqual(frame["view_heading"], {"body_bearing_deg": 12.35})
+        self.assertEqual(frame["jpeg_base64"], "YQ==")
         pocket._state_cb(FakeState(connected=False, last_error="device disconnected"))
         self.assertEqual(pocket.state()["error"], "device disconnected")
 
-    def test_set_view_waits_for_the_gimbal_to_arrive(self):
-        pocket = self.controller()
-        pocket._state_cb(FakeState(pan_deg=10.0))
-        if control.SetPocket4View is None:
-            control.SetPocket4View = SimpleNamespace(Request=lambda: SimpleNamespace(pan_deg=0.0, tilt_deg=0.0, zoom_ratio=0.0))
-        result = pocket.set_view({"pan_deg": 20, "relative": True, "request_id": "r"})
-        self.assertTrue(result["ok"] and result["accepted"] and result["arrived"], result)
-        self.assertEqual(result["target"], {"pan_deg": 30.0})
-        self.assertEqual(result["state"]["pan_deg"], 30.0)
-        self.assertTrue(math.isnan(pocket._client.requests[-1].tilt_deg), "untouched axes are sent as NaN")
-        self.assertGreaterEqual(result["settled_at_unix_ns"], result["issued_at_unix_ns"])
-
-    def test_set_view_names_axes_that_did_not_move(self):
-        pocket = self.controller()
-        pocket._state_cb(FakeState(pan_deg=0.0))
-        if control.SetPocket4View is None:
-            control.SetPocket4View = SimpleNamespace(Request=lambda: SimpleNamespace(pan_deg=0.0, tilt_deg=0.0, zoom_ratio=0.0))
-
-        def stuck_pan(request):
-            # The camera accepts pan but the gimbal stays at 0 while tilt arrives.
-            threading.Timer(0.1, lambda: pocket._state_cb(FakeState(pan_deg=0.0, tilt_deg=request.tilt_deg))).start()
-            return FakeFuture(SimpleNamespace(success=True, message="accepted", clamped=False, pan_deg=request.pan_deg,
-                                              tilt_deg=request.tilt_deg, zoom_ratio=request.zoom_ratio))
-        pocket._client.call_async = stuck_pan
-        result = pocket.set_view({"pan_deg": 20, "tilt_deg": 10, "settle_timeout_s": 0.5})
-        self.assertTrue(result["accepted"])
-        self.assertFalse(result["arrived"])
-        self.assertEqual(result["unreached"], ["pan_deg"])
-
-    def test_set_view_refuses_without_a_fresh_state(self):
-        pocket = self.controller()
-        result = pocket.set_view({"pan_deg": 20})
-        self.assertFalse(result["accepted"])
-        self.assertEqual(result["outcome"], "not_sent")
-        self.assertEqual(pocket._client.requests, [])
+    def test_missing_ros_state_type_leaves_camera_observation_unavailable(self):
+        pocket = self.controller(message_type=None)
+        self.assertFalse(pocket.state()["ok"])
+        self.assertIn("ROS interfaces unavailable", pocket.state()["error"])
+        self.node.create_subscription.assert_not_called()
 
 
 class Backend:
     def __init__(self):
         self.calls = []
         self.frames = 0
-        self.settled = time.time_ns()
 
     def request(self, payload, timeout_ms=0):
         self.calls.append(copy.deepcopy(payload))
-        if isinstance(payload, dict) and payload.get("op") == "pocket4_view":
-            return {"ok": True, "accepted": True, "arrived": True, "target": {"pan_deg": 30.0},
-                    "state": {"ok": True, "pan_deg": 30.0}, "issued_at_unix_ns": self.settled - 1,
-                    "settled_at_unix_ns": self.settled}
         if payload == "pocket4_state":
             return {"ok": True, "sensor": "pocket4_state", "pan_deg": 30.0}
         if payload in ("pocket4_image", "pocket4_image_hd"):
             self.frames += 1
-            # The first frame predates the move; the second is taken after it.
-            stamp = self.settled - 10 if self.frames == 1 else self.settled + 10
+            stamp = time.time_ns()
             return {"ok": True, "fresh": True, "stamp_ns": stamp, "jpeg_width": 640, "jpeg_height": 360,
                     "jpeg_base64": base64.b64encode(b"frame%d" % self.frames).decode(), "mime_type": "image/jpeg",
                     "gimbal": {"ok": True, "pan_deg": 30.0}}
@@ -180,11 +84,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.tool_patch = patch('agent_harness.codex_tools.TOOLS', self.tools)
         self.tool_patch.start()
         self.addCleanup(self.tool_patch.stop)
-
-
-
-
-
     async def test_observe_sources_return_image_and_gimbal(self):
         backend = Backend()
         runtime = RobotRuntime(request=backend.request)
@@ -193,8 +92,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observation["gimbal"]["pan_deg"], 30.0)
         self.assertEqual(images[0]["source"], "pocket4_hd")
         self.assertTrue({"pocket4", "pocket4_hd"} <= set(self.sources))
-
-
 
 
 if __name__ == "__main__":

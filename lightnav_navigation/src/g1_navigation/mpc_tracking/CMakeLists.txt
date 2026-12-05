@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.8)
 project(mpc_tracking)
 
 find_package(ament_cmake REQUIRED)
-set(ROS_DEPENDENCIES rclcpp geometry_msgs nav_msgs visualization_msgs std_msgs plan_interfaces)
+set(ROS_DEPENDENCIES rclcpp geometry_msgs std_msgs plan_interfaces)
 foreach(dependency IN LISTS ROS_DEPENDENCIES)
   find_package(${dependency} REQUIRED)
 endforeach()

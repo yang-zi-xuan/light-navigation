@@ -1,12 +1,9 @@
 [project]
 name = "vln-agent-harness"
 version = "0.1.0"
-description = "Codex robot tools with ROS2/ZMQ adapters and an optional legacy API harness"
+description = "LightNav robot tools with ROS 2 and ZeroMQ adapters"
 requires-python = ">=3.10"
 dependencies = ["mcp>=2.3.0,<3", "numpy", "pyzmq", "pillow", "jsonschema>=4,<5"]
-
-[project.optional-dependencies]
-legacy = ["openai-agents", "socksio>=1.0,<2"]
 
 [project.scripts]
 longan-codex = "agent_harness.codex_cli:main"

@@ -18,8 +18,7 @@ kind = "check" if args[0] == "-c" else args[1].split(".")[-1]
 with open(os.environ["LAUNCH_LOG"], "a") as log:
     log.write(json.dumps({"kind":kind, "args":args, "pid":os.getpid(),
         "endpoint":os.getenv("VLN_SENSOR_BRIDGE_ENDPOINT"),
-        "backend":os.getenv("VLN_MOTION_BACKEND"),
-        "acquire":os.getenv("D435_AUTO_ACQUIRE")}) + "\n")
+        "backend":os.getenv("VLN_MOTION_BACKEND")}) + "\n")
 if kind == "check":
     sys.exit(0)
 if kind == "ros_sensor_bridge":
@@ -106,7 +105,6 @@ class CodexLauncherTests(unittest.TestCase):
         self.assertEqual(event["endpoint"], "ipc:///tmp/longan_codex_bridge.sock")
         self.assertEqual(event["args"][-1], "robot_status")
         self.assertEqual(event["backend"], "lightnav")
-        self.assertEqual(event["acquire"], "0")
 
     def test_owned_bridge_is_cleaned_up_and_stdout_is_protocol_only(self):
         self.local_setups()

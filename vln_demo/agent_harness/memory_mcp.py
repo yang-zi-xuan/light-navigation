@@ -14,7 +14,6 @@ from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent
 
 from .memory_store import MemoryStore
 from .navigation_manual import read_manual
-from .legacy_api_contract import tool_description
 
 
 _memory: MemoryStore | None = None
@@ -44,18 +43,21 @@ def _result(data, *, error=False, image=None) -> CallToolResult:
 async def list_tools(ctx, params) -> ListToolsResult:
     integer = {"type": "integer", "minimum": 0}
     return ListToolsResult(tools=[
-        Tool(name="memory_overview", description=tool_description("memory_overview"),
+        Tool(name="memory_overview", description="刷新当前任务计数、轮次范围和最近 20 条记录元数据。",
              inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        Tool(name="memory_list", description=tool_description("memory_list"),
+        Tool(name="memory_list",
+             description="按 `kind/cycle/source/image_id` 分页列编号。`limit=1–100`，`latest_only` 仅列最新图片总结。",
              inputSchema={"type": "object", "properties": {"kind": {"type": "string"}, "cycle": integer,
                           "source": {"type": "string"}, "offset": integer,
                           "image_id": {"type": "string"}, "latest_only": {"type": "boolean"},
                           "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "additionalProperties": False}),
-        Tool(name="memory_read", description=tool_description("memory_read"),
+        Tool(name="memory_read",
+             description="`record_id,offset,limit` 按字符分页读相关原文，单页 ≤16000 字符，`next_offset` 表示后页。",
              inputSchema={"type": "object", "properties": {"record_id": {"type": "string"}, "offset": integer,
                           "limit": {"type": "integer", "minimum": 1, "maximum": 16000}},
                           "required": ["record_id"], "additionalProperties": False}),
-        Tool(name="memory_read_image", description=tool_description("memory_read_image"),
+        Tool(name="memory_read_image",
+             description="`image_id` 读取归档原图及来源和时间。`latest_annotation` 给出总结索引，原图与模型解读分别保留。",
              inputSchema={"type": "object", "properties": {"image_id": {"type": "string"}},
                           "required": ["image_id"], "additionalProperties": False}),
     ])
@@ -92,7 +94,7 @@ async def call_tool(ctx, params) -> CallToolResult:
 server = Server("vln-task-memory", instructions=read_manual(), on_list_tools=list_tools, on_call_tool=call_tool)
 
 
-async def main():
+async def serve():
     try:
         _store()
         async with stdio_server() as (read_stream, write_stream):
@@ -102,5 +104,9 @@ async def main():
             _memory.close()
 
 
+def main():
+    asyncio.run(serve())
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

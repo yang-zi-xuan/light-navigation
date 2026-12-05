@@ -4,8 +4,7 @@ import time
 import unittest
 from types import SimpleNamespace
 
-from agent_harness.ros_subscribers import RosSensorNode, gps_record_from_message
-from agent_harness.trace_recorder import build_frame
+from agent_harness.ros_subscribers import RosSensorNode
 
 
 def gps_message(status=0, stamp_ns=None, **fields):
@@ -104,18 +103,6 @@ class PhoneGpsTests(unittest.TestCase):
             fix = self.buffer.gps_fix()
             self.assertFalse(fix["ok"])
             self.assertIsNone(fix["latitude"])
-
-    def test_trace_keeps_gps_in_the_text_results(self):
-        record = gps_record_from_message(gps_message(), self.buffer.phone_gps_topic)
-        result = SimpleNamespace(new_items=[
-            SimpleNamespace(type="tool_call_item", call_id="gps", tool_name="observe_phone_gps", raw_item={"arguments": "{}"}),
-            SimpleNamespace(type="tool_call_output_item", call_id="gps", output=json.dumps(record)),
-        ], final_output="")
-        frame = build_frame(SimpleNamespace(name="VLN Navigator"), "前往门口", result)
-        gps = next(s for s in frame.texts if s.name == "observe_phone_gps")
-        self.assertEqual(gps.label, "手机 GPS")
-        self.assertIn('"latitude"', gps.text)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,8 +14,7 @@ import unittest
 class FusionStartupTests(unittest.TestCase):
     def sandbox_entry(self, name):
         source = Path(__file__).with_name(name).read_text()
-        return (source.replace('/tmp/longan-lidar-fusion-${UID}.lock', str(self.root/'test.lock'))
-                .replace('/opt/ros/foxy/setup.bash', str(self.root/'ros.bash')))
+        return source.replace('/opt/ros/foxy/setup.bash', str(self.root/'ros.bash'))
 
     def install_pocket_fixture(self, sensor_root):
         install = sensor_root/'install'
@@ -91,7 +90,7 @@ class FusionStartupTests(unittest.TestCase):
         (binaries/'ros2').write_text('''#!/usr/bin/python3
 import os, signal, sys, time
 from pathlib import Path
-with open(os.environ['TEST_EVENTS'], 'a') as log: log.write('ros2 '+' '.join(sys.argv[1:])+' store='+os.environ.get('G1_QUEUE_STORE', '')+' controller='+os.environ.get('G1_CONTROLLER', '')+' end_effector='+os.environ.get('G1_END_EFFECTOR', '')+'\\n')
+with open(os.environ['TEST_EVENTS'], 'a') as log: log.write('ros2 '+' '.join(sys.argv[1:])+'\\n')
 if sys.argv[1] == 'launch' and sys.argv[2] == 'navigation_bridge':
   # Actuator bridge companion: record its PID and run until stopped.
   with open(os.environ['TEST_BRIDGE'], 'a') as log: log.write(str(os.getpid())+' ')

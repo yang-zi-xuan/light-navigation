@@ -123,7 +123,7 @@ fi
 exec 15>"$shared_locks/navigation.lock"
 flock -n 15 || { echo "导航运行锁仍被占用。" >&2; exit 73; }
 
-export G1_CONTROLLER=custom G1_WORKSPACE_ROOT="$(dirname -- "$ROOT")"
+export G1_CONTROLLER=custom
 launch=("$lifecycle" "$lifecycle_script" --startup-lock-fd 7 "${companion[@]}" --run-owned "$ROOT"
         -- ros2 launch g1_navigation_bringup fusion.launch.py "actuate:=$actuate"
         "${pocket_arguments[@]}")

@@ -60,4 +60,4 @@ bash lightnav_navigation/scripts/fusion_control.sh start --actuate
 | 查看执行状态 | `bash lightnav_navigation/scripts/fusion_control.sh status` |
 | 退出导航进程 | `bash lightnav_navigation/scripts/fusion_control.sh shutdown` |
 
-用 `bash robot_stack.sh stop` 停止本入口的采集和工具桥。底层运控由现场操作员按原流程退出。工具契约见 [CODEX.md](vln_demo/CODEX.md)。
+用 `bash robot_stack.sh stop` 停止采集及机体反馈，通过 `bash vln_demo/run_codex.sh --bridge-service stop` 停止标准 Astra 工具桥。底层运控由现场操作员按原流程退出。工具契约见 [CODEX.md](vln_demo/CODEX.md)。

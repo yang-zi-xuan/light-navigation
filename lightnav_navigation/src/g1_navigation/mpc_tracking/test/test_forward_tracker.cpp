@@ -44,11 +44,13 @@ int main() {
   assert(command.finished);
   assert(command.vx == 0.0 && command.vy == 0.0 && command.yaw_rate == 0.0);
   near(command.progress, 2.4);
+  near(command.reference_yaw, kPi);
 
   // Bad replacements leave the original path available.
-  assert(!tracker.setPath({{std::numeric_limits<double>::infinity(), 0, 0}}, 0.5));
+  assert(!tracker.setPath({{1, 0, 0}, {std::numeric_limits<double>::infinity(), 0, 0}}, 0.5));
   assert(!tracker.setPath({{1, 0, 0}}, 0.0));
   near(tracker.sample(0.0).vx, 1.2);
+  near(tracker.sample(2.5).reference_yaw, kPi);
 
   const double short_distance = 0.00012;
   const double short_time = short_distance / 1.2;

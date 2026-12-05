@@ -20,7 +20,7 @@ struct Output {
 
 class Tracker {
 public:
-  bool setPath(std::vector<Waypoint> path, double pivot_duration) {
+  bool setPath(const std::vector<Waypoint> &path, double pivot_duration) {
     if (path.empty() || !std::isfinite(pivot_duration) || pivot_duration <= 0.0) return false;
 
     std::vector<Segment> segments;
@@ -28,15 +28,15 @@ public:
     Waypoint previous;
     double elapsed = 0.0;
     double progress = 0.0;
-    for (auto &waypoint : path) {
+    for (const auto &waypoint : path) {
       if (!std::isfinite(waypoint.x) || !std::isfinite(waypoint.y) ||
           !std::isfinite(waypoint.yaw)) return false;
-      waypoint.yaw = wrap(waypoint.yaw);
+      const double yaw = wrap(waypoint.yaw);
       const double dx = waypoint.x - previous.x;
       const double dy = waypoint.y - previous.y;
       const double distance = std::hypot(dx, dy);
       const double duration = distance > 0.0 ? distance / kPlanarSpeed : pivot_duration;
-      const double yaw_delta = wrap(waypoint.yaw - previous.yaw);
+      const double yaw_delta = wrap(yaw - previous.yaw);
       const double end = elapsed + duration;
       if (!std::isfinite(end) || end <= elapsed || !std::isfinite(progress + distance) ||
           !std::isfinite(yaw_delta / duration)) return false;
@@ -45,20 +45,19 @@ public:
                           previous.yaw, yaw_delta, yaw_delta / duration});
       elapsed = end;
       progress += distance;
-      previous = waypoint;
+      previous = {waypoint.x, waypoint.y, yaw};
     }
 
-    path_ = std::move(path);
+    final_yaw_ = previous.yaw;
     segments_ = std::move(segments);
     return true;
   }
 
   bool hasPath() const { return !segments_.empty(); }
-  const std::vector<Waypoint> &path() const { return path_; }
 
   void clear() {
     segments_.clear();
-    path_.clear();
+    final_yaw_ = 0.0;
   }
 
   Output sample(double elapsed) const {
@@ -67,7 +66,7 @@ public:
     const auto &last = segments_.back();
     if (elapsed >= last.end) {
       output.finished = true;
-      output.reference_yaw = path_.back().yaw;
+      output.reference_yaw = final_yaw_;
       output.progress = last.progress + last.distance;
       return output;
     }
@@ -96,7 +95,7 @@ private:
 
   static double wrap(double angle) { return std::atan2(std::sin(angle), std::cos(angle)); }
 
-  std::vector<Waypoint> path_;
+  double final_yaw_{0.0};
   std::vector<Segment> segments_;
 };
 }  // namespace g1_forward

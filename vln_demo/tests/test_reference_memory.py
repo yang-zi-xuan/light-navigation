@@ -9,8 +9,6 @@ import unittest
 from unittest.mock import patch
 
 from agent_harness.memory_store import MemoryStore
-from agent_harness.legacy_api_contract import REFERENCE_INSTRUCTIONS as LEGACY_REFERENCE_INSTRUCTIONS
-from agent_harness.task_references import REFERENCE_INSTRUCTIONS
 
 try:
     from agent_harness import memory_mcp
@@ -30,11 +28,6 @@ def reference(store, reference_id="reference_1", request="request_1", payload=b"
 
 
 class ReferenceMemoryTests(unittest.TestCase):
-    def test_reference_understanding_contract_is_kept_in_legacy_api_only(self):
-        self.assertEqual(REFERENCE_INSTRUCTIONS, LEGACY_REFERENCE_INSTRUCTIONS)
-        for field in ("reference_id", "name", "label", "summary", "description"):
-            self.assertIn(field, REFERENCE_INSTRUCTIONS)
-
     def test_reference_image_keeps_exact_bytes_and_import_provenance_without_capture_time(self):
         with tempfile.TemporaryDirectory() as directory:
             store = MemoryStore(Path(directory), "task_reference_test")
