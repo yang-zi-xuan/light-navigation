@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <utility>
 #include <vector>
 
 namespace g1_forward {
 
 constexpr double kPlanarSpeed = 1.2;
+constexpr double kMaxDiagonalAngle = 0.7853981633974483;  // 45 degrees.
 // Match the existing autonomous yaw limits in the bridge and G1 controller.
 constexpr double kPivotYawSpeed = 1.57;
 constexpr double kPivotYawAcceleration = 2.0;
@@ -28,7 +30,10 @@ public:
 
     std::vector<Segment> segments;
     segments.reserve(path.size());
+    std::vector<std::optional<double>> stationary;
     Waypoint previous;
+    double heading = 0.0;
+    bool pending_turn = false;
     for (const auto &waypoint : path) {
       if (!std::isfinite(waypoint.x) || !std::isfinite(waypoint.y) ||
           !std::isfinite(waypoint.yaw)) return false;
@@ -37,18 +42,33 @@ public:
       const double dy = waypoint.y - previous.y;
       const double distance = std::hypot(dx, dy);
       const double yaw_delta = wrap(yaw - previous.yaw);
-      const bool pivot = yaw_delta != 0.0 && (distance == 0.0 ||
-        (distance <= kPivotPositionTolerance && std::abs(yaw_delta) >= kPivotAngleTolerance));
-      // Keep the pivot at its starting position so a run of small translation
-      // steps cannot be mistaken for an in-place turn over a large distance.
-      if (pivot && !segments.empty() && segments.back().pivot &&
-          std::signbit(segments.back().yaw_delta) == std::signbit(yaw_delta)) {
-        segments.back().yaw_delta += yaw_delta;
-      } else {
-        segments.push_back({pivot ? 0.0 : distance, std::atan2(dy, dx), previous.yaw, yaw_delta, pivot});
+      const bool turn_in_place = yaw_delta != 0.0 && (distance == 0.0 ||
+        (distance <= kPivotPositionTolerance && (pending_turn || std::abs(yaw_delta) >= kPivotAngleTolerance)));
+      if (turn_in_place) {
+        // Anchor stationary yaw points at the last translated position.
+        stationary.emplace_back(yaw);
+        pending_turn = true;
+      } else if (distance == 0.0) {
+        stationary.emplace_back(std::nullopt);
+      } else if (!pending_turn || distance > kPivotPositionTolerance) {
+        // The upcoming displacement determines whether a preparation turn is needed.
+        for (const auto &turn : stationary) {
+          if (!turn) segments.push_back({0.0, 0.0, heading, 0.0, false});
+        }
+        stationary.clear();
+        pending_turn = false;
+        const double bearing = std::atan2(dy, dx);
+        const double turn = wrap(bearing - heading);
+        if (std::abs(turn) > kMaxDiagonalAngle + 1e-12) appendTurn(segments, heading, turn);
+        segments.push_back({distance, bearing, heading, 0.0, false});
+        previous = waypoint;
       }
-      if (!pivot) previous = waypoint;
       previous.yaw = yaw;
+    }
+    // Without an upcoming displacement, stationary waypoints specify the turn itself.
+    for (const auto &turn : stationary) {
+      if (turn) appendTurn(segments, heading, wrap(*turn - heading));
+      else segments.push_back({0.0, 0.0, heading, 0.0, false});
     }
 
     double elapsed = 0.0;
@@ -73,7 +93,7 @@ public:
       progress += segment.distance;
     }
 
-    final_yaw_ = previous.yaw;
+    final_yaw_ = heading;
     segments_ = std::move(segments);
     return true;
   }
@@ -101,12 +121,10 @@ public:
       [](double time, const Segment &segment) { return time < segment.end; });
     if (next->pivot) return samplePivot(*next, elapsed - next->start);
     const double phase = (elapsed - next->start) / (next->end - next->start);
-    output.reference_yaw = wrap(next->start_yaw + phase * next->yaw_delta);
-    output.yaw_rate = next->yaw_delta / (next->end - next->start);
+    output.reference_yaw = next->start_yaw;
     output.progress = next->progress + phase * next->distance;
     if (next->distance > 0.0) {
-      // The displacement is a straight chord in the start-of-trajectory frame.
-      // Express the same velocity in the body frame as its commanded yaw changes.
+      // Express the chord in the body frame at the nominal heading for this segment.
       const double direction = next->direction - output.reference_yaw;
       output.vx = kPlanarSpeed * std::cos(direction);
       output.vy = kPlanarSpeed * std::sin(direction);
@@ -123,6 +141,17 @@ private:
     bool pivot;
     double start{0}, end{0}, progress{0}, peak_yaw_speed{0}, turn_duration{0};
   };
+
+  static void appendTurn(std::vector<Segment> &segments, double &heading, double angle) {
+    if (angle == 0.0) return;
+    if (!segments.empty() && segments.back().pivot &&
+        std::signbit(segments.back().yaw_delta) == std::signbit(angle)) {
+      segments.back().yaw_delta += angle;
+    } else {
+      segments.push_back({0.0, 0.0, heading, angle, true});
+    }
+    heading = wrap(heading + angle);
+  }
 
   static Output samplePivot(const Segment &segment, double elapsed) {
     const double ramp = segment.peak_yaw_speed / kPivotYawAcceleration;

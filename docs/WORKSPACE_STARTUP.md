@@ -58,7 +58,7 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 ./astra motion status
 ```
 
-`navigation_observe` 的 RGB 图像条目提供观测令牌。`navigation_submit` 接收令牌数组和指令。单图走 HTTP，已标定的同步相机组走 WebSocket。LightNav 返回十个 `[前向, 左移, 航向]` 航点。几乎原地的转向按角度分配开环执行时间，转向段结束后再执行平移。各段平移按 1.2 m/s 发令，时长为距离除以 1.2。新结果返回后接替正在执行的轨迹。`navigation_query` 的完成回执表示发令计时结束，Astra 可复查画面确认实际位置。
+`navigation_observe` 的 RGB 图像条目提供观测令牌。`navigation_submit` 接收令牌数组和指令。单图走 HTTP，已标定的同步相机组走 WebSocket。LightNav 返回十个 `[前向, 左移, 航向]` 航点。开环执行器按每段位移方向和预估机身航向的最短夹角选动作。夹角在左右 45° 以内时，保持航向并直接发送前向和横向速度。超出范围时，先转到位移方向，再向前行走。独立的原地转向按模型给出的航向执行。平移合速度为 1.2 m/s，时长为距离除以 1.2。新结果返回后接替正在执行的轨迹。`navigation_query` 的完成回执表示发令计时结束，Astra 可复查画面确认实际位置。
 
 任务停止使用同一会话的 `navigation_stop`。用 `./astra motion pause` 和 `./astra motion resume` 暂停和恢复运动出口，用 `./astra motion shutdown` 退出执行器。底层运控由现场操作员退出。
 

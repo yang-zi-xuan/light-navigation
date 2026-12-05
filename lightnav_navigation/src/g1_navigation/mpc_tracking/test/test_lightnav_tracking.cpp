@@ -61,9 +61,9 @@ struct ForwardNodeTestPeer {
     node->onTrajectory(first);
     receive();
     require(node->tracker_.hasPath() && !commands.empty() && commands.back().v_x > 0 &&
-            commands.back().v_y > 0 && commands.back().v_yaw > 0 &&
+            commands.back().v_y > 0 && commands.back().v_yaw == 0 &&
             std::abs(std::hypot(commands.back().v_x, commands.back().v_y) - 1.2) < 1e-9,
-            "relative path did not start without GoalPose or odometry");
+            "relative diagonal path did not start without GoalPose or odometry");
 
     auto invalid = makePath(2, 1.0, 0.0);
     invalid.header.frame_id = "map";
@@ -75,9 +75,16 @@ struct ForwardNodeTestPeer {
 
     auto next = makePath(2, 0.0, -1.2);
     node->onTrajectory(next);
+    node->started_ = ForwardPathNode::Clock::now() - std::chrono::milliseconds(450);
+    node->tick();
     receive();
-    require(node->navigation_generation_ == 2 && std::abs(commands.back().v_x) < 1e-9 &&
-            std::abs(commands.back().v_y + 1.2) < 1e-9, "replacement did not start immediately");
+    require(node->navigation_generation_ == 2 && commands.back().v_x == 0 && commands.back().v_y == 0 &&
+            commands.back().v_yaw < 0, "replacement did not turn before moving");
+    node->started_ = ForwardPathNode::Clock::now() - std::chrono::milliseconds(2100);
+    node->tick();
+    receive();
+    require(std::abs(commands.back().v_x - 1.2) < 1e-9 && std::abs(commands.back().v_y) < 1e-9 &&
+            commands.back().v_yaw == 0, "replacement did not walk forward after the turn");
     node->onTrajectory(first);
     require(node->navigation_generation_ == 2, "delayed packet replaced newer motion");
 

@@ -1,6 +1,6 @@
 # 机器人任务接口
 
-Astra 的导航工具使用已配置的相机和 LightNav。G1 按模型预测的机身相对路点开环执行。几乎原地的转向段按角度计时，平移段以 1.2 m/s 按距离计时。设备的启动与运行方式见[仓库启动指南](../docs/WORKSPACE_STARTUP.md)。
+Astra 的导航工具使用已配置的相机和 LightNav。G1 按模型预测的机身相对路点开环执行。目标方向在当前航向左右 45° 内时直接斜走，超出范围时先转向再走。平移合速度为 1.2 m/s。设备的启动与运行方式见[仓库启动指南](../docs/WORKSPACE_STARTUP.md)。
 
 导航 MCP 提供[导航说明](agent_harness/navigation_instructions.md)和当前工具定义。navigation_submit 接收局部导航指令及所选 RGB 图像的令牌数组。单图走 HTTP，同一时刻的标定相机组走原生 WebSocket。navigation_status 返回相机组、推理和执行状态。navigation_query 的 completed 表示一批航点的执行计时结束。navigation_stop 取消本会话的导航。
 

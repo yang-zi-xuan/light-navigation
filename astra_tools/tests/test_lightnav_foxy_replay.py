@@ -43,13 +43,14 @@ class LightNavFoxyReplay(unittest.TestCase):
 
         def predict(_client, instruction, frames):
             frames_seen.append(frames)
-            lateral = instruction == "left"
-            if lateral:
+            diagonal = instruction == "diagonal left"
+            if diagonal:
                 waiting.set()
                 if not release.wait(4):
                     raise RuntimeError("replay did not release model response")
+            bearing = math.pi / 6 if diagonal else 0.0
             return Prediction(tuple(
-                Pose2D(0.0, i * 0.10, 0.0) if lateral else Pose2D(i * 0.10, 0.0, 0.0)
+                Pose2D(i * 0.10 * math.cos(bearing), i * 0.10 * math.sin(bearing), bearing)
                 for i in range(1, 11)
             ), 0.10, False)
 
@@ -128,7 +129,7 @@ class LightNavFoxyReplay(unittest.TestCase):
             second_token = "recorded-other-frame"
             self.assertTrue(bridge.navigation.bind_observation(second_token, "color", *latest_frame["color"]))
             second = bridge.request({
-                "op": "lightnav_navigate", "owner_id": owner, "instruction": "left",
+                "op": "lightnav_navigate", "owner_id": owner, "instruction": "diagonal left",
                 "observation_tokens": [second_token],
             })
             self.assertTrue(second["ok"])
@@ -139,7 +140,8 @@ class LightNavFoxyReplay(unittest.TestCase):
                                  for command in commands[during_prediction:]))
             self.assertFalse(any(command.generation >= 2 for command in commands[during_prediction:]))
             release.set()
-            wait_for(lambda: any(command.generation == 2 and command.v_y > 0.02 for command in commands))
+            wait_for(lambda: any(command.generation == 2 and command.v_x > 0.02 and command.v_y > 0.02
+                                 and command.v_yaw == 0.0 for command in commands))
             speeds = [math.hypot(command.v_x, command.v_y) for command in commands if command.v_x or command.v_y]
             self.assertTrue(all(math.isclose(speed, 1.2, abs_tol=1e-6) for speed in speeds))
             stopped = bridge.request({"op": "lightnav_stop", "owner_id": owner, "reason": "offline replay"})
@@ -164,7 +166,7 @@ class LightNavFoxyReplay(unittest.TestCase):
             waiting.clear()
             release.clear()
             fifth = bridge.request({
-                "op": "lightnav_navigate", "owner_id": owner, "instruction": "left",
+                "op": "lightnav_navigate", "owner_id": owner, "instruction": "diagonal left",
                 "observation_tokens": [second_token],
             })
             self.assertTrue(waiting.wait(3))
