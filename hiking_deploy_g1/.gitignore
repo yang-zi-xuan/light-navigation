@@ -1,7 +1,7 @@
 # ---- Python virtual environment (468M, machine-specific) ----
 # Rebuild via instinct_onboard/README.md "Installation — Mode B" steps.
 .venv/
-# terrain-generation venv (mjlab + cpu torch; used only by sim2sim/gen_training_terrain.py)
+# Local terrain-generation environment from older checkouts.
 .venv-terrain/
 
 # ---- Third-party sources / workspaces (re-clone & rebuild, see README) ----
@@ -32,11 +32,7 @@ rosbags/
 # backup of instinct_onboard's original upstream .git (restore: mv back to instinct_onboard/.git)
 .git-upstream-backup/
 
-# ---- sim2sim assets: ALL tracked (scene dir 45M + generated terrain 78M) ----
-# so full-terrain sim works right after clone, no InstinctMJ / .venv-terrain needed;
-# regenerate variants with sim2sim/gen_training_terrain.py
-
-# third-party checkout used only to (re)generate the training terrain
+# ---- Local simulation checkouts and artifacts ----
 InstinctMJ/
 # mujoco crash logs
 MUJOCO_LOG.TXT

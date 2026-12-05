@@ -91,9 +91,7 @@ def match_framerate(motion_data: MotionData, target_framerate: float) -> MotionD
 
 
 class TrackerAgent(OnboardAgent):
-    """Different from ShadowingAgent, this agent reads the motion file directly and does not listen from the
-    motion sequence topic. And we assume the network is just a MLP.
-    """
+    """Read a motion file directly and track it with an MLP policy."""
 
     def __init__(
         self,

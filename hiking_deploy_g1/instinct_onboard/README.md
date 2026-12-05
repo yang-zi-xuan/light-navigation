@@ -198,11 +198,6 @@ python g1_parkour_laptop.py --nodryrun  # command the real motors
 ```
 Explicit command-line paths always override the environment variables.
 
-**Sim2sim first (Mode B).** Before touching the real robot, the whole
-off-board stack can be validated against a MuJoCo robot impersonator —
-including keyboard driving, the official training terrains and live depth
-viewing. See `../sim2sim/README.md` (in the parent repository).
-
 **Dryrun first.** Without `--nodryrun` (the default) the full pipeline runs but
 motor commands go to a renamed topic `/lowcmd_dryrun_<rand>` — the robot never
 moves. Verify before powering the motors:
@@ -309,20 +304,24 @@ Only then add `--nodryrun` to command the real motors.
 
 ## D435 TensorRT on the Jetson
 
-In `configs/g1_four_policies.yaml`, `policies.d435_student.model_path` selects
-the ONNX weights and `backend` selects `tensorrt` or `onnxruntime`. Build the
-FP32 engine on this Jetson after uploading or replacing an ONNX model:
+The native controller loads TensorRT engines from `configs/g1_four_policies.yaml`.
+Build the engines on the target Jetson after uploading or replacing an ONNX model.
+From the Astra workspace root:
 
 ```bash
-cd ~/pihai/hiking_deploy_g1
+cd hiking_deploy_g1
 source setup_g1_foxy.sh
-python instinct_onboard/scripts/build_tensorrt.py
-./run_d435.sh
+python instinct_onboard/scripts/build_tensorrt.py --all
+cmake -S instinct_onboard/cpp -B instinct_onboard/cpp/build
+cmake --build instinct_onboard/cpp/build -j2
+./run_d435_cpp.sh
 ```
 
-The builder reads the configured ONNX path and writes a same-name `.engine`
-beside it. `run_d435.sh` defaults to dry-run; `--nodryrun` enables real motor
-commands. The controller buttons and cold-start sequence are unchanged.
+For `d435_student`, the builder takes the configured ONNX model and writes
+the configured `engine_path` or a same-name `.engine` beside the model.
+`run_d435_cpp.sh` shares D435 capture with the other Astra consumers and
+defaults to dry-run. See the [workspace startup guide](../../docs/WORKSPACE_STARTUP.md)
+for on-robot operation.
 
 The background receiver preprocesses each D435 capture once and stores it in
 the depth history. Each 50 Hz control tick samples this completed history,

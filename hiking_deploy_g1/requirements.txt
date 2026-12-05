@@ -16,4 +16,3 @@ transformations
 empy==3.3.2
 transforms3d
 pybind11
-mujoco==3.8.1      # sim2sim only; version is pinned (.mjb files are version-bound)

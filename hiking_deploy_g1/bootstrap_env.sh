@@ -12,7 +12,7 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 stage() { echo; echo "==== $* ===="; }
 
 # ---------------------------------------------------------------- 0. prerequisites
-stage "0/6 prerequisites"
+stage "0/5 prerequisites"
 if ! grep -q 'VERSION_ID="22.04"' /etc/os-release; then
     echo "ERROR: this stack requires Ubuntu 22.04 (ROS2 Humble). Current system:"
     grep PRETTY_NAME /etc/os-release
@@ -33,7 +33,7 @@ fi
 echo "prerequisites OK (python3 = $(command -v python3))"
 
 # ---------------------------------------------------------------- 1. ROS2 Humble
-stage "1/6 ROS2 Humble"
+stage "1/5 ROS2 Humble"
 if [ -d /opt/ros/humble ]; then
     echo "already installed — skip"
 else
@@ -50,7 +50,7 @@ else
 fi
 
 # ---------------------------------------------------------------- 2. python venv
-stage "2/6 python venv (.venv)"
+stage "2/5 python venv (.venv)"
 if [ -x "$DIR/.venv/bin/python" ]; then
     echo "already exists — skip creation"
 else
@@ -60,7 +60,7 @@ uv pip install -p "$DIR/.venv/bin/python" -r "$DIR/requirements.txt"
 uv pip install -p "$DIR/.venv/bin/python" --no-deps -e "$DIR/instinct_onboard"
 
 # ------------------------------------------- 3. unitree_ros2 colcon workspace
-stage "3/6 unitree_ros2 colcon workspace"
+stage "3/5 unitree_ros2 colcon workspace"
 WS="$DIR/unitree_ros2/cyclonedds_ws"
 # check for the LAST package built, not install/setup.bash (which appears after the first one)
 if [ -d "$WS/install/unitree_hg" ]; then
@@ -85,7 +85,7 @@ else
 fi
 
 # ---------------------------------------------------------------- 4. crc_module
-stage "4/6 crc_module (g1_crc)"
+stage "4/5 crc_module (g1_crc)"
 if ls "$DIR/instinct_onboard/scripts"/crc_module*.so > /dev/null 2>&1; then
     echo "already present — skip"
 else
@@ -103,33 +103,10 @@ else
     ls "$DIR/instinct_onboard/scripts"/crc_module*.so
 fi
 
-# ------------------- 5. sim2sim terrain-generation venv (OPTIONAL)
-# Only needed to (re)generate the full training terrain with
-# sim2sim/gen_training_terrain.py. Requires an InstinctMJ checkout at the repo
-# root (directory or symlink) — not publicly clonable, so we skip if absent.
-# The default stairs scene (sim2sim/assets/scene) works without any of this.
-stage "5/6 sim2sim terrain venv (optional)"
-if [ ! -d "$DIR/InstinctMJ/src/instinct_mj" ]; then
-    echo "InstinctMJ checkout not found at $DIR/InstinctMJ — skip"
-    echo "(link one to enable full-terrain generation: ln -s /path/to/InstinctMJ $DIR/InstinctMJ)"
-elif [ -x "$DIR/.venv-terrain/bin/python" ] \
-        && "$DIR/.venv-terrain/bin/python" -c "import mjlab, coacd" 2> /dev/null; then
-    echo "already set up — skip"
-else
-    [ -x "$DIR/.venv-terrain/bin/python" ] || uv venv --python /usr/bin/python3.10 "$DIR/.venv-terrain"
-    # cpu-only torch: terrain generation needs no GPU, saves a >2 GB download
-    uv pip install -p "$DIR/.venv-terrain/bin/python" \
-        --index-url https://download.pytorch.org/whl/cpu torch
-    uv pip install -p "$DIR/.venv-terrain/bin/python" \
-        mjlab trimesh "mujoco==3.8.1" numpy opencv-python-headless scikit-learn scipy coacd
-    echo "generate the terrain with:  .venv-terrain/bin/python sim2sim/gen_training_terrain.py"
-fi
-
-# ---------------------------------------------------------------- 6. summary
-stage "6/6 done"
+# ---------------------------------------------------------------- 5. summary
+stage "5/5 done"
 echo "Next steps:"
 echo "  1. check the NIC name in setup_env.sh (current machine: ip -br link)"
 echo "  2. source setup_env.sh"
 echo "  3. sanity check against robot:  ros2 topic hz /lowstate   (~1000 Hz)"
 echo "  4. dryrun:  python instinct_onboard/scripts/g1_parkour_laptop.py"
-echo "  5. sim2sim: python sim2sim/g1_mujoco_bridge.py   (see sim2sim/README.md)"
