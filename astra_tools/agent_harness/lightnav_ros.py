@@ -9,6 +9,7 @@ import uuid
 
 from .decision_journal import safe_emit
 from .lightnav import LightNavNavigation
+from .lightnav_multiview import LightNavMultiviewClient
 
 
 class LightNavRosBridge:
@@ -31,13 +32,20 @@ class LightNavRosBridge:
         self.request_owners = OrderedDict()
         self.motion_owner = None
         self.publish_lock = threading.Lock()
+        self.multiview_config_error = None
+        try:
+            multiview = LightNavMultiviewClient.from_environment()
+        except (OSError, ValueError, RuntimeError) as error:
+            self.multiview_config_error = str(error)
+            node.get_logger().warning("LightNav multiview configuration: " + self.multiview_config_error)
+            multiview = None
         self.navigation = LightNavNavigation(publish=self.publish, cancel_tracker=self.cancel_tracker,
-                                             journal=getattr(node, "decision_journal", None))
+                                             multiview=multiview, journal=getattr(node, "decision_journal", None))
         self.status_subscription = node.create_subscription(
             String, "/g1/controller/status", self.on_tracker_status, 10)
 
-    def add_frame(self, source, stamp_ns, jpeg):
-        self.navigation.add_frame(source, stamp_ns, jpeg)
+    def add_frame(self, source, stamp_ns, jpeg, capture_stamp_ns=None):
+        self.navigation.add_frame(source, stamp_ns, jpeg, capture_stamp_ns)
 
     @staticmethod
     def _image_data(frame):
@@ -50,8 +58,13 @@ class LightNavRosBridge:
         encoded = frame.get("jpeg_base64")
         if not isinstance(encoded, str) or not encoded:
             raise ValueError("navigation_image_unavailable")
+        capture = frame.get("stamp_ns")
+        if frame.get("source") == "zmq":
+            capture = frame.get("capture_time_ns") if frame.get("clock") == "unix_time" else None
+        if type(capture) is not int or capture <= 0:
+            capture = None
         try:
-            return stamp, base64.b64decode(encoded, validate=True)
+            return stamp, base64.b64decode(encoded, validate=True), capture
         except (binascii.Error, ValueError) as error:
             raise ValueError("invalid_navigation_image") from error
 
@@ -60,27 +73,29 @@ class LightNavRosBridge:
             return frame
         token = uuid.uuid4().hex
         try:
-            stamp, jpeg = self._image_data(frame)
-            ready = self.navigation.bind_observation(token, source, stamp, jpeg)
+            stamp, jpeg, capture = self._image_data(frame)
+            ready = self.navigation.bind_observation(token, source, stamp, jpeg, capture)
         except ValueError as error:
             frame["navigation_observation_error"] = str(error)
         else:
             if ready:
                 frame["observation_token"] = token
+                if capture is not None:
+                    frame["capture_stamp_ns"] = capture
             else:
                 frame["navigation_observation_error"] = "navigation_image_unavailable"
         return frame
 
     def poll_color_frame(self):
-        if self.navigation.active_source() != "color":
+        if "color" not in self.navigation.active_sources():
             return
         frame = self.node.color_frame()
         if frame.get("ok") and frame.get("fresh", True):
             try:
-                stamp, jpeg = self._image_data(frame)
+                stamp, jpeg, capture = self._image_data(frame)
             except ValueError:
                 return
-            self.add_frame("color", stamp, jpeg)
+            self.add_frame("color", stamp, jpeg, capture)
 
     def on_tracker_status(self, message):
         try:
@@ -140,7 +155,10 @@ class LightNavRosBridge:
     def request(self, payload):
         operation = payload["op"]
         if operation == "lightnav_status":
-            return self.navigation.status()
+            status = self.navigation.status()
+            if self.multiview_config_error is not None:
+                status["multiview_config_error"] = self.multiview_config_error
+            return status
         owner = payload.get("owner_id")
         if not isinstance(owner, str) or not owner:
             return {"ok": False, "error": "session_owner_missing"}

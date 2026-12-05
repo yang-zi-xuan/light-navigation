@@ -122,6 +122,7 @@ class BridgeTests(unittest.TestCase):
         bridge.navigation = Mock()
         bridge.request_owners = OrderedDict()
         bridge.motion_owner = None
+        bridge.multiview_config_error = None
         self.bridge = bridge
 
     def test_owner_queries_and_stops_only_own_request(self):
@@ -178,8 +179,9 @@ class BridgeTests(unittest.TestCase):
                 node = SimpleNamespace(**{reader: Mock(return_value=image)})
                 camera = SimpleNamespace(state=Mock(return_value={"ok": True}))
                 observed = dispatch_request(operation, node, self.bridge, camera, None)
+                self.assertEqual(observed["capture_stamp_ns"], 10)
                 self.bridge.navigation.bind_observation.assert_called_with(
-                    observed["observation_token"], source, 20, b"a")
+                    observed["observation_token"], source, 20, b"a", 10)
         camera = SimpleNamespace(state=Mock(return_value={"ok": True}))
         self.bridge.navigation.bind_observation.reset_mock()
         observed = dispatch_request("pocket3_state", SimpleNamespace(), self.bridge, camera, None)
@@ -199,13 +201,24 @@ class BridgeTests(unittest.TestCase):
 
     def test_realsense_refresh_only_reads_active_color(self):
         self.bridge.node = SimpleNamespace(
-            color_frame=Mock(return_value={"ok": True, "receive_time_ns": 20, "jpeg_base64": "YQ=="}))
-        self.bridge.navigation.active_source.return_value = "phone"
+            color_frame=Mock(return_value={"ok": True, "receive_time_ns": 20, "jpeg_base64": "YQ==",
+                                          "source": "zmq", "capture_time_ns": 10, "clock": "unix_time"}))
+        self.bridge.navigation.active_sources.return_value = ("phone",)
         self.bridge.poll_color_frame()
         self.bridge.node.color_frame.assert_not_called()
-        self.bridge.navigation.active_source.return_value = "color"
+        self.bridge.navigation.active_sources.return_value = ("phone", "color")
         self.bridge.poll_color_frame()
-        self.bridge.navigation.add_frame.assert_called_once_with("color", 20, b"a")
+        self.bridge.navigation.add_frame.assert_called_once_with("color", 20, b"a", 10)
+
+    def test_host_receipt_time_does_not_substitute_for_sensor_capture_time(self):
+        frame = self.bridge.bind_frame("color", {
+            "ok": True, "source": "zmq", "clock": "host_time", "capture_time_ns": 10,
+            "receive_time_ns": 20, "jpeg_base64": "YQ==",
+        })
+        self.assertIn("observation_token", frame)
+        self.assertNotIn("capture_stamp_ns", frame)
+        self.bridge.navigation.bind_observation.assert_called_once_with(
+            frame["observation_token"], "color", 20, b"a", None)
 
     def test_publish_transmits_body_relative_model_waypoints(self):
         bridge = self.bridge

@@ -25,6 +25,7 @@ def parse_rgb_packet(parts) -> tuple[dict, np.ndarray]:
     meta = {
         "frame_id": int(header.get("frame_id", 0)),
         "capture_time_ns": int(header.get("capture_time_ns", 0)),
+        "clock": header.get("clock"),
         "width": width,
         "height": height,
         "encoding": "rgb8",

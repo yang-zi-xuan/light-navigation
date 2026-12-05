@@ -48,17 +48,18 @@ class Prediction:
     def from_response(cls, value):
         content = value["choices"][0]["message"]["content"]
         data = json.loads(content)
-        points = data["waypoints"]
-        dt = data["waypoint_dt_s"]
-        stop = data["stop"]
-        if not _number(dt) or dt <= 0 or type(stop) is not bool:
+        return cls.from_actions(data["waypoints"], data["waypoint_dt_s"], data["stop"])
+
+    @classmethod
+    def from_actions(cls, waypoints, waypoint_dt_s, stop):
+        if not _number(waypoint_dt_s) or waypoint_dt_s <= 0 or type(stop) is not bool:
             raise ValueError("invalid LightNav timing or stop field")
-        if not isinstance(points, list) or len(points) != HORIZON:
+        if not isinstance(waypoints, (list, tuple)) or len(waypoints) != HORIZON:
             raise ValueError("LightNav must return ten waypoints")
-        for point in points:
-            if not isinstance(point, list) or len(point) != 3 or not all(_number(item) for item in point):
+        for point in waypoints:
+            if not isinstance(point, (list, tuple)) or len(point) != 3 or not all(_number(item) for item in point):
                 raise ValueError("invalid LightNav waypoint")
-        return cls(tuple(Pose2D(*point) for point in points), float(dt), stop)
+        return cls(tuple(Pose2D(*point) for point in waypoints), float(waypoint_dt_s), stop)
 
 
 def _number(value):
@@ -143,20 +144,27 @@ class _Frame:
     source: str
     stamp_ns: int
     jpeg: bytes
+    capture_stamp_ns: Optional[int]
 
     @classmethod
-    def from_image(cls, source, stamp_ns, jpeg):
+    def from_image(cls, source, stamp_ns, jpeg, capture_stamp_ns):
         if (not isinstance(source, str) or not source or type(stamp_ns) is not int or stamp_ns <= 0
                 or not isinstance(jpeg, (bytes, bytearray, memoryview)) or not jpeg):
             return None
-        return cls(source, stamp_ns, bytes(jpeg))
+        if type(capture_stamp_ns) is not int or capture_stamp_ns <= 0:
+            capture_stamp_ns = None
+        return cls(source, stamp_ns, bytes(jpeg), capture_stamp_ns)
 
 
 @dataclass(frozen=True)
 class _Task:
     request_id: str
     instruction: str
-    first_frame: _Frame
+    first_frames: tuple[_Frame, ...]
+
+    @property
+    def sources(self):
+        return tuple(frame.source for frame in self.first_frames)
 
 
 class LightNavNavigation:
@@ -164,8 +172,17 @@ class LightNavNavigation:
 
     def __init__(
         self, *, publish: Callable[[LightNavTrajectory], None],
-        cancel_tracker: Callable[[], dict], predict: Optional[Callable] = None, journal=None,
+        cancel_tracker: Callable[[], dict], predict: Optional[Callable] = None, journal=None, multiview=None,
     ):
+        self._multiview = multiview
+        self._multiview_sources = tuple(multiview.sources) if multiview is not None else ()
+        self._max_sync_skew_ns = multiview.max_sync_skew_ns if multiview is not None else None
+        if multiview is not None and (
+                len(self._multiview_sources) < 2
+                or any(not isinstance(source, str) or not source for source in self._multiview_sources)
+                or len(set(self._multiview_sources)) != len(self._multiview_sources)
+                or type(self._max_sync_skew_ns) is not int or self._max_sync_skew_ns < 0):
+            raise ValueError("invalid LightNav multiview sources or skew")
         self._latest_frames = {}
         self._observations = OrderedDict()
         self._receipts = OrderedDict()
@@ -178,7 +195,7 @@ class LightNavNavigation:
         self._desired = None
         self._tracking = None
         self._submitted = None
-        self._last_sent_ns = None
+        self._last_sent_stamps = None
         self._inflight = None
         self._prediction_error = None
         self._model_state = "untested"
@@ -192,18 +209,18 @@ class LightNavNavigation:
         if previous is not None and frame.stamp_ns <= previous.stamp_ns:
             return
         self._latest_frames[frame.source] = frame
-        if self._desired is not None and self._desired.first_frame.source == frame.source:
+        if self._desired is not None and frame.source in self._desired.sources:
             self._ready.notify()
 
-    def add_frame(self, source, stamp_ns, jpeg):
-        frame = _Frame.from_image(source, stamp_ns, jpeg)
+    def add_frame(self, source, stamp_ns, jpeg, capture_stamp_ns=None):
+        frame = _Frame.from_image(source, stamp_ns, jpeg, capture_stamp_ns)
         if frame is None:
             return
         with self._ready:
             self._update_latest_frame(frame)
 
-    def bind_observation(self, token, source, stamp_ns, jpeg):
-        frame = _Frame.from_image(source, stamp_ns, jpeg)
+    def bind_observation(self, token, source, stamp_ns, jpeg, capture_stamp_ns=None):
+        frame = _Frame.from_image(source, stamp_ns, jpeg, capture_stamp_ns)
         if frame is None:
             return False
         with self._ready:
@@ -214,9 +231,21 @@ class LightNavNavigation:
                 self._observations.popitem(last=False)
             return True
 
-    def active_source(self):
+    def active_sources(self):
         with self._ready:
-            return self._desired.first_frame.source if self._desired else None
+            return self._desired.sources if self._desired else ()
+
+    def active_source(self):
+        sources = self.active_sources()
+        return sources[0] if len(sources) == 1 else None
+
+    def _multiview_sync_error(self, frames):
+        capture_stamps = tuple(frame.capture_stamp_ns for frame in frames)
+        if any(stamp is None for stamp in capture_stamps):
+            return "multiview_capture_timestamp_unavailable"
+        if max(capture_stamps) - min(capture_stamps) > self._max_sync_skew_ns:
+            return "multiview_capture_skew_exceeded"
+        return None
 
     def navigate(self, instruction, observation_tokens):
         instruction = instruction.strip()
@@ -233,17 +262,24 @@ class LightNavNavigation:
             frames = tuple(self._observations.get(token) for token in tokens)
             if any(frame is None for frame in frames):
                 return {"ok": False, "reason": "camera_observation_unavailable"}
-            if len({frame.source for frame in frames}) != len(frames):
+            by_source = {frame.source: frame for frame in frames}
+            if len(by_source) != len(frames):
                 return {"ok": False, "reason": "duplicate_camera_source"}
             if len(frames) > 1:
-                return {"ok": False, "reason": "multiview_backend_unavailable"}
-            frame, = frames
+                if self._multiview is None:
+                    return {"ok": False, "reason": "multiview_backend_unavailable"}
+                if by_source.keys() != set(self._multiview_sources):
+                    return {"ok": False, "reason": "multiview_source_set_mismatch"}
+                frames = tuple(by_source[source] for source in self._multiview_sources)
+                sync_error = self._multiview_sync_error(frames)
+                if sync_error is not None:
+                    return {"ok": False, "reason": sync_error}
             if self._desired and (self._tracking is None or self._desired.request_id != self._tracking.request_id):
                 self._receipt(self._desired.request_id, "superseded", log_reason="request_replaced",
                               log_generation=self._request_generation(self._desired.request_id))
-            task = _Task(uuid.uuid4().hex, instruction, frame)
+            task = _Task(uuid.uuid4().hex, instruction, frames)
             self._desired = task
-            self._last_sent_ns = None
+            self._last_sent_stamps = None
             self._prediction_error = None
             receipt = self._receipt(task.request_id, "pending")
             self._ready.notify()
@@ -270,10 +306,13 @@ class LightNavNavigation:
 
     def status(self):
         with self._ready:
+            sources = self._desired.sources if self._desired else ()
             return {
                 "ok": True, "model": MODEL_NAME, "state": "closed" if self._closed else "ready",
-                "camera_frames": int(bool(self._latest_frames)), "camera_window_size": 1,
-                "camera_source": self._desired.first_frame.source if self._desired else None,
+                "camera_frames": len(sources) or int(bool(self._latest_frames)), "camera_window_size": 1,
+                "camera_source": sources[0] if len(sources) == 1 else None, "camera_sources": list(sources),
+                "multiview_available": self._multiview is not None, "multiview_sources": list(self._multiview_sources),
+                "multiview_max_sync_skew_ns": self._max_sync_skew_ns,
                 "execution_mode": "open_loop",
                 "active_request_id": self._desired.request_id if self._desired else None,
                 "tracking_request_id": self._tracking.request_id if self._tracking else None,
@@ -358,12 +397,14 @@ class LightNavNavigation:
         task = self._desired
         if task is None:
             return None
-        if self._last_sent_ns is None:
-            return task, task.first_frame
-        frame = self._latest_frames[task.first_frame.source]
-        if frame.stamp_ns <= self._last_sent_ns:
+        if self._last_sent_stamps is None:
+            return task, task.first_frames
+        frames = tuple(self._latest_frames[source] for source in task.sources)
+        if any(frame.stamp_ns <= sent for frame, sent in zip(frames, self._last_sent_stamps)):
             return None
-        return task, frame
+        if len(frames) > 1 and self._multiview_sync_error(frames) is not None:
+            return None
+        return task, frames
 
     def _worker(self):
         while True:
@@ -371,8 +412,8 @@ class LightNavNavigation:
                 self._ready.wait_for(lambda: self._closed or self._pending() is not None)
                 if self._closed:
                     return
-                task, frame = self._pending()
-                self._last_sent_ns = frame.stamp_ns
+                task, frames = self._pending()
+                self._last_sent_stamps = tuple(frame.stamp_ns for frame in frames)
                 self._inflight = task.request_id
                 if all(item is None or item.request_id != task.request_id
                        for item in (self._tracking, self._submitted)):
@@ -381,14 +422,17 @@ class LightNavNavigation:
             if self._journal is not None:
                 attempt = {
                     "request_id": task.request_id, "attempt_id": uuid.uuid4().hex, "model": MODEL_NAME,
-                    "camera_source": frame.source, "frame_count": 1, "frame_stamps_ns": [frame.stamp_ns],
+                    "camera_source": frames[0].source if len(frames) == 1 else None,
+                    "camera_sources": list(task.sources), "frame_count": len(frames),
+                    "frame_stamps_ns": [frame.stamp_ns for frame in frames],
                 }
                 safe_emit(self._journal, "lightnav.inference.started", **attempt)
             started_ns = time.monotonic_ns() if attempt is not None else None
             error = None
             failure_details = None
             try:
-                prediction = self._predict(task.instruction, (frame.jpeg,))
+                predict = self._predict if len(frames) == 1 else self._multiview.predict
+                prediction = predict(task.instruction, tuple(frame.jpeg for frame in frames))
             except Exception as failure:
                 prediction = None
                 error = str(failure)
@@ -416,7 +460,7 @@ class LightNavNavigation:
                             self._log_state(task.request_id, "prediction_failed", generation=generation,
                                             reason="prediction_failed")
                     continue
-                self._commit(task, frame.stamp_ns, prediction)
+                self._commit(task, max(frame.stamp_ns for frame in frames), prediction)
 
     def _log_prediction(self, attempt, prediction, failure_details, elapsed_ms, outdated):
         result = failure_details or {}

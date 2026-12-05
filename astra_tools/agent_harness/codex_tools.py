@@ -34,7 +34,7 @@ def catalogue(camera=None):
     tools = {
         "navigation_observe": spec("navigation_observe", "observe", {
             "sources": {"type": "array", "items": {"type": "string", "enum": sources},
-                        "minItems": 1, "maxItems": 3, "uniqueItems": True},
+                        "minItems": 1, "maxItems": len(sources), "uniqueItems": True},
             "include_state": {"type": "boolean", "default": False},
         }, ["sources"], read_only=True),
         "navigation_status": spec("navigation_status", "status", {}, read_only=True),

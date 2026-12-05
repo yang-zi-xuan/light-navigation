@@ -6,8 +6,9 @@ from queue import Empty, Queue
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from agent_harness.decision_journal import DecisionJournal
@@ -71,6 +72,13 @@ class ClientTest(unittest.TestCase):
                     "waypoints": [waypoint] * 10, "waypoint_dt_s": 0.1, "stop": False,
                 })}}]})
 
+    def test_action_validation_accepts_waypoint_tuples_and_rejects_invalid_timing(self):
+        waypoints = tuple((point.x, point.y, point.yaw) for point in FORWARD.waypoints)
+        self.assertEqual(Prediction.from_actions(waypoints, 0.1, False), FORWARD)
+        for dt, stop in ((0, False), (float("inf"), False), (0.1, 1)):
+            with self.subTest(dt=dt, stop=stop), self.assertRaises(ValueError):
+                Prediction.from_actions(waypoints, dt, stop)
+
 
 class SchedulingTest(unittest.TestCase):
     def setUp(self):
@@ -80,9 +88,21 @@ class SchedulingTest(unittest.TestCase):
         self.stops = []
         self.cancel_ok = True
         self.events = []
-        self.navigator = LightNavNavigation(
-            predict=self.predict, publish=self.publish, cancel_tracker=self.cancel, journal=self)
-        self.addCleanup(self.navigator.close)
+        self.navigator = self.make_navigator()
+
+    def make_navigator(self, multiview=None):
+        navigator = LightNavNavigation(
+            predict=self.predict, publish=self.publish, cancel_tracker=self.cancel, journal=self,
+            multiview=multiview)
+        self.addCleanup(navigator.close)
+        return navigator
+
+    def enable_multiview(self):
+        self.navigator.close()
+        backend = SimpleNamespace(sources=("color", "phone"), max_sync_skew_ns=5,
+                                  predict=Mock(side_effect=self.predict))
+        self.navigator = self.make_navigator(multiview=backend)
+        return backend
 
     def emit(self, event, **fields):
         self.events.append({"event": event, **fields})
@@ -277,6 +297,58 @@ class SchedulingTest(unittest.TestCase):
         self.assertEqual(self.navigator.active_source(), "phone")
         self.assertTrue(self.calls.empty())
         self.assertEqual(self.stops, [])
+
+    def test_multiview_uses_exact_observations_and_rolls_only_an_aligned_new_group(self):
+        multiview = self.enable_multiview()
+        self.navigator.add_frame("phone", 2, b"newer phone", 200)
+        self.assertTrue(self.navigator.bind_observation("phone", "phone", 1, b"phone snapshot", 100))
+        self.assertTrue(self.navigator.bind_observation("color", "color", 1, b"color snapshot", 104))
+        request = self.navigator.navigate("door", ["phone", "color"])
+        self.assertTrue(request["ok"])
+        self.assertEqual(self.navigator.active_sources(), ("color", "phone"))
+        self.assertIsNone(self.navigator.active_source())
+        status = self.navigator.status()
+        self.assertEqual(status["camera_sources"], ["color", "phone"])
+        self.assertTrue(status["multiview_available"])
+        self.assertEqual(status["multiview_sources"], ["color", "phone"])
+        self.assertEqual(status["multiview_max_sync_skew_ns"], 5)
+        self.assertEqual(self.calls.get(timeout=2), ("door", (b"color snapshot", b"phone snapshot")))
+        self.answers.put(FORWARD)
+        self.assertEqual(self.trajectories.get(timeout=2).stamp_ns, 1)
+        with self.assertRaises(Empty):
+            self.calls.get(timeout=0.08)
+
+        self.navigator.add_frame("color", 2, b"new color", 400)
+        with self.assertRaises(Empty):
+            self.calls.get(timeout=0.08)
+        self.navigator.add_frame("phone", 3, b"no capture time")
+        with self.assertRaises(Empty):
+            self.calls.get(timeout=0.08)
+        self.navigator.add_frame("phone", 4, b"matched phone", 405)
+        self.assertEqual(self.calls.get(timeout=2), ("door", (b"new color", b"matched phone")))
+        self.answers.put(FORWARD)
+        self.assertEqual(self.trajectories.get(timeout=2).stamp_ns, 4)
+        self.assertEqual(multiview.predict.call_count, 2)
+
+    def test_multiview_validation_preserves_single_camera_request(self):
+        multiview = self.enable_multiview()
+        self.assertTrue(self.navigator.bind_observation("phone", "phone", 1, b"phone", 100))
+        self.assertTrue(self.navigator.bind_observation("color-missing", "color", 1, b"no capture time"))
+        self.assertTrue(self.navigator.bind_observation("color-skewed", "color", 2, b"skewed", 106))
+        self.assertTrue(self.navigator.bind_observation("phone-hd", "phone_hd", 1, b"hd", 100))
+        request = self.navigator.navigate("door", ["phone"])
+        self.assertEqual(self.calls.get(timeout=2), ("door", (b"phone",)))
+        self.answers.put(FORWARD)
+        self.assertEqual(self.trajectories.get(timeout=2).request_id, request["request_id"])
+
+        for other, reason in (("phone-hd", "multiview_source_set_mismatch"),
+                              ("color-missing", "multiview_capture_timestamp_unavailable"),
+                              ("color-skewed", "multiview_capture_skew_exceeded")):
+            with self.subTest(other=other):
+                self.assertEqual(self.navigator.navigate("new route", ["phone", other]),
+                                 {"ok": False, "reason": reason})
+                self.assertEqual(self.navigator.status()["active_request_id"], request["request_id"])
+        multiview.predict.assert_not_called()
 
     def test_inference_trace_links_single_frames_waypoints_and_tracker_state(self):
         self.frames(1, 8)

@@ -4,7 +4,7 @@
 
 ## 设备与观测
 
-navigation_observe 读取指定来源的最新传感器样本，返回按来源标注的观测结果和可用的图片。可用的 RGB 图像可附带 observation_token。每个令牌关联一张图和其来源。navigation_status 返回取帧、推理和执行状态。
+navigation_observe 读取指定来源的最新传感器样本，返回按来源标注的观测结果和可用的图片。RGB 图像可以附带 observation_token 和采集时间戳 capture_stamp_ns。每个令牌关联一张图和其来源。navigation_status 返回当前相机组、已配置的多视角来源和同步容差，以及推理和执行状态。
 
 | 来源 | 返回内容 |
 | --- | --- |
@@ -16,7 +16,7 @@ navigation_observe 读取指定来源的最新传感器样本，返回按来源�
 
 ## 导航执行
 
-navigation_submit 接收局部导航指令和 observation_tokens 数组。多个令牌表示同一时刻不同相机取得的一组视角。当前 HTTP 后端执行单视角推理，接收一个令牌。多视角提交返回 multiview_backend_unavailable。活跃请求使用所选来源的最新图更新航点，新请求的有效航点可接替旧航点。
+navigation_submit 接收局部导航指令和 observation_tokens 数组。单个令牌走 HTTP 单图推理。多个令牌表示同一时刻由已标定相机组取得的画面，经原生 WebSocket 发送。每组需包含标定中的所有来源，采集时间差需在标定配置的容差内。活跃请求使用同一来源或同一同步相机组的新画面更新航点。新请求的有效航点可接替旧航点。
 
 LightNav 的航点以 G1 机身坐标解释，导航用相机的视角需与机身前向对齐。平移由 G1 运控按 1.2 m/s 开环执行，执行时间按每段距离计算。
 
@@ -28,6 +28,6 @@ LightNav 的航点以 G1 机身坐标解释，导航用相机的视角需与机�
 | --- | --- |
 | `navigation_observe` | 读取指定来源的最新观测。RGB 条目可以包含对应单帧的 observation_token。include_state 可附上机器人状态。 |
 | `navigation_status` | 查看图像窗口、推理和导航执行状态。 |
-| `navigation_submit` | 接收局部移动指令和所选 RGB 观测令牌数组，返回异步请求 ID。当前 HTTP 后端支持单视角。 |
+| `navigation_submit` | 接收局部移动指令和 RGB 观测令牌数组，返回异步请求 ID。数组可表示一张图或同一时刻的一组标定视角。 |
 | `navigation_query` | 查询已有请求的执行进度或结果。 |
 | `navigation_stop` | 停止本次会话的导航，返回实际取消结果。 |

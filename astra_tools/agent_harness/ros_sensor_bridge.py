@@ -30,7 +30,7 @@ _ARCHIVE_ARGUMENT_FIELDS = ("observation_id", "task_id", "owner_id", "requested_
 _ARCHIVE_RESULT_FIELDS = ("observation_id", "task_id", "status", "directory", "record_path", "error", "exception")
 _IMAGE_FIELDS = ("source", "image_index", "mime_type")
 _CAMERA_FIELDS = _RESULT_FIELDS + ("sensor", "device", "topic", "snapshot_id", "frame_id",
-    "stamp_ns", "stamp_basis", "receive_time_ns", "sequence", "age_ms", "source_age_ms",
+    "stamp_ns", "stamp_basis", "capture_stamp_ns", "receive_time_ns", "sequence", "age_ms", "source_age_ms",
     "width", "height", "mime_type", "fresh", "available", "connected", "valid", "pan_deg",
     "tilt_deg", "zoom_ratio", "observation_token", "navigation_observation_error")
 _MOTION_FIELDS = _RESULT_FIELDS + ("accepted", "cancelled", "stopped", "state", "request_id",
