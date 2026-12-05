@@ -118,13 +118,13 @@ class LightNavRosBridge:
             value = json.loads(message.data)
         except (TypeError, ValueError):
             return
-        if not isinstance(value, dict) or value.get("session_id") != self.session_id:
+        if not isinstance(value, dict):
             return
         generation = value.get("generation")
-        if type(generation) is not int:
-            return
-        with self.publish_lock:
-            curve = self.generations.get(generation)
+        curve = None
+        if value.get("session_id") == self.session_id and type(generation) is int:
+            with self.publish_lock:
+                curve = self.generations.get(generation)
         if curve is not None:
             status = {**value, "request_id": curve.request_id, "trajectory_sequence": generation}
             if curve.archive_context.get("task_id") and value.get("has_path") is True:
@@ -132,6 +132,8 @@ class LightNavRosBridge:
                 if position is not None:
                     status["measured_position"] = position
             self.navigation.update_tracker_status(status)
+        elif value.get("turn_completed_stamp_ns"):
+            self.navigation.update_tracker_status({"turn_completed_stamp_ns": value["turn_completed_stamp_ns"]})
 
     def _cached_position(self):
         try:
@@ -203,6 +205,7 @@ class LightNavRosBridge:
             path.navigation_session = self.session_id
             path.navigation_generation = curve.sequence
             path.goal_id = curve.request_id
+            path.observation_capture_stamp_ns = curve.observation_capture_stamp_ns
             path.waypoints = [self.Pose2D(x=float(point.x), y=float(point.y), theta=float(point.yaw))
                               for point in curve.waypoints]
             path.waypoint_dt_s = curve.waypoint_dt_s

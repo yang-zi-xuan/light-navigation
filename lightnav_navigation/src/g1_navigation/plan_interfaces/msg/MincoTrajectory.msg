@@ -4,6 +4,9 @@ string navigation_session
 uint64 navigation_generation
 string goal_id
 
+# Oldest camera capture used by this prediction, in Unix nanoseconds. Zero means unknown.
+uint64 observation_capture_stamp_ns
+
 # Metres forward, metres left, and counterclockwise yaw in radians.
 # The executor starts from (0, 0, 0); this array contains only model poses.
 geometry_msgs/Pose2D[] waypoints

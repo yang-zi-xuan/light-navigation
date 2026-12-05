@@ -21,6 +21,8 @@ struct Waypoint {
 struct Output {
   double vx{0}, vy{0}, yaw_rate{0}, reference_yaw{0}, progress{0};
   bool finished{false};
+  bool turning{false};
+  bool turn_completed{false};
 };
 
 class Tracker {
@@ -71,6 +73,11 @@ public:
       else segments.push_back({0.0, 0.0, heading, 0.0, false});
     }
 
+    // After the first turn, LightNav plans again in the new body frame.
+    const auto first_turn = std::find_if(segments.begin(), segments.end(),
+      [](const Segment &segment) { return segment.pivot; });
+    if (first_turn != segments.end()) segments.erase(first_turn + 1, segments.end());
+
     double elapsed = 0.0;
     double progress = 0.0;
     for (auto &segment : segments) {
@@ -93,7 +100,6 @@ public:
       progress += segment.distance;
     }
 
-    final_yaw_ = heading;
     segments_ = std::move(segments);
     return true;
   }
@@ -102,7 +108,6 @@ public:
 
   void clear() {
     segments_.clear();
-    final_yaw_ = 0.0;
   }
 
   Output sample(double elapsed) const {
@@ -111,7 +116,8 @@ public:
     const auto &last = segments_.back();
     if (elapsed >= last.end) {
       output.finished = true;
-      output.reference_yaw = final_yaw_;
+      output.turn_completed = last.pivot;
+      output.reference_yaw = wrap(last.start_yaw + last.yaw_delta);
       output.progress = last.progress + last.distance;
       return output;
     }
@@ -170,12 +176,12 @@ private:
     output.yaw_rate = std::copysign(speed, segment.yaw_delta);
     output.reference_yaw = wrap(segment.start_yaw + std::copysign(angle, segment.yaw_delta));
     output.progress = segment.progress;
+    output.turning = true;
     return output;
   }
 
   static double wrap(double angle) { return std::atan2(std::sin(angle), std::cos(angle)); }
 
-  double final_yaw_{0.0};
   std::vector<Segment> segments_;
 };
 }  // namespace g1_forward

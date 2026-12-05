@@ -48,7 +48,8 @@ class LightNavFoxyReplay(unittest.TestCase):
                 waiting.set()
                 if not release.wait(4):
                     raise RuntimeError("replay did not release model response")
-            bearing = math.pi / 6 if diagonal else 0.0
+            turn = instruction == "turn then forward" and frames == (b"before-turn",)
+            bearing = math.pi / 2 if turn else math.pi / 6 if diagonal else 0.0
             return Prediction(tuple(
                 Pose2D(i * 0.10 * math.cos(bearing), i * 0.10 * math.sin(bearing), bearing)
                 for i in range(1, 11)
@@ -201,6 +202,43 @@ class LightNavFoxyReplay(unittest.TestCase):
             self.assertTrue(sixth["ok"], sixth)
             wait_for(lambda: any(command.generation == 5 and command.goal_id == sixth["request_id"]
                                  and command.v_x > 0.02 for command in commands))
+
+            # This route contains both a turn and a forward segment. The tracker
+            # must stop at the turn boundary until a fresh observation arrives.
+            turn_token = "recorded-before-turn"
+            stamp = node.get_clock().now().nanoseconds
+            self.assertTrue(bridge.navigation.bind_observation(turn_token, "phone", stamp, b"before-turn", stamp))
+            seventh = bridge.request({
+                "op": "lightnav_navigate", "owner_id": owner, "instruction": "turn then forward",
+                "observation_tokens": [turn_token],
+            })
+            self.assertTrue(seventh["ok"], seventh)
+            wait_for(lambda: any(item["generation"] == 6 and item.get("phase") == "turning"
+                                 for item in tracker_status))
+            wait_for(lambda: any(command.generation == 6 and abs(command.v_yaw) > 0.02 for command in commands))
+            stamp = node.get_clock().now().nanoseconds
+            bridge.add_frame("phone", stamp, b"during-turn", stamp)
+            boundary = wait_for(lambda: next((item for item in tracker_status
+                                if item["generation"] == 6 and item["reason"] == "turn_completed"), None))
+            capture_floor = boundary["turn_completed_stamp_ns"]
+            self.assertFalse(boundary["has_path"])
+            self.assertGreater(capture_floor, stamp)
+            self.assertFalse(any(command.generation == 6 and (command.v_x or command.v_y)
+                                 for command in commands))
+            self.assertEqual(frames_seen[-1], (b"before-turn",))
+            self.assertFalse(any(command.generation > 6 for command in commands))
+
+            receipt_stamp = node.get_clock().now().nanoseconds
+            bridge.add_frame("phone", receipt_stamp, b"delayed-old-frame", capture_floor - 1)
+            time.sleep(0.15)
+            self.assertEqual(frames_seen[-1], (b"before-turn",))
+            self.assertFalse(any(command.generation > 6 for command in commands))
+
+            stamp = node.get_clock().now().nanoseconds
+            bridge.add_frame("phone", stamp, b"after-turn", stamp)
+            wait_for(lambda: any(command.generation == 7 and command.goal_id == seventh["request_id"]
+                                 and command.v_x > 0.02 for command in commands))
+            self.assertEqual(frames_seen[-1], (b"after-turn",))
             self.assertTrue(command_subscription)
             self.assertTrue(status_subscription)
             self.assertTrue(ack_subscription)

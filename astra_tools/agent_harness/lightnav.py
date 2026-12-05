@@ -201,6 +201,7 @@ class LightNavTrajectory:
     waypoint_dt_s: float
     archive_context: dict = field(default_factory=dict, compare=False, repr=False)
     attempt_id: Optional[str] = field(default=None, compare=False)
+    observation_capture_stamp_ns: int = 0
 
 
 @dataclass(frozen=True)
@@ -262,6 +263,9 @@ class LightNavNavigation:
         self._desired = None
         self._tracking = None
         self._submitted = None
+        self._turning_sequence = None
+        self._last_turn_sequence = 0
+        self._post_turn_capture_ns = 0
         self._manual_blocked = False
         self._manual_canceled = {}
         self._last_sent_stamps = None
@@ -400,6 +404,8 @@ class LightNavNavigation:
                 "active_request_id": self._desired.request_id if self._desired else None,
                 "tracking_request_id": self._tracking.request_id if self._tracking else None,
                 "submitted_request_id": self._submitted.request_id if self._submitted else None,
+                "turning": self._turning_sequence is not None,
+                "last_turn_completed_stamp_ns": self._post_turn_capture_ns,
                 "inference_request_id": self._inflight,
                 "inference_error": self._prediction_error,
                 "model_state": self._model_state,
@@ -432,6 +438,7 @@ class LightNavNavigation:
             with self._ready:
                 self._manual_canceled.update(self._active_generations())
                 self._desired = self._submitted = self._tracking = None
+                self._turning_sequence = None
                 self._ready.notify()
             reply = self._cancel()
             stopped = bool(reply.get("stopped"))
@@ -466,6 +473,8 @@ class LightNavNavigation:
                                   reason=reason if stopped else reply.get("reason", "stop_unconfirmed"))
                 if stopped:
                     self._tracking = None
+                    self._turning_sequence = None
+                    self._ready.notify()
             return {**reply, "ok": stopped}
 
     def close(self):
@@ -483,16 +492,31 @@ class LightNavNavigation:
     def update_tracker_status(self, status):
         request_id = status.get("request_id")
         sequence = status.get("trajectory_sequence")
-        elapsed = status.get("reason") == "trajectory_elapsed"
+        reason = status.get("reason")
+        elapsed = reason == "trajectory_elapsed"
         with self._ready:
+            capture_floor = status.get("turn_completed_stamp_ns")
+            if type(capture_floor) is int and capture_floor > self._post_turn_capture_ns:
+                self._post_turn_capture_ns = capture_floor
+                self._ready.notify()
+            if not request_id or type(sequence) is not int:
+                return
+            if reason == "lightnav_cancelled" and sequence == self._turning_sequence:
+                self._turning_sequence = None
+                self._ready.notify()
             receipt = self._receipts.get(request_id, {})
-            if receipt.get("state") in {"stopped", "stop_unconfirmed"}:
+            if reason != "turn_completed" and (receipt.get("state") in {"stopped", "stop_unconfirmed"} or
+                                               sequence <= self._last_turn_sequence):
                 return
             candidate, tracking = self._submitted, self._tracking
             for trajectory in (candidate, tracking):
                 if trajectory and (request_id, sequence) == (trajectory.request_id, trajectory.sequence):
                     self._log_tracker_feedback(trajectory, status)
                     break
+            if reason == "turn_completed":
+                if type(capture_floor) is int and capture_floor > 0 and sequence > self._last_turn_sequence:
+                    self._finish_turn(request_id, sequence)
+                return
             if candidate and (request_id, sequence) == (candidate.request_id, candidate.sequence):
                 if not status.get("has_path") and not elapsed:
                     return
@@ -505,14 +529,37 @@ class LightNavNavigation:
                 self._tracking = tracking = candidate
                 self._submitted = None
                 self._receipt(candidate.request_id, "tracking", sequence=candidate.sequence)
+            if status.get("has_path") and status.get("phase") == "turning" and (
+                    tracking is None or tracking.sequence <= sequence):
+                if self._turning_sequence != sequence:
+                    self._turning_sequence = sequence
+                    self._log_state(request_id, "turning", generation=sequence)
             if elapsed and tracking and (request_id, sequence) == (tracking.request_id, tracking.sequence):
                 self._tracking = None
                 self._receipt(tracking.request_id, "completed", sequence=tracking.sequence,
                               log_reason="trajectory_elapsed", reason="trajectory_elapsed")
 
+    def _finish_turn(self, request_id, sequence):
+        self._last_turn_sequence = sequence
+        if self._turning_sequence is not None and self._turning_sequence <= sequence:
+            self._turning_sequence = None
+        if self._tracking and self._tracking.sequence <= sequence:
+            self._tracking = None
+        if self._submitted and self._submitted.observation_capture_stamp_ns <= self._post_turn_capture_ns:
+            self._submitted = None
+        self._log_state(request_id, "turn_completed", generation=sequence)
+        receipt = self._receipts.get(request_id, {})
+        if (self._desired and self._desired.request_id != request_id and
+                receipt.get("state") not in {"stopped", "stop_unconfirmed"}):
+            self._receipt(request_id, "superseded", log_generation=sequence, log_reason="request_replaced")
+        if self._desired and self._request_generation(self._desired.request_id) is None:
+            self._receipt(self._desired.request_id, "awaiting_post_turn_frame", reason="turn_completed")
+        self._ready.notify()
+
     def _log_tracker_feedback(self, trajectory, status):
         metrics = {key: status[key] for key in (
-            "has_goal", "has_path", "mode", "reason", "progress_m", "reference_yaw", "command_vx_m_s",
+            "has_goal", "has_path", "mode", "phase", "reason", "turn_completed_stamp_ns",
+            "progress_m", "reference_yaw", "command_vx_m_s",
             "command_vy_m_s", "command_yaw_rad_s", "speed_limit_m_s",
         ) if key in status}
         safe_emit(self._journal, "ros_bridge.tracker.feedback", archive_model="ros_bridge",
@@ -522,14 +569,24 @@ class LightNavNavigation:
                   feedback=metrics,
                   **trajectory.archive_context)
 
+    @staticmethod
+    def _oldest_capture(frames):
+        return min(frame.capture_stamp_ns or 0 for frame in frames)
+
+    def _is_fresh_after_turn(self, capture):
+        return not self._post_turn_capture_ns or capture > self._post_turn_capture_ns
+
     def _pending(self):
         task = self._desired
-        if task is None or self._manual_blocked:
+        if task is None or self._manual_blocked or self._turning_sequence is not None:
             return None
-        if self._last_sent_stamps is None:
+        sent = self._last_sent_stamps
+        if sent is None and self._is_fresh_after_turn(self._oldest_capture(task.first_frames)):
             return task, task.first_frames
         frames = tuple(self._latest_frames[source] for source in task.sources)
-        if any(frame.stamp_ns <= sent for frame, sent in zip(frames, self._last_sent_stamps)):
+        if sent is not None and any(frame.stamp_ns <= stamp for frame, stamp in zip(frames, sent)):
+            return None
+        if not self._is_fresh_after_turn(self._oldest_capture(frames)):
             return None
         if len(frames) > 1 and self._multiview_sync_error(frames) is not None:
             return None
@@ -582,10 +639,12 @@ class LightNavNavigation:
                 if attempt is not None:
                     failure_details = _failure_log_details(failure)
             elapsed_ms = None if started_ns is None else (time.monotonic_ns() - started_ns) / 1_000_000
+            oldest_capture = self._oldest_capture(frames)
             with self._motion:
                 with self._ready:
                     self._inflight = None
-                    outdated = self._closed or self._manual_blocked or self._desired != task
+                    outdated = (self._closed or self._manual_blocked or self._desired != task or
+                                self._turning_sequence is not None or not self._is_fresh_after_turn(oldest_capture))
                     if not outdated:
                         self._prediction_error = error
                         self._model_state = "error" if error is not None else "responding"
@@ -604,7 +663,8 @@ class LightNavNavigation:
                                             reason="prediction_failed")
                     continue
                 self._commit(task, max(frame.stamp_ns for frame in frames), prediction,
-                             attempt_id=attempt["attempt_id"] if attempt else None)
+                             attempt_id=attempt["attempt_id"] if attempt else None,
+                             capture_stamp_ns=oldest_capture)
 
     def _log_prediction(self, attempt, prediction, failure_details, elapsed_ms, outdated, images):
         result = failure_details or {}
@@ -624,7 +684,7 @@ class LightNavNavigation:
                 return trajectory.sequence
         return None
 
-    def _commit(self, task, stamp_ns, prediction, *, attempt_id=None):
+    def _commit(self, task, stamp_ns, prediction, *, attempt_id=None, capture_stamp_ns=0):
         if prediction.stop:
             reply = self._cancel()
             with self._ready:
@@ -636,6 +696,7 @@ class LightNavNavigation:
                         self._receipt(self._tracking.request_id, "superseded", log_generation=self._tracking.sequence,
                                       log_reason="model_stop")
                     self._tracking = None
+                    self._turning_sequence = None
                     self._receipt(task.request_id, "stopped", log_generation=generation, log_reason="model_stop",
                                   reason="model_stop")
                 else:
@@ -645,7 +706,7 @@ class LightNavNavigation:
         self._sequence += 1
         trajectory = LightNavTrajectory(task.request_id, self._sequence, stamp_ns,
                                         prediction.waypoints, prediction.waypoint_dt_s,
-                                        task.archive_context, attempt_id)
+                                        task.archive_context, attempt_id, capture_stamp_ns)
         with self._ready:
             previous = self._submitted
             self._submitted = trajectory

@@ -47,6 +47,7 @@ struct ForwardNodeTestPeer {
       trajectory.goal_id = std::to_string(generation);
       trajectory.navigation_session = "lightnav";
       trajectory.navigation_generation = generation;
+      trajectory.observation_capture_stamp_ns = rclcpp::Clock(RCL_SYSTEM_TIME).now().nanoseconds();
       trajectory.waypoint_dt_s = 0.25;
       geometry_msgs::msg::Pose2D point;
       point.x = x;
@@ -75,21 +76,48 @@ struct ForwardNodeTestPeer {
 
     auto next = makePath(2, 0.0, -1.2);
     node->onTrajectory(next);
+    node->onTrajectory(makePath(3, 1.2, 0));
+    require(node->navigation_generation_ == 2, "turn was replaced before the first timer sample");
     node->started_ = ForwardPathNode::Clock::now() - std::chrono::milliseconds(450);
     node->tick();
     receive();
     require(node->navigation_generation_ == 2 && commands.back().v_x == 0 && commands.back().v_y == 0 &&
             commands.back().v_yaw < 0, "replacement did not turn before moving");
+    require(!statuses.empty() && statuses.back().find("\"phase\":\"turning\"") != std::string::npos,
+            "active turn was not exposed in tracker status");
+    node->onTrajectory(makePath(3, 1.2, 0));
+    require(node->navigation_generation_ == 2 && node->tracker_.hasPath(), "active turn was replaced");
     node->started_ = ForwardPathNode::Clock::now() - std::chrono::milliseconds(2100);
+    auto early_image = makePath(3, 1.2, 0);
+    node->onTrajectory(early_image);
+    require(node->navigation_generation_ == 2, "turn boundary was bypassed between timer samples");
     node->tick();
     receive();
-    require(std::abs(commands.back().v_x - 1.2) < 1e-9 && std::abs(commands.back().v_y) < 1e-9 &&
-            commands.back().v_yaw == 0, "replacement did not walk forward after the turn");
+    const auto turn_boundary = node->last_turn_completed_stamp_ns_;
+    require(!node->tracker_.hasPath() && commands.back().v_x == 0 && commands.back().v_y == 0 &&
+            commands.back().v_yaw == 0 && turn_boundary > 0 &&
+            statuses.back().find("\"reason\":\"turn_completed\"") != std::string::npos &&
+            statuses.back().find("\"generation\":2") != std::string::npos &&
+            statuses.back().find("\"turn_completed_stamp_ns\":" + std::to_string(turn_boundary)) != std::string::npos,
+            "turn completed without zero output and a fresh-image boundary status");
     node->onTrajectory(first);
     require(node->navigation_generation_ == 2, "delayed packet replaced newer motion");
+    early_image.header.stamp = node->now();
+    node->onTrajectory(early_image);
+    require(!node->tracker_.hasPath(), "recent publication bypassed the image capture fence");
+    auto equal_image = makePath(3, 1.2, 0);
+    equal_image.navigation_session = "new_session";
+    equal_image.observation_capture_stamp_ns = turn_boundary;
+    node->onTrajectory(equal_image);
+    require(!node->tracker_.hasPath(), "new session bypassed the image capture fence");
+
+    node->onTrajectory(makePath(3, 1.2, 0));
+    receive();
+    require(node->tracker_.hasPath() && commands.back().v_x > 0 && commands.back().v_yaw == 0,
+            "fresh post-turn image did not start a new walk");
 
     Cancel::Request cancel;
-    cancel.through_generation = 2;
+    cancel.through_generation = 3;
     cancel.session_id = "another";
     Cancel::Response reply;
     node->cancelPath(cancel, reply);
@@ -100,10 +128,10 @@ struct ForwardNodeTestPeer {
     receive();
     require(reply.stopped && !node->tracker_.hasPath() && commands.back().v_x == 0 &&
             commands.back().v_y == 0 && commands.back().v_yaw == 0, "explicit cancel did not send zero");
-    node->onTrajectory(makePath(2, 2, 0));
+    node->onTrajectory(makePath(3, 2, 0));
     require(!node->tracker_.hasPath(), "late cancelled generation recreated motion");
 
-    node->onTrajectory(makePath(3, 1.2, 0));
+    node->onTrajectory(makePath(4, 1.2, 0));
     node->cancelPath(cancel, reply);
     require(reply.stopped && node->tracker_.hasPath(), "older cancelling generation stopped current motion");
     node->started_ -= std::chrono::milliseconds(1200);
@@ -113,7 +141,16 @@ struct ForwardNodeTestPeer {
             commands.back().v_y == 0 && commands.back().v_yaw == 0 &&
             !statuses.empty() && statuses.back().find("\"reason\":\"trajectory_elapsed\"") != std::string::npos,
             "time-based completion status or stop missing");
-    std::cout << "open-loop trajectory and scoped stop checks passed\n";
+
+    node->onTrajectory(makePath(5, 0, 1.2));
+    require(node->tracker_.hasPath() && node->output_.turning, "rotation for cancellation test did not start");
+    cancel.through_generation = 5;
+    node->cancelPath(cancel, reply);
+    receive();
+    require(reply.stopped && !node->tracker_.hasPath() && commands.back().v_yaw == 0 &&
+            statuses.back().find("\"reason\":\"lightnav_cancelled\"") != std::string::npos,
+            "explicit cancel did not interrupt a protected turn");
+    std::cout << "open-loop trajectory, turn boundary and scoped stop checks passed\n";
   }
 };
 

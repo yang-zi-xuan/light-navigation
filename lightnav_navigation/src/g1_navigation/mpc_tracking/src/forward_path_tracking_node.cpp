@@ -39,7 +39,14 @@ private:
   void onTrajectory(const plan_interfaces::msg::MincoTrajectory &msg) {
     const auto fence = cancelled_.find(msg.navigation_session);
     if (msg.header.frame_id != kBodyFrame || msg.goal_id.empty() ||
-        (fence != cancelled_.end() && msg.navigation_generation <= fence->second)) return;
+        (fence != cancelled_.end() && msg.navigation_generation <= fence->second) ||
+        (last_turn_completed_stamp_ns_ && msg.observation_capture_stamp_ns <= last_turn_completed_stamp_ns_)) return;
+
+    if (tracker_.hasPath()) {
+      // Check the current phase even if the timer has not published it yet.
+      const auto current = tracker_.sample(elapsed());
+      if (current.turning || current.turn_completed) return;
+    }
 
     auto gate = identity_gate_;
     if (!gate.accept(msg.navigation_session, msg.navigation_generation, msg.header.stamp.sec,
@@ -90,11 +97,22 @@ private:
 
   void tick() {
     if (tracker_.hasPath()) {
-      const double elapsed = std::chrono::duration<double>(Clock::now() - started_).count();
-      output_ = tracker_.sample(elapsed);
-      if (output_.finished) finish("trajectory_elapsed");
+      const bool was_turning = output_.turning;
+      output_ = tracker_.sample(elapsed());
+      if (output_.turn_completed) {
+        last_turn_completed_stamp_ns_ = rclcpp::Clock(RCL_SYSTEM_TIME).now().nanoseconds();
+        finish("turn_completed");
+      } else if (output_.finished) {
+        finish("trajectory_elapsed");
+      } else if (was_turning != output_.turning) {
+        last_status_ = {};
+      }
     }
     publish();
+  }
+
+  double elapsed() const {
+    return std::chrono::duration<double>(Clock::now() - started_).count();
   }
 
   void finish(const char *reason) {
@@ -126,7 +144,9 @@ private:
          << ",\"has_goal\":" << (active ? "true" : "false")
          << ",\"has_path\":" << (active ? "true" : "false")
          << ",\"mode\":" << std::quoted(active ? "tracking" : "stopped")
+         << ",\"phase\":" << std::quoted(active ? (output_.turning ? "turning" : "walking") : "idle")
          << ",\"reason\":" << std::quoted(reason_)
+         << ",\"turn_completed_stamp_ns\":" << last_turn_completed_stamp_ns_
          << ",\"progress_m\":" << output_.progress
          << ",\"reference_yaw\":" << output_.reference_yaw
          << ",\"command_vx_m_s\":" << output_.vx
@@ -144,6 +164,7 @@ private:
   std::unordered_map<std::string, std::uint64_t> cancelled_;
   std::string navigation_session_, navigation_goal_id_, reason_{"waiting_for_trajectory"};
   std::uint64_t navigation_generation_{0};
+  std::uint64_t last_turn_completed_stamp_ns_{0};
   Clock::time_point started_, last_status_;
 
   rclcpp::Service<plan_interfaces::srv::CancelLightNavTracking>::SharedPtr cancel_;

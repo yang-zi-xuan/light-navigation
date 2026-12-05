@@ -20,6 +20,7 @@ from agent_harness.lightnav import LightNavClient, LightNavNavigation, Pose2D, P
 
 PERIOD_NS = 100_000_000
 FORWARD = Prediction(tuple(Pose2D(0.1 * i, 0.2, math.pi / 4) for i in range(1, 11)), 0.1, False)
+TURN_THEN_FORWARD = Prediction(tuple(Pose2D(0, 0.1 * i, math.pi / 2) for i in range(1, 11)), 0.1, False)
 STOP = Prediction(tuple(Pose2D(0, 0, 0) for _ in range(10)), 0.1, True)
 
 
@@ -242,6 +243,160 @@ class SchedulingTest(unittest.TestCase):
         self.assertGreater(replacement.sequence, first_path.sequence)
         with self.assertRaises(Empty):
             self.calls.get(timeout=0.08)
+
+    def test_turn_waits_for_a_frame_captured_after_completion(self):
+        self.assertTrue(self.navigator.bind_observation("obs", "phone", 100, b"start", 1_000))
+        request_id = self.navigator.navigate("door", ["obs"])["request_id"]
+        self.assertEqual(self.calls.get(timeout=2), ("door", (b"start",)))
+        self.answers.put(TURN_THEN_FORWARD)
+        turn = self.trajectories.get(timeout=2)
+        turn_status = {"request_id": request_id, "trajectory_sequence": turn.sequence}
+
+        # A frame may already be in flight by the time the tracker acks the turn.
+        self.navigator.add_frame("phone", 200, b"in-flight", 1_600)
+        self.assertEqual(self.calls.get(timeout=2), ("door", (b"in-flight",)))
+        self.navigator.update_tracker_status({**turn_status, "has_path": True, "phase": "turning"})
+        self.navigator.add_frame("phone", 300, b"mid-turn", 1_900)
+        self.answers.put(FORWARD)
+        self.waiter(lambda: any(event.get("outdated") for event in self.events
+                                if event.get("event") == "lightnav.inference.finished"))
+        self.assertTrue(self.trajectories.empty())
+        with self.assertRaises(Empty):
+            self.calls.get(timeout=0.08)
+
+        self.navigator.update_tracker_status({**turn_status, "has_path": False, "reason": "turn_completed",
+                                              "turn_completed_stamp_ns": 2_000})
+        self.assertIsNone(self.navigator.status()["tracking_request_id"])
+        for ingress, image, capture in ((400, b"late-before-turn-end", 1_950),
+                                       (500, b"exact-boundary", 2_000), (600, b"unknown-capture", None)):
+            self.navigator.add_frame("phone", ingress, image, capture)
+            with self.subTest(image=image), self.assertRaises(Empty):
+                self.calls.get(timeout=0.08)
+
+        self.navigator.add_frame("color", 700, b"unselected-camera", 2_002)
+        with self.assertRaises(Empty):
+            self.calls.get(timeout=0.08)
+        self.navigator.add_frame("phone", 800, b"after-turn", 2_003)
+        self.assertEqual(self.calls.get(timeout=2), ("door", (b"after-turn",)))
+        self.answers.put(FORWARD)
+        next_path = self.trajectories.get(timeout=2)
+        self.assertEqual(next_path.request_id, request_id)
+        self.assertEqual(next_path.stamp_ns, 800)
+        self.assertGreater(next_path.sequence, turn.sequence)
+
+    def test_mid_turn_result_cannot_publish_after_turn_completion(self):
+        self.assertTrue(self.navigator.bind_observation("obs", "phone", 100, b"start", 1_000))
+        request_id = self.navigator.navigate("door", ["obs"])["request_id"]
+        self.calls.get(timeout=2)
+        self.answers.put(TURN_THEN_FORWARD)
+        turn = self.trajectories.get(timeout=2)
+        turn_status = {"request_id": request_id, "trajectory_sequence": turn.sequence}
+        self.navigator.add_frame("phone", 200, b"delayed", 1_500)
+        self.assertEqual(self.calls.get(timeout=2), ("door", (b"delayed",)))
+        self.navigator.update_tracker_status({**turn_status, "has_path": True, "phase": "turning"})
+        # The post-turn camera frame can reach Python before the DDS status does.
+        self.navigator.add_frame("phone", 300, b"post-turn", 2_500)
+        self.navigator.update_tracker_status({**turn_status, "has_path": False, "reason": "turn_completed",
+                                              "turn_completed_stamp_ns": 2_000})
+        self.answers.put(FORWARD)
+        self.assertEqual(self.calls.get(timeout=2), ("door", (b"post-turn",)))
+        self.assertTrue(self.trajectories.empty())
+        self.assertTrue(any(event.get("outdated") for event in self.events
+                            if event.get("event") == "lightnav.inference.finished"))
+        self.answers.put(FORWARD)
+        self.assertEqual(self.trajectories.get(timeout=2).stamp_ns, 300)
+
+    def test_multiview_resumes_only_when_all_cameras_captured_after_the_turn(self):
+        self.enable_multiview()
+        self.assertTrue(self.navigator.bind_observation("color", "color", 10, b"start-color", 1_000))
+        self.assertTrue(self.navigator.bind_observation("phone", "phone", 11, b"start-phone", 1_001))
+        request_id = self.navigator.navigate("door", ["color", "phone"])["request_id"]
+        self.calls.get(timeout=2)
+        self.answers.put(TURN_THEN_FORWARD)
+        turn = self.trajectories.get(timeout=2)
+        turn_status = {"request_id": request_id, "trajectory_sequence": turn.sequence}
+        self.navigator.update_tracker_status({**turn_status, "has_path": True, "phase": "turning"})
+        self.navigator.update_tracker_status({**turn_status, "has_path": False, "reason": "turn_completed",
+                                              "turn_completed_stamp_ns": 2_000})
+        self.navigator.add_frame("color", 20, b"after-color", 2_001)
+        self.navigator.add_frame("phone", 21, b"before-phone", 1_999)
+        with self.assertRaises(Empty):
+            self.calls.get(timeout=0.08)
+        self.navigator.add_frame("phone", 22, b"after-phone", 2_003)
+        self.assertEqual(self.calls.get(timeout=2), ("door", (b"after-color", b"after-phone")))
+        self.answers.put(FORWARD)
+        self.assertEqual(self.trajectories.get(timeout=2).request_id, request_id)
+
+    def test_new_instruction_during_turn_waits_for_a_fresh_frame_on_its_selected_camera(self):
+        self.assertTrue(self.navigator.bind_observation("phone", "phone", 100, b"old-task", 1_000))
+        old_request = self.navigator.navigate("door", ["phone"])["request_id"]
+        self.calls.get(timeout=2)
+        self.answers.put(TURN_THEN_FORWARD)
+        turn = self.trajectories.get(timeout=2)
+        turn_status = {"request_id": old_request, "trajectory_sequence": turn.sequence}
+        self.navigator.update_tracker_status({**turn_status, "has_path": True, "phase": "turning"})
+
+        self.assertTrue(self.navigator.bind_observation("color", "color", 200, b"new-task-mid-turn", 1_500))
+        new_request = self.navigator.navigate("exit", ["color"])["request_id"]
+        self.assertEqual(self.navigator.status()["tracking_request_id"], old_request)
+        with self.assertRaises(Empty):
+            self.calls.get(timeout=0.08)
+        self.navigator.update_tracker_status({**turn_status, "has_path": False, "reason": "turn_completed",
+                                              "turn_completed_stamp_ns": 2_000})
+        self.assertEqual(self.navigator.query(old_request)["state"], "superseded")
+        self.navigator.add_frame("phone", 300, b"old-camera", 2_100)
+        with self.assertRaises(Empty):
+            self.calls.get(timeout=0.08)
+        self.navigator.add_frame("color", 400, b"new-task-after-turn", 2_200)
+        self.assertEqual(self.calls.get(timeout=2), ("exit", (b"new-task-after-turn",)))
+        self.answers.put(FORWARD)
+        self.assertEqual(self.trajectories.get(timeout=2).request_id, new_request)
+
+    def test_stop_can_cancel_a_running_turn(self):
+        stop_actions = ((lambda: self.navigator.stop("operator"), "operator"),
+                        (self.navigator.manual_takeover, "manual_takeover"))
+        for attempt, (stop_method, stop_reason) in enumerate(stop_actions, start=1):
+            with self.subTest(reason=stop_reason):
+                self.assertTrue(self.navigator.bind_observation("turn", "phone", 100 * attempt, b"turn",
+                                                               1_000 * attempt))
+                request_id = self.navigator.navigate("door", ["turn"])["request_id"]
+                self.calls.get(timeout=2)
+                self.answers.put(TURN_THEN_FORWARD)
+                turn = self.trajectories.get(timeout=2)
+                turn_status = {"request_id": request_id, "trajectory_sequence": turn.sequence}
+                self.navigator.update_tracker_status({**turn_status, "has_path": True, "phase": "turning"})
+                self.assertTrue(stop_method()["stopped"])
+                self.navigator.update_tracker_status({**turn_status, "has_path": False,
+                                                      "reason": "turn_completed",
+                                                      "turn_completed_stamp_ns": 1_000 * attempt + 100})
+                self.navigator.add_frame("phone", 100 * attempt + 50, b"after-cancel", 1_000 * attempt + 200)
+                with self.assertRaises(Empty):
+                    self.calls.get(timeout=0.08)
+                receipt = self.navigator.query(request_id)
+                self.assertEqual((receipt["state"], receipt["reason"]), ("stopped", stop_reason))
+                self.assertIsNone(self.navigator.status()["tracking_request_id"])
+                self.assertTrue(self.trajectories.empty())
+
+    def test_turn_completion_releases_hold_after_an_unconfirmed_stop(self):
+        self.assertTrue(self.navigator.bind_observation("turn", "phone", 100, b"turn", 1_000))
+        request = self.navigator.navigate("door", ["turn"])["request_id"]
+        self.calls.get(timeout=2)
+        self.answers.put(TURN_THEN_FORWARD)
+        turn = self.trajectories.get(timeout=2)
+        status = {"request_id": request, "trajectory_sequence": turn.sequence}
+        self.navigator.update_tracker_status({**status, "has_path": True, "phase": "turning"})
+        self.cancel_ok = False
+        self.assertFalse(self.navigator.stop("operator")["stopped"])
+        self.navigator.update_tracker_status({**status, "has_path": False, "reason": "turn_completed",
+                                              "turn_completed_stamp_ns": 2_000})
+        self.assertFalse(self.navigator.status()["turning"])
+        self.assertEqual(self.navigator.query(request)["state"], "stop_unconfirmed")
+        self.assertTrue(self.navigator.bind_observation("fresh", "phone", 200, b"fresh", 2_001))
+        self.navigator.navigate("new goal", ["fresh"])
+        self.assertEqual(self.calls.get(timeout=2), ("new goal", (b"fresh",)))
+        self.answers.put(FORWARD)
+        self.trajectories.get(timeout=2)
+        self.cancel_ok = True
 
     def test_binding_an_older_observation_preserves_the_newer_live_frame(self):
         self.navigator.add_frame("phone", 2 * PERIOD_NS, b"newer")
