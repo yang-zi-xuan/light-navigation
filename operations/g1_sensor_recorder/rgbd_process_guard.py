@@ -82,19 +82,21 @@ def send_signal(process, number):
 
 def stop_previous(scan=scan_processes, read=read_process, send=send_signal,
                   clock=time.monotonic, sleep=time.sleep, announce=print,
-                  grace=(65, 5), entry=ENTRY):
+                  grace=(65, 5), entry=ENTRY, matches=None, label='RGB-D 采集'):
     """Allow release() to finish; a stuck frontend prevents a new acquisition."""
+    if matches is None:
+        matches = lambda process: is_frontend(process, entry)
     selected = [process for process in scan()
-                if process.pid != os.getpid() and is_frontend(process, entry)]
+                if process.pid != os.getpid() and matches(process)]
     # Validate all targets before sending the first signal.
     for process in selected:
         if process.uid != os.getuid():
-            raise RuntimeError('旧 RGB-D 采集属于其他用户，PID: ' + str(process.pid))
+            raise RuntimeError('旧 ' + label + '属于其他用户，PID: ' + str(process.pid))
         if process.service:
-            raise RuntimeError('旧 RGB-D 采集由服务监管，请先停止该服务: ' + process.service)
+            raise RuntimeError('旧 ' + label + '由服务监管，请先停止该服务: ' + process.service)
     if not selected:
         return
-    announce('正在关闭旧 RGB-D 采集，PID: ' + ','.join(str(p.pid) for p in selected))
+    announce('正在关闭旧 ' + label + '，PID: ' + ','.join(str(p.pid) for p in selected))
     for number, timeout in zip((signal.SIGINT, signal.SIGTERM), grace):
         pending = [old for old in selected if same_process(old, read(old.pid))]
         for process in pending:
@@ -107,6 +109,6 @@ def stop_previous(scan=scan_processes, read=read_process, send=send_signal,
                 break
             sleep(.1)
         else:
-            announce('旧 RGB-D 采集已退出，正在启动本次采集。')
+            announce('旧 ' + label + '已退出。')
             return
-    raise RuntimeError('旧 RGB-D 采集尚未退出，本次未启动。')
+    raise RuntimeError('旧 ' + label + '尚未退出，本次未启动。')

@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import astra
 import configuration as config
@@ -147,16 +147,20 @@ class AstraDeploymentTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-1], config.ROOT / "operations/cpu_scheduler/enroll.sh")
         ctl.assert_not_called()
 
-    def test_observation_start_only_selects_owned_units(self):
-        setup = config.new_deployment("old-g1")
-        with patch.object(Path, "is_file", return_value=True), \
-             patch.object(astra, "run") as run, patch.object(astra, "unit_ctl") as ctl, \
-             patch.object(astra, "active", side_effect=lambda unit: unit == config.SENSORS) as active:
-            astra.start(setup, False)
-        run.assert_called_once()
-        ctl.assert_called_once_with("start", config.SENSORS, config.BRIDGE)
-        self.assertIn("astra-lightnav-old-g1-bridge.service", [call.args[0] for call in active.call_args_list])
-        self.assertNotIn("astra-lightnav-pro6000-control.service", [call.args[0] for call in active.call_args_list])
+    def test_start_replaces_only_requested_units(self):
+        setup = config.new_deployment("old-g1", voice=True)
+        for voice in (False, True):
+            with self.subTest(voice=voice), patch.object(Path, "is_file", return_value=True), \
+                 patch.object(astra, "run") as run, patch.object(astra, "unit_ctl") as ctl, \
+                 patch.object(astra, "active", side_effect=lambda unit: unit in (config.SENSORS, config.BRIDGE)) as active:
+                astra.start(setup, voice)
+            run.assert_called_once()
+            expected = [call("restart", config.SENSORS, config.BRIDGE)]
+            if voice:
+                expected.append(call("restart", config.VOICE))
+            self.assertEqual(ctl.call_args_list, expected)
+            active.assert_any_call("astra-lightnav-old-g1-bridge.service")
+            self.assertNotIn(call("astra-lightnav-pro6000-control.service"), active.call_args_list)
 
     def test_managed_old_g1_capture_never_replaces_other_owners(self):
         setup = config.new_deployment("old-g1")

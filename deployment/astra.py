@@ -140,11 +140,12 @@ def start(setup, voice):
                  "astra-lightnav-old-g1-phone.service", "astra-lightnav-old-g1-bridge.service"):
         if active(unit):
             raise ValueError(f"{unit} is active; stop it through its owning launcher before starting Astra")
-    unit_ctl("start", SENSORS, BRIDGE)
-    if not active(SENSORS):
-        raise ValueError(f"{SENSORS} failed to stay active. Check ./astra logs.")
+    unit_ctl("restart", SENSORS, BRIDGE)
+    for unit in (SENSORS, BRIDGE):
+        if not active(unit):
+            raise ValueError(f"{unit} failed to stay active. Check ./astra logs.")
     if voice:
-        unit_ctl("start", VOICE)
+        unit_ctl("restart", VOICE)
 
 
 def native(setup, *args, check=True):
@@ -250,17 +251,17 @@ def parser():
     installer.add_argument("--with-voice", action="store_true")
     installer.add_argument("--render-only", action="store_true")
     installer.add_argument("--output-dir", type=Path)
-    start_parser = commands.add_parser("start", help="start camera capture and the Astra tool bridge")
+    start_parser = commands.add_parser("start", help="start or replace camera capture and the Astra tool bridge")
     start_parser.add_argument("--voice", action="store_true")
     for name in ("status", "stop"):
         commands.add_parser(name)
     log_parser = commands.add_parser("logs")
     log_parser.add_argument("--follow", "-f", action="store_true")
-    control = commands.add_parser("control", help="run the G1 low-level controller in the foreground")
+    control = commands.add_parser("control", help="start or replace the foreground G1 low-level controller")
     control.add_argument("--actuate", action="store_true", required=True, help="enable motor output")
     motion = commands.add_parser("motion")
     actions = motion.add_subparsers(dest="operation", required=True)
-    motion_start = actions.add_parser("start")
+    motion_start = actions.add_parser("start", help="start or replace the navigation motion executor")
     motion_start.add_argument("--actuate", action="store_true", required=True)
     motion_start.add_argument("--pocket3", action="store_true")
     motion_start.add_argument("--pocket4", action="store_true")

@@ -83,8 +83,14 @@ class FusionStartupTests(unittest.TestCase):
         (self.root/'install/setup.bash').write_text('export PATH="$TEST_BIN:$PATH"\n')
         (scripts/'build_g1_workspace.sh').write_text('echo build >> "$TEST_EVENTS"\n')
         (scripts/'motion_process_guard.py').write_text(
-            'import os, sys\nassert sys.argv[1:] == []\n'
+            'import json, os, sys\nfrom pathlib import Path\nassert sys.argv[1:] == []\n'
             'with open(os.environ["TEST_EVENTS"], "a") as log: log.write("guard\\n")\n'
+            'if os.environ.get("TEST_GUARD_REPORT_OWNED"):\n'
+            '    path = Path(os.environ["TEST_ROOT"]) / "runtime/process_owner.json"\n'
+            '    if path.is_file():\n'
+            '        state = json.loads(path.read_text())\n'
+            '        for key in ("launch_pid", "companion_pid"):\n'
+            '            if key in state: print("PID={} domain=185 executable=ros2".format(state[key]))\n'
             'print(os.environ.get("TEST_GUARD_CONFLICT", ""))\n'
             'sys.exit(int(os.environ.get("TEST_GUARD_RESULT", "0")))\n')
         (binaries/'ros2').write_text('''#!/usr/bin/python3
@@ -140,10 +146,10 @@ if sys.argv[1] == 'launch':
         return subprocess.run(['bash', str(self.entry), *args], env=dict(self.env, **environment),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=12)
 
-    def launch(self, *args, **environment):
+    def launch(self, *args, action='start', **environment):
         args = args or ("--actuate",)
         self.launched.unlink(missing_ok=True)
-        self.child = subprocess.Popen(['bash', str(self.entry), 'start', *args],
+        self.child = subprocess.Popen(['bash', str(self.entry), action, *args],
                                      env=dict(self.env, **environment), stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True)
         deadline = time.monotonic()+5
@@ -160,11 +166,11 @@ if sys.argv[1] == 'launch':
         self.assertNotIn('pocket4_config:=', self.events.read_text())
         self.assertIn('pocket-check ', self.events.read_text())
         self.assertNotIn('guard\n', self.events.read_text())
-        self.assertEqual(self.run_entry('shutdown').returncode, 0)
-        self.child.communicate(timeout=5)
-        self.assertEqual(self.child.returncode, 0)
+        old_owner = self.child
         self.events.unlink()
         second = self.launch('--no-actuate', '--pocket3', '--pocket4')
+        old_owner.communicate(timeout=5)
+        self.assertEqual(old_owner.returncode, 0)
         self.assertNotEqual(first, second)
         events = self.events.read_text()
         self.assertIn('pocket3_config:=', events)
@@ -185,14 +191,17 @@ if sys.argv[1] == 'launch':
 
     def test_parallel_start_transaction_is_not_allowed_to_cleanup(self):
         import fcntl
+        first_pid = self.launch()
+        self.wait_for_bridge()
+        first_events = self.events.read_text()
         locks = self.root/'.cache/g1-debug-locks'
-        locks.mkdir(parents=True)
         with (locks/'takeover.lock').open('w') as holder:
-            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(holder, fcntl.LOCK_EX)
             result = self.run_entry('start', '--actuate')
             self.assertEqual(result.returncode, 73)
-            self.assertFalse(self.events.exists())
-            self.assertFalse(self.launched.exists())
+            self.assertEqual(self.events.read_text(), first_events)
+            self.assertEqual(int(self.launched.read_text()), first_pid)
+            self.assertIsNone(self.child.poll())
 
     def test_crash_restarts_whole_launch_and_explicit_stop_cancels_retry(self):
         first = self.launch()
@@ -217,6 +226,80 @@ if sys.argv[1] == 'launch':
         pids = self.bridge_pids()
         self.assertTrue(pids, 'the actuator bridge did not start')
         return pids
+
+    def test_start_replaces_a_live_owned_actuator_and_companion(self):
+        first_pid = self.launch('--actuate')
+        first_bridge, = self.wait_for_bridge()
+        old_owner = self.child
+
+        second_pid = self.launch('--actuate', TEST_GUARD_REPORT_OWNED='1')
+        old_owner.communicate(timeout=5)
+        self.assertEqual(old_owner.returncode, 0)
+        self.assertNotEqual(first_pid, second_pid)
+        status = self.run_entry('lifecycle-status')
+        self.assertEqual(status.returncode, 0, status.stderr)
+        state = json.loads(status.stdout)
+        self.assertTrue(state['owner_alive'])
+        self.assertEqual(state['launch_pid'], second_pid)
+        self.assertNotEqual(state['companion_pid'], first_bridge)
+
+    def test_camera_only_start_keeps_actuating_owner_and_restart_can_change_modes(self):
+        first_pid = self.launch('--actuate')
+        old_owner = self.child
+        self.wait_for_registered_launch(first_pid)
+        result = self.run_entry('start', '--no-actuate', '--pocket3')
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertIn('Pocket', result.stderr)
+        self.assertIsNone(old_owner.poll())
+        self.assertEqual(int(self.launched.read_text()), first_pid)
+
+        second_pid = self.launch('--no-actuate', '--pocket3', action='restart')
+        old_owner.communicate(timeout=5)
+        self.assertEqual(old_owner.returncode, 0)
+        self.assertNotEqual(first_pid, second_pid)
+        state = self.wait_for_registered_launch(second_pid)
+        self.assertNotIn('companion_token', state)
+
+    def test_start_reclaims_orphaned_owned_executor_and_companion(self):
+        first_pid = self.launch('--actuate')
+        first_bridge, = self.wait_for_bridge()
+        old_owner = self.child
+        self.wait_for_registered_launch(first_pid)
+        old_owner.kill()
+        old_owner.wait(timeout=5)
+        status = self.run_entry('lifecycle-status')
+        self.assertEqual(status.returncode, 0, status.stderr)
+        state = json.loads(status.stdout)
+        self.assertEqual(state['phase'], 'orphaned')
+        self.assertCountEqual(state['owned_pids'], [first_pid, first_bridge])
+
+        result = self.run_entry('start', '--no-actuate', '--pocket4')
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertIn('Pocket', result.stderr)
+        status = self.run_entry('lifecycle-status')
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertCountEqual(json.loads(status.stdout)['owned_pids'], [first_pid, first_bridge])
+
+        second_pid = self.launch('--actuate', TEST_GUARD_REPORT_OWNED='1')
+        old_owner.communicate(timeout=5)
+        self.assertNotEqual(first_pid, second_pid)
+        status = self.run_entry('lifecycle-status')
+        self.assertEqual(status.returncode, 0, status.stderr)
+        state = json.loads(status.stdout)
+        self.assertTrue(state['owner_alive'])
+        self.assertNotIn(first_pid, state['owned_pids'])
+        self.assertNotIn(first_bridge, state['owned_pids'])
+
+    def wait_for_registered_launch(self, launch_pid):
+        deadline = time.monotonic()+5
+        while time.monotonic() < deadline:
+            status = self.run_entry('lifecycle-status')
+            self.assertEqual(status.returncode, 0, status.stderr)
+            state = json.loads(status.stdout)
+            if state.get('launch_pid') == launch_pid:
+                return state
+            time.sleep(.02)
+        self.fail('launch did not register')
 
     def test_actuator_bridge_survives_executor_restart_and_stops_with_the_owner(self):
         first = self.launch('--actuate')
@@ -347,11 +430,24 @@ if sys.argv[1] == 'launch':
         self.assertFalse(self.events.exists())
         self.assertFalse(self.launched.exists())
 
+    def test_observation_only_start_is_a_noop_and_restart_stops_owned_motion(self):
+        first_pid = self.launch('--actuate')
+        self.wait_for_registered_launch(first_pid)
+        self.assertEqual(self.run_entry('start', '--no-actuate').returncode, 0)
+        self.assertIsNone(self.child.poll())
+        self.assertEqual(int(self.launched.read_text()), first_pid)
+        self.assertEqual(self.run_entry('restart', '--no-actuate').returncode, 0)
+        self.child.communicate(timeout=5)
+        self.assertEqual(self.child.returncode, 0)
+        self.assertEqual(self.events.read_text().count('launch g1_navigation_bringup'), 1)
+
     def test_old_process_conflict_preserves_existing_launch(self):
         before = self.launch()
-        result = self.run_entry('start', '--actuate', TEST_GUARD_CONFLICT='PID=11 executable=forward_path_tracking')
+        result = self.run_entry('start', '--actuate', TEST_GUARD_REPORT_OWNED='1',
+                                TEST_GUARD_CONFLICT='PID=11 executable=forward_path_tracking')
         self.assertEqual(result.returncode, 73)
         self.assertIn('PID=11', result.stderr)
+        self.assertNotIn('PID={}'.format(before), result.stderr)
         self.assertEqual(int(self.launched.read_text()), before)
         self.assertIsNone(self.child.poll())
 
