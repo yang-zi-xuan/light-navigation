@@ -15,7 +15,7 @@
 
 | 工具 | 调用及结果 |
 | --- | --- |
-| `navigation_observe` | `{"sources":["phone"]}` 取胸前普通图。只有该来源可返回绑定当前连续八帧的 `observation_token`。看小字时选 `phone_hd`。辅助来源以当前工具参数为准。 |
+| `navigation_observe` | `{"sources":["phone"]}` 取胸前普通图，只有该来源可返回绑定连续八帧的 `observation_token`。`phone_hd` 看细节。RealSense 用 `color` 取彩色图、用 `depth` 取深度预览图，可合并为 `{"sources":["color","depth"]}`。 |
 | `navigation_submit` | `{"instruction":"沿前方走廊走到门口停下","observation_token":"OBSERVATION_TOKEN"}` 将 `OBSERVATION_TOKEN` 换成观测返回的令牌，受理后取得 `request_id`。 |
 | `navigation_query` | `{"request_id":"REQUEST_ID"}` 用提交返回的 ID 查询本会话的进度和回执。 |
 | `navigation_status` | `{}` 查看取帧、推理和执行状态。 |
