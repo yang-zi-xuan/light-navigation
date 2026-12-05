@@ -167,6 +167,27 @@ class AstraDeploymentTests(unittest.TestCase):
         self.assertTrue(args[-1].endswith("sensors_phone.yaml"))
         self.assertEqual(env["SENSOR_HUB_REPLACE_EXISTING"], "0")
 
+    def test_control_uses_installed_ros_environment_and_requires_actuation_flag(self):
+        setup = config.new_deployment("old-g1", domain=24, ros_python="old g1/venv/bin/python",
+                                      robot_interfaces_setup="old g1/interfaces/setup.bash",
+                                      dds_setup="old g1/dds/setup.bash", dds_config="old g1/dds.xml")
+        with patch.object(astra, "read_deployment", return_value=setup), \
+             patch.object(astra, "select_profile") as select, patch.object(astra, "exec_process") as execute:
+            with patch("sys.stderr", new=io.StringIO()), self.assertRaises(SystemExit) as error:
+                astra.main(["control"])
+            self.assertEqual(error.exception.code, 2)
+            execute.assert_not_called()
+            self.assertEqual(astra.main(["control", "--actuate"]), 0)
+        select.assert_called_once_with("old-g1")
+        argv, env = execute.call_args.args
+        self.assertEqual(argv, ["/bin/bash", config.ROOT / "hiking_deploy_g1/run_d435_cpp.sh",
+                                "--interface", setup.sdk_interface, "--nodryrun"])
+        self.assertEqual(env["HIKING_ROS_PYTHON"], setup.ros_python)
+        self.assertEqual(env["G1_ROBOT_INTERFACES_SETUP"], setup.robot_interfaces_setup)
+        self.assertEqual(env["G1_DDS_SETUP"], setup.dds_setup)
+        self.assertEqual(env["G1_DDS_CONFIG"], setup.dds_config)
+        self.assertEqual(env["ROS_DOMAIN_ID"], "24")
+
     def test_motion_requires_explicit_actuate_and_forwards_existing_controls(self):
         with patch("sys.stderr", new=io.StringIO()):
             with self.assertRaises(SystemExit) as error:

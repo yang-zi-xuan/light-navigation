@@ -47,7 +47,7 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 
 ## 开环执行和停止
 
-现场操作员按原流程启用底层自研运控及手柄。启动使用部署配置的执行器，`--actuate` 只用于已完成现场准备的运行。
+现场操作员在终端运行 `./astra control --actuate` 启动底层运控，再按[手柄操作](../使用说明.md#3-启动行走)选择模式。底层运控和开环执行器均使用已安装的部署配置。现场就绪后，在另一个终端启动开环执行器。
 
 ```bash
 ./astra motion start --actuate

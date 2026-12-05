@@ -234,7 +234,7 @@ def launch_tool(setup, name, arguments=()):
 def parser():
     top = argparse.ArgumentParser(description=__doc__)
     commands = top.add_subparsers(dest="command", required=True,
-                                 metavar="{build,install,start,status,stop,logs,motion,mcp,call,lightnav,cpu}")
+                                 metavar="{build,install,start,status,stop,logs,control,motion,mcp,call,lightnav,cpu}")
     build_parser = commands.add_parser("build", help="build the Astra ROS packages")
     build_parser.add_argument("--profile", choices=PROFILES)
     build_parser.add_argument("--voice", action="store_true", help="also build the voice speaker helper")
@@ -256,6 +256,8 @@ def parser():
         commands.add_parser(name)
     log_parser = commands.add_parser("logs")
     log_parser.add_argument("--follow", "-f", action="store_true")
+    control = commands.add_parser("control", help="run the G1 low-level controller in the foreground")
+    control.add_argument("--actuate", action="store_true", required=True, help="enable motor output")
     motion = commands.add_parser("motion")
     actions = motion.add_subparsers(dest="operation", required=True)
     motion_start = actions.add_parser("start")
@@ -313,6 +315,9 @@ def main(argv=None):
         elif args.command == "stop":
             native(setup, "shutdown")
             unit_ctl("stop", BRIDGE, *((VOICE,) if setup.voice_enabled else ()), SENSORS)
+        elif args.command == "control":
+            exec_process(["/bin/bash", ROOT / "hiking_deploy_g1/run_d435_cpp.sh",
+                          "--interface", setup.sdk_interface, "--nodryrun"], setup.environment())
         elif args.command == "motion":
             if args.operation == "start":
                 options = [name for name in ("--pocket3", "--pocket4") if getattr(args, name[2:])]
