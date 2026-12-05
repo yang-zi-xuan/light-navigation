@@ -82,10 +82,10 @@ bash /home/unitree/astra-navigation/run_phone_sensors.sh --pocket4
 
 LightNav 网关已在 Renlab 的 x86_64 环境上用本地 vLLM 后端验证。G1 Orin NX 通过 HTTPS 调用网关，机载 Codex 工具桥和 ROS Foxy 跟踪器继续使用现有环境。
 
-将实际地址、密钥文件和 CA 文件配置到运行工具桥的环境。网关 URL 的主机名须与 TLS 证书匹配，并能从 G1 解析和访问。默认地址为 `https://127.0.0.1:8051/v1`，默认密钥与 CA 文件位于 `/lightnav-assets/runtime`。systemd 用户服务读取 `~/.config/astra/lightnav.env`，文件格式如下。前台启动时可用相同变量并加上 `export`。
+将实际地址、密钥文件和 CA 文件配置到运行工具桥的环境。G1 通过 mDNS 解析网关主机名。无法解析时，可用当前 Wi-Fi IPv4 覆盖 URL，前提是该地址也出现在 TLS 证书中。默认地址为 `https://lightnav-renlab.local:8051/v1`，默认密钥与 CA 文件位于 `/lightnav-assets/runtime`。systemd 用户服务读取 `~/.config/astra/lightnav.env`，文件格式如下。前台启动时可用相同变量并加上 `export`。
 
 ```ini
-LIGHTNAV_BASE_URL=https://lightnav.example:8051/v1
+LIGHTNAV_BASE_URL=https://lightnav-renlab.local:8051/v1
 LIGHTNAV_API_KEY_FILE=/path/to/authorized-key
 LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 ```

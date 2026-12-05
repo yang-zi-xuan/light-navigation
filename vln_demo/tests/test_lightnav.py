@@ -1,11 +1,13 @@
 import json
 import math
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from agent_harness.lightnav import LightNavClient, LightNavNavigation, Pose2D, Prediction
 
@@ -16,6 +18,14 @@ STOP = Prediction(tuple(Pose2D(0, 0, 0) for _ in range(10)), 0.1, True)
 
 
 class ClientTest(unittest.TestCase):
+    def test_gateway_uses_mdns_by_default_and_allows_an_explicit_url(self):
+        with patch.dict(os.environ):
+            os.environ.pop("LIGHTNAV_BASE_URL", None)
+            self.assertEqual(LightNavClient().url, "https://lightnav-renlab.local:8051/v1")
+
+        with patch.dict(os.environ, {"LIGHTNAV_BASE_URL": "https://192.168.43.23:8051/v1/"}):
+            self.assertEqual(LightNavClient().url, "https://192.168.43.23:8051/v1")
+
     def test_request_contains_ordered_frames_and_uses_https(self):
         class Response:
             def __enter__(self):

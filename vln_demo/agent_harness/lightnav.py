@@ -67,7 +67,7 @@ class _NoRedirect(HTTPRedirectHandler):
 
 class LightNavClient:
     def __init__(self, *, url=None, api_key_file=None, ca_file=None, timeout=6.0):
-        self.url = (url or os.getenv("LIGHTNAV_BASE_URL", "https://127.0.0.1:8051/v1")).rstrip("/")
+        self.url = (url or os.getenv("LIGHTNAV_BASE_URL", "https://lightnav-renlab.local:8051/v1")).rstrip("/")
         self.api_key_file = Path(api_key_file or os.getenv(
             "LIGHTNAV_API_KEY_FILE", "/lightnav-assets/runtime/lan/api-key"))
         self.ca_file = Path(ca_file or os.getenv(
