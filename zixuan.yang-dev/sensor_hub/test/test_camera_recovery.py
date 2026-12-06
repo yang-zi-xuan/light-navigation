@@ -1,6 +1,7 @@
 """Offline recovery checks: no ADB commands, cameras, or ROS nodes are started."""
 import importlib.util
 import os
+import struct
 import subprocess
 import threading
 import time
@@ -73,7 +74,7 @@ class FakeProcess:
 
 
 @pytest.fixture
-def pipe_camera(camera_module):
+def pipe_camera(camera_module, tmp_path):
     if os.name == "nt":
         pytest.skip("the production POSIX pipe selector requires Linux")
     reader, writer = os.pipe()
@@ -82,7 +83,11 @@ def pipe_camera(camera_module):
     camera.startup_timeout_sec, camera.frame_timeout_sec = 0.08, 0.08
     camera._closed, camera._stop_event = threading.Event(), None
     camera._process_lock = threading.RLock()
-    camera._gst = FakeProcess(stdout=os.fdopen(reader, "rb", buffering=0))
+    camera._gst = FakeProcess()
+    camera._gdp_stream = os.fdopen(reader, "rb", buffering=0)
+    camera._origin_file = tmp_path / "origin"
+    camera._origin_file.write_text("1000000")
+    camera._clock = SimpleNamespace(start=lambda: None, map=lambda pts, seq: (pts, seq))
     camera._scrcpy = FakeProcess()
     camera._fifo, camera._tempdir = None, None
     try:
@@ -107,9 +112,16 @@ def test_partial_frame_does_not_extend_deadline(pipe_camera):
         next(camera.frames())
 
 
+def gdp_packet(data, pts=0):
+    header = bytearray(62)
+    header[:2] = b"\x01\x00"
+    struct.pack_into(">HIQ", header, 4, 1, len(data), pts)
+    return header + data
+
+
 def test_stall_after_a_valid_frame_is_bounded(pipe_camera):
     camera, writer = pipe_camera
-    os.write(writer, b"abc\x00")
+    os.write(writer, gdp_packet(b"abc\x00"))
     frames = camera.frames()
     assert next(frames).shape == (1, 1, 3)
     with pytest.raises(TimeoutError, match="next"):
@@ -119,10 +131,11 @@ def test_stall_after_a_valid_frame_is_bounded(pipe_camera):
 def test_padded_bgr_rows_do_not_shift_pixels_or_the_next_frame(pipe_camera):
     camera, writer = pipe_camera
     camera.height = 2
-    os.write(writer, b"abcXdefYghiZjklW")
+    os.write(writer, gdp_packet(b"abcXdefY") + gdp_packet(b"ghiZjklW", 88000000))
     frames = camera.frames()
     assert next(frames).tobytes() == b"abcdef"
     assert next(frames).tobytes() == b"ghijkl"
+    assert camera.last_frame_timing == (1088000000, 2)
 
 
 def test_child_failure_before_fifo_writer_does_not_hang(pipe_camera):
@@ -136,6 +149,7 @@ def test_close_interrupts_blocked_frame_read_and_reaps_children(pipe_camera):
     camera, _ = pipe_camera
     camera.startup_timeout_sec = 10.0
     process = camera._gst
+    pipe = camera._gdp_stream
     process.hung = True
     outcome = []
     thread = threading.Thread(target=lambda: outcome.append(next(camera.frames(), None)))
@@ -145,7 +159,7 @@ def test_close_interrupts_blocked_frame_read_and_reaps_children(pipe_camera):
     assert not thread.is_alive()
     assert outcome == [None]
     assert process.killed and process.waits == 2
-    assert process.stdout.closed
+    assert pipe.closed
     camera.close()  # Concurrent node/finally cleanup must be harmless.
 
 
@@ -153,7 +167,7 @@ def test_failed_start_cleans_partial_processes_and_fifo(camera_module, monkeypat
     camera = camera_module.ScrcpyCamera.__new__(camera_module.ScrcpyCamera)
     camera._closed, camera._stop_event = threading.Event(), None
     camera._process_lock = threading.RLock()
-    camera._gst = camera._scrcpy = camera._fifo = camera._tempdir = None
+    camera._gst = camera._scrcpy = camera._fifo = camera._tempdir = camera._gdp_stream = None
     camera.serial, camera.facing, camera.camera_id = "fake", "back", None
     camera.width, camera.height, camera.fps, camera.gst_debug = 1280, 720, 30, False
     camera.capture_width, camera.capture_height = 1280, 720
@@ -167,6 +181,7 @@ def test_failed_start_cleans_partial_processes_and_fifo(camera_module, monkeypat
         raise OSError("fake decoder spawn failure")
 
     monkeypatch.setattr(camera_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(camera_module, "jetson_video_available", lambda: False)
     if os.name == "nt":
         monkeypatch.setattr(camera_module.os, "mkfifo", lambda path: path.touch(), raising=False)
     with pytest.raises(OSError, match="spawn failure"):

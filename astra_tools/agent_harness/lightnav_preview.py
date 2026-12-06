@@ -1,6 +1,7 @@
-"""Real chest-camera LightNav inference with a private, motorless tracker."""
+"""Motorless LightNav previews from the chest phone or a single Insta360 lens."""
 import argparse
 import hashlib
+import io
 import json
 from pathlib import Path
 import signal
@@ -11,6 +12,82 @@ import uuid
 
 from .lightnav import LightNavSession
 from .lightnav_round import RoundArchive
+
+
+def fisheye_jpeg(paired_jpeg, lens):
+    from PIL import Image
+
+    with Image.open(io.BytesIO(paired_jpeg)) as frame:
+        width, height = frame.size
+        if frame.format != "JPEG" or width != height * 2 or lens not in ("left", "right"):
+            raise ValueError("expected two square Insta360 fisheye views in one JPEG")
+        offset = 0 if lens == "left" else height
+        view = frame.crop((offset, 0, offset + height, height))
+        encoded = io.BytesIO()
+        view.save(encoded, format="JPEG", quality=95)
+        return encoded.getvalue()
+
+
+def fisheye_preview(instruction, limit, root, source, lens):
+    import rclpy
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from sensor_msgs.msg import CompressedImage
+    from .config import Settings
+
+    cfg = Settings()
+    topic = cfg.insta360_image_topic if source == "insta360" else cfg.insta360_video_topic
+    request = uuid.uuid4().hex
+    started = time.time_ns()
+    archive = RoundArchive(root)
+    rclpy.init()
+    node = rclpy.create_node("lightnav_fisheye_preview_" + request)
+    latest = None
+
+    def receive(message):
+        nonlocal latest
+        latest = message
+
+    qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+    node.create_subscription(CompressedImage, topic, receive, qos)
+    try:
+        with LightNavSession(camera="fisheye") as model:
+            previous = 0
+            seq = 0
+            while limit is None or seq < limit:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    rclpy.spin_once(node, timeout_sec=0.25)
+                    if latest is not None:
+                        stamp = latest.header.stamp.sec * 1000000000 + latest.header.stamp.nanosec
+                        if stamp > previous and 0 <= (time.time_ns() - stamp) / 1e6 <= cfg.insta360_freshness_ms:
+                            break
+                else:
+                    raise RuntimeError("no fresh Insta360 JPEG on " + topic)
+                previous = stamp
+                raw = bytes(latest.data)
+                jpeg = fisheye_jpeg(raw, lens)
+                seq += 1
+                sent = time.time_ns()
+                pred = model.predict(instruction, seq, jpeg)
+                returned = time.time_ns()
+                record = dict(request_id=request, task_started_at_ns=started, seq=seq,
+                              source=source, lens=lens, camera_model="fisheye", preview=True,
+                              instruction=instruction, source_sha256=hashlib.sha256(raw).hexdigest(),
+                              capture_frame_id=latest.header.frame_id, capture_stamp_ns=stamp,
+                              clock_source="g1_preview_frame", sent_ns=sent, returned_ns=returned,
+                              latency_ms=(returned - sent)/1e6, model_step=pred.response_metadata.get("step"),
+                              stop=pred.stop, visible=pred.response_metadata.get("visible"),
+                              pointing=pred.response_metadata.get("pointing"), waypoint_dt_s=pred.waypoint_dt_s,
+                              waypoints=[[p.x, p.y, p.yaw] for p in pred.waypoints],
+                              controller={"reason": "inference_only", "preview": True})
+                archive(record, jpeg)
+                print(json.dumps(record, ensure_ascii=False), flush=True)
+                if pred.stop:
+                    break
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+        archive.close(timeout=15)
 
 
 def preview(instruction, limit, root):
@@ -192,11 +269,18 @@ def main():
     p.add_argument("--instruction")
     p.add_argument("--rounds", type=int)
     p.add_argument("--output", type=Path)
+    p.add_argument("--source", choices=("phone", "insta360", "insta360_video"), default="phone")
+    p.add_argument("--lens", choices=("left", "right"))
     args = p.parse_args()
     instruction = (args.instruction or input("lightnav preview> ")).strip()
     if not instruction or (args.rounds is not None and args.rounds < 1):
         p.error("a nonempty instruction and positive round count are required")
-    preview(instruction, args.rounds, args.output)
+    if args.source == "phone":
+        if args.lens:
+            p.error("--lens requires an Insta360 source")
+        preview(instruction, args.rounds, args.output)
+    else:
+        fisheye_preview(instruction, args.rounds, args.output, args.source, args.lens or "left")
 
 
 if __name__ == "__main__":

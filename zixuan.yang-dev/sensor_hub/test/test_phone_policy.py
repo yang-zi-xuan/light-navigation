@@ -174,11 +174,13 @@ def camera_module():
 
 
 @pytest.mark.parametrize("read_fps", [None, 1])
-def test_decoder_pipeline_downscales_before_python_frame_reads(monkeypatch, tmp_path, read_fps):
+@pytest.mark.parametrize("hardware", [False, True])
+def test_decoder_pipeline_downscales_before_python_frame_reads(monkeypatch, tmp_path, read_fps, hardware):
     module = camera_module()
     # All process and ADB entrypoints are replaced: only arguments are inspected.
     monkeypatch.setitem(module.ScrcpyCamera.__init__.__globals__, "SCRCPY", tmp_path / "scrcpy")
     monkeypatch.setitem(module.ScrcpyCamera.__init__.__globals__, "SERVER", tmp_path / "server")
+    monkeypatch.setitem(module.ScrcpyCamera.__init__.__globals__, "jetson_video_available", lambda: hardware)
     (tmp_path / "scrcpy").touch(); (tmp_path / "server").touch()
     monkeypatch.setattr(module.os, "access", lambda *a: True)
     monkeypatch.setattr(module.os, "mkfifo", lambda p: p.touch(), raising=False)
@@ -193,24 +195,39 @@ def test_decoder_pipeline_downscales_before_python_frame_reads(monkeypatch, tmp_
     try:
         camera.start()
         assert "--camera-size=1280x720" in commands[0]
-        assert "videoscale" in commands[1]
+        scaler = "nvvidconv" if hardware else "videoscale"
+        decoder = "nvv4l2decoder" if hardware else "avdec_h264"
+        assert decoder in commands[1]
+        if hardware:
+            assert "compute-hw=2" in commands[1]
+            assert "video/x-raw,format=BGRx,width=640,height=360" in commands[1]
         assert "video/x-raw,format=BGR,width=640,height=360" in commands[1]
-        assert commands[1].index("videoscale") < commands[1].index("fdsink")
+        assert commands[1].index(scaler) < commands[1].index("fdsink")
+        assert "fd=1" not in commands[1]
         assert "leaky=downstream" in commands[1] and "max-size-buffers=1" in commands[1]
         assert "max-size-bytes=0" in commands[1] and "max-size-time=0" in commands[1]
         assert "sync=false" in commands[1]
         if read_fps:
-            assert "caps=video/x-raw,framerate=30/1" in commands[1]
+            memory = "video/x-raw(memory:NVMM)" if hardware else "video/x-raw"
+            assert f"caps={memory},framerate=30/1" in commands[1]
             assert commands[1].index("capssetter") < commands[1].index("videorate")
             assert "drop-only=true" in commands[1]
-            assert "video/x-raw,framerate=1/1" in commands[1]
-            assert commands[1].index("avdec_h264") < commands[1].index("videorate") < commands[1].index("videoscale")
+            assert f"{memory},framerate=1/1" in commands[1]
+            assert commands[1].index(decoder) < commands[1].index("videorate") < commands[1].index(scaler)
         else:
             assert "videorate" not in commands[1]
             assert "capssetter" not in commands[1]
         assert camera.width * camera.height * 3 == 691200
     finally:
         camera.close()
+
+
+def test_odd_size_keeps_software_color_path():
+    module = camera_module()
+    for width, height in ((641, 360), (640, 361)):
+        cmd = module.decoder_command("fixture.mkv", width, height, 30, 10, 4, hardware=True)
+        assert "avdec_h264" in cmd and "nvvidconv" not in cmd
+        assert f"video/x-raw,format=BGR,width={width},height={height}" in cmd
 
 
 def test_published_image_and_camera_info_match_reduced_frame_size():

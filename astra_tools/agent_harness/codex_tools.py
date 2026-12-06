@@ -30,7 +30,7 @@ def spec(name, handler, properties, required=(), *, read_only=False):
 
 def catalogue(camera=None):
     camera = camera or active_pocket_camera()
-    sources = ["phone", "phone_hd", "depth", "color", *POCKET_SOURCES[camera]]
+    sources = ["phone", "phone_hd", "depth", "color", "insta360", "insta360_video", *POCKET_SOURCES[camera]]
     tools = {
         "navigation_observe": spec("navigation_observe", "observe", {
             "sources": {"type": "array", "items": {"type": "string", "enum": sources},

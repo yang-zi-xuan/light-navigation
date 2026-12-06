@@ -191,6 +191,7 @@ class AstraDeploymentTests(unittest.TestCase):
                 astra.service(config.new_deployment("old-g1", **flags), "sensors")
                 args, env = execute.call_args.args
                 self.assertEqual(Path(args[1]).name, "run_phone_sensors.sh")
+                self.assertIn("external_pockets:=true", args)
                 self.assertTrue(args[-1].endswith(profile))
                 self.assertEqual(Path(env["G1_SENSOR_CONFIG"]).name, profile)
                 self.assertEqual(env["SENSOR_HUB_REPLACE_EXISTING"], "0")
@@ -202,7 +203,41 @@ class AstraDeploymentTests(unittest.TestCase):
              patch.object(astra, "unit_ctl") as ctl, \
              patch.object(astra, "active", side_effect=lambda unit: unit in (config.SENSORS, config.BRIDGE)):
             self.assertEqual(astra.main(["phone", "start"]), 0)
-        ctl.assert_called_once_with("start", config.SENSORS, config.BRIDGE)
+        self.assertEqual(ctl.call_args_list, [call("restart", config.SENSORS), call("start", config.BRIDGE)])
+
+    def test_pocket_and_insta_outputs_restart_independently_and_keep_bridge_alive(self):
+        setup = config.new_deployment("old-g1", pocket3=True)
+        for cmd, unit in ((["pocket"], config.POCKET), (["insta360", "image"], config.INSTA_OUTPUTS["image"]),
+                          (["insta360", "video"], config.INSTA_OUTPUTS["video"])):
+            with self.subTest(cmd=cmd), patch.object(astra, "read_deployment", return_value=setup), \
+                 patch.object(astra, "select_profile"), patch.object(astra, "check_capture_environment"), \
+                 patch.object(astra.os, "access", return_value=True), patch.object(astra, "active", return_value=True), \
+                 patch.object(astra, "unit_ctl") as ctl:
+                ctl.return_value.returncode = 0
+                self.assertEqual(astra.main([*cmd, "start"]), 0)
+                self.assertEqual(astra.main([*cmd, "stop"]), 0)
+                self.assertEqual(ctl.call_args_list, [call("restart", unit), call("start", config.BRIDGE), call("stop", unit)])
+
+    def test_insta_outputs_depend_on_the_same_idle_stopped_owner(self):
+        setup = config.new_deployment("old-g1", pocket3=True)
+        units = config.units(setup, Path("/run/config.json"))
+        self.assertIn("StopWhenUnneeded=yes", units[config.INSTA_CAPTURE])
+        for mode, unit in config.INSTA_OUTPUTS.items():
+            self.assertIn("Requires=" + config.INSTA_CAPTURE, units[unit])
+            self.assertIn("After=" + config.INSTA_CAPTURE, units[unit])
+            with patch.object(astra, "exec_enrolled") as execute:
+                astra.service(setup, "insta360-" + mode)
+            role, argv, env = execute.call_args.args
+            self.assertEqual(role, "realtime-video")
+            self.assertEqual(argv[-4:], ["/usr/bin/python3", "-m", "sensor_hub.insta360_relay", mode])
+            self.assertEqual(env["CYCLONEDDS_URI"], "file://" + setup.dds_config)
+
+    def test_project_start_retains_configured_pocket_but_not_insta(self):
+        setup = config.new_deployment("old-g1", pocket3=True)
+        with patch.object(astra, "check_capture_environment"), patch.object(astra, "start_units") as start:
+            astra.start(setup, False)
+        self.assertEqual(start.call_args_list, [call("restart", config.SENSORS, config.POCKET, config.BRIDGE),
+                                               call("restart", config.LOCALIZATION)])
 
     def test_voice_start_starts_only_voice(self):
         setup = config.new_deployment("old-g1", voice=True)

@@ -6,6 +6,8 @@ from dataclasses import dataclass
 # Bridge operation: (public observation source, cached frame accessor).
 RGB_FRAME_SOURCES = {
     "phone_image": ("phone", "phone_frame"),
+    "insta360_image": ("insta360", "insta360_frame"),
+    "insta360_video_frame": ("insta360_video", "insta360_video_frame"),
     "phone_image_hd": ("phone_hd", "phone_hd_frame"),
     "realsense_color": ("color", "color_frame"),
     "pocket3_image": ("pocket3", "pocket3_frame"),
@@ -34,6 +36,9 @@ class Settings:
     phone_image_hd_max_width: int = int(os.getenv("PHONE_IMAGE_HD_MAX_WIDTH", "0"))
     phone_image_hd_jpeg_quality: int = int(os.getenv("PHONE_IMAGE_HD_JPEG_QUALITY", "95"))
     phone_image_hd_freshness_ms: float = float(os.getenv("PHONE_IMAGE_HD_FRESHNESS_MS", "2500"))
+    insta360_image_topic: str = os.getenv("INSTA360_IMAGE_TOPIC", "/sensors/insta360/image/compressed")
+    insta360_video_topic: str = os.getenv("INSTA360_VIDEO_TOPIC", "/sensors/insta360/video/compressed")
+    insta360_freshness_ms: float = float(os.getenv("INSTA360_FRESHNESS_MS", "3000"))
     pocket3_image_topic: str = os.getenv("POCKET3_IMAGE_TOPIC", "/sensors/pocket3/image_low_raw")
     pocket3_image_max_width: int = int(os.getenv("POCKET3_IMAGE_MAX_WIDTH", "0"))
     pocket3_image_jpeg_quality: int = int(os.getenv("POCKET3_IMAGE_JPEG_QUALITY", "90"))

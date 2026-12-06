@@ -15,7 +15,14 @@
 
 ### `navigation_observe` 获取画面
 
-参数 `{"sources":["phone"]}`。可选来源按传感器配置列出，手机、高清图、深度相机彩色画面和 Pocket 可用于观察。返回的 `observations` 说明各来源的可用状态、采集时间及图片索引。
+参数 `{"sources":["来源名"]}`。可同时填写多个来源，返回的 `observations` 逐项给出可用状态、采集时间及图片索引。手机来源为 `phone` 和 `phone_hd`，RealSense 彩色画面为 `color`，Pocket 的来源按已接入型号提供。
+
+| Insta360 来源 | 返回画面 |
+| --- | --- |
+| `insta360` | 独立图像采集通道最新的一张 JPEG。 |
+| `insta360_video` | 连续视频通道最新的一帧 JPEG。豆包还可调用 `insta360_video({"enabled":true})` 将当前持续画面切到此来源，传 `false` 可关闭该路上传。 |
+
+X4 Air 的原始预览把两个鱼眼镜头左右并排。画面左半和右半分别属于不同镜头，镜头在画面中的位置不代表机器人左右方向。采集关闭或画面过期时，观察工具会返回该来源的状态。
 
 ### `navigation_submit` 提交导航
 

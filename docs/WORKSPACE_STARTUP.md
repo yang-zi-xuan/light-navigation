@@ -27,7 +27,9 @@ LightNav 使用一个持续的原生 WebSocket 会话，默认通过既有 SSH �
 
 ## 相机与工具桥
 
-`./astra phone start` 启动已配置的相机采集和导航工具桥。启用了 Pocket 3 或 Pocket 4 的 G1 会同时采集手机和所选 Pocket 相机。也可以用 `./astra start` 启动采集和工具桥，加 `--voice` 可一并启动语音。用 `./astra logs --follow` 查看日志，`./astra stop` 关闭服务。若同一机器仍在运行上一版独立的手机采集或工具桥用户服务，先结束导航会话，再按原流程停止旧服务并切换。旧 G1 的 LightNav 网关 SSH 隧道属于网关连接，需保持运行。
+各路采集可独立启动。`./astra phone start` 采集胸前手机，`./astra pocket start` 采集配置的 Pocket。Insta360 使用 `./astra insta360 image start` 和 `./astra insta360 video start`，两者共用一个 USB 会话，停止一路时另一路继续工作。各命令均可使用 `status` 和 `stop`。项目启动命令 `./astra start` 启动已配置的手机、Pocket、定位和工具桥，加 `--voice` 可一并启动语音。旧 G1 的 LightNav 网关继续使用既有 SSH 隧道。
+
+X4 Air 使用 CameraSDK 的 Jetson aarch64 构建。采集从 NVDEC 解码 H.264，经 VIC 缩放、硬件 JPEG 编码，两路观察复用同一帧。图像独开时按 1 Hz 选帧，视频启用时按 6 Hz 选帧。CUDA 运算资源留给机载推理与运控。板上可用 `tegrastats --interval 1000` 查看 GR3D 与内存，并结合采集进程实际打开的媒体设备核对硬件使用。[SDK 安装、话题和权限](../zixuan.yang-dev/sensor_hub/README.md)
 
 胸前手机通过 USB 接入 G1，开启 USB 调试并授权，保持手机已解锁。必要时用 `adb install -r releases/phone-gps-helper-latest.apk` 安装辅助应用，并在手机上授予应用和定位权限。胸前普通图为 640×360、10 Hz，`navigation_observe` 可读取普通图、高清图及当前部署配置中的辅助 RGB。G1 #15 使用 [相机配置](../zixuan.yang-dev/sensor_hub/config/sensors_g1_15_navigation.yaml)。Pocket 3 和 Pocket 4 都通过 USB 以网络摄像头模式接入。
 
@@ -68,14 +70,15 @@ JSONL 日志由后台线程写入。用 `call_id` 关联工具调用和桥接回
 | 用途 | 命令 |
 | --- | --- |
 | 启动本地语音服务 | `./astra voice start` |
-| 采集已配置的相机画面 | `./astra phone start` |
+| 采集手机或配置的 Pocket | `./astra phone start` 或 `./astra pocket start` |
+| 采集 Insta360 视频 | `./astra insta360 video start` |
 | 测试对话和画面 | `./astra realtime --observe-only` |
 | 语音预览 LightNav 航点 | `./astra realtime --waypoints-only` |
 | 开启普通通话和云台控制 | `./astra realtime` |
 
-启动实时通话后，对着 G1 麦克风说话。G1 采集已配置的相机画面，通话持续上传当前选中的一路。默认使用手机画面，也可用与设备匹配的 `--source pocket3` 或 `--source pocket4`。说「切到 Pocket 3」「切到 Pocket 4」或「切回手机」可以切换画面。两种 Pocket 共用 `pocket_video` 和 `pocket_set_view`。云台工具支持绝对角和相对角，回传设备已接收的目标及最新读数。
+启动实时通话后，对着 G1 麦克风说话。通话持续上传当前选中的一路，默认使用手机，也可以从 `--source pocket3`、`--source pocket4` 或 `--source insta360` 开始。说「切到影石」「切到 Pocket 3」或「切回手机」可以切换画面。两种 Pocket 共用 `pocket_video` 和 `pocket_set_view`。云台工具支持绝对角和相对角，回传设备已接收的目标及最新读数。
 
-豆包通过 `netnav_submit(instruction)` 提交一次完整任务。导航始终使用更新的胸前手机图。通话画面可以独立切换到 Pocket。
+豆包通过 `netnav_submit(instruction)` 提交一次完整任务。行走使用更新的胸前手机图；通话观察可独立切换到 Pocket 或 Insta360。
 
 ## 闭环执行、预览和停止
 

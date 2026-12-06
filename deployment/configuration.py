@@ -16,7 +16,10 @@ SENSORS = "astra-sensors.service"
 BRIDGE = "astra-navigation-bridge.service"
 VOICE = "astra-voice.service"
 LOCALIZATION = "astra-localization.service"
-UNITS = (SENSORS, BRIDGE, LOCALIZATION, VOICE)
+POCKET = "astra-pocket.service"
+INSTA_CAPTURE = "astra-insta360-capture.service"
+INSTA_OUTPUTS = {"image": "astra-insta360-image.service", "video": "astra-insta360-video.service"}
+UNITS = (SENSORS, POCKET, INSTA_CAPTURE, *INSTA_OUTPUTS.values(), BRIDGE, LOCALIZATION, VOICE)
 MCP_NAMES = {
     "navigation": ("astra-navigation", 20, 240),
     "voice": ("astra-voice", 10, 40),
@@ -74,8 +77,16 @@ class Deployment:
         return ROOT / "zixuan.yang-dev/sensor_hub/config" / name
 
     @property
+    def pocket_camera(self):
+        if self.pocket3_enabled:
+            return "pocket3"
+        if self.pocket4_enabled:
+            return "pocket4"
+        return self.board.get("default_pocket")
+
+    @property
     def units(self):
-        return UNITS if self.voice_enabled else (SENSORS, BRIDGE, LOCALIZATION)
+        return tuple(name for name in UNITS if name != VOICE or self.voice_enabled)
 
     @property
     def mcp_components(self):
@@ -226,6 +237,9 @@ def units(setup, deployment_file):
     service_path = ROOT / "deployment/astra.py"
     configs = {
         SENSORS: ("sensors", "Astra camera and sensor capture"),
+        POCKET: ("pocket", "Astra Pocket camera"),
+        INSTA_CAPTURE: ("insta360-capture", "Astra Insta360 SDK capture"),
+        **{unit: ("insta360-" + mode, "Astra Insta360 " + mode) for mode, unit in INSTA_OUTPUTS.items()},
         BRIDGE: ("bridge", "Astra navigation tool bridge"),
         LOCALIZATION: ("localization", "Astra MID-360 localization"),
         VOICE: ("voice", "Astra voice service"),
@@ -235,14 +249,23 @@ def units(setup, deployment_file):
         component, description = configs[name]
         lines = [
             MARKER, "[Unit]", f"Description={description}",
+        ]
+        if name in INSTA_OUTPUTS.values():
+            lines += [f"Requires={INSTA_CAPTURE}", f"After={INSTA_CAPTURE}"]
+        if name == INSTA_CAPTURE:
+            lines.append("StopWhenUnneeded=yes")
+        lines += [
             "", "[Service]", "Type=exec",
-            f"WorkingDirectory={unit_path(ROOT)}",
+            f"WorkingDirectory={unit_path(ROOT / '.runtime/insta360' if name == INSTA_CAPTURE else ROOT)}",
             "ExecStart=" + unit_command("/usr/bin/python3", service_path, "_service", component,
                                         "--state-file", deployment_file),
             "UMask=0077", "StandardOutput=journal", "StandardError=journal",
         ]
         if name == SENSORS:
             lines += ["KillMode=process", "KillSignal=SIGINT", "Restart=no", "TimeoutStopSec=30"]
+        if name in (POCKET, INSTA_CAPTURE, *INSTA_OUTPUTS.values()):
+            lines += ["KillSignal=SIGINT", "Restart=on-failure", "RestartSec=2",
+                      "RestartPreventExitStatus=73", "TimeoutStopSec=12"]
         if name == BRIDGE:
             lines += [
                 f"EnvironmentFile={unit_path(setup.lightnav_env, optional=True)}",

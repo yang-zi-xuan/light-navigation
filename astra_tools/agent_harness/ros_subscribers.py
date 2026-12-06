@@ -1,5 +1,6 @@
 from __future__ import annotations
 import base64
+import functools
 import math
 import os
 import threading
@@ -31,7 +32,7 @@ try:
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
-    from sensor_msgs.msg import Image, NavSatFix
+    from sensor_msgs.msg import CompressedImage, Image, NavSatFix
     from rclpy.qos import QoSProfile, HistoryPolicy, ReliabilityPolicy, qos_profile_sensor_data
     from std_msgs.msg import String
     from unitree_go.msg import WirelessController
@@ -41,7 +42,7 @@ except Exception:
     rclpy = None
     SingleThreadedExecutor = None
     Node = object
-    Image = NavSatFix = WirelessController = String = None
+    CompressedImage = Image = NavSatFix = WirelessController = String = None
     qos_profile_sensor_data = 10
     QoSProfile = HistoryPolicy = ReliabilityPolicy = None
 
@@ -107,13 +108,14 @@ def gps_observation(record, topic: str, freshness_ms: float) -> dict:
     return result
 
 
-def _pocket3_image_observation(record, sensor_key: str, topic: str, freshness_ms: float, has_jpeg: bool) -> dict:
+def _camera_image_observation(record, sensor_key: str, topic: str, freshness_ms: float, has_jpeg: bool,
+                              *, device: str, label: str) -> dict:
     """Validate both the local cache age and the original ROS image timestamp."""
     result = {"ok": False, "available": record is not None, "fresh": False,
-              "sensor": sensor_key, "topic": topic, "device": "dji_osmo_pocket_3",
+              "sensor": sensor_key, "topic": topic, "device": device,
               "freshness_limit_ms": freshness_ms, "source_age_ms": None, "timestamp_valid": False}
     if record is None:
-        result["error"] = "No Pocket 3 frame received"
+        result["error"] = f"No {label} frame received"
         return result
     result.update(record)
     result["age_ms"] = age_ms(record["receive_time_ns"])
@@ -126,21 +128,22 @@ def _pocket3_image_observation(record, sensor_key: str, topic: str, freshness_ms
     result["ok"] = result["fresh"]
     if not result["ok"] and "error" not in record:
         if not result["timestamp_valid"]:
-            result["error"] = "Invalid Pocket 3 image timestamp"
+            result["error"] = f"Invalid {label} image timestamp"
         elif not has_jpeg:
-            result["error"] = "Pocket 3 image is unavailable"
+            result["error"] = f"{label} image is unavailable"
         else:
-            result["error"] = "Pocket 3 image is stale"
+            result["error"] = f"{label} image is stale"
     return result
 
 
-def _pocket4_image_observation(record, sensor_key: str, topic: str, freshness_ms: float, has_jpeg: bool) -> dict:
-    """Pocket 4 frames: both the bridge cache age and the source stamp must be fresh."""
-    result = _pocket3_image_observation(record, sensor_key, topic, freshness_ms, has_jpeg)
-    result["device"] = "dji_osmo_pocket_4"
-    if "error" in result:
-        result["error"] = result["error"].replace("Pocket 3", "Pocket 4")
-    return result
+def _pocket3_image_observation(record, sensor_key, topic, freshness_ms, has_jpeg):
+    return _camera_image_observation(record, sensor_key, topic, freshness_ms, has_jpeg,
+                                     device="dji_osmo_pocket_3", label="Pocket 3")
+
+
+def _pocket4_image_observation(record, sensor_key, topic, freshness_ms, has_jpeg):
+    return _camera_image_observation(record, sensor_key, topic, freshness_ms, has_jpeg,
+                                     device="dji_osmo_pocket_4", label="Pocket 4")
 
 
 def rgb_array_from_image(width: int, height: int, encoding: str, step: int, data: bytes):
@@ -253,7 +256,10 @@ def _encode_bgr_jpeg(image, max_width: int, quality: int) -> tuple[bytes, int, i
 
 class RosSensorNode(Node if ROS_AVAILABLE else object):
     def __init__(self, joystick_topic: str, color_topic: str = "/sensors/realsense/color/image_raw", color_max_width: int = 640, color_jpeg_quality: int = 80, phone_topic: str = "/sensors/phone/image_raw", phone_freshness_ms: float = 2500.0, color_zmq_addr: str = "tcp://127.0.0.1:5558", phone_image_hd_topic: str = "/sensors/phone/image_hd_raw", phone_image_hd_max_width: int = 0, phone_image_hd_jpeg_quality: int = 95, phone_image_hd_freshness_ms: float = 2500.0, phone_gps_topic: str = "/sensors/phone/gps/fix", phone_gps_freshness_ms: float = 5000.0, phone_navigation_topic: str = "/sensors/phone/navigation", phone_navigation_freshness_ms: float = 5000.0, pocket3_image_topic: str = "/sensors/pocket3/image_low_raw", pocket3_image_max_width: int = 0, pocket3_image_jpeg_quality: int = 90, pocket3_image_freshness_ms: float = 2500.0, pocket3_image_hd_topic: str = "/sensors/pocket3/image_hd_raw", pocket3_image_hd_max_width: int = 0, pocket3_image_hd_jpeg_quality: int = 95, pocket3_image_hd_freshness_ms: float = 2500.0, pocket4_image_topic: str = "/sensors/pocket4/image_low_raw", pocket4_image_jpeg_quality: int = 85, pocket4_image_freshness_ms: float = 2500.0, pocket4_image_hd_topic: str = "/sensors/pocket4/image_hd_raw", pocket4_image_hd_jpeg_quality: int = 90, pocket4_image_hd_freshness_ms: float = 3000.0,
-                 *, navigation_observation_only=False):
+                 *, navigation_observation_only=False,
+                 insta360_image_topic="/sensors/insta360/image/compressed",
+                 insta360_video_topic="/sensors/insta360/video/compressed",
+                 insta360_freshness_ms=3000.0):
         if not ROS_AVAILABLE:
             raise RuntimeError("ROS2 dependencies unavailable; source the hiking_deploy_g1 ROS setup first")
         super().__init__("vln_sensor_bridge")
@@ -285,6 +291,9 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
         self.pocket4_image_hd_freshness_ms = pocket4_image_hd_freshness_ms
         self.color_max_width = color_max_width
         self.color_jpeg_quality = color_jpeg_quality
+        self.insta360_topics = {"insta360_image": insta360_image_topic, "insta360_video_frame": insta360_video_topic}
+        self.insta360_freshness_ms = insta360_freshness_ms
+        self._insta360_jpegs = dict.fromkeys(self.insta360_topics)
         self._lock = threading.Lock()
         self._color_jpeg: bytes | None = None
         self._phone_jpeg: bytes | None = None
@@ -294,6 +303,7 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
         self._pocket4_jpeg: bytes | None = None
         self._pocket4_hd_jpeg: bytes | None = None
         self._sensors = {"joystick": None, "realsense_color": None, "phone_image": None, "phone_image_hd": None, "phone_gps": None, "phone_navigation": None, "pocket3_image": None, "pocket3_image_hd": None, "pocket4_image": None, "pocket4_image_hd": None}
+        self._sensors.update(dict.fromkeys(self.insta360_topics))
         # Existing phone deployments publish BEST_EFFORT; the Codex profile
         # publishes RELIABLE. A BEST_EFFORT reader matches both, whereas a
         # RELIABLE reader never receives images from the former. Keep only the
@@ -314,6 +324,10 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
             self.create_subscription(Image, pocket4_image_topic, self._pocket4_cb, camera_image_qos),
             self.create_subscription(Image, pocket4_image_hd_topic, self._pocket4_hd_cb, camera_image_qos),
         ]
+        for sensor, topic in self.insta360_topics.items():
+            self._subscriptions.append(self.create_subscription(
+                CompressedImage, topic,
+                functools.partial(self._insta360_cb, sensor), phone_image_qos))
         if not navigation_observation_only:
             self._subscriptions.append(self.create_subscription(WirelessController, joystick_topic, self._joy_cb, 10))
             self._subscriptions.append(self.create_subscription(NavSatFix, phone_gps_topic, self._gps_cb, qos_profile_sensor_data))
@@ -380,6 +394,36 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
         lightnav_frame = getattr(self, "lightnav_frame", None)
         if lightnav_frame is not None and sensor_key == "phone_image":
             lightnav_frame("phone", now, jpeg, record["stamp_ns"])
+
+    def _insta360_cb(self, sensor, msg):
+        jpeg = bytes(msg.data)
+        now = time.monotonic_ns()
+        record = {"topic": self.insta360_topics[sensor], "receive_time_ns": now,
+                  "stamp_ns": _stamp_ns(msg), "frame_id": str(msg.header.frame_id),
+                  "encoding": str(msg.format), "projection": "dual_fisheye", "stamp_basis": "host_video_ingest"}
+        if not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9"):
+            record["error"] = "Invalid Insta360 JPEG"
+            jpeg = None
+        with self._lock:
+            self._sensors[sensor] = record
+            self._insta360_jpegs[sensor] = jpeg
+
+    def _insta360_frame(self, sensor):
+        with self._lock:
+            record = self._sensors[sensor]
+            jpeg = self._insta360_jpegs[sensor]
+        result = _camera_image_observation(record, sensor, self.insta360_topics[sensor],
+                                           self.insta360_freshness_ms, jpeg is not None,
+                                           device="insta360", label="Insta360")
+        if result["ok"]:
+            result.update(jpeg_base64=base64.b64encode(jpeg).decode("ascii"), mime_type="image/jpeg")
+        return result
+
+    def insta360_frame(self):
+        return self._insta360_frame("insta360_image")
+
+    def insta360_video_frame(self):
+        return self._insta360_frame("insta360_video_frame")
 
     def _color_cb(self, msg):
         self._store_image("realsense_color", self.color_topic, "_color_jpeg", msg)
@@ -516,6 +560,8 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
         now = time.monotonic_ns()
         with self._lock:
             data = {name: None if item is None else dict(item) for name, item in self._sensors.items()}
+            insta360_cached = {key: value is not None for key, value in
+                              getattr(self, "_insta360_jpegs", {}).items()}
             pocket3_cached = getattr(self, "_pocket3_jpeg", None) is not None
             pocket3_hd_cached = getattr(self, "_pocket3_hd_jpeg", None) is not None
             pocket4_cached = getattr(self, "_pocket4_jpeg", None) is not None
@@ -543,4 +589,8 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
                 ("pocket4_image_hd", getattr(self, "pocket4_image_hd_topic", ""), getattr(self, "pocket4_image_hd_freshness_ms", 3000.0), pocket4_hd_cached)):
             if key in data:
                 data[key] = _pocket4_image_observation(data[key], key, topic, freshness, cached)
+        for key, cached in insta360_cached.items():
+            data[key] = _camera_image_observation(data[key], key, self.insta360_topics[key],
+                                                  self.insta360_freshness_ms, cached,
+                                                  device="insta360", label="Insta360")
         return {"ok": True, "receive_time_ns": now, "sensors": data}

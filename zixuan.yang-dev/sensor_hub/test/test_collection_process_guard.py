@@ -53,6 +53,18 @@ def camera_driver(pid, kind='scrcpy', **kwargs):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_standalone_pocket_is_not_a_phone_replacement_target(self):
+        pocket = node(300, "pocket3_node", service="astra-pocket.service")
+        self.assertNotIn(pocket.pid, self.selected(pocket))
+        with patch.object(guard, "configured_pockets", return_value={"pocket3"}), self.assertRaises(RuntimeError):
+            guard.check_collection_start({pocket.pid: pocket}, '0', 'combined-profile.yaml')
+
+    def test_standalone_pocket_can_start_alongside_split_phone(self):
+        owner = launch()
+        owner = replace(owner, argv=(*owner.argv, 'external_pockets:=true', 'config:=/combined.yaml'))
+        with patch.object(guard, "configured_pockets", side_effect=AssertionError("external camera re-opened")):
+            guard.check_fusion_start({owner.pid: owner}, '0', None, {'pocket3'})
+
     def selected(self, *items, domain='0', protected=()):
         return guard.select_targets({item.pid: item for item in items}, UID, set(protected), domain)
 

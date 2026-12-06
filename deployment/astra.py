@@ -9,7 +9,8 @@ import subprocess
 import sys
 import time
 
-from configuration import (BRIDGE, LOCALIZATION, MARKER, MCP_NAMES, PROFILES, ROOT, SENSORS, TOOLS, UNITS,
+from configuration import (BRIDGE, INSTA_CAPTURE, INSTA_OUTPUTS, LOCALIZATION, MARKER, MCP_NAMES, POCKET,
+                           PROFILES, ROOT, SENSORS, TOOLS, UNITS,
                            VOICE, config_home, generated_files, new_deployment,
                            parse_deployment, read_deployment, select_profile, state_path, write_atomic)
 
@@ -121,6 +122,8 @@ def build(args):
          "astra", ROOT / "hiking_deploy_g1/setup_g1_foxy.sh",
          ROOT / "zixuan.yang-dev/sensor_hub/scripts/build_sensor_hub.sh"], env=env)
     run(["/bin/bash", ROOT / "lightnav_navigation/scripts/build_g1_workspace.sh"], env=env)
+    if args.insta360:
+        run(["/bin/bash", ROOT / "zixuan.yang-dev/sensor_hub/scripts/build_insta360.sh"], env=env)
     if args.voice:
         build_dir = Path(env.get("G1_VOICE_RUNTIME", ROOT / ".runtime/g1-voice")) / "build"
         sdk = env.get("UNITREE_SDK2_ROOT") or ROOT / ".runtime/third_party/unitree_sdk2"
@@ -129,7 +132,7 @@ def build(args):
         run(["cmake", "--build", build_dir, "-j2"], env=env)
 
 
-def start_cameras(setup, action):
+def check_capture_environment(setup):
     for path in (setup.mcp_python, setup.ros_python, setup.robot_interfaces_setup, setup.sensor_setup,
                  setup.navigation_setup, setup.dds_setup, setup.dds_config):
         if not Path(path).is_file():
@@ -140,7 +143,6 @@ def start_cameras(setup, action):
                  "astra-lightnav-old-g1-phone.service", "astra-lightnav-old-g1-bridge.service"):
         if active(unit):
             raise ValueError(f"{unit} is active; stop it through its owning launcher before starting Astra")
-    start_units(action, SENSORS, BRIDGE)
 
 
 def start_units(action, *units):
@@ -153,7 +155,8 @@ def start_units(action, *units):
 def start(setup, voice):
     if voice and not setup.voice_enabled:
         raise ValueError("Astra voice is not installed; rerun install with --with-voice")
-    start_cameras(setup, "restart")
+    check_capture_environment(setup)
+    start_units("restart", SENSORS, *((POCKET,) if setup.pocket_camera else ()), BRIDGE)
     start_units("restart", LOCALIZATION)
     if voice:
         unit_ctl("restart", VOICE)
@@ -163,6 +166,26 @@ def start_voice(setup):
     if not setup.voice_enabled:
         raise ValueError("Astra voice is not installed; rerun install with --with-voice")
     start_units("start", VOICE)
+
+
+def camera_command(setup, component, operation, mode=None):
+    if component == "pocket" and not setup.pocket_camera and operation == "start":
+        raise ValueError("No Pocket camera is selected; install with --pocket3 or --pocket4")
+    if component == "insta360":
+        unit = INSTA_OUTPUTS[mode]
+    else:
+        unit = POCKET if component == "pocket" else SENSORS
+    if operation == "status":
+        units = (unit, INSTA_CAPTURE) if component == "insta360" else (unit,)
+        return unit_ctl("show", *units, "-p", "Id", "-p", "ActiveState", "-p", "MainPID").returncode
+    if operation == "stop":
+        return unit_ctl("stop", unit).returncode
+    if component == "insta360" and not os.access(ROOT / ".runtime/insta360/bin/insta360_capture", os.X_OK):
+        raise ValueError("Insta360 SDK helper missing; run ./astra build --insta360")
+    check_capture_environment(setup)
+    start_units("restart", unit)
+    start_units("start", BRIDGE)
+    return 0
 
 
 def native(setup, *args, check=True):
@@ -196,7 +219,24 @@ def service(setup, component):
     if component == "sensors":
         board = setup.board
         env["SENSOR_HUB_REPLACE_EXISTING"] = "0"
-        exec_process(["/bin/bash", ROOT / board["sensor_launcher"], f"config:={setup.sensor_config}"], env)
+        exec_process(["/bin/bash", ROOT / board["sensor_launcher"], "external_pockets:=true",
+                      f"config:={setup.sensor_config}"], env)
+    elif component == "pocket" or component.startswith("insta360-"):
+        env["CYCLONEDDS_URI"] = "file://" + setup.dds_config
+        if component == "pocket":
+            if not setup.pocket_camera:
+                raise ValueError("No Pocket camera is selected in this deployment")
+            command = ["/usr/bin/python3", ROOT / "zixuan.yang-dev/sensor_hub/scripts/collection_process_guard.py",
+                       "--domain", str(setup.ros_domain), "--run-pocket", setup.pocket_camera,
+                       "--config", setup.sensor_config]
+        elif component == "insta360-capture":
+            command = [ROOT / ".runtime/insta360/bin/insta360_capture"]
+        else:
+            command = ["/usr/bin/python3", "-m", "sensor_hub.insta360_relay", component.split("-")[1]]
+        exec_enrolled("realtime-video", ["/bin/bash", "-c",
+                      'set -e; source "$1"; source "$2"; shift 2; exec "$@"',
+                      "astra", ROOT / "hiking_deploy_g1/setup_g1_foxy.sh",
+                      setup.sensor_setup, *command], env)
     elif component == "localization":
         env["CYCLONEDDS_URI"] = "file://" + setup.dds_config
         exec_enrolled("localization", ["/bin/bash", "-c",
@@ -300,10 +340,11 @@ def launch_realtime(setup, args):
 def parser():
     top = argparse.ArgumentParser(description=__doc__)
     commands = top.add_subparsers(dest="command", required=True,
-                                 metavar="{build,install,start,phone,voice,status,stop,logs,control,motion,mcp,call,lightnav,realtime,cpu}")
+                                 metavar="{build,install,start,phone,pocket,insta360,voice,status,stop,logs,control,motion,mcp,call,lightnav,realtime,cpu}")
     build_parser = commands.add_parser("build", help="build the Astra ROS packages")
     build_parser.add_argument("--profile", choices=PROFILES)
     build_parser.add_argument("--voice", action="store_true", help="also build the voice speaker helper")
+    build_parser.add_argument("--insta360", action="store_true", help="also build the Insta360 Jetson CameraSDK helper")
     installer = commands.add_parser("install", help="generate the selected board configuration and units")
     installer.add_argument("--profile", required=True, choices=PROFILES)
     installer.add_argument("--ros-domain")
@@ -322,11 +363,16 @@ def parser():
     installer.add_argument("--output-dir", type=Path)
     start_parser = commands.add_parser("start", help="start or replace camera capture and the Astra tool bridge")
     start_parser.add_argument("--voice", action="store_true")
-    for component, description in (("phone", "phone and configured auxiliary camera capture"),
-                                   ("voice", "local voice service")):
-        command = commands.add_parser(component, help=f"start {description}")
+    for component, description in (("phone", "chest phone capture"), ("pocket", "configured Pocket camera"),
+                                   ("voice", "local voice service"), ("insta360", "Insta360 camera capture")):
+        command = commands.add_parser(component, help=description)
+        if component == "insta360":
+            command.add_argument("mode", choices=INSTA_OUTPUTS, help="select independent image or video output")
         actions = command.add_subparsers(dest="operation", required=True)
         actions.add_parser("start", help=f"start {description}")
+        if component != "voice":
+            actions.add_parser("stop", help=f"stop {description}")
+            actions.add_parser("status", help=f"show {description} state")
     for name in ("status", "stop"):
         commands.add_parser(name)
     log_parser = commands.add_parser("logs")
@@ -346,11 +392,14 @@ def parser():
     commands.add_parser("call", help="run one JSON navigation tool call using a durable session")
     lightnav = commands.add_parser("lightnav", help="open a terminal session for direct LightNav navigation")
     lightnav.add_argument("--preview", action="store_true", help="infer and track on private motorless topics")
+    lightnav.add_argument("--source", choices=("phone", "insta360", "insta360_video"),
+                          help="preview camera; Insta360 returns model output in image view only")
+    lightnav.add_argument("--lens", choices=("left", "right"), help="half of the Insta360 dual-fisheye frame")
     lightnav.add_argument("--rounds", type=int, help="number of preview inferences")
     lightnav.add_argument("--instruction", help="non-interactive preview instruction")
     lightnav.add_argument("--output", type=Path, help="preview archive root")
     realtime = commands.add_parser("realtime", help="open a Doubao audio, video and navigation session")
-    realtime.add_argument("--source", default="phone", choices=("phone", "pocket3", "pocket4"))
+    realtime.add_argument("--source", default="phone", choices=("phone", "pocket3", "pocket4", "insta360"))
     realtime.add_argument("--api-key-file", type=Path)
     realtime.add_argument("--voice", help="Doubao voice ID")
     realtime_mode = realtime.add_mutually_exclusive_group()
@@ -364,7 +413,8 @@ def parser():
         internal = commands.add_parser(name)
         internal.add_argument("--state-file", type=Path, required=True)
         if name == "_service":
-            internal.add_argument("component", choices=("sensors", "bridge", "localization", "voice"))
+            internal.add_argument("component", choices=("sensors", "bridge", "localization", "voice", "pocket",
+                                                       "insta360-capture", "insta360-image", "insta360-video"))
     return top
 
 
@@ -391,8 +441,8 @@ def main(argv=None):
         select_profile(setup.profile)
         if args.command == "start":
             start(setup, args.voice)
-        elif args.command == "phone":
-            start_cameras(setup, "start")
+        elif args.command in ("phone", "pocket", "insta360"):
+            return camera_command(setup, args.command, args.operation, getattr(args, "mode", None))
         elif args.command == "voice":
             start_voice(setup)
         elif args.command == "status":
@@ -405,7 +455,7 @@ def main(argv=None):
                         "-n", "80", *options], check=False).returncode
         elif args.command == "stop":
             native(setup, "shutdown")
-            unit_ctl("stop", BRIDGE, *((VOICE,) if setup.voice_enabled else ()), SENSORS, LOCALIZATION)
+            unit_ctl("stop", *setup.units)
         elif args.command == "control":
             exec_process(["/bin/bash", ROOT / "hiking_deploy_g1/run_d435_cpp.sh",
                           "--interface", setup.sdk_interface, "--nodryrun"], setup.environment())
@@ -426,14 +476,15 @@ def main(argv=None):
                 if not overlay.is_file():
                     raise ValueError("Build this release with ./astra build before preview")
                 argsv = []
-                for flag, value in (("--rounds", args.rounds), ("--instruction", args.instruction), ("--output", args.output)):
+                for flag, value in (("--rounds", args.rounds), ("--instruction", args.instruction),
+                                    ("--output", args.output), ("--source", args.source), ("--lens", args.lens)):
                     if value is not None:
                         argsv.extend([flag, str(value)])
                 exec_enrolled("navigation", ["/bin/bash", "-c",
                               'set -e; source /opt/ros/foxy/setup.bash; source "$2"; source "$1"; shift 2; exec "$@"', "astra",
                               setup.dds_setup, overlay, setup.ros_python, "-m", "agent_harness.lightnav_preview", *argsv], env)
-            if args.rounds is not None or args.instruction is not None or args.output is not None:
-                raise ValueError("--rounds, --instruction and --output require --preview")
+            if any(value is not None for value in (args.rounds, args.instruction, args.output, args.source, args.lens)):
+                raise ValueError("--source, --lens, --rounds, --instruction and --output require --preview")
             launch_tool(setup, "lightnav")
         elif args.command == "realtime":
             launch_realtime(setup, args)

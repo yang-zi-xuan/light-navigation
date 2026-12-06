@@ -6,6 +6,7 @@ from unittest import TestCase
 
 from PIL import Image
 
+from agent_harness.lightnav_preview import fisheye_jpeg
 from agent_harness.lightnav_round import marked_jpeg, RoundArchive
 
 
@@ -24,6 +25,18 @@ class RoundTest(TestCase):
         green = out.getpixel((87, 25))
         self.assertGreater(orange[0], orange[2]+25)
         self.assertGreater(green[1], green[0]+20)
+
+    def test_insta360_uses_one_square_lens(self):
+        pair = Image.new("RGB", (96, 48), "red")
+        pair.paste("blue", (48, 0, 96, 48))
+        source = io.BytesIO()
+        pair.save(source, "JPEG")
+        for lens, channel in (("left", 0), ("right", 2)):
+            with Image.open(io.BytesIO(fisheye_jpeg(source.getvalue(), lens))) as image:
+                self.assertEqual(image.size, (48, 48))
+                self.assertGreater(image.getpixel((24, 24))[channel], 240)
+        with self.assertRaises(ValueError):
+            fisheye_jpeg(self.jpg, "left")
 
     def test_absent_or_wrong_geometry_leaves_scene_unmarked(self):
         for p in (None, dict(self.points, frame_size=[64,32]),

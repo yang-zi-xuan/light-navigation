@@ -10,6 +10,7 @@
     "dds_config_home": "cyclonedds_ws/cyclonedds.xml"
   },
   "g1-15": {
+    "default_pocket": "pocket4",
     "serial": "1421426022480",
     "sdk_interface": "eth0",
     "sensor_launcher": "run_g1_15_sensors.sh",

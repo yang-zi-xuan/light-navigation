@@ -21,7 +21,7 @@ from .archive_directories import _atomic_write, _safe_name, default_archive_dir,
 from .decision_journal import default_log_dir, task_directory
 
 
-SOURCES = frozenset({"phone", "phone_hd", "pocket3", "pocket3_hd", "pocket4", "pocket4_hd", "color", "depth"})
+SOURCES = frozenset({"phone", "phone_hd", "pocket3", "pocket3_hd", "pocket4", "pocket4_hd", "color", "depth", "insta360", "insta360_video"})
 IMAGE_FORMATS = {"image/jpeg": (".jpg", "JPEG"), "image/png": (".png", "PNG")}
 OBSERVATION_TOOL = "navigation_observe"
 

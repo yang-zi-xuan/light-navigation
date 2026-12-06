@@ -46,7 +46,8 @@ def _finite(value):
 
 class LightNavSession:
     """One WebSocket and one model episode, shared by the bridge and previews."""
-    def __init__(self, url=None, timeout=8.0, *, connector=None):
+    def __init__(self, url=None, timeout=8.0, *, connector=None, camera="pinhole"):
+        self.camera = camera
         self.url = url or os.environ.get("LIGHTNAV_WS_URL", "ws://127.0.0.1:18050")
         self.timeout = timeout
         self.connector = connector
@@ -76,7 +77,7 @@ class LightNavSession:
             if (login.get("task") != "vlnce" or self.horizon != HORIZON or
                     not _finite(self.waypoint_dt_s) or self.waypoint_dt_s <= 0):
                 raise ValueError("unsupported LightNav episode parameters")
-            self._exchange("reset", {"camera": "pinhole"})
+            self._exchange("reset", {"camera": self.camera})
             return self
         except BaseException:
             try:

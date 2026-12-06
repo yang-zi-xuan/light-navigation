@@ -28,10 +28,13 @@ def _load_config(context):
     if not isinstance(config, dict):
         raise RuntimeError("sensor_hub config root must be a mapping")
     validate_config(config)
+    external_pockets = LaunchConfiguration("external_pockets").perform(context).lower() == "true"
     actions = [LogInfo(msg="sensor_hub config: " + config_path)]
 
     driver_actions = {}
     for name, spec in (config.get("drivers", {}) or {}).items():
+        if external_pockets and name in ("pocket3", "pocket4"):
+            continue
         if not isinstance(spec, dict) or not spec.get("enabled", False):
             continue
         command = spec.get("command", [])
@@ -76,6 +79,8 @@ def _load_config(context):
         "odometry_node": {"odometry"},
     }
     for name, executable, driver_key, default_required in node_specs:
+        if external_pockets and driver_key in ("pocket3", "pocket4"):
+            continue
         driver_spec = (config.get("drivers", {}) or {}).get(driver_key, {}) if driver_key else {}
         if driver_key and isinstance(driver_spec, dict) and not driver_spec.get("enabled", True):
             actions.append(LogInfo(msg="Skipping disabled sensor group: " + driver_key))
@@ -152,5 +157,7 @@ def _load_config(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("config", default_value="", description="Path to sensors.yaml"),
+        DeclareLaunchArgument("external_pockets", default_value="false", choices=["true", "false"],
+                              description="A separate service owns Pocket capture"),
         OpaqueFunction(function=_load_config),
     ])

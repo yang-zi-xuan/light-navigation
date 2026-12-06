@@ -5,8 +5,9 @@ import hashlib
 import json
 import time
 import unittest
+from unittest.mock import patch
 
-from agent_harness.realtime import Session, catalogue
+from agent_harness.realtime import Session, catalogue, main
 from agent_harness.realtime_video import VideoFrame
 from agent_harness.codex_runtime import RobotRuntime
 
@@ -164,6 +165,63 @@ class Video:
     async def read(self, source):
         self.read_sources.append(source)
         return self.current.get(source)
+
+
+class Insta360CliTests(unittest.TestCase):
+    def test_realtime_initial_source_uses_video_capture(self):
+        async def run(args, key, sources):
+            session = Session(Socket(), Runtime(), Audio(), Video(), source=args.source, sources=sources)
+            self.assertIn("insta360_video", session.tools)
+            self.assertEqual(session.source, "insta360_video")
+            return 0
+        with patch("agent_harness.realtime._read_key", return_value="test"), patch("agent_harness.realtime._run", run):
+            self.assertEqual(main(["--source", "insta360"]), 0)
+
+
+class Insta360RealtimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_initial_insta360_stream_needs_only_video_capture(self):
+        socket, video = Socket(), Video()
+        video.current["insta360_video"] = frame("insta360_video", 281, b"native live JPEG")
+        shutdown = asyncio.Event()
+        session = Session(socket, Runtime(), Audio(socket), video, source="insta360",
+                          sources=("phone", "insta360", "insta360_video"), video_interval=.015)
+        task = asyncio.create_task(session.run(shutdown))
+        try:
+            await socket.video_frame(video.current["insta360_video"])
+            self.assertEqual(video.read_sources[0], "insta360_video")
+            self.assertNotIn("insta360", video.read_sources)
+            socket.call("still", "navigation_observe", source="insta360")
+            self.assertEqual((await socket.result("still"))["error"], "camera_unavailable")
+        finally:
+            shutdown.set()
+            await asyncio.wait_for(task, timeout=2)
+
+    async def test_video_switch_uses_live_capture_and_stills_use_the_other_input(self):
+        socket, runtime, video = Socket(), Runtime(), Video()
+        video.current["insta360"] = frame("insta360", 201, b"still")
+        shutdown = asyncio.Event()
+        session = Session(socket, runtime, Audio(socket), video,
+                          sources=("phone", "insta360", "insta360_video"), video_interval=.02)
+        task = asyncio.create_task(session.run(shutdown))
+        try:
+            await socket.video_frame(video.current["phone"])
+            socket.call("offline", "insta360_video", enabled=True)
+            self.assertEqual((await socket.result("offline"))["active_source"], "phone")
+            socket.call("photo", "navigation_observe", source="insta360")
+            self.assertEqual((await socket.result("photo"))["source"], "insta360")
+            self.assertEqual(session.source, "phone")
+            video.current["insta360_video"] = frame("insta360_video", 300, b"video one")
+            socket.transcribe("switch", "请切到影石相机。")
+            await socket.video_frame(video.current["insta360_video"])
+            video.current["insta360_video"] = frame("insta360_video", 301, b"video two")
+            await socket.video_frame(video.current["insta360_video"])
+            video.current["phone"] = frame("phone", 400, b"phone again")
+            socket.transcribe("back", "切回手机")
+            await socket.video_frame(video.current["phone"])
+            self.assertEqual(session.source, "phone")
+        finally:
+            shutdown.set()
+            await asyncio.wait_for(task, timeout=2)
 
 
 class Pocket3RealtimeTests(unittest.IsolatedAsyncioTestCase):

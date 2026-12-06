@@ -167,6 +167,8 @@ def check_fusion_start(processes, domain, root, selected):
         if classify(process) != 'launch':
             continue
         _, args = entrypoint(process.argv)
+        if 'external_pockets:=true' in args:
+            continue
         config = next((value[8:] for value in reversed(args) if value.startswith('config:=')), '')
         try:
             path = Path(process.cwd) / (config or 'sensor_hub/config/sensors.yaml')
@@ -184,12 +186,12 @@ def check_collection_start(processes, domain, config):
             continue
         reserved.update(fusion_selection(process)[1])
         camera = pocket_node(process)
-        if camera and process.fusion_pocket_root:
+        if camera and (process.fusion_pocket_root or process.user_service == 'astra-pocket.service'):
             reserved.add(camera)
     if reserved:
         conflict = reserved & configured_pockets(config)
         if conflict:
-            raise RuntimeError('Pocket 已由融合控制采集，请使用手机单采入口或先停止融合实例：'
+            raise RuntimeError('Pocket 已由其他入口采集，请使用手机单采入口或先停止原入口：'
                                + ', '.join(sorted(conflict)))
 
 
@@ -260,7 +262,7 @@ def select_targets(processes, uid, protected, domain):
         role = classify(process)
         if not role or pid in protected:
             continue
-        if process.fusion_pocket_root and pocket_node(process):
+        if (process.fusion_pocket_root or process.user_service == 'astra-pocket.service') and pocket_node(process):
             continue
         source_domain = process.domain
         if role == 'launch':
@@ -413,8 +415,25 @@ def main():
     parser.add_argument('--config')
     parser.add_argument('--check-only', action='store_true')
     parser.add_argument('--check-fusion', nargs='+', metavar='ROOT_OR_POCKET')
+    parser.add_argument('--external-pockets', action='store_true')
+    parser.add_argument('--run-pocket', choices=sorted(POCKETS))
     args = parser.parse_args()
     try:
+        if args.run_pocket:
+            import fcntl
+            from ament_index_python.packages import get_package_prefix
+            if not args.config:
+                parser.error('--run-pocket requires --config')
+            runtime = Path(os.environ.get('XDG_RUNTIME_DIR', '/tmp')) / ('sensor-hub-' + str(os.getuid()))
+            runtime.mkdir(mode=0o700, exist_ok=True)
+            with (runtime / ('start-' + args.domain + '.lock')).open('a') as transition:
+                fcntl.flock(transition, fcntl.LOCK_EX)
+                try:
+                    check_fusion_start(scan_processes(), args.domain, None, {args.run_pocket})
+                except RuntimeError as error:
+                    parser.exit(73, str(error) + '\n')
+                executable = Path(get_package_prefix('sensor_hub')) / 'lib/sensor_hub' / (args.run_pocket + '_node')
+                os.execv(str(executable), [str(executable), '--config', args.config])
         processes = scan_processes()
         if args.check_fusion:
             root, *selected = args.check_fusion
@@ -422,7 +441,7 @@ def main():
                 parser.error('--check-fusion requires a workspace and pocket3 and/or pocket4')
             check_fusion_start(processes, args.domain, str(Path(root).resolve()), set(selected))
             return
-        if args.config:
+        if args.config and not args.external_pockets:
             check_collection_start(processes, args.domain, args.config)
         if args.check_only:
             return

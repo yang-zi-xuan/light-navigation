@@ -47,8 +47,10 @@ for argument in "$@"; do
 done
 
 CONFIG_PATH="$ROOT_DIR/sensor_hub/config/sensors.yaml"
+external_pockets=false
 for argument in "$@"; do
     [[ "$argument" != config:=* ]] || CONFIG_PATH="${argument#config:=}"
+    [[ "$argument" != external_pockets:=* ]] || external_pockets="${argument#external_pockets:=}"
 done
 if [[ "${SENSOR_HUB_REPLACE_EXISTING:-0}" == 1 ]]; then
     # Validate the selected YAML before touching a healthy collection instance.
@@ -74,6 +76,9 @@ if ! flock -w 30 8; then
     exit 73
 fi
 GUARD_FLAGS=(--domain "$ROS_DOMAIN_ID" --config "$CONFIG_PATH")
+if [[ "$external_pockets" == true ]]; then
+    GUARD_FLAGS+=(--external-pockets)
+fi
 if [[ "${SENSOR_HUB_REPLACE_EXISTING:-0}" == 0 ]]; then
     GUARD_FLAGS+=(--check-only)
 fi

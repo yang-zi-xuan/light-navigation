@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import lru_cache
 import math
 import os
 import re
@@ -99,6 +100,43 @@ def gdp_header(raw):
     return struct.unpack_from(">HIQ",raw,4)
 
 
+@lru_cache(maxsize=1)
+def jetson_video_available():
+    if not Path("/etc/nv_tegra_release").is_file():
+        return False
+    if not all(os.access(device, os.R_OK | os.W_OK) for device in ("/dev/nvhost-nvdec", "/dev/nvhost-vic")):
+        return False
+    try:
+        return all(subprocess.run(["gst-inspect-1.0", element], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=3).returncode == 0
+                   for element in ("nvv4l2decoder", "nvvidconv"))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def decoder_command(source, width, height, fps, read_fps, data_fd, *, hardware):
+    # VIC on JetPack 5 can emit a correctly sized, corrupt BGRx buffer when
+    # the 4:2:0 resize target has an odd dimension.
+    hardware = hardware and not (width % 2 or height % 2)
+    gst = ["gst-launch-1.0", "-q", "filesrc", f"location={source}", "!", "matroskademux",
+           "!", "h264parse", "!", "nvv4l2decoder" if hardware else "avdec_h264"]
+    memory_caps = "video/x-raw(memory:NVMM)" if hardware else "video/x-raw"
+    if read_fps is not None:
+        # scrcpy may omit Matroska's nominal rate. capssetter leaves PTS
+        # intact and drop-only discards whole frames without inventing any.
+        gst += ["!", "capssetter", f"caps={memory_caps},framerate={fps}/1", "!", "videorate",
+                "drop-only=true", "!", f"{memory_caps},framerate={read_fps}/1"]
+    if hardware:
+        # VIC scales and converts in one pass, then exports to system memory.
+        # The remaining CPU conversion just packs BGRx into OpenCV's 3-channel BGR.
+        gst += ["!", "nvvidconv", "compute-hw=2", "!", f"video/x-raw,format=BGRx,width={width},height={height}"]
+    else:
+        gst += ["!", "videoscale"]
+    return gst + ["!", "videoconvert", "!", f"video/x-raw,format=BGR,width={width},height={height}",
+                  "!", "queue", "leaky=downstream", "max-size-buffers=1", "max-size-bytes=0", "max-size-time=0",
+                  "!", "gdppay", "crc-header=false", "!", "fdsink", f"fd={data_fd}", "sync=false"]
+
+
 class ScrcpyCamera:
     """Expose scrcpy camera frames as OpenCV BGR arrays."""
 
@@ -157,6 +195,7 @@ class ScrcpyCamera:
         self._tempdir: Optional[tempfile.TemporaryDirectory] = None
         self._scrcpy: Optional[subprocess.Popen] = None
         self._gst: Optional[subprocess.Popen] = None
+        self._gdp_stream = None
 
     @staticmethod
     def _find_device(serial: Optional[str] = None) -> str:
@@ -232,39 +271,31 @@ class ScrcpyCamera:
             args.append(f"--camera-facing={self.facing}")
         # Inherit stderr: an unread PIPE can itself stop a long-running capture.
         self._scrcpy = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL)
-        gst = [
-            "gst-launch-1.0", "-q", "filesrc", f"location={fifo}", "!", "matroskademux", "!", "h264parse", "!",
-            "avdec_h264",
-        ]
-        if self.read_fps is not None:
-            # Keep draining encoded input; only drop complete decoded frames.
-            # drop-only prevents manufacturing duplicates when the input stalls.
-            # scrcpy may omit the nominal rate in Matroska. Advertise the
-            # requested capture rate without changing frame timestamps, so
-            # drop-only negotiation works with the robot's GStreamer 1.16.
-            gst += ["!", "capssetter", f"caps=video/x-raw,framerate={self.fps}/1",
-                    "!", "videorate", "drop-only=true", "!", f"video/x-raw,framerate={self.read_fps}/1"]
-        gst += ["!", "videoscale", "!", "videoconvert", "!",
-                f"video/x-raw,format=BGR,width={self.width},height={self.height}",
-                "!", "queue", "leaky=downstream", "max-size-buffers=1",
-                "max-size-bytes=0", "max-size-time=0", "!", "gdppay", "crc-header=false",
-                "!", "fdsink", "fd=1", "sync=false"]
         gst_env = env.copy()
         if not self.gst_debug:
             gst_env["GST_DEBUG"] = "0"
-        self._gst = subprocess.Popen(gst, env=gst_env, stdout=subprocess.PIPE, bufsize=0)
+        # Some Jetson plugins print messages on stdout, including at EOS. Give
+        # fdsink its own pipe; stdout/stderr are ordinary service diagnostics.
+        reader, writer = os.pipe()
+        self._gdp_stream = os.fdopen(reader, "rb", buffering=0)
+        try:
+            gst = decoder_command(fifo, self.width, self.height, self.fps, self.read_fps, writer,
+                                  hardware=jetson_video_available())
+            self._gst = subprocess.Popen(gst, env=gst_env, pass_fds=(writer,), stdout=sys.stderr)
+        finally:
+            os.close(writer)
 
     def frames(self) -> Iterator["object"]:
         if self._stopping():
             return
-        if self._gst is None or self._gst.stdout is None:
+        if self._gst is None or self._gdp_stream is None:
             self.start()
         with self._process_lock:
             gst, scrcpy = self._gst, self._scrcpy
             if self._stopping():
                 return
-            assert gst is not None and gst.stdout is not None
-            descriptor = gst.stdout.fileno()
+            assert gst is not None and self._gdp_stream is not None
+            descriptor = self._gdp_stream.fileno()
             os.set_blocking(descriptor, False)
         row_bytes = self.width * 3
         # GStreamer's packed BGR rows are aligned to four bytes. For widths
@@ -367,6 +398,9 @@ class ScrcpyCamera:
                     for stream in (process.stdin, process.stdout, process.stderr):
                         if stream is not None:
                             stream.close()
+            if self._gdp_stream is not None:
+                self._gdp_stream.close()
+                self._gdp_stream = None
             if self._tempdir is not None:
                 self._tempdir.cleanup()
                 self._tempdir = None

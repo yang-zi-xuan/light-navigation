@@ -401,6 +401,9 @@ def main():
         pocket4_image_hd_topic=cfg.pocket4_image_hd_topic,
         pocket4_image_hd_jpeg_quality=cfg.pocket4_image_hd_jpeg_quality,
         pocket4_image_hd_freshness_ms=cfg.pocket4_image_hd_freshness_ms,
+        insta360_image_topic=cfg.insta360_image_topic,
+        insta360_video_topic=cfg.insta360_video_topic,
+        insta360_freshness_ms=cfg.insta360_freshness_ms,
         navigation_observation_only=True,
     )
     # Initialization failure affects only archive metadata.
