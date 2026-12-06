@@ -10,14 +10,13 @@ import sys
 import uuid
 
 from .codex_runtime import RobotRuntime
-from .codex_tools import NAVIGATION_IMAGE_SOURCES
 
 
 HELP = (
     "输入导航指令后回车。/status 查看状态，/query [请求ID] 查询回执，"
     "/watch [请求ID] 跟踪进度，/stop 停止本会话，/exit 退出。"
 )
-WATCH_END_STATES = {"completed", "prediction_failed", "stopped", "stop_unconfirmed", "superseded"}
+WATCH_END_STATES = {"completed", "prediction_failed", "stopped", "stop_unconfirmed", "superseded", "interrupted", "execution_failed"}
 
 
 def show(output, label, receipt):
@@ -54,24 +53,12 @@ async def watch_request(runtime, request_id, output, shutdown):
             continue
 
 
-async def submit(runtime, instruction, output, shutdown, camera_source):
+async def submit(runtime, instruction, output):
     input_id = uuid.uuid4().hex
-    runtime.emit("lightnav.console.input", input_id=input_id, instruction=instruction, camera_source=camera_source)
+    runtime.emit("lightnav.console.input", input_id=input_id, instruction=instruction, camera_source="phone")
     result = {"outcome": "interrupted"}
     try:
-        observed, _ = await runtime.call("navigation_observe", {"sources": [camera_source]}, input_id=input_id)
-        if shutdown.is_set():
-            return None
-        observation = next(iter(observed.get("observations", ())), {})
-        token = observation.get("observation_token")
-        if not observed.get("ok") or not token:
-            cause = (observation.get("navigation_observation_error") or observation.get("error")
-                     or observed.get("error") or "camera_observation_unavailable")
-            result.update(outcome="no_frame", reason=cause)
-            output(f"相机 {camera_source} 当前没有可提交的画面（{cause}）。")
-            return None
-        receipt, _ = await runtime.call("navigation_submit", {"instruction": instruction, "observation_tokens": [token]},
-                                        input_id=input_id)
+        receipt, _ = await runtime.call("navigation_submit", {"instruction": instruction}, input_id=input_id)
         if receipt.get("accepted"):
             request_id = receipt.get("request_id")
             result.update(outcome="accepted", request_id=request_id)
@@ -86,8 +73,8 @@ async def submit(runtime, instruction, output, shutdown, camera_source):
         runtime.emit("lightnav.console.result", input_id=input_id, **result)
 
 
-async def run_console(runtime, read_line, output, shutdown, camera_source="phone"):
-    output(f"LightNav 0.5 直接导航 · 相机 {camera_source}")
+async def run_console(runtime, read_line, output, shutdown):
+    output("LightNav 0.5 连续导航 · 胸前手机")
     output(HELP)
     latest_request = None
     stopped = True
@@ -100,7 +87,7 @@ async def run_console(runtime, read_line, output, shutdown, camera_source="phone
             if not instruction:
                 continue
             if not instruction.startswith("/"):
-                accepted = await submit(runtime, instruction, output, shutdown, camera_source)
+                accepted = await submit(runtime, instruction, output)
                 latest_request = accepted or latest_request
                 continue
 
@@ -136,7 +123,7 @@ async def run_console(runtime, read_line, output, shutdown, camera_source="phone
     return 0 if stopped else 1
 
 
-async def stdio_console(camera_source):
+async def stdio_console():
     loop = asyncio.get_running_loop()
     shutdown = asyncio.Event()
     signals = (signal.SIGINT, signal.SIGTERM)
@@ -174,9 +161,9 @@ async def stdio_console(camera_source):
                     return (await reader.readline()).decode(stdin.encoding or "utf-8", errors="replace")
 
                 return await run_console(RobotRuntime(**runtime_options), read_line,
-                                         lambda line: print(line, flush=True), shutdown, camera_source)
+                                         lambda line: print(line, flush=True), shutdown)
         return await run_console(RobotRuntime(**runtime_options), read_line,
-                                 lambda line: print(line, flush=True), shutdown, camera_source)
+                                 lambda line: print(line, flush=True), shutdown)
     finally:
         if transport is not None:
             transport.close()
@@ -186,10 +173,8 @@ async def stdio_console(camera_source):
 
 def main():
     parser = argparse.ArgumentParser(description="LightNav 0.5 直接导航")
-    parser.add_argument("--source", choices=NAVIGATION_IMAGE_SOURCES, default="phone",
-                        help="用于 LightNav 推理的 RGB 相机来源")
-    args = parser.parse_args()
-    sys.exit(asyncio.run(stdio_console(args.source)))
+    parser.parse_args()
+    sys.exit(asyncio.run(stdio_console()))
 
 
 if __name__ == "__main__":

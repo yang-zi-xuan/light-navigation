@@ -1,6 +1,7 @@
 """HD/ordinary channels share one original frame and never use image buffers."""
 import json
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,6 +36,11 @@ def publisher_node(standard=True):
 
 def test_original_hd_pixels_and_downsampled_pixels_have_the_same_stamp():
     node, ordinary, hd, ordinary_info, hd_info = publisher_node()
+    now=time.time_ns()
+    sample=now-90000000
+    node._frame_timing={"capture_unix_ns":sample, "state":"mapped"}
+    node.get_clock=lambda:SimpleNamespace(now=lambda:SimpleNamespace(
+        to_msg=lambda:Time(sec=now//1000000000,nanosec=now%1000000000)))
     frame = np.arange(1280*720*3, dtype=np.uint8).reshape((720,1280,3))
     expected_hd = frame.tobytes()
     expected_ordinary = cv2.resize(frame, (640,360), interpolation=cv2.INTER_AREA).tobytes()
@@ -46,6 +52,7 @@ def test_original_hd_pixels_and_downsampled_pixels_have_the_same_stamp():
     assert (large.width,large.height,large.step)==(1280,720,3840)
     assert bytes(large.data)==expected_hd and bytes(small.data)==expected_ordinary
     assert small.header.stamp==large.header.stamp==ordinary_info[0].header.stamp==hd_info[0].header.stamp
+    assert small.header.stamp.sec*1000000000+small.header.stamp.nanosec==sample
     assert (hd_info[0].width,hd_info[0].height)==(1280,720)
     assert node._published_count==node._hd_published_count==1
 

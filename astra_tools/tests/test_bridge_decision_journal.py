@@ -40,8 +40,7 @@ class Journal:
 class BridgeJournalTests(unittest.TestCase):
     def test_motion_rpc_logs_public_identity_result_and_timings(self):
         journal = Journal()
-        arguments = {"op": "lightnav_navigate", "owner_id": "owner-one", "instruction": "向前走",
-                     "observation_token": "view-one"}
+        arguments = {"op": "lightnav_navigate", "owner_id": "owner-one", "instruction": "向前走"}
         result = {"ok": True, "accepted": True, "request_id": "request-one"}
         payload = {**arguments, "authorization": "request-secret", "x": 2}
         receipt = {**result, "internal_detail": "reply-secret"}

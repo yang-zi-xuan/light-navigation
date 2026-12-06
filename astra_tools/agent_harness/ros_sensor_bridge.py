@@ -19,7 +19,7 @@ from .ros_subscribers import RosSensorNode, ROS_AVAILABLE, SingleThreadedExecuto
 
 ENDPOINT = bridge_endpoint()
 
-MOTION_WRITES = frozenset({"lightnav_navigate", "lightnav_stop", "netnav_navigate", "netnav_turn"})
+MOTION_WRITES = frozenset({"lightnav_navigate", "lightnav_stop"})
 MOTION_OPS = MOTION_WRITES | {"lightnav_status", "lightnav_query"}
 PREVIEW_OP = "netnav_preview"
 GIMBAL_WRITE = "pocket_set_view"
@@ -33,11 +33,9 @@ LOGGED_OPS = MOTION_WRITES | CAMERA_READS | {"archive_information"} | GIMBAL_WRI
 TASK_LOGGED_OPS = LOGGED_OPS | {"lightnav_status", "lightnav_query", "snapshot"}
 _TASK_FIELDS = ("task_id", "task_started_at_ns", "owner_id", "source", "call_id")
 _MOTION_ARGUMENTS = {
-    "lightnav_navigate": ("op", "owner_id", "instruction", "observation_token"),
+    "lightnav_navigate": ("op", "owner_id", "instruction"),
     "lightnav_stop": ("op", "owner_id", "reason", "close_session"),
     "lightnav_query": ("op", "owner_id", "request_id"),
-    "netnav_navigate": ("op", "owner_id", "instruction", "frame_id", "camera_source", "capture_stamp_ns"),
-    "netnav_turn": ("op", "owner_id", "angle_deg"),
     **{operation: ("op", *GIMBAL_AXES) for operation in GIMBAL_WRITES},
 }
 _RESULT_FIELDS = ("ok", "error", "exception")
@@ -48,12 +46,11 @@ _CAMERA_FIELDS = _RESULT_FIELDS + ("sensor", "device", "topic", "snapshot_id", "
     "stamp_ns", "stamp_basis", "capture_stamp_ns", "receive_time_ns", "sequence", "age_ms", "source_age_ms",
     "width", "height", "jpeg_width", "jpeg_height", "encoding", "mime_type", "freshness_limit_ms",
     "fresh", "available", "connected", "valid", "pan_deg",
-    "tilt_deg", "zoom_ratio", "observation_token", "navigation_observation_error")
+    "tilt_deg", "zoom_ratio")
 _MOTION_FIELDS = _RESULT_FIELDS + ("accepted", "cancelled", "stopped", "state", "request_id",
-    "sequence", "reason", "command_outcome_unknown", "turn_completed_stamp_ns")
-_STATUS_FIELDS = _RESULT_FIELDS + ("model", "state", "camera_frames", "camera_window_size", "camera_source",
-    "multiview_available", "multiview_max_sync_skew_ns", "execution_mode", "active_request_id",
-    "tracking_request_id", "submitted_request_id", "inference_request_id", "model_state")
+    "sequence", "reason", "command_outcome_unknown")
+_STATUS_FIELDS = _RESULT_FIELDS + ("camera_source", "latest_capture_stamp_ns", "execution_mode",
+                                  "active_request_id", "submitted_request_id")
 
 
 class _RpcRequest(NamedTuple):
@@ -110,9 +107,6 @@ def _logged_arguments(request):
         return {"op": request.operation, **_archive_metadata(request.payload, _ARCHIVE_ARGUMENT_FIELDS, _IMAGE_FIELDS)}
     if request.operation in _MOTION_ARGUMENTS:
         arguments = _metadata(request.payload, _MOTION_ARGUMENTS[request.operation])
-        tokens = request.payload.get("observation_tokens")
-        if request.operation == "lightnav_navigate" and isinstance(tokens, list):
-            arguments["observation_tokens"] = [token for token in tokens[:32] if isinstance(token, str)]
         return arguments
     return request.operation
 
@@ -137,11 +131,6 @@ def _logged_result(operation, response):
         return result
     if operation == "lightnav_status":
         result = _metadata(response, _STATUS_FIELDS)
-        for key in ("camera_sources", "multiview_sources"):
-            if isinstance(response.get(key), list):
-                result[key] = [value for value in response[key][:32] if isinstance(value, str)]
-        result["inference_error_present"] = bool(response.get("inference_error"))
-        result["multiview_config_error_present"] = bool(response.get("multiview_config_error"))
         return result
     if operation == "archive_information":
         result = _metadata(response, _RESULT_FIELDS)
@@ -224,13 +213,10 @@ def dispatch_request(request, node, navigation, pocket3, cfg):
                 pan = state.get("pan_deg")
                 if state.get("ok") and isinstance(pan, (float, int)):
                     frame["view_heading"] = {"body_bearing_deg": pan}
-        if payload and payload.get("media") is True:
-            if frame.get("ok"):
-                capture = image_capture_stamp(frame)
-                if capture is not None:
-                    frame["capture_stamp_ns"] = capture
-            return frame
-        return navigation.bind_frame(source, frame) if navigation is not None else frame
+        capture = image_capture_stamp(frame)
+        if capture is not None:
+            frame["capture_stamp_ns"] = capture
+        return frame
     if operation == "pocket3_state":
         return pocket3.state()
     if operation == "pocket4_state":
@@ -342,7 +328,6 @@ def serve_requests(socket, executor_thread, node, navigation, pocket3, cfg, ros_
     readers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bridge-read")
     commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-command")
     gimbal = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-gimbal")
-    preview = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-preview")
     pending = {}
     try:
         while ros_ok():
@@ -368,8 +353,6 @@ def serve_requests(socket, executor_thread, node, navigation, pocket3, cfg, ros_
                     pool = readers
                 elif request.operation in GIMBAL_WRITES:
                     pool = gimbal
-                elif request.operation == PREVIEW_OP:
-                    pool = preview
                 else:
                     pool = commands
                 future = pool.submit(encode_response, request, node, navigation, pocket3, cfg, received_ns)
@@ -382,7 +365,6 @@ def serve_requests(socket, executor_thread, node, navigation, pocket3, cfg, ros_
         readers.shutdown(wait=True)
         commands.shutdown(wait=True)
         gimbal.shutdown(wait=True)
-        preview.shutdown(wait=True)
 
 
 def main():
@@ -440,7 +422,6 @@ def main():
     from .lightnav_ros import LightNavRosBridge
     navigation = LightNavRosBridge(node)
     node.lightnav_frame = navigation.add_frame
-    node.create_timer(0.1, navigation.poll_color_frame)
     pocket3 = Pocket3Controller(node, cfg)
     node.pocket4 = Pocket4Controller(node, cfg)
     executor = SingleThreadedExecutor()

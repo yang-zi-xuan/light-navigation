@@ -388,7 +388,7 @@ class JournalTests(unittest.TestCase):
         journal = self.journal()
         self.assertTrue(journal.emit("tool.completed", call_id="one",
             arguments={"reason": "向南门前进", "authorization": "Bearer confidential", "api_key": "SECRET",
-                       "observation_token": "public-view-binding", "access_token": "ACCESS-CREDENTIAL",
+                       "request_id": "public-request-id", "access_token": "ACCESS-CREDENTIAL",
                        "refresh_token": "REFRESH-CREDENTIAL", "id_token": "ID-CREDENTIAL", "token": "GENERIC-CREDENTIAL"},
             result={"snapshot_id": "picture-1", "image_base64": "PIXELS" * 10000,
                     "images": [{"mime_type": "image/png", "data": "ENCODED-IMAGE"}],
@@ -402,7 +402,7 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(row["result"]["snapshot_id"], "picture-1")
         self.assertEqual(row["result"]["information_archive"]["record_path"], "/test/image.json")
         self.assertEqual(row["arguments"]["reason"], "向南门前进")
-        self.assertEqual(row["arguments"]["observation_token"], "public-view-binding")
+        self.assertEqual(row["arguments"]["request_id"], "public-request-id")
         self.assertTrue(row["truncated"])
         self.assertTrue(row["sanitization"]["omitted_fields"])
         self.assertLessEqual(next(self.root.glob("*.jsonl")).stat().st_size, MAX_EVENT_BYTES)

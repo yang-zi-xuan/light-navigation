@@ -64,7 +64,7 @@ class FakeTree(unittest.TestCase):
         path.mkdir(exist_ok=True)
         for name, value in {'cpu.shares': shares, 'cpu.cfs_quota_us': -1,
                             'cpu.cfs_period_us': 100000, 'cpuacct.usage': 0,
-                            'cgroup.procs': ''}.items():
+                            'cgroup.procs': '', 'tasks': ''}.items():
             (path / name).write_text(str(value) + '\n')
 
     def write_stat(self, directory, pid, start):
@@ -246,18 +246,20 @@ class GroupTests(FakeTree):
             with self.assertRaises(scheduler.SchedulerError):
                 self.groups.validate()
 
-    def test_prepare_delegates_only_shares_and_procs(self):
+    def test_prepare_delegates_processes_and_shares_plus_background_log_threads(self):
         with mock.patch.object(scheduler.os, 'geteuid', return_value=0), mock.patch.object(scheduler.os, 'chown') as chown:
             self.groups.prepare()
         delegated = [Path(call.args[0]).name for call in chown.call_args_list
                      if call.args[1] == self.config['uid']]
         self.assertEqual(delegated.count('cpu.shares'), len(scheduler.NORMAL))
         self.assertEqual(delegated.count('cgroup.procs'), len(scheduler.NORMAL))
-        self.assertEqual(set(delegated), {'cpu.shares', 'cgroup.procs'})
+        user_paths = [Path(call.args[0]) for call in chown.call_args_list if call.args[1] == self.config['uid']]
+        self.assertEqual([path for path in user_paths if path.name == 'tasks'], [self.groups.root / 'background/tasks'])
+        self.assertEqual(set(delegated), {'cpu.shares', 'cgroup.procs', 'tasks'})
 
     def test_profile_preserves_sensor_and_control_weights_and_unlimited_quotas(self):
-        normal = {'control': 8192, 'critical-sensors': 4096, 'realtime-audio': 4096,
-                  'navigation': 2048, 'phone': 1024, 'realtime-video': 1024, 'background': 512}
+        normal = {'control': 8192, 'localization': 4096, 'critical-sensors': 4096, 'realtime-audio': 4096,
+                  'navigation': 2048, 'phone': 2048, 'realtime-video': 1024, 'background': 512}
         self.assertEqual(scheduler.NORMAL, normal)
         self.groups.set_profile('pressure')
         for role, shares in dict(normal, background=128).items():
@@ -505,7 +507,7 @@ class CommandTests(unittest.TestCase):
         self.assertFalse(result['enrollment_ready'])
         self.assertFalse(result['daemon_fresh'])
         self.assertEqual(result['policy'], 'nice_fallback')
-        self.assertEqual(result['nice_minimums'], {'control': 0, 'critical-sensors': 0,
+        self.assertEqual(result['nice_minimums'], {'control': 0, 'localization': 0, 'critical-sensors': 0,
                                                  'navigation': 0, 'phone': 0, 'realtime-audio': 0,
                                                  'realtime-video': 4, 'background': 8})
         self.assertEqual(result['cpu_sample'], sample)

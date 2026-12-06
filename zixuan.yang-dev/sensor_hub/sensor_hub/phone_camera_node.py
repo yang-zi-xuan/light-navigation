@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from array import array
+import json
 import os
 import sys
 import threading
@@ -15,6 +16,8 @@ import rclpy
 from diagnostic_msgs.msg import DiagnosticStatus
 from rclpy.node import Node
 from sensor_msgs.msg import CameraInfo, Image
+from builtin_interfaces.msg import Time
+from std_msgs.msg import String
 
 from .config import active_streams, get_section, repo_root
 from .node_utils import StatusPublisher, declare_config, qos_profile, status_values
@@ -56,6 +59,9 @@ class PhoneCameraNode(Node):
         self.hd_image_pub = self.create_publisher(Image, "/sensors/phone/image_hd_raw", qos_profile(hd_qos)) if self.hd_enabled else None
         self.hd_info_pub = self.create_publisher(CameraInfo, "/sensors/phone/camera_info_hd", 10) if self.hd_enabled else None
         self.status = StatusPublisher(self, "sensor_hub/phone_camera", "/sensors/phone/status", "phone")
+        self.timing_pub = self.create_publisher(String, "/sensors/phone/frame_timing", 10)
+        self._frame_timing = None
+        self._previous_capture_ns = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._capture_loop, name="phone-camera-capture", daemon=True)
         self._camera = None
@@ -119,6 +125,7 @@ class PhoneCameraNode(Node):
                 for frame in camera.frames():
                     if self._stop.is_set():
                         break
+                    self._frame_timing = getattr(camera, "last_frame_timing", None)
                     self._publish_frame(frame)
                 if not self._stop.is_set():
                     raise RuntimeError("scrcpy camera stream ended")
@@ -146,7 +153,25 @@ class PhoneCameraNode(Node):
         reader_height = self.hd_height if hd_enabled else self.height
         if frame is None or getattr(frame, "shape", None) != (reader_height, reader_width, 3):
             raise ValueError("phone camera frame has an unexpected shape")
-        stamp = self.get_clock().now().to_msg()
+        timing = dict(getattr(self, "_frame_timing", None) or {"state":"capture_time_unavailable"})
+        capture_ns = timing.get("capture_unix_ns")
+        stamp = Time()
+        if capture_ns:
+            wall_now = time.time_ns()
+            ros_now = self.get_clock().now().to_msg()
+            ros_ns = ros_now.sec * 1000000000 + ros_now.nanosec
+            if abs(ros_ns-wall_now)>100000000:
+                timing["state"]="ros_clock_not_system_time"
+            elif capture_ns<=getattr(self,"_previous_capture_ns",0):
+                timing["state"]="nonmonotonic_mapped_capture"
+            else:
+                # ROS system time and the Unix clock share this epoch on G1.
+                stamp.sec,stamp.nanosec=divmod(capture_ns,1000000000)
+                self._previous_capture_ns=capture_ns
+        timing["header_stamp_ns"]=stamp.sec*1000000000+stamp.nanosec
+        timing_pub=getattr(self,"timing_pub",None)
+        if timing_pub is not None:
+            timing_pub.publish(String(data=json.dumps(timing,separators=(",",":"))))
         if getattr(self, "standard_enabled", True):
             ordinary = frame
             if (reader_width, reader_height) != (self.width, self.height):
@@ -165,6 +190,7 @@ class PhoneCameraNode(Node):
         with self._state_lock:
             self._capture_phase = "receiving"
             self._capture_error = ""
+            self._last_timing = timing
 
     def _publish_image(self, frame, stamp, publisher, info_publisher) -> None:
         height, width = frame.shape[:2]
@@ -197,6 +223,7 @@ class PhoneCameraNode(Node):
             hd_published = getattr(self, "_hd_last_publish", None)
             hd_published_ns = getattr(self, "_hd_last_publish_timestamp_ns", None)
             hd_count = getattr(self, "_hd_published_count", 0)
+            timing = getattr(self, "_last_timing", {})
         age = None if published is None else max(0.0, now - published)
         hd_age = None if hd_published is None else max(0.0, now - hd_published)
         values = status_values(width=self.width, height=self.height, configured_fps=self.fps,
@@ -204,7 +231,9 @@ class PhoneCameraNode(Node):
                                capture_width=self.capture_width, capture_height=self.capture_height,
                                last_publish_timestamp_ns=published_ns,
                                camera_info_calibrated=False, published_count=count,
-                               latest_age_seconds=age, phase=phase, last_error=error)
+                               latest_age_seconds=age, phase=phase, last_error=error,
+                               capture_time_state=timing.get("state"),
+                               capture_clock_uncertainty_ns=timing.get("uncertainty_ns"))
         values.update(status_values(
             standard_enabled=getattr(self, "standard_enabled", True),
             hd_enabled=getattr(self, "hd_enabled", False),

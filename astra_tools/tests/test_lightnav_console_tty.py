@@ -98,9 +98,9 @@ class LightNavConsoleTTYTests(unittest.TestCase):
             self.assertEqual(process.wait(timeout=5), 0)
             commands = [json.loads(line) for line in requests.read_text(encoding="utf-8").splitlines()]
             self.assertEqual([command if isinstance(command, str) else command["op"] for command in commands],
-                             ["phone_image", "lightnav_navigate", "lightnav_stop"])
-            self.assertEqual(commands[1]["instruction"], "前方进。")
-            self.assertEqual(commands[2]["owner_id"], commands[1]["owner_id"])
+                             ["lightnav_navigate", "lightnav_stop"])
+            self.assertEqual(commands[0]["instruction"], "前方进。")
+            self.assertEqual(commands[1]["owner_id"], commands[0]["owner_id"])
 
     def test_sigterm_releases_terminal_even_with_partial_input(self):
         with self.terminal() as (process, requests, master, expect):

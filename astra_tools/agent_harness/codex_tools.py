@@ -40,16 +40,10 @@ def catalogue(camera=None):
         "navigation_status": spec("navigation_status", "status", {}, read_only=True),
         "navigation_submit": spec("navigation_submit", "navigate", {
             "instruction": {"type": "string", "minLength": 1, "maxLength": 2000},
-            "observation_tokens": {"type": "array", "items": ID, "minItems": 1, "uniqueItems": True},
-            "observation_token": ID,
         }, ["instruction"]),
         "navigation_query": spec("navigation_query", "query", {"request_id": ID}, ["request_id"], read_only=True),
         "navigation_stop": spec("navigation_stop", "stop", {"reason": REASON}, ["reason"]),
     }
-    tools["navigation_submit"]["inputSchema"]["oneOf"] = [
-        {"required": ["observation_tokens"]},
-        {"required": ["observation_token"]},
-    ]
     return sources, tools
 
 

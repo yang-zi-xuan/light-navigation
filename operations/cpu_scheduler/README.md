@@ -14,7 +14,7 @@ sudo /usr/bin/python3 operations/cpu_scheduler/install.py --user unitree
 
 安装需要 root，因为系统 CPU 控制器不允许普通用户创建资源组。安装器将代码复制到 root 所有的 `/usr/local/lib/astra-cpu-scheduler/`，配置写入 `/etc/astra-cpu-scheduler.json`。开机执行的管理员服务只使用这份安装副本。相同用户再次安装会更新代码并保留已有配置；不同用户不能直接覆盖。
 
-`astra-cpu-groups.service` 创建资源组，只向目标用户委派各组的 `cgroup.procs` 和 `cpu.shares`。`astra-cpu-scheduler.service` 以普通用户运行，设置开机启动；安装成功必须同时读到有效资源组和新鲜的后台状态。后台不具备启动运控或迁移其他用户进程的职责。
+`astra-cpu-groups.service` 创建资源组，向目标用户委派各组的 `cgroup.procs` 和 `cpu.shares`，另委派 `background/tasks` 供标注和归档线程独立归组。`astra-cpu-scheduler.service` 以普通用户运行并开机启动。安装器检查资源组和后台状态。
 
 **安装不会接管已经运行的程序。** 在操作员按原流程正常退出、下次启动后，启动入口才会归组。共享 D435 需要等所有使用者正常释放后重新创建采集进程，复用安装前的采集进程不会自动归组。不要为安装调度器在行走中重启程序。
 
@@ -24,15 +24,16 @@ sudo /usr/bin/python3 operations/cpu_scheduler/install.py --user unitree
 
 | 角色 | 自动接入的入口 / 进程 | 正常权重 | 拥挤时权重 |
 | --- | --- | ---: | ---: |
-| control | 自研运控和启用运动时的开环执行器、SDK 运动桥 | 8192 | 8192 |
+| control | 自研运控、闭环跟踪器和 SDK 运动桥 | 8192 | 8192 |
+| localization | Point-LIO 和项目管理的机身里程计辅助节点 | 4096 | 4096 |
 | critical-sensors | 深度配置所用的共享 D435 采集 | 4096 | 4096 |
 | realtime-audio | 豆包实时通话、麦克风和扬声器服务 | 4096 | 4096 |
 | navigation | Astra 导航桥、导航工具客户端和 LightNav 终端 | 2048 | 2048 |
-| phone | 胸前手机和 Pocket 等配置启用的辅助相机采集 | 1024 | 1024 |
-| realtime-video | 豆包实时通话的 JPEG 处理进程 | 1024 | 1024 |
-| background | 语音工具客户端、归档、机体与被动导航诊断、调度器 | 512 | 128 |
+| phone | 胸前手机采集、采集启动器及公共传感器管理进程 | 2048 | 2048 |
+| realtime-video | Pocket 3/4 采集及其子进程、豆包实时 JPEG 处理 | 1024 | 1024 |
+| background | 导航图片标注及归档、语音工具客户端、机体诊断、调度器 | 512 | 128 |
 
-这些值表达同级组竞争时的相对权重。空闲 CPU 时间可以被其他组使用。父组 `/sys/fs/cgroup/cpu/astra-1000` 权重为 1024，与系统其他顶层资源组竞争。LightNav 模型推理在远端，G1 的导航桥负责图像处理、HTTPS 和轨迹转发。桥内 OpenCV 使用一个线程，OpenMP 和 OpenBLAS 默认也使用一个线程，OpenMP 默认被动等待。
+这些值表达同级组竞争时的相对权重。空闲 CPU 时间可以被其他组使用。父组 `/sys/fs/cgroup/cpu/astra-1000` 权重为 1024，与系统其他顶层资源组竞争。LightNav 在远端运行，G1 通过 WebSocket 发送手机图像并接收航点。桥内 OpenCV 使用一个线程，OpenMP 和 OpenBLAS 默认也使用一个线程，OpenMP 默认被动等待。
 
 启动入口在启动运控、获取相机或接替旧执行器前完成归组。加入时回读 `/proc/PID/cgroup`，后续线程、子进程及自动恢复进程继承分组。共享相机通过原位 `exec` 单独归入关键传感器组。
 

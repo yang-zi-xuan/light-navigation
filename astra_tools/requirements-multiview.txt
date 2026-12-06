@@ -1,2 +1,0 @@
-# Optional client in the ROS Foxy environment (Python 3.8).
-websockets==12.0

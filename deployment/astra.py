@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from configuration import (BRIDGE, MARKER, MCP_NAMES, PROFILES, ROOT, SENSORS, TOOLS, UNITS,
+from configuration import (BRIDGE, LOCALIZATION, MARKER, MCP_NAMES, PROFILES, ROOT, SENSORS, TOOLS, UNITS,
                            VOICE, config_home, generated_files, new_deployment,
                            parse_deployment, read_deployment, select_profile, state_path, write_atomic)
 
@@ -108,12 +108,14 @@ def build(args):
     persisted = read_deployment() if state_path().is_file() else None
     profile = select_profile(args.profile or (persisted.profile if persisted else None))
     env = (persisted or new_deployment(profile)).environment()
+    run(["/bin/bash", ROOT / "zixuan.yang-dev/phone_camera/scripts/build_timestamp_client.sh"], env=env)
     interfaces = ROOT / "robot_interfaces_ws"
     run(["/bin/bash", "-c",
          'set -e; source /opt/ros/foxy/setup.bash; source "$1"; '
          'exec colcon build --base-paths src --symlink-install',
          "astra", env["G1_DDS_SETUP"]],
         cwd=interfaces, env=env)
+    env["G1_ROBOT_INTERFACES_SETUP"] = str(interfaces / "install/local_setup.bash")
     run(["/bin/bash", "-c",
          'set -e; source "$1"; export SENSOR_HUB_SKIP_UNITREE_SETUP=1; exec /bin/bash "$2"',
          "astra", ROOT / "hiking_deploy_g1/setup_g1_foxy.sh",
@@ -152,6 +154,7 @@ def start(setup, voice):
     if voice and not setup.voice_enabled:
         raise ValueError("Astra voice is not installed; rerun install with --with-voice")
     start_cameras(setup, "restart")
+    start_units("restart", LOCALIZATION)
     if voice:
         unit_ctl("restart", VOICE)
 
@@ -172,7 +175,8 @@ def voice_runtime(env):
 
 def tools_env(setup):
     env = setup.environment()
-    previous = env.get("PYTHONPATH")
+    native_client = ROOT / ".runtime/lightnav-python"
+    previous = os.pathsep.join(p for p in (str(native_client) if native_client.is_dir() else "", env.get("PYTHONPATH", "")) if p)
     env["PYTHONPATH"] = str(TOOLS) + (os.pathsep + previous if previous else "")
     env["G1_VOICE_SOCKET"] = setup.voice_socket
     return env
@@ -193,6 +197,11 @@ def service(setup, component):
         board = setup.board
         env["SENSOR_HUB_REPLACE_EXISTING"] = "0"
         exec_process(["/bin/bash", ROOT / board["sensor_launcher"], f"config:={setup.sensor_config}"], env)
+    elif component == "localization":
+        env["CYCLONEDDS_URI"] = "file://" + setup.dds_config
+        exec_enrolled("localization", ["/bin/bash", "-c",
+                      'set -e; source /opt/ros/foxy/setup.bash; source "$3"; source "$2"; source "$1"; exec ros2 launch g1_navigation_bringup localization.launch.py',
+                      "astra", setup.dds_setup, setup.navigation_setup, setup.robot_interfaces_setup], env)
     elif component == "bridge":
         exec_process(["/bin/bash", ROOT / "deployment/run_bridge.sh"], env)
     else:
@@ -209,6 +218,23 @@ def service(setup, component):
         if env.get("G1_VOICE_USB_DEVICE"):
             arguments.extend(["--usb-device", env["G1_VOICE_USB_DEVICE"]])
         exec_enrolled("realtime-audio", arguments, env)
+
+
+def localization_status(setup):
+    """Read one live health message using the same DDS overlay as the managed service."""
+    env = tools_env(setup)
+    env["CYCLONEDDS_URI"] = setup.dds_config
+    command = ["/bin/bash", "-c",
+               'set -e; source /opt/ros/foxy/setup.bash; source "$1"; shift; exec "$@"',
+               "astra", setup.dds_setup, setup.ros_python, str(ROOT / "deployment/localization_status.py")]
+    try:
+        result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=6)
+        if result.returncode == 0:
+            print(result.stdout.strip())
+            return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    print(json.dumps({"localization": {"available": False}, "phone_timing": {"available": False}}))
 
 
 def wait_bridge(setup):
@@ -274,7 +300,7 @@ def launch_realtime(setup, args):
 def parser():
     top = argparse.ArgumentParser(description=__doc__)
     commands = top.add_subparsers(dest="command", required=True,
-                                 metavar="{build,install,start,phone,voice,status,stop,logs,control,motion,mcp,call,lightnav,realtime,netnav,cpu}")
+                                 metavar="{build,install,start,phone,voice,status,stop,logs,control,motion,mcp,call,lightnav,realtime,cpu}")
     build_parser = commands.add_parser("build", help="build the Astra ROS packages")
     build_parser.add_argument("--profile", choices=PROFILES)
     build_parser.add_argument("--voice", action="store_true", help="also build the voice speaker helper")
@@ -319,7 +345,10 @@ def parser():
     mcp.add_argument("server", choices=(*MCP_NAMES, "archive"))
     commands.add_parser("call", help="run one JSON navigation tool call using a durable session")
     lightnav = commands.add_parser("lightnav", help="open a terminal session for direct LightNav navigation")
-    lightnav.add_argument("--source", help="select the RGB camera source (default: phone)")
+    lightnav.add_argument("--preview", action="store_true", help="infer and track on private motorless topics")
+    lightnav.add_argument("--rounds", type=int, help="number of preview inferences")
+    lightnav.add_argument("--instruction", help="non-interactive preview instruction")
+    lightnav.add_argument("--output", type=Path, help="preview archive root")
     realtime = commands.add_parser("realtime", help="open a Doubao audio, video and navigation session")
     realtime.add_argument("--source", default="phone", choices=("phone", "pocket3", "pocket4"))
     realtime.add_argument("--api-key-file", type=Path)
@@ -327,10 +356,6 @@ def parser():
     realtime_mode = realtime.add_mutually_exclusive_group()
     realtime_mode.add_argument("--observe-only", action="store_true", help="enable audio and video with no actuation tools")
     realtime_mode.add_argument("--waypoints-only", action="store_true", help="preview LightNav waypoints without motion")
-    netnav = commands.add_parser("netnav", help="run an independent NetNav motion")
-    netnav_actions = netnav.add_subparsers(dest="operation", required=True)
-    turn = netnav_actions.add_parser("turn", help="turn by a signed angle, positive to the left")
-    turn.add_argument("--degrees", type=float, required=True)
     cpu = commands.add_parser("cpu", help="inspect CPU workload and scheduling")
     cpu_actions = cpu.add_subparsers(dest="operation", required=True)
     cpu_status = cpu_actions.add_parser("status", help="show CPU usage for each online core and scheduling roles")
@@ -339,7 +364,7 @@ def parser():
         internal = commands.add_parser(name)
         internal.add_argument("--state-file", type=Path, required=True)
         if name == "_service":
-            internal.add_argument("component", choices=("sensors", "bridge", "voice"))
+            internal.add_argument("component", choices=("sensors", "bridge", "localization", "voice"))
     return top
 
 
@@ -372,6 +397,7 @@ def main(argv=None):
             start_voice(setup)
         elif args.command == "status":
             status = unit_ctl("show", *setup.units, "-p", "Id", "-p", "ActiveState", "-p", "MainPID").returncode
+            localization_status(setup)
             return native(setup, "lifecycle-status", check=False) or status
         elif args.command == "logs":
             options = ["-f"] if args.follow else []
@@ -379,7 +405,7 @@ def main(argv=None):
                         "-n", "80", *options], check=False).returncode
         elif args.command == "stop":
             native(setup, "shutdown")
-            unit_ctl("stop", BRIDGE, *((VOICE,) if setup.voice_enabled else ()), SENSORS)
+            unit_ctl("stop", BRIDGE, *((VOICE,) if setup.voice_enabled else ()), SENSORS, LOCALIZATION)
         elif args.command == "control":
             exec_process(["/bin/bash", ROOT / "hiking_deploy_g1/run_d435_cpp.sh",
                           "--interface", setup.sdk_interface, "--nodryrun"], setup.environment())
@@ -392,12 +418,25 @@ def main(argv=None):
         elif args.command == "mcp":
             launch_tool(setup, args.server)
         elif args.command == "lightnav":
-            launch_tool(setup, "lightnav", ["--source", args.source] if args.source is not None else ())
+            if args.preview:
+                env = tools_env(setup)
+                env["CYCLONEDDS_URI"] = "file://" + setup.dds_config
+                # The active site may point at an earlier release. Always load the local tracker overlay.
+                overlay = ROOT / "lightnav_navigation/install/setup.bash"
+                if not overlay.is_file():
+                    raise ValueError("Build this release with ./astra build before preview")
+                argsv = []
+                for flag, value in (("--rounds", args.rounds), ("--instruction", args.instruction), ("--output", args.output)):
+                    if value is not None:
+                        argsv.extend([flag, str(value)])
+                exec_enrolled("navigation", ["/bin/bash", "-c",
+                              'set -e; source /opt/ros/foxy/setup.bash; source "$2"; source "$1"; shift 2; exec "$@"', "astra",
+                              setup.dds_setup, overlay, setup.ros_python, "-m", "agent_harness.lightnav_preview", *argsv], env)
+            if args.rounds is not None or args.instruction is not None or args.output is not None:
+                raise ValueError("--rounds, --instruction and --output require --preview")
+            launch_tool(setup, "lightnav")
         elif args.command == "realtime":
             launch_realtime(setup, args)
-        elif args.command == "netnav":
-            exec_enrolled("navigation", [setup.mcp_python, "-m", "agent_harness.netnav_cli", "--degrees",
-                                         str(args.degrees)], tools_env(setup))
         elif args.command == "_service":
             service(setup, args.component)
         elif args.command == "_wait-bridge":

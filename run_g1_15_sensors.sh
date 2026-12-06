@@ -33,6 +33,7 @@ fi
 
 source "$G1_WS/operations/cpu_scheduler/enroll.sh"
 astra_cpu_enroll phone
+export ASTRA_CPU_SCHEDULER="$G1_WS/operations/cpu_scheduler/scheduler.py"
 source "$G1_WS/hiking_deploy_g1/setup_g1_foxy.sh"
 if (( ! inspect_launch )); then
     profile_tool="$G1_WS/operations/g1_sensor_recorder/d435_collection_config.py"

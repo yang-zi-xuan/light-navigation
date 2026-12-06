@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <libavcodec/avcodec.h>
@@ -386,6 +387,26 @@ sc_recorder_process_packets(struct sc_recorder *recorder) {
             }
         }
 
+        // Matroska packets below use time relative to the first codec packet.
+        // Expose that single origin to the local camera reader before any
+        // decoded image can be delivered. Paths live in its private tempdir.
+        if (video_pkt && video_pkt->pts == pts_origin && !audio_pkt) {
+            const char *origin_path = getenv("ASTRA_SCRCPY_PTS_ORIGIN");
+            if (origin_path && *origin_path) {
+                FILE *out = fopen(origin_path, "w");
+                if (!out) {
+                    LOGE("Could not open camera PTS origin file");
+                    error = true;
+                    goto end;
+                }
+                fprintf(out, "%" PRId64 "\n", pts_origin);
+                if (fclose(out) != 0) {
+                    LOGE("Could not write camera PTS origin file");
+                    error = true;
+                    goto end;
+                }
+            }
+        }
         assert(pts_origin != AV_NOPTS_VALUE);
 
         if (video_pkt) {

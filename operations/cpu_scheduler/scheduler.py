@@ -14,8 +14,8 @@ import time
 
 
 DEFAULT_CONFIG = Path("/etc/astra-cpu-scheduler.json")
-NORMAL = {"control": 8192, "critical-sensors": 4096,
-          "realtime-audio": 4096, "navigation": 2048, "phone": 1024,
+NORMAL = {"control": 8192, "localization": 4096, "critical-sensors": 4096,
+          "realtime-audio": 4096, "navigation": 2048, "phone": 2048,
           "realtime-video": 1024, "background": 512}
 PRESSURE = dict(NORMAL, background=128)
 PROFILES = {"normal": NORMAL, "pressure": PRESSURE}
@@ -171,6 +171,8 @@ class Groups:
             write_int(group / "cpu.cfs_quota_us", -1)
             for filename in ("cpu.shares", "cgroup.procs"):
                 os.chown(str(group / filename), self.config["uid"], self.config["gid"])
+            if role == "background" and (group / "tasks").is_file():
+                os.chown(str(group / "tasks"), self.config["uid"], self.config["gid"])
         self.validate(require_write=False)
 
     def validate(self, require_write=True):

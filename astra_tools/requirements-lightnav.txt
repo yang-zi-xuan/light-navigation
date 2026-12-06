@@ -1,0 +1,2 @@
+# Native WebSocket client for ROS Foxy Python 3.8.
+websockets==12.0

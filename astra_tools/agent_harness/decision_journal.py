@@ -161,7 +161,7 @@ class _Snapshot:
                 # Observation tokens are public geometry bindings, not API
                 # credentials; keep them to link a decision to its exact view.
                 secret = (normalized in ("token", "authorization", "cookie", "set_cookie", "apikey") or
-                          normalized.endswith("_token") and normalized != "observation_token" or any(part in normalized for part in
+                          normalized.endswith("_token") or any(part in normalized for part in
                           ("password", "passwd", "secret", "credential", "api_key", "private_key")))
                 hidden = normalized in ("analysis", "reasoning", "reasoning_content", "hidden_reasoning",
                                          "internal_reasoning", "chain_of_thought", "internal_analysis")

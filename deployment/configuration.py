@@ -15,7 +15,8 @@ PROFILES = json.loads((ROOT / "deployment/profiles.json").read_text(encoding="ut
 SENSORS = "astra-sensors.service"
 BRIDGE = "astra-navigation-bridge.service"
 VOICE = "astra-voice.service"
-UNITS = (SENSORS, BRIDGE, VOICE)
+LOCALIZATION = "astra-localization.service"
+UNITS = (SENSORS, BRIDGE, LOCALIZATION, VOICE)
 MCP_NAMES = {
     "navigation": ("astra-navigation", 20, 240),
     "voice": ("astra-voice", 10, 40),
@@ -74,7 +75,7 @@ class Deployment:
 
     @property
     def units(self):
-        return UNITS if self.voice_enabled else (SENSORS, BRIDGE)
+        return UNITS if self.voice_enabled else (SENSORS, BRIDGE, LOCALIZATION)
 
     @property
     def mcp_components(self):
@@ -226,6 +227,7 @@ def units(setup, deployment_file):
     configs = {
         SENSORS: ("sensors", "Astra camera and sensor capture"),
         BRIDGE: ("bridge", "Astra navigation tool bridge"),
+        LOCALIZATION: ("localization", "Astra MID-360 localization"),
         VOICE: ("voice", "Astra voice service"),
     }
     output = {}
@@ -249,6 +251,8 @@ def units(setup, deployment_file):
                 "Restart=always", "RestartSec=2", "RestartPreventExitStatus=73",
                 "TimeoutStartSec=30", "TimeoutStopSec=10",
             ]
+        if name == LOCALIZATION:
+            lines += ["KillSignal=SIGINT", "Restart=on-failure", "RestartSec=2"]
         if name == VOICE:
             lines += [f"EnvironmentFile={unit_path(config_home() / 'astra/voice.env', optional=True)}",
                       "Restart=on-failure", "RestartSec=2"]

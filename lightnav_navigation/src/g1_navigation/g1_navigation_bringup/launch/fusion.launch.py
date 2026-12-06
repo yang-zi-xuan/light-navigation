@@ -1,4 +1,4 @@
-"""Start the optional camera nodes and the open-loop LightNav executor."""
+"""Start the optional camera nodes and the closed-loop LightNav tracker."""
 import os
 import shlex
 
@@ -29,7 +29,7 @@ def _pocket_nodes(context):
             nodes.append(Node(package="sensor_hub", executable=camera + "_node",
                               name=camera + "_node", arguments=["--config", config],
                               output="screen", respawn=True, respawn_delay=3.0,
-                              prefix=_cpu_prefix('phone')))
+                              prefix=_cpu_prefix('realtime-video')))
     return nodes
 
 

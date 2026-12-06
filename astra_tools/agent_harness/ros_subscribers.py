@@ -378,13 +378,8 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
             self._sensors[sensor_key] = record
             setattr(self, jpeg_attr, jpeg)
         lightnav_frame = getattr(self, "lightnav_frame", None)
-        if lightnav_frame is not None and sensor_key in RGB_FRAME_SOURCES and sensor_key != "realsense_color":
-            if pocket_image:
-                freshness_ms = getattr(self, sensor_key + "_freshness_ms")
-                if not _pocket3_image_observation(record, sensor_key, topic, freshness_ms, True)["ok"]:
-                    return
-            source, _ = RGB_FRAME_SOURCES[sensor_key]
-            lightnav_frame(source, now, jpeg, record["stamp_ns"])
+        if lightnav_frame is not None and sensor_key == "phone_image":
+            lightnav_frame("phone", now, jpeg, record["stamp_ns"])
 
     def _color_cb(self, msg):
         self._store_image("realsense_color", self.color_topic, "_color_jpeg", msg)

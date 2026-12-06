@@ -41,7 +41,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 return copy.deepcopy(response) if response is not None else {
                     "ok": True, "information_archive": {"status": "queued",
                     "observation_id": payload["observation_id"], "record_path": "/test/record.json"}}
-            return {"ok": True, "execution_mode": "open_loop"}
+            return {"ok": True, "execution_mode": "lidar_closed_loop"}
         return RobotRuntime(backend, request=request, task_id=task), calls
 
     async def test_mixed_sources_preserve_original_indices_and_metadata(self):
@@ -169,7 +169,7 @@ class InformationRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 return {"ok": True, "fresh": True, "jpeg_base64": "cGhvbmU=", "stamp_ns": 999}
             if isinstance(payload, dict) and payload.get("op") == "archive_information":
                 return {"ok": True, "information_archive": {"status": "queued"}}
-            return {"ok": True, "execution_mode": "open_loop"}
+            return {"ok": True, "execution_mode": "lidar_closed_loop"}
         runtime = RobotRuntime(request=request)
         data, frames = await runtime.call("navigation_observe", {"sources": ["phone"]})
         self.assertEqual([p["op"] for p in calls], ["phone_image", "archive_information"])

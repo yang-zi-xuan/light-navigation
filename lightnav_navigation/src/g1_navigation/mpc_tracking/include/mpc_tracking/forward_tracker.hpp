@@ -2,198 +2,251 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <deque>
 #include <optional>
-#include <utility>
 #include <vector>
 
 namespace g1_forward {
 
 constexpr double kPlanarSpeed = 1.2;
-constexpr double kMaxDiagonalAngle = 0.7853981633974483;  // 45 degrees.
-// Match the existing autonomous yaw limits in the bridge and G1 controller.
-constexpr double kPivotYawSpeed = 1.57;
-constexpr double kPivotYawAcceleration = 2.0;
+constexpr double kPi = 3.14159265358979323846;
+constexpr std::int64_t kOdomTimeoutNs = 500000000;
+struct Pose { double x{}, y{}, yaw{}; };
+inline double wrap(double a) { return std::atan2(std::sin(a), std::cos(a)); }
+inline double distance(Pose a, Pose b) { return std::hypot(a.x - b.x, a.y - b.y); }
+inline bool finite(Pose p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.yaw); }
+inline Pose interpolate(Pose a, Pose b, double t) {
+  return {a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), wrap(a.yaw + t * wrap(b.yaw - a.yaw))};
+}
+inline Pose toWorld(Pose capture, Pose relative) {
+  const double c = std::cos(capture.yaw), s = std::sin(capture.yaw);
+  return {capture.x + c * relative.x - s * relative.y,
+          capture.y + s * relative.x + c * relative.y, wrap(capture.yaw + relative.yaw)};
+}
 
-struct Waypoint {
-  double x{0}, y{0}, yaw{0};
+class OdomHistory {
+public:
+  enum class Update { Accepted, Discarded, Reset };
+  struct Sample { std::int64_t stamp; Pose pose; };
+  Update push(std::int64_t stamp, Pose pose) {
+    if (stamp <= 0 || !finite(pose)) return Update::Discarded;
+    bool reset = false;
+    if (!samples_.empty()) {
+      const auto &last = samples_.back();
+      const auto gap = stamp - last.stamp;
+      if (gap <= 0 && gap >= -kOdomTimeoutNs) return Update::Discarded;
+      const double dt = static_cast<double>(gap) * 1e-9;
+      reset = gap < 0 || gap > kOdomTimeoutNs || distance(last.pose, pose) > 0.2 + 3.0 * dt ||
+          std::abs(wrap(last.pose.yaw - pose.yaw)) > 0.4 + 5.0 * dt;
+    }
+    if (reset) samples_.clear();
+    samples_.push_back({stamp, pose});
+    while (samples_.size() > 2 && (stamp - samples_.front().stamp > 8000000000LL || samples_.size() > 8192))
+      samples_.pop_front();
+    return reset ? Update::Reset : Update::Accepted;
+  }
+  std::optional<Pose> at(std::int64_t stamp) const {
+    const auto next = std::lower_bound(samples_.begin(), samples_.end(), stamp,
+        [](const Sample &s, std::int64_t time) { return s.stamp < time; });
+    if (next == samples_.end()) return {};
+    if (next->stamp == stamp) return next->pose;
+    if (next == samples_.begin()) return {};
+    const auto &prev = *std::prev(next);
+    const auto gap = next->stamp - prev.stamp;
+    if (gap > 300000000) return {};
+    return interpolate(prev.pose, next->pose, static_cast<double>(stamp - prev.stamp) / gap);
+  }
+  const Sample *latest() const { return samples_.empty() ? nullptr : &samples_.back(); }
+  std::int64_t firstStamp() const { return samples_.empty() ? 0 : samples_.front().stamp; }
+  std::int64_t lastStamp() const { return samples_.empty() ? 0 : samples_.back().stamp; }
+  bool fresh(std::int64_t now) const {
+    const auto *last = latest();
+    return last && now >= last->stamp - 50000000 && now - last->stamp <= kOdomTimeoutNs;
+  }
+  void clear() { samples_.clear(); }
+private:
+  std::deque<Sample> samples_;
 };
 
 struct Output {
-  double vx{0}, vy{0}, yaw_rate{0}, reference_yaw{0}, progress{0};
-  bool finished{false};
-  bool turning{false};
-  bool turn_completed{false};
+  double vx{}, vy{}, yaw_rate{};
+  Pose target{};
+  double cross_track{}, heading_error{}, progress{};
+  bool finished{};
+  const char *phase{"idle"};
 };
 
 class Tracker {
 public:
-  bool setPath(const std::vector<Waypoint> &path, double pivot_duration) {
-    if (path.empty() || !std::isfinite(pivot_duration) || pivot_duration <= 0.0) return false;
+  bool setPath(const std::vector<Pose> &relative, Pose capture, double waypoint_dt) {
+    if (relative.size() != 10 || !finite(capture) || !std::isfinite(waypoint_dt) || waypoint_dt <= 0)
+      return false;
+    std::vector<Pose> world{capture};
+    for (auto point : relative) {
+      if (!finite(point)) return false;
+      auto converted = toWorld(capture, point);
+      if (!finite(converted)) return false;
+      world.push_back(converted);
+    }
+    points_ = std::move(world);
+    dt_ = waypoint_dt;
+    segment_ = 0;
+    fraction_ = 0;
+    return true;
+  }
+  const std::vector<Pose> &path() const { return points_; } // Element zero is the capture pose.
+  bool hasPath() const { return !points_.empty(); }
+  void clear() { points_.clear(); last_ = {}; aligning_ = false; }
 
-    std::vector<Segment> segments;
-    segments.reserve(path.size());
-    std::vector<std::optional<double>> stationary;
-    Waypoint previous;
-    double heading = 0.0;
-    bool pending_turn = false;
-    for (const auto &waypoint : path) {
-      if (!std::isfinite(waypoint.x) || !std::isfinite(waypoint.y) ||
-          !std::isfinite(waypoint.yaw)) return false;
-      const double yaw = wrap(waypoint.yaw);
-      const double dx = waypoint.x - previous.x;
-      const double dy = waypoint.y - previous.y;
-      const double distance = std::hypot(dx, dy);
-      const double yaw_delta = wrap(yaw - previous.yaw);
-      const bool turn_in_place = yaw_delta != 0.0 && (distance == 0.0 ||
-        (distance <= kPivotPositionTolerance && (pending_turn || std::abs(yaw_delta) >= kPivotAngleTolerance)));
-      if (turn_in_place) {
-        // Anchor stationary yaw points at the last translated position.
-        stationary.emplace_back(yaw);
-        pending_turn = true;
-      } else if (distance == 0.0) {
-        stationary.emplace_back(std::nullopt);
-      } else if (!pending_turn || distance > kPivotPositionTolerance) {
-        // The upcoming displacement determines whether a preparation turn is needed.
-        for (const auto &turn : stationary) {
-          if (!turn) segments.push_back({0.0, 0.0, heading, 0.0, false});
+  Output step(Pose body, double elapsed) {
+    if (points_.empty() || !finite(body) || !std::isfinite(elapsed) || elapsed <= 0) return {};
+    // Only measured position and heading advance the path. Wall time is used for command smoothing.
+    for (; segment_ + 1 < points_.size();) {
+      if (isPivot(segment_)) {
+        std::size_t end = segment_ + 1;
+        const double direction = wrap(points_[end].yaw - points_[segment_].yaw);
+        while (end + 1 < points_.size() && isPivot(end) &&
+               direction * wrap(points_[end + 1].yaw - points_[end].yaw) >= 0) ++end;
+        if (std::abs(wrap(points_[end].yaw - body.yaw)) <= kYawTolerance) {
+          segment_ = end;
+          fraction_ = 0;
+          continue;
         }
-        stationary.clear();
-        pending_turn = false;
-        const double bearing = std::atan2(dy, dx);
-        const double turn = wrap(bearing - heading);
-        if (std::abs(turn) > kMaxDiagonalAngle + 1e-12) appendTurn(segments, heading, turn);
-        segments.push_back({distance, bearing, heading, 0.0, false});
-        previous = waypoint;
+        return align(body, points_[end], elapsed);
       }
-      previous.yaw = yaw;
+      if (distance(points_[segment_], points_[segment_ + 1]) < 0.003) {
+        ++segment_;
+        fraction_ = 0;
+        continue;
+      }
+      const auto end = translationEnd();
+      if (distance(body, points_[end]) <= kPositionTolerance) {
+        segment_ = end;
+        fraction_ = 0;
+        continue;
+      }
+      return drive(body, end, elapsed);
     }
-    // Without an upcoming displacement, stationary waypoints specify the turn itself.
-    for (const auto &turn : stationary) {
-      if (turn) appendTurn(segments, heading, wrap(*turn - heading));
-      else segments.push_back({0.0, 0.0, heading, 0.0, false});
-    }
-
-    // After the first turn, LightNav plans again in the new body frame.
-    const auto first_turn = std::find_if(segments.begin(), segments.end(),
-      [](const Segment &segment) { return segment.pivot; });
-    if (first_turn != segments.end()) segments.erase(first_turn + 1, segments.end());
-
-    return setSegments(std::move(segments), pivot_duration);
-  }
-
-  bool setTurn(double angle) {
-    if (!std::isfinite(angle) || angle == 0.0) return false;
-    std::vector<Segment> segments;
-    double heading = 0.0;
-    appendTurn(segments, heading, angle);
-    return setSegments(std::move(segments), 0.0);
-  }
-
-  bool hasPath() const { return !segments_.empty(); }
-
-  void clear() {
-    segments_.clear();
-  }
-
-  Output sample(double elapsed) const {
-    Output output;
-    if (!hasPath()) return output;
-    const auto &last = segments_.back();
-    if (elapsed >= last.end) {
-      output.finished = true;
-      output.turn_completed = last.pivot;
-      output.reference_yaw = wrap(last.start_yaw + last.yaw_delta);
-      output.progress = last.progress + last.distance;
-      return output;
-    }
-
-    elapsed = std::max(0.0, elapsed);
-    const auto next = std::upper_bound(segments_.begin(), segments_.end(), elapsed,
-      [](double time, const Segment &segment) { return time < segment.end; });
-    if (next->pivot) return samplePivot(*next, elapsed - next->start);
-    const double phase = (elapsed - next->start) / (next->end - next->start);
-    output.reference_yaw = next->start_yaw;
-    output.progress = next->progress + phase * next->distance;
-    if (next->distance > 0.0) {
-      // Express the chord in the body frame at the nominal heading for this segment.
-      const double direction = next->direction - output.reference_yaw;
-      output.vx = kPlanarSpeed * std::cos(direction);
-      output.vy = kPlanarSpeed * std::sin(direction);
-    }
-    return output;
+    const auto goal = points_.back();
+    if (std::abs(wrap(goal.yaw - body.yaw)) > kYawTolerance) return align(body, goal, elapsed);
+    Output out;
+    out.target = goal;
+    out.finished = true;
+    out.progress = points_.size() - 1;
+    out.phase = "waiting_for_trajectory";
+    clear();
+    return out;
   }
 
 private:
-  static constexpr double kPivotPositionTolerance = 0.02;
-  static constexpr double kPivotAngleTolerance = 0.01;
-
-  struct Segment {
-    double distance, direction, start_yaw, yaw_delta;
-    bool pivot;
-    double start{0}, end{0}, progress{0}, peak_yaw_speed{0}, turn_duration{0};
-  };
-
-  bool setSegments(std::vector<Segment> segments, double pivot_duration) {
-    double elapsed = 0.0;
-    double progress = 0.0;
-    for (auto &segment : segments) {
-      double duration = segment.distance > 0.0 ? segment.distance / kPlanarSpeed : pivot_duration;
-      if (segment.pivot) {
-        const double angle = std::abs(segment.yaw_delta);
-        segment.peak_yaw_speed = std::min(std::sqrt(angle * kPivotYawAcceleration), kPivotYawSpeed);
-        const double ramp = segment.peak_yaw_speed / kPivotYawAcceleration;
-        segment.turn_duration = angle / segment.peak_yaw_speed + ramp;
-        duration = std::max(duration, segment.turn_duration);
-      }
-      const double end = elapsed + duration;
-      if (!std::isfinite(end) || end <= elapsed || !std::isfinite(progress + segment.distance) ||
-          !std::isfinite(segment.yaw_delta / duration)) return false;
-
-      segment.start = elapsed;
-      segment.end = end;
-      segment.progress = progress;
-      elapsed = end;
-      progress += segment.distance;
-    }
-
-    segments_ = std::move(segments);
-    return true;
+  static constexpr double kPositionTolerance = 0.035, kYawTolerance = 4.0 * kPi / 180.0;
+  static constexpr double kEnterAngle = 50.0 * kPi / 180.0, kExitAngle = 30.0 * kPi / 180.0;
+  bool isPivot(std::size_t i) const {
+    return distance(points_[i], points_[i+1]) <= 0.015 &&
+           std::abs(wrap(points_[i+1].yaw - points_[i].yaw)) >= 0.015;
   }
-
-  static void appendTurn(std::vector<Segment> &segments, double &heading, double angle) {
-    if (angle == 0.0) return;
-    if (!segments.empty() && segments.back().pivot &&
-        std::signbit(segments.back().yaw_delta) == std::signbit(angle)) {
-      segments.back().yaw_delta += angle;
+  std::size_t translationEnd() const {
+    std::size_t end = segment_ + 1;
+    while (end + 1 < points_.size() && !isPivot(end)) ++end;
+    return end;
+  }
+  Output align(Pose body, Pose target, double elapsed) {
+    Output out;
+    out.target = target;
+    out.heading_error = wrap(target.yaw - body.yaw);
+    out.progress = segment_ + fraction_;
+    out.phase = "aligning";
+    const bool braking = std::hypot(last_.vx, last_.vy) > 0.015;
+    out.yaw_rate = braking ? 0.0 : std::clamp(2.2 * out.heading_error, -1.57, 1.57);
+    return smooth(out, elapsed);
+  }
+  void project(Pose body, std::size_t end) {
+    double best = 1e100, progress = segment_ + fraction_;
+    const auto limit = std::min(end, segment_ + 5);
+    for (std::size_t i = segment_; i < limit; ++i) {
+      Pose a = points_[i], b = points_[i+1];
+      double dx = b.x-a.x, dy = b.y-a.y, norm = dx*dx+dy*dy;
+      if (norm < 1e-9) continue;
+      double t = std::clamp(((body.x-a.x)*dx + (body.y-a.y)*dy) / norm, i==segment_?fraction_:0.0, 1.0);
+      Pose candidate = interpolate(a,b,t);
+      double score = distance(body,candidate) + 0.01 * std::abs(wrap(body.yaw - candidate.yaw));
+      if (score < best) { best = score; progress = i + t; }
+    }
+    // Keep the final incoming segment when overshooting an endpoint; the endpoint remains a target.
+    segment_ = std::min(static_cast<std::size_t>(progress), end-1);
+    fraction_ = std::clamp(progress - segment_, 0.0, 1.0);
+  }
+  Output drive(Pose body, std::size_t end, double elapsed) {
+    project(body,end);
+    const Pose a = points_[segment_], b = points_[segment_+1];
+    const auto foot = interpolate(a,b,fraction_);
+    const double tangent = std::atan2(b.y-a.y,b.x-a.x);
+    const double cross = -(body.x-foot.x)*std::sin(tangent) + (body.y-foot.y)*std::cos(tangent);
+    const auto limit = std::min(end, segment_ + 5);
+    const double curvature = std::abs(wrap(points_[limit].yaw - foot.yaw)) /
+                             std::max(0.04,distance(foot,points_[limit]));
+    double ahead = std::clamp(0.23 + 0.28 * std::hypot(last_.vx,last_.vy) - 0.045*curvature,0.10,0.60);
+    Pose target = foot;
+    for (std::size_t i = segment_ + 1; i <= limit; ++i) {
+      const double length = distance(target, points_[i]);
+      if (length > ahead) { target=interpolate(target,points_[i],ahead/length); break; }
+      target=points_[i];
+      ahead-=length;
+    }
+    const double dx=target.x-body.x, dy=target.y-body.y;
+    const double x= std::cos(body.yaw)*dx + std::sin(body.yaw)*dy;
+    const double y=-std::sin(body.yaw)*dx + std::cos(body.yaw)*dy;
+    const double bearing=std::atan2(y,x);
+    const double ref_yaw_error=wrap(target.yaw-body.yaw);
+    const double slip_angle=std::abs(wrap(tangent-target.yaw));
+    const bool side_step = std::abs(ref_yaw_error)<kExitAngle && slip_angle>kEnterAngle &&
+                           slip_angle<kPi-kEnterAngle && std::abs(wrap(points_[limit].yaw-foot.yaw))<0.18 &&
+                           distance(foot,points_[end])<=0.60;
+    if (!side_step) {
+      if (x <= 0 || std::abs(bearing)>=kEnterAngle) aligning_=true;
+      if (std::abs(bearing)<=kExitAngle) aligning_=false;
+    } else aligning_=false;
+    if (aligning_) return align(body,{target.x,target.y,wrap(body.yaw+bearing)},elapsed);
+    Output out;
+    out.target=target;
+    out.cross_track=cross;
+    out.progress=segment_+fraction_;
+    out.heading_error=side_step ? ref_yaw_error : bearing;
+    out.phase=side_step?"lateral_tracking":"tracking";
+    const double remaining=distance(body,points_[end]);
+    const double reference_speed=distance(a,b)/dt_;
+    const double demand=std::min({kPlanarSpeed,reference_speed,std::sqrt(2.0*1.5*remaining)});
+    if (side_step) {
+      const double length=std::max(0.001,std::hypot(x,y));
+      out.vx=std::max(0.0,demand*x/length);
+      out.vy=std::clamp(demand*y/length,-0.25,0.25);
+      out.yaw_rate=std::clamp(1.4*ref_yaw_error,-0.8,0.8);
     } else {
-      segments.push_back({0.0, 0.0, heading, angle, true});
+      out.vx=demand*std::max(0.20,std::cos(bearing));
+      const double track_error=wrap(tangent-body.yaw);
+      if (std::abs(track_error)<kExitAngle && std::abs(ref_yaw_error)<kExitAngle)
+        out.vy=std::clamp(-1.2*cross*std::cos(track_error),-0.25,0.25);
+      out.yaw_rate=std::clamp(2.0*out.vx*y/std::max(0.01,dx*dx+dy*dy),-1.57,1.57);
     }
-    heading = wrap(heading + angle);
+    return smooth(out,elapsed);
   }
-
-  static Output samplePivot(const Segment &segment, double elapsed) {
-    const double ramp = segment.peak_yaw_speed / kPivotYawAcceleration;
-    const double time = std::min(elapsed, segment.turn_duration);
-    const double remaining = segment.turn_duration - time;
-    const double speed = std::min({kPivotYawAcceleration * time, segment.peak_yaw_speed,
-                                   kPivotYawAcceleration * remaining});
-    // Integrate the angular ramp, cruise and braking so the next translation
-    // starts in the planned heading after the angular command has slowed down.
-    double angle = segment.peak_yaw_speed * (time - ramp / 2.0);
-    if (time < ramp) angle = kPivotYawAcceleration * time * time / 2.0;
-    else if (remaining < ramp) {
-      angle = std::abs(segment.yaw_delta) - kPivotYawAcceleration * remaining * remaining / 2.0;
-    }
-    Output output;
-    output.yaw_rate = std::copysign(speed, segment.yaw_delta);
-    output.reference_yaw = wrap(segment.start_yaw + std::copysign(angle, segment.yaw_delta));
-    output.progress = segment.progress;
-    output.turning = true;
-    return output;
+  Output smooth(Output out, double step) {
+    const double dt=std::min(step,0.2);
+    const double diff=std::hypot(out.vx-last_.vx,out.vy-last_.vy);
+    const double blend=diff>0 ? std::min(1.0,1.6*dt/diff) : 1.0;
+    out.vx=last_.vx + blend*(out.vx-last_.vx);
+    out.vy=last_.vy + blend*(out.vy-last_.vy);
+    const double norm=std::hypot(out.vx,out.vy);
+    if (norm>kPlanarSpeed) {out.vx*=kPlanarSpeed/norm;out.vy*=kPlanarSpeed/norm;}
+    out.yaw_rate=last_.yaw_rate+std::clamp(out.yaw_rate-last_.yaw_rate,-2.4*dt,2.4*dt);
+    last_=out;
+    return out;
   }
-
-  static double wrap(double angle) { return std::atan2(std::sin(angle), std::cos(angle)); }
-
-  std::vector<Segment> segments_;
+  std::vector<Pose> points_;
+  std::size_t segment_{};
+  double fraction_{}, dt_{};
+  bool aligning_{};
+  Output last_{};
 };
-}  // namespace g1_forward
+} // namespace g1_forward

@@ -3,6 +3,9 @@
 set -eo pipefail
 workspace_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 source /opt/ros/foxy/setup.bash
+if [[ -n "${G1_DDS_SETUP:-}" ]]; then source "$G1_DDS_SETUP"; fi
+interfaces_overlay="${G1_ROBOT_INTERFACES_SETUP:-$workspace_dir/../robot_interfaces_ws/install/local_setup.bash}"
+source "$interfaces_overlay"
 cd "$workspace_dir"
 export CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-2}
 export MAKEFLAGS=${MAKEFLAGS:--j2}

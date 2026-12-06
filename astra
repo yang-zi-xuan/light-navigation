@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+if [[ -L "$root/.runtime/active-release" ]]; then
+    root="$(cd -- "$root/.runtime/active-release" && pwd -P)"
+fi
 exec "${ASTRA_SYSTEM_PYTHON:-/usr/bin/python3}" "$root/deployment/astra.py" "$@"

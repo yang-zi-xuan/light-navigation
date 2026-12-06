@@ -63,6 +63,8 @@ def _load_config(context):
         ("supervisor_node", "supervisor_node", None, True),
     ]
     node_actions = {}
+    scheduler = os.environ.get("ASTRA_CPU_SCHEDULER")
+    video_prefix = shlex.join(["/usr/bin/python3", scheduler, "run", "realtime-video", "--"]) if scheduler else None
     enabled_streams = active_streams(config)
     adapter_streams = {
         "g1_node": {"g1_imu", "g1_joint_states"},
@@ -93,6 +95,7 @@ def _load_config(context):
             name=name,
             arguments=["--config", config_path],
             output="screen",
+            prefix=video_prefix if name in ("pocket3_node", "pocket4_node") else None,
             respawn=not required,
             respawn_delay=3.0,
         )

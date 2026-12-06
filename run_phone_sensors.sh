@@ -15,6 +15,7 @@ case "${1:-}" in
 esac
 source "$ASTRA_ROOT/operations/cpu_scheduler/enroll.sh"
 astra_cpu_enroll phone
+export ASTRA_CPU_SCHEDULER="$ASTRA_ROOT/operations/cpu_scheduler/scheduler.py"
 source "$ASTRA_ROOT/hiking_deploy_g1/setup_g1_foxy.sh"
 export SENSOR_HUB_SKIP_UNITREE_SETUP=1
 export SENSOR_HUB_REPLACE_EXISTING="${SENSOR_HUB_REPLACE_EXISTING:-1}"

@@ -1,0 +1,91 @@
+/**:
+  ros__parameters:
+    use_imu_as_input: false # 沿用 point-lio-enhance 的 IMU 观测模型。
+    prop_at_freq_of_imu: true # 保留原逐批预测配置。
+    check_satu: true # 拒绝达到配置饱和值的 IMU 分量。
+    init_map_size: 500 # 初始化地图至少包含的有效体素数量。
+    point_filter_num: 1 # 保留兼容参数；G1 解码器不按索引抽点。
+    space_down_sample: true # 开启点云空间降采样。
+    filter_size_surf: 0.2 # 点云均匀采样半径，单位 m。
+    filter_size_map: 0.1 # 定位地图输出体素尺度，单位 m。
+    ivox_resolution: 0.25 # LIO 内部空间索引的栅格边长，单位 m（八叉子格 0.125 m，匹配 0.2 m 表面降采样）。
+    ivox_nearby_type: 18 # LIO 近邻搜索类型。
+    common:
+      lid_topic: /utlidar/cloud_livox_mid360 # 直接订阅现有驱动的原始 PointCloud2。
+      imu_topic: /utlidar/imu_livox_mid360 # 直接订阅雷达 IMU，输入侧将 g 换算为 SI。
+      vel_topic: /g1/body_odom/lio_velocity
+      world_frame: map # 重力定义水平，原点为配置的初始雷达参考坐标。
+      reference_frame: g1_base_link # G1 机体参考原点，原点位于机体中心。
+      imu_frame: g1_lio_imu # LIO 内部 IMU 原点，避免与原始雷达 frame 同名。
+      lidar_frame: livox_frame # 实际 PointCloud2 header.frame_id。
+      time_diff_lidar_to_imu: 0.0 # 两路使用本进程同一固定时钟偏移，额外相对偏移为零，单位 s。
+    sensor_input:
+      use_ntp: true # Old G1 MID-360 uses the control board clock.
+      ntp_server: "192.168.123.161" # 现有板卡的时钟参考，仅查询，不修改设备时钟。
+      ntp_period_s: 5.0 # 后台时钟监测周期，单位 s，有限正数。
+      ntp_stale_s: 20.0 # 时钟测量过期提示阈值，单位 s，保留已冻结偏移。
+      max_offset_change_s: 0.02 # 会话偏移或主机时钟跳变容差，单位 s，越界停止输入。
+      max_stamp_age_s: 3.0 # 映射消息年龄诊断阈值，单位 s，不改变采样时间。
+      input_timeout_s: 3.0 # 原始数据回调过期诊断阈值，单位 s。
+      acceleration_scale: 9.7947 # 雷达原始 g 转 m/s²；已为 SI 的回放设 1.0。
+      publish_debug: false
+      cloud_output: /g1/lidar/points # 已映射时间的调试点云，不作为 LIO 输入。
+      imu_output: /g1/lidar/imu # 已映射时间且为 SI 的调试 IMU，不作为 LIO 输入。
+      status_topic: /g1/sensors/status # 输入时钟、接收计数和回调延迟诊断。
+    ros_output:
+      odom_topic: /Odometry_to_base_link # 保留话题兼容性，child 为 g1_base_link。
+    system:
+      tbb_max_thread_global: 2 # TBB 最大并行线程数（避免多核争抢）。
+      imu_wait_timeout_s: 5.0 # 单调时钟等待 IMU 覆盖扫描末端的期限，单位 s，有限正数；容忍短时 CPU/DDS 拥塞不丢帧。
+    preprocess:
+      lidar_type: 1 # 保留内部兼容枚举；输入固定为 G1 PointCloud2。
+      timestamp_unit: 3 # time 字段为纳秒偏移，转为 curvature 毫秒。
+      max_scan_ms: 200.0 # 逐点时间最大偏移，超过后拒绝整帧。
+      scan_line: 4 # 保留参数，G1 输入路径不按 ring 过滤。
+      blind: 0.3 # 剔除雷达原点附近的自遮挡点，单位 m。
+    init:
+      initial_base_link_T: [0.0, 0.0, 0.0] # 雷达参考 XYZ 初值，单位 m；默认启动原点为零，地面绝对高度未知。
+      stationary_duration_s: 0.5 # 初始化窗口最短连续时长，单位 s，另需至少 100 个 IMU 样本；站立、躺卧和行走中采用相同判据。
+      stationary_gyro_rad_s: 1.5 # 窗口平均角速度向量的模长上限，单位 rad/s；只排除明显异常数据，窗口内逐样本抖动不拒绝。
+      stationary_accel_ratio: 0.5 # 窗口平均比力模长偏离重力模长的比例上限，无量纲；只排除明显异常数据，窗口内逐样本抖动不拒绝。
+      moving_gyro_rad_s: 0.04 # 窗口平均角速度模长超过此值判为运动启动，单位 rad/s，有限正数；静止窗口实测约 0.01，运动启动时零偏初值取零并放宽初始协方差。
+      moving_accel_dev_m_s2: 0.3 # 窗口平均比力模长偏离重力模长超过此值判为运动启动，单位 m/s^2，有限正数；静止窗口实测小于 0.05。
+      moving_velocity_std_m_s: 1.0 # 运动启动时初始速度标准差，单位 m/s，有限正数；覆盖 0 到 1.5 m/s 平移初速度，静止启动不使用。
+      moving_attitude_std_rad: 0.03 # 运动启动时初始姿态标准差，单位 rad，有限正数；覆盖加速度污染重力方向造成的倾角误差，静止启动不使用。
+      moving_gyro_bias_std_rad_s: 0.05 # 运动启动时陀螺零偏初始标准差，单位 rad/s，有限正数；零偏初值取零，静止启动不使用。
+      moving_accel_bias_std_m_s2: 0.1 # 运动启动时加速度计零偏初始标准差，单位 m/s^2，有限正数；零偏初值取零，静止启动不使用。
+    mapping:
+      imu_en: true # 使用 IMU 初始化和状态观测。
+      vel_en: true # 启用自研机身里程计速度融合（激光为主、本体速度托底 + 严格方差与卡方门控）。
+      vel_msg_type: "odometry" # 订阅 nav_msgs/msg/Odometry 以读取实时速度协方差。
+      vel_in_imu_frame: true # /g1/body_odom/lio_velocity 已通过腰部 3-DOF 运动学换算到 g1_lio_imu 系。
+      vel_zero_z: false # 双足人形允许真实垂向起伏，不硬锁 vz=0。
+      vel_meas_cov: 0.04 # XY 速度附加底噪方差 (m/s)^2（sigma=0.20 m/s），正常段不劣化激光定位。
+      vel_meas_cov_z: 0.16 # Z 轴速度附加底噪方差 (m/s)^2（sigma=0.40 m/s），容忍步态起伏。
+      vel_max_input_var: 0.5 # 超过该方差的 DEGRADED/FAULT/无支撑帧自动拒止。
+      vel_max_speed: 2.5 # 线速度包络上限，m/s。
+      vel_chi2_gate: 11.34 # 3-DoF 99% 卡方门限，打滑/绊脚异常值自动拒止。
+      aid_max_age_s: 0.25
+      extrinsic_est_en: false # 运行时固定雷达与 IMU 外参。
+      satu_acc: 38.0 # 加速度饱和幅度，单位 m/s^2。
+      satu_gyro: 32.0 # 角速度饱和幅度，单位 rad/s。
+      acc_norm: 9.7947 # SensorInput 已按合肥重力转为 m/s^2，与 gravity 模长相等，使后续缩放系数为 1。
+      lidar_meas_cov: 0.001 # 点面观测协方差。
+      jerk_cov_output: 100.0 # 沿用 LIO 加加速度过程参数。
+      acc_cov_output: 0.0 # 沿用 LIO 加速度过程参数。
+      gyr_cov_output: 4.0 # 沿用 LIO 角速度过程参数。
+      b_acc_cov: 0.0000001 # 加速度零偏随机游走系数。
+      b_gyr_cov: 0.0000001 # 陀螺零偏随机游走系数。
+      gravity_cov: 0.0000001 # 重力状态随机游走系数。
+      imu_meas_acc_cov: 0.01 # 加速度观测协方差。
+      imu_meas_omg_cov: 0.0004 # 角速度观测协方差。
+      plane_thr: 0.1 # LIO 局部平面拟合距离阈值，单位 m。
+      time_compress_ms: 2.5 # 点云时间分批窗长，单位 ms（小于 5 ms IMU 周期，保留点级运动补偿）。
+      match_s: 81.0 # 点面匹配门限系数。
+      gravity: [0.0, 0.0, -9.7947] # 用户指定的合肥重力，map 为重力水平坐标，单位 m/s^2。
+      extrinsic_T_pl_wrt_base_link: [0.0, 0.0, 0.30] # 雷达原点在 G1 机体坐标中的位置，单位 m。
+      extrinsic_R_pl_wrt_base_link: [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0] # 雷达倒置安装，p_base=R*p_lidar+T，行主序。
+      extrinsic_T_pl_wrt_imu: [-0.011, -0.02329, 0.04412] # MID360 内置 IMU 到点云原点的厂家名义外参，单位 m。
+      extrinsic_R_pl_wrt_imu: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] # 内置 IMU 与点云轴的名义旋转。
+    publish:
+      extrinsic_log_enable: true

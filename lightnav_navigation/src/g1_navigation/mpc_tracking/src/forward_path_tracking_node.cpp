@@ -1,193 +1,319 @@
 #include "mpc_tracking/forward_tracker.hpp"
 
+#include <nav_msgs/msg/odometry.hpp>
 #include <plan_interfaces/msg/cmd_vel_ori.hpp>
-#include <plan_interfaces/msg/minco_trajectory.hpp>
+#include <plan_interfaces/msg/light_nav_trajectory.hpp>
 #include <plan_interfaces/navigation_identity.hpp>
 #include <plan_interfaces/srv/cancel_light_nav_tracking.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
 
 #include <chrono>
+#include <charconv>
+#include <cstdlib>
+#include <deque>
 #include <iomanip>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_map>
-#include <utility>
 
 class ForwardPathNode : public rclcpp::Node {
 public:
   explicit ForwardPathNode(const rclcpp::NodeOptions &options = rclcpp::NodeOptions())
-  : Node("forward_path_tracking", options) {
-    cmd_pub_ = create_publisher<plan_interfaces::msg::CmdVelOri>("/g1/cmd_vel_ori", 10);
-    status_pub_ = create_publisher<std_msgs::msg::String>("/g1/controller/status", 10);
-    traj_sub_ = create_subscription<plan_interfaces::msg::MincoTrajectory>("/minco_trajectory", 10,
-      [this](plan_interfaces::msg::MincoTrajectory::ConstSharedPtr path) {onTrajectory(*path);});
-    cancel_ = create_service<plan_interfaces::srv::CancelLightNavTracking>("/g1/navigation/lightnav_cancel",
-      [this](const std::shared_ptr<plan_interfaces::srv::CancelLightNavTracking::Request> request,
-             std::shared_ptr<plan_interfaces::srv::CancelLightNavTracking::Response> response) {
-        cancelPath(*request, *response);
-      });
-    timer_ = create_wall_timer(std::chrono::milliseconds(10), [this] {tick();});
+      : Node("forward_path_tracking", options) {
+    preview_ = declare_parameter<bool>("preview", false);
+    if (!preview_)
+      commands_ = create_publisher<plan_interfaces::msg::CmdVelOri>("/g1/cmd_vel_ori", 10);
+    status_ = create_publisher<std_msgs::msg::String>(
+        preview_ ? "/lightnav/preview/status" : "/g1/controller/status", 10);
+    paths_ = create_subscription<Path>(preview_ ? "/lightnav/preview/trajectory" : "/lightnav/trajectory", 10,
+        [this](Path::ConstSharedPtr msg) { queuePath(std::move(msg)); });
+    odometry_ = create_subscription<nav_msgs::msg::Odometry>("/Odometry_to_base_link", rclcpp::SensorDataQoS(),
+        [this](nav_msgs::msg::Odometry::ConstSharedPtr msg) { onOdom(*msg); });
+    localization_ = create_subscription<std_msgs::msg::String>("/g1/localization/status", 5,
+        [this](std_msgs::msg::String::ConstSharedPtr msg) { onLocalization(msg->data); });
+    cancel_ = create_service<Cancel>(preview_ ? "/lightnav/preview/cancel" : "/g1/navigation/lightnav_cancel",
+        [this](const std::shared_ptr<Cancel::Request> req, std::shared_ptr<Cancel::Response> resp) {
+          cancelPath(*req,*resp);
+        });
+    timer_=create_wall_timer(std::chrono::milliseconds(100),[this] { tick(); });
   }
 
 private:
   friend struct ForwardNodeTestPeer;
-  using Clock = std::chrono::steady_clock;
-  static constexpr const char *kBodyFrame = "g1_base_link";
-
-  void onTrajectory(const plan_interfaces::msg::MincoTrajectory &msg) {
-    const auto fence = cancelled_.find(msg.navigation_session);
-    const bool standalone_turn = msg.turn_angle_rad != 0.0;
-    if (msg.header.frame_id != kBodyFrame || msg.goal_id.empty() ||
-        (fence != cancelled_.end() && msg.navigation_generation <= fence->second) ||
-        (!standalone_turn && last_turn_completed_stamp_ns_ &&
-         msg.observation_capture_stamp_ns <= last_turn_completed_stamp_ns_)) return;
-
-    if (tracker_.hasPath()) {
-      // Check the current phase even if the timer has not published it yet.
-      const auto current = tracker_.sample(elapsed());
-      if (current.turning || current.turn_completed) return;
+  using Path=plan_interfaces::msg::LightNavTrajectory;
+  using Cancel=plan_interfaces::srv::CancelLightNavTracking;
+  using Pose=g1_forward::Pose;
+  using Clock=std::chrono::steady_clock;
+  struct Identity { std::string session,goal; std::uint64_t generation{}, seq{}; };
+  static bool validId(const std::string &value) {
+    if (value.empty() || value.size()>128) return false;
+    return std::all_of(value.begin(),value.end(),[](unsigned char ch) {
+      return ch>31 && ch<127;
+    });
+  }
+  static void jsonPose(std::ostream &os,Pose p) { os<<"["<<p.x<<","<<p.y<<","<<p.yaw<<"]"; }
+  static std::size_t field(const std::string &record,const char *name) {
+    const auto key=record.find(std::string("\"")+name+"\"");
+    if (key==std::string::npos) return key;
+    const auto colon=record.find(':',key+std::char_traits<char>::length(name)+2);
+    return colon==std::string::npos?colon:record.find_first_not_of(" \n\r\t",colon+1);
+  }
+  void onLocalization(const std::string &record) {
+    const auto epoch_pos=field(record,"epoch_ns"),stamp_pos=field(record,"stamp_s"),valid_pos=field(record,"tracking");
+    if(epoch_pos==record.npos || stamp_pos==record.npos || valid_pos==record.npos) return;
+    std::int64_t epoch=0;
+    const auto parsed=std::from_chars(record.data()+epoch_pos,record.data()+record.size(),epoch);
+    if(parsed.ec!=std::errc() || epoch<=0 || epoch<localization_epoch_) return;
+    if(localization_epoch_ && epoch!=localization_epoch_) {
+      history_.clear(); unconfirmed_.clear(); confirmed_stamps_.clear();
+      invalidate("localization_reset");
     }
-
-    auto gate = identity_gate_;
-    if (!gate.accept(msg.navigation_session, msg.navigation_generation, msg.header.stamp.sec,
-                     msg.header.stamp.nanosec, now().nanoseconds())) return;
-
-    std::vector<g1_forward::Waypoint> waypoints;
-    waypoints.reserve(msg.waypoints.size());
-    for (const auto &point : msg.waypoints) waypoints.push_back({point.x, point.y, point.theta});
-    const bool accepted = standalone_turn ? (waypoints.empty() && tracker_.setTurn(msg.turn_angle_rad)) :
-                                           tracker_.setPath(waypoints, msg.waypoint_dt_s);
-    if (!accepted) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Rejected invalid LightNav trajectory");
+    localization_epoch_=epoch;
+    if(record.compare(valid_pos,4,"true")!=0) return;
+    char *end=nullptr;
+    const double seconds=std::strtod(record.c_str()+stamp_pos,&end);
+    if(end==record.c_str()+stamp_pos || !std::isfinite(seconds) || seconds<=0 || seconds>2147483647) return;
+    const auto ns=static_cast<std::int64_t>(std::llround(seconds*1e9));
+    confirmed_stamps_.push_back(ns);
+    if(confirmed_stamps_.size()>32) confirmed_stamps_.pop_front();
+    matchOdometry();
+  }
+  void matchOdometry() {
+    // The LIO publishes pose and health separately on DDS. Pair using its
+    // scan timestamp before admitting a pose to the current map epoch.
+    for(auto p=unconfirmed_.begin(); p!=unconfirmed_.end();) {
+      const auto match=std::find_if(confirmed_stamps_.begin(),confirmed_stamps_.end(),[&](std::int64_t s) {
+        return std::abs(s-p->stamp)<=2000;  // double seconds to ROS nanoseconds rounding
+      });
+      if(match==confirmed_stamps_.end()) {++p;continue;}
+      const auto update=history_.push(p->stamp,p->pose);
+      confirmed_stamps_.erase(match);
+      p=unconfirmed_.erase(p);
+      if(update==g1_forward::OdomHistory::Update::Reset) invalidate("localization_reset");
+    }
+  }
+  void onOdom(const nav_msgs::msg::Odometry &msg) {
+    if (msg.header.frame_id!="map" || msg.child_frame_id!="g1_base_link") {
+      if (tracker_.hasPath() || pending_) invalidate("localization_reset");
+      history_.clear();
       return;
     }
-
-    identity_gate_ = std::move(gate);
-    navigation_session_ = msg.navigation_session;
-    navigation_goal_id_ = msg.goal_id;
-    navigation_generation_ = msg.navigation_generation;
-    reason_ = "waypoint_tracking";
-    last_status_ = {};
-    started_ = Clock::now();
-    output_ = tracker_.sample(0.0);
-    publish();
+    const auto &p=msg.pose.pose.position;
+    const auto &q=msg.pose.pose.orientation;
+    const double norm=q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w;
+    if (!std::isfinite(norm) || norm<1e-9) return;
+    const auto ns=rclcpp::Time(msg.header.stamp).nanoseconds();
+    const double yaw=std::atan2(2.0*(q.w*q.z+q.x*q.y), norm-2.0*(q.y*q.y+q.z*q.z));
+    unconfirmed_.push_back({ns,{p.x,p.y,yaw}});
+    if(unconfirmed_.size()>32) unconfirmed_.pop_front();
+    matchOdometry();
   }
-
-  void cancelPath(const plan_interfaces::srv::CancelLightNavTracking::Request &request,
-                  plan_interfaces::srv::CancelLightNavTracking::Response &response) {
-    if (request.session_id.empty() || request.session_id.size() > 128) {
-      response.reason = "invalid_session";
-      return;
-    }
-    auto &fence = cancelled_[request.session_id];
-    fence = std::max(fence, request.through_generation);
-    if (tracker_.hasPath() && navigation_session_ != request.session_id) {
-      response.reason = "different_session_active";
-      return;
-    }
-    response.stopped = true;
-    if (tracker_.hasPath() && navigation_generation_ > fence) {
-      response.reason = "older_generations_cancelled";
-      return;
-    }
-
-    output_ = {};
-    finish("lightnav_cancelled");
-    publish();
-    response.reason = reason_;
-  }
-
-  void tick() {
-    if (tracker_.hasPath()) {
-      const bool was_turning = output_.turning;
-      output_ = tracker_.sample(elapsed());
-      if (output_.turn_completed) {
-        last_turn_completed_stamp_ns_ = rclcpp::Clock(RCL_SYSTEM_TIME).now().nanoseconds();
-        finish("turn_completed");
-      } else if (output_.finished) {
-        finish("trajectory_elapsed");
-      } else if (was_turning != output_.turning) {
-        last_status_ = {};
-      }
-    }
-    publish();
-  }
-
-  double elapsed() const {
-    return std::chrono::duration<double>(Clock::now() - started_).count();
-  }
-
-  void finish(const char *reason) {
+  void resetPath(const std::string &reason) {
     tracker_.clear();
-    reason_ = reason;
-    last_status_ = {};
+    output_={};
+    reason_=reason;
   }
-
-  void publish() {
-    plan_interfaces::msg::CmdVelOri command;
-    command.header.stamp = now();
-    command.header.frame_id = kBodyFrame;
-    command.v_x = output_.vx;
-    command.v_y = output_.vy;
-    command.v_yaw = output_.yaw_rate;
-    command.ori_yaw = output_.reference_yaw;
-    command.map_session_id = navigation_session_;
-    command.goal_id = navigation_goal_id_;
-    command.generation = navigation_generation_;
-    cmd_pub_->publish(command);
-
-    const auto instant = Clock::now();
-    if (instant - last_status_ < std::chrono::milliseconds(100)) return;
-    last_status_ = instant;
-    const bool active = tracker_.hasPath();
-    std::ostringstream json;
-    json << "{\"session_id\":" << std::quoted(navigation_session_)
-         << ",\"generation\":" << navigation_generation_
-         << ",\"has_goal\":" << (active ? "true" : "false")
-         << ",\"has_path\":" << (active ? "true" : "false")
-         << ",\"mode\":" << std::quoted(active ? "tracking" : "stopped")
-         << ",\"phase\":" << std::quoted(active ? (output_.turning ? "turning" : "walking") : "idle")
-         << ",\"reason\":" << std::quoted(reason_)
-         << ",\"turn_completed_stamp_ns\":" << last_turn_completed_stamp_ns_
-         << ",\"progress_m\":" << output_.progress
-         << ",\"reference_yaw\":" << output_.reference_yaw
-         << ",\"command_vx_m_s\":" << output_.vx
-         << ",\"command_vy_m_s\":" << output_.vy
-         << ",\"command_yaw_rad_s\":" << output_.yaw_rate
-         << ",\"speed_limit_m_s\":" << g1_forward::kPlanarSpeed << "}";
+  void cancelPath(const Cancel::Request &req,Cancel::Response &resp) {
+    if (!validId(req.session_id)) { resp.reason="invalid_session"; return; }
+    auto &fence=cancelled_[req.session_id];
+    fence=std::max(fence,req.through_generation);
+    if (pending_ && pending_->navigation_session==req.session_id &&
+        pending_->navigation_generation<=fence) pending_.reset();
+    if (tracker_.hasPath() && id_.session!=req.session_id) {
+      resp.reason="different_session_active";
+      return;
+    }
+    if (id_.session==req.session_id && id_.generation<=fence) {
+      resetPath("lightnav_cancelled");
+      publishCommand();
+      publishStatus();
+    }
+    resp.stopped=true;
+    resp.reason="generations_cancelled";
+  }
+  void invalidate(const std::string &reason) {
+    if (pending_) {
+      blocked_goal_[pending_->navigation_session]=pending_->goal_id;
+      rejected(*pending_,reason.c_str());
+      pending_.reset();
+    }
+    if (id_.session.empty()) return;
+    // A subsequent stale inference for this interrupted task cannot restart it in another odom frame.
+    blocked_goal_[id_.session]=id_.goal;
+    resetPath(reason);
+    publishCommand();
+    publishStatus();
+  }
+  void rejected(const Path &msg,const char *reason) {
+    // A rejected replacement leaves the live reference intact. Emit an identifiable diagnostic for the sender.
+    std::ostringstream os;
+    os<<"{\"session_id\":"<<std::quoted(msg.navigation_session)<<",\"request_id\":"<<std::quoted(msg.goal_id)
+      <<",\"generation\":"<<msg.navigation_generation<<",\"sequence\":"<<msg.inference_sequence
+      <<",\"reason\":"<<std::quoted(reason)<<",\"accepted\":false,\"preview\":"<<(preview_?"true":"false")
+      <<",\"active_generation\":"<<id_.generation<<"}";
     std_msgs::msg::String status;
-    status.data = json.str();
-    status_pub_->publish(status);
+    status.data=os.str();
+    status_->publish(status);
+  }
+  bool validPath(const Path &msg) {
+    if (!validId(msg.navigation_session) || !validId(msg.goal_id)) return false;
+    const auto fence=cancelled_.find(msg.navigation_session);
+    const auto blocked=blocked_goal_.find(msg.navigation_session);
+    if ((fence!=cancelled_.end() && msg.navigation_generation<=fence->second) ||
+        (blocked!=blocked_goal_.end() && blocked->second==msg.goal_id)) {
+      rejected(msg,"task_fenced"); return false;
+    }
+    if (msg.header.frame_id!="g1_base_link" || !msg.observation_capture_stamp_ns ||
+        msg.observation_capture_stamp_ns>static_cast<std::uint64_t>(INT64_MAX)) {
+      rejected(msg,"invalid_capture"); return false;
+    }
+    auto gate=gate_;
+    const auto now_ns=now().nanoseconds();
+    if (!gate.accept(msg.navigation_session,msg.navigation_generation,msg.header.stamp.sec,
+                     msg.header.stamp.nanosec,now_ns) ||
+        (msg.navigation_session==id_.session && msg.goal_id==id_.goal && msg.inference_sequence<=id_.seq)) {
+      rejected(msg,"out_of_order_trajectory"); return false;
+    }
+    const bool valid=msg.waypoints.size()==10 && std::isfinite(msg.waypoint_dt_s) && msg.waypoint_dt_s>0 &&
+        std::all_of(msg.waypoints.begin(),msg.waypoints.end(),[](const auto &p) {
+          return g1_forward::finite({p.x,p.y,p.theta});
+        });
+    if (!valid) rejected(msg,"invalid_waypoints");
+    return valid;
+  }
+  void queuePath(Path::ConstSharedPtr msg) {
+    if (!validPath(*msg)) return;
+    if (pending_) {
+      const bool same_session=pending_->navigation_session==msg->navigation_session;
+      const bool out_of_order=same_session
+          ? msg->navigation_generation<=pending_->navigation_generation
+          : rclcpp::Time(msg->header.stamp)<=rclcpp::Time(pending_->header.stamp);
+      if (out_of_order) {rejected(*msg,"out_of_order_trajectory");return;}
+      rejected(*pending_,"superseded_before_control_tick");
+    }
+    pending_=std::move(msg);
+  }
+  void applyPending() {
+    if (!pending_) return;
+    auto next=std::move(pending_);
+    const auto &msg=*next;
+    if (!validPath(msg)) return;
+    const auto now_ns=now().nanoseconds();
+    if (!history_.fresh(now_ns)) {rejected(msg,"localization_unavailable");return;}
+    const auto pose=history_.at(static_cast<std::int64_t>(msg.observation_capture_stamp_ns));
+    if (!pose) {rejected(msg,"capture_pose_unavailable");return;}
+    std::vector<Pose> relative;
+    relative.reserve(msg.waypoints.size());
+    for (const auto &wp:msg.waypoints) relative.push_back({wp.x,wp.y,wp.theta});
+    const bool replacing=tracker_.hasPath();
+    if (!tracker_.setPath(relative,*pose,msg.waypoint_dt_s)) {rejected(msg,"invalid_waypoints");return;}
+    trajectory_=tracker_.path();
+    previous_=replacing ? std::optional<Identity>(id_) : std::nullopt;
+    id_={msg.navigation_session,msg.goal_id,msg.navigation_generation,msg.inference_sequence};
+    gate_.accept(msg.navigation_session,msg.navigation_generation,msg.header.stamp.sec,
+                 msg.header.stamp.nanosec,now_ns);
+    capture_=*pose;
+    switch_pose_=history_.latest()->pose;
+    capture_stamp_=msg.observation_capture_stamp_ns;
+    switched_at_=now_ns;
+    reason_=replacing?"trajectory_replaced":"trajectory_accepted";
+  }
+  void tick() {
+    const auto instant=Clock::now();
+    const double dt=std::chrono::duration<double>(instant-last_tick_).count();
+    last_tick_=instant;
+    applyPending();
+    if (tracker_.hasPath()) {
+      if (!history_.fresh(now().nanoseconds())) {invalidate("localization_lost");return;}
+      output_=tracker_.step(history_.latest()->pose,dt);
+      if (output_.finished) {
+        if (id_.generation!=last_computed_generation_ || id_.session!=last_computed_session_) publishStatus();
+        reason_="trajectory_exhausted";
+      }
+      last_computed_session_=id_.session;
+      last_computed_generation_=id_.generation;
+    }
+    publishCommand();
+    publishStatus();
+  }
+  void publishCommand() {
+    if (!commands_) return;
+    plan_interfaces::msg::CmdVelOri cmd;
+    cmd.header.stamp=now();cmd.header.frame_id="g1_base_link";
+    cmd.v_x=output_.vx;cmd.v_y=output_.vy;cmd.v_yaw=output_.yaw_rate;
+    cmd.ori_yaw=output_.target.yaw;cmd.map_session_id=id_.session;
+    cmd.goal_id=id_.goal;cmd.generation=id_.generation;
+    commands_->publish(cmd);
+  }
+  void publishStatus() {
+    const bool active=tracker_.hasPath();
+    std::ostringstream os;
+    os<<std::setprecision(12)<<"{\"session_id\":"<<std::quoted(id_.session)
+      <<",\"request_id\":"<<std::quoted(id_.goal)<<",\"generation\":"<<id_.generation
+      <<",\"sequence\":"<<id_.seq<<",\"replaced_sequence\":";
+    if(previous_) os<<previous_->seq;else os<<"null";
+    os<<",\"replaced_generation\":";
+    if(previous_) os<<previous_->generation;else os<<"null";
+    os<<",\"replaced_request_id\":";
+    if(previous_) os<<std::quoted(previous_->goal);else os<<"null";
+    os<<",\"preview\":"<<(preview_?"true":"false")<<",\"accepted\":true"
+      <<",\"has_goal\":"<<(active?"true":"false")<<",\"has_path\":"<<(active?"true":"false")
+      <<",\"mode\":"<<std::quoted(active?"tracking":"stopped")<<",\"phase\":"<<std::quoted(output_.phase)
+      <<",\"reason\":"<<std::quoted(reason_)<<",\"capture_stamp_ns\":"<<capture_stamp_
+      <<",\"odom_history_start_ns\":"<<history_.firstStamp()<<",\"odom_history_end_ns\":"<<history_.lastStamp()
+      <<",\"localization_epoch_ns\":"<<localization_epoch_
+      <<",\"switched_at_ns\":"<<switched_at_<<",\"capture_pose\":";
+    jsonPose(os,capture_);
+    os<<",\"current_pose\":";
+    if (history_.latest()) jsonPose(os,history_.latest()->pose);else os<<"null";
+    os<<",\"switch_pose\":";jsonPose(os,switch_pose_);
+    os<<",\"world_waypoints\":[";
+    const auto &path=trajectory_;
+    for (std::size_t i=1;i<path.size();++i) {if(i>1)os<<",";jsonPose(os,path[i]);}
+    os<<"],\"target_pose\":";jsonPose(os,output_.target);
+    os<<",\"progress_index\":"<<output_.progress<<",\"cross_track_m\":"<<output_.cross_track
+      <<",\"heading_error_rad\":"<<output_.heading_error<<",\"command_vx_m_s\":"<<output_.vx
+      <<",\"command_vy_m_s\":"<<output_.vy<<",\"command_yaw_rad_s\":"<<output_.yaw_rate
+      <<",\"speed_limit_m_s\":"<<g1_forward::kPlanarSpeed<<"}";
+    std_msgs::msg::String status;status.data=os.str();status_->publish(status);
   }
 
+  bool preview_{};
   g1_forward::Tracker tracker_;
+  g1_forward::OdomHistory history_;
+  std::int64_t localization_epoch_{};
+  std::deque<g1_forward::OdomHistory::Sample> unconfirmed_;
+  std::deque<std::int64_t> confirmed_stamps_;
   g1_forward::Output output_;
-  plan_interfaces::NavigationIdentityGate identity_gate_;
-  std::unordered_map<std::string, std::uint64_t> cancelled_;
-  std::string navigation_session_, navigation_goal_id_, reason_{"waiting_for_trajectory"};
-  std::uint64_t navigation_generation_{0};
-  std::uint64_t last_turn_completed_stamp_ns_{0};
-  Clock::time_point started_, last_status_;
-
-  rclcpp::Service<plan_interfaces::srv::CancelLightNavTracking>::SharedPtr cancel_;
-  rclcpp::Publisher<plan_interfaces::msg::CmdVelOri>::SharedPtr cmd_pub_;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
-  rclcpp::Subscription<plan_interfaces::msg::MincoTrajectory>::SharedPtr traj_sub_;
+  Pose capture_{},switch_pose_{};
+  std::vector<Pose> trajectory_;
+  std::string last_computed_session_;
+  std::uint64_t last_computed_generation_{};
+  std::uint64_t capture_stamp_{};
+  std::int64_t switched_at_{};
+  Clock::time_point last_tick_{Clock::now()};
+  Identity id_;
+  std::optional<Identity> previous_;
+  Path::ConstSharedPtr pending_;
+  plan_interfaces::NavigationIdentityGate gate_;
+  std::unordered_map<std::string,std::uint64_t> cancelled_;
+  std::unordered_map<std::string,std::string> blocked_goal_;
+  std::string reason_{"waiting_for_trajectory"};
+  rclcpp::Publisher<plan_interfaces::msg::CmdVelOri>::SharedPtr commands_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_;
+  rclcpp::Subscription<Path>::SharedPtr paths_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odometry_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr localization_;
+  rclcpp::Service<Cancel>::SharedPtr cancel_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 
 #ifndef G1_FORWARD_NODE_TEST
-int main(int argc, char **argv) {
-  rclcpp::init(argc, argv);
-  try {
-    rclcpp::spin(std::make_shared<ForwardPathNode>());
-  } catch (const std::exception &error) {
-    RCLCPP_FATAL(rclcpp::get_logger("forward_path_tracking"), "%s", error.what());
-    rclcpp::shutdown();
-    return 1;
-  }
+int main(int argc,char **argv) {
+  rclcpp::init(argc,argv);
+  rclcpp::spin(std::make_shared<ForwardPathNode>());
   rclcpp::shutdown();
   return 0;
 }

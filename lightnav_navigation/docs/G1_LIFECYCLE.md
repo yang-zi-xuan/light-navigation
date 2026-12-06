@@ -5,8 +5,8 @@
 | 操作 | 命令 |
 | --- | --- |
 | 启动相机和工具桥 | `./astra start` |
-| 启动开环执行 | `./astra motion start --actuate` |
-| 读取开环执行状态 | `./astra motion status` |
+| 启动闭环执行 | `./astra motion start --actuate` |
+| 读取闭环执行状态 | `./astra motion status` |
 | 暂停运动出口 | `./astra motion pause` |
 | 恢复运动出口 | `./astra motion resume` |
 | 退出执行器 | `./astra motion shutdown` |

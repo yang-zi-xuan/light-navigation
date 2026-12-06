@@ -88,6 +88,16 @@ def _launch_actions(config, tmp_path):
     return env["_load_config"](None)
 
 
+@pytest.mark.parametrize("profile,pocket", [("sensors_codex.yaml", "pocket3"), ("sensors_phone_pocket4.yaml", "pocket4")])
+def test_pocket_launch_enrolls_video_and_preserves_scheduler_path(monkeypatch, tmp_path, profile, pocket):
+    scheduler = "/home/unitree/Astra Navigation/operations/cpu_scheduler/scheduler.py"
+    monkeypatch.setenv("ASTRA_CPU_SCHEDULER", scheduler)
+    nodes = {action.name: action for action in _launch_actions(load_yaml(ROOT / "config" / profile), tmp_path)
+             if action.kind == "Node"}
+    assert shlex.split(nodes[pocket + "_node"].prefix) == ["/usr/bin/python3", scheduler, "run", "realtime-video", "--"]
+    assert nodes["phone_camera_node"].prefix is None
+
+
 @pytest.mark.parametrize("enabled", [(True, True), (True, False), (False, True)])
 def test_unified_launch_opens_one_pocket_node_for_either_or_both_streams(tmp_path, enabled):
     config = load_yaml(PROFILE)

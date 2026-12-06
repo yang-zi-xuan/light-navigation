@@ -19,8 +19,6 @@ def bridge(node=None, lidar=None, executor_thread=None):
     stopped = threading.Event()
     failures = []
     node = node or SimpleNamespace()
-    if lidar is not None and not hasattr(lidar, "bind_frame"):
-        lidar.bind_frame = lambda _source, frame: frame
     executor_thread = executor_thread or SimpleNamespace(is_alive=lambda: True)
 
     def worker():

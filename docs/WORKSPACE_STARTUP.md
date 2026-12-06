@@ -21,7 +21,7 @@ LIGHTNAV_API_KEY_FILE=/path/to/authorized-key
 LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 ```
 
-多视角使用独立的 WebSocket 地址和标定文件。两种后端的参数见[多视角配置](../astra_tools/README.md#多视角配置)。
+LightNav 使用一个持续的原生 WebSocket 会话，默认通过既有 SSH 隧道访问本机环回地址。原生客户端安装依赖见 astra_tools/requirements-lightnav.txt。
 
 `./astra install` 从同一台机器人配置生成 `.mcp.json`、`.codex/config.toml` 和用户服务定义。重新连接 Astra 后加载已配置的工具。导航默认可用，安装时可用 `--with-voice` 启用语音。
 
@@ -46,11 +46,11 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 | `codex/` | Astra 工具的调用参数、结果、回执和返回的相机图像。图片与详细取图记录位于任务目录下的 `提取信息/`。 |
 | `doubao/` | 豆包实时会话的工具调用、选帧和媒体统计。按 `call_id`、`request_id` 关联 LightNav 推理和执行回执。 |
 | `lightnav/` | 直连终端的指令、取图、提交和停止回执，以及模型的实际输入图、帧时间戳、响应、耗时和预测航点。 |
-| `ros_bridge/` | 桥接请求与回执、下发航点、换轨和执行状态。开环参考位置和存在新鲜定位数据时的实测位置分别标记。 |
+| `ros_bridge/` | 桥接请求与回执、下发航点、换轨和执行状态。跟踪回执关联拍照位姿、当前实测位姿和生效的世界系航点。 |
 
 每次新的导航 MCP 会话或 `./astra lightnav` 进程对应一个任务。宿主复用同一 MCP 连接时，该连接内的工具调用会继续写入同一任务。`./astra call --session` 会复用该会话文件记录的任务。工具桥的服务事件归入 `_service/`。
 
-JSONL 日志由后台线程写入。用 `call_id` 关联工具调用和桥接回执，用 `request_id` 查同一条指令的提交、推理和执行事件，用 `attempt_id` 查单轮推理。`archive_model` 标记记录来源。`lightnav.inference.finished` 中的 `image_paths` 相对于该 JSONL 所在的任务目录，顺序和该轮帧时间戳一致。日志附带的图片随对应 JSONL 分片轮转，`image_archive_status` 记录归档结果。队列满或写入失败时累计丢失计数，导航继续运行。历史平铺日志可直接在 `.runtime/decision_logs/*.jsonl` 查看。
+JSONL 日志由后台线程写入。用 `call_id` 关联工具调用和桥接回执，用 `request_id` 查同一条指令的提交、推理和执行事件，用 `attempt_id` 查单轮推理。`archive_model` 标记记录来源。`lightnav.round` 中的 `image_paths` 相对于该 JSONL 所在的任务目录，顺序和该轮帧时间戳一致。日志附带的图片随对应 JSONL 分片轮转，`image_archive_status` 记录归档结果。队列满或写入失败时累计丢失计数，导航继续运行。历史平铺日志可直接在 `.runtime/decision_logs/*.jsonl` 查看。
 
 可直接查看文件，也可用 `./astra mcp archive` 启动只读历史查询服务。`archive_overview` 列出任务，`archive_list` 用 `source` 筛选单个来源，`archive_read` 分页读取记录原文，`archive_read_image` 返回归档图片。服务也可读取原有 `.runtime/navigation_maps/` 中的观测及旧版 SQLite。`ASTRA_TASK_ARCHIVE_ROOT` 可指定旧版归档根目录，已有 `VLN_MEMORY_DIR` 和 `VLN_MEMORY_TASK_ID` 配置继续有效。Codex 和 Claude Code 的对话记录见[对话自动归档](../operations/conversation_archive/README.md)。
 
@@ -75,23 +75,13 @@ JSONL 日志由后台线程写入。用 `call_id` 关联工具调用和桥接回
 
 启动实时通话后，对着 G1 麦克风说话。G1 采集已配置的相机画面，通话持续上传当前选中的一路。默认使用手机画面，也可用与设备匹配的 `--source pocket3` 或 `--source pocket4`。说「切到 Pocket 3」「切到 Pocket 4」或「切回手机」可以切换画面。两种 Pocket 共用 `pocket_video` 和 `pocket_set_view`。云台工具支持绝对角和相对角，回传设备已接收的目标及最新读数。
 
-豆包通过 `navigation_observe` 获取选定画面的 `frame_id`，再向 `netnav_submit` 传入短指令和 `frame_ids` 数组。每台物理相机可选一张，普通图和高清图属于同一相机。预览可选手机、Pocket 3 或同时选择两路。画面覆盖已标定的固定相机组且满足时间同步要求时，LightNav 通过原生 WebSocket 联合推理。其他情况按视角分别推理，返回各自的候选航点。
+豆包通过 `netnav_submit(instruction)` 提交一次完整任务。导航始终使用更新的胸前手机图。通话画面可以独立切换到 Pocket。
 
-航点预览不需要启动开环执行器。它只运行 LightNav 推理并返回结果，禁用云台控制和导航停止工具。Pocket 3 单图预览按图像关联的云台偏航角将航点换算到机身坐标。当前偏航角由主机接收时间附近的稳定样本估计，换算只考虑平面偏航。缺少关联姿态时，回执仅提供该视角的原始航点。
+## 闭环执行、预览和停止
 
-开环执行器启动后，运行 `./astra realtime` 进行语音导航。行走使用一张可导航的图或满足标定及时间同步要求的相机组。NetNav 依次回报 LightNav 推理、行走或转身结果。用 `./astra netnav turn --degrees ANGLE` 单独试转，正值左转、负值右转，范围为 ±180°。用 `Ctrl+C` 退出通话，并停止该终端发出的导航任务。
+`./astra start` 启动相机、Point-LIO 与工具桥。通过 `./astra status` 查看服务，通过 `./astra lightnav --preview --rounds 4` 在专用话题上运行无电机输出预览。交互提示接收一条完整指令。指定 `--instruction` 可直接送入文本，`--output PATH` 可保存该次预览的任务目录树。
 
-## 开环执行和停止
+真机行走由现场操作员分别启用 `./astra control --actuate` 和 `./astra motion start --actuate`。
+执行器按拍照时间匹配雷达里程计，将累计航点投影到连续定位坐标系，新回包在控制周期整条接替。显式停止或手柄接管清空任务。用 `./astra motion shutdown` 退出执行器。
 
-现场操作员在终端运行 `./astra control --actuate` 启动底层运控，再按[手柄操作](../使用说明.md#3-启动行走)选择模式。底层运控和开环执行器均使用已安装的部署配置。现场就绪后，在另一个终端启动开环执行器。
-
-```bash
-./astra motion start --actuate
-./astra motion status
-```
-
-`navigation_observe` 的 RGB 图像条目提供观测令牌。`navigation_submit` 接收令牌数组和指令。单图走 HTTP，已标定的同步相机组走 WebSocket。LightNav 返回十个 `[前向, 左移, 航向]` 航点。开环执行器按每段位移方向和预估机身航向的最短夹角选动作。夹角在左右 45° 以内时，保持航向并直接发送前向和横向速度。超出范围时，先转到位移方向。独立的原地转向按模型给出的航向执行。转向期间执行当前动作，转完后用完成后拍摄的新图规划下一段。平移合速度为 1.2 m/s，时长为距离除以 1.2，新结果可直接接替正在执行的平移轨迹。`navigation_query` 的完成回执表示发令计时结束，Astra 可复查画面确认实际位置。
-
-任务停止使用同一会话的 `navigation_stop`。用 `./astra motion pause` 和 `./astra motion resume` 暂停和恢复运动出口，用 `./astra motion shutdown` 退出执行器。底层运控由现场操作员退出。
-
-工具的参数定义见[导航工具说明](../astra_tools/CODEX.md)。语音配置见 [G1 语音工具](../astra_tools/G1_VOICE.md)。
+定位读取 MID-360 点云、雷达 IMU 和经腰部三轴运动学换算的机身速度观测。`/g1/body_odom/lio_velocity` 在雷达 IMU 坐标系表达速度并携带协方差。`./astra status` 显示定位状态、机身辅助统计和手机采集时钟。

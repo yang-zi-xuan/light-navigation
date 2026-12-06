@@ -174,10 +174,10 @@ class AstraDeploymentTests(unittest.TestCase):
         for voice in (False, True):
             with self.subTest(voice=voice), patch.object(Path, "is_file", return_value=True), \
                  patch.object(astra, "run") as run, patch.object(astra, "unit_ctl") as ctl, \
-                 patch.object(astra, "active", side_effect=lambda unit: unit in (config.SENSORS, config.BRIDGE)) as active:
+                 patch.object(astra, "active", side_effect=lambda unit: unit in (config.SENSORS, config.BRIDGE, config.LOCALIZATION)) as active:
                 astra.start(setup, voice)
             run.assert_called_once()
-            expected = [call("restart", config.SENSORS, config.BRIDGE)]
+            expected = [call("restart", config.SENSORS, config.BRIDGE), call("restart", config.LOCALIZATION)]
             if voice:
                 expected.append(call("restart", config.VOICE))
             self.assertEqual(ctl.call_args_list, expected)
@@ -267,12 +267,25 @@ class AstraDeploymentTests(unittest.TestCase):
         with patch.object(astra, "read_deployment", return_value=setup), \
              patch.object(astra, "select_profile"), patch.object(astra, "exec_enrolled") as execute:
             self.assertEqual(astra.main(["lightnav"]), 0)
-            self.assertEqual(astra.main(["lightnav", "--source", "color"]), 0)
         role, argv, env = execute.call_args_list[0].args
         self.assertEqual(role, "navigation")
         self.assertEqual(argv, [setup.mcp_python, "-m", "agent_harness.lightnav_console"])
         self.assertEqual(env["VLN_SENSOR_BRIDGE_ENDPOINT"], setup.endpoint)
-        self.assertEqual(execute.call_args.args[1], [*argv, "--source", "color"])
+        execute.assert_called_once()
+
+    def test_preview_loads_its_own_overlay_and_only_the_preview_module(self):
+        setup = config.new_deployment("old-g1")
+        with patch.object(astra, "read_deployment", return_value=setup), \
+             patch.object(astra, "select_profile"), patch.object(Path, "is_file", return_value=True), \
+             patch.object(astra, "exec_enrolled", side_effect=SystemExit(0)) as execute:
+            with self.assertRaises(SystemExit) as result:
+                astra.main(["lightnav", "--preview", "--rounds", "3", "--instruction", "走向门口"])
+        self.assertEqual(result.exception.code, 0)
+        role, argv, env = execute.call_args.args
+        self.assertEqual(role, "navigation")
+        self.assertIn(config.ROOT / "lightnav_navigation/install/setup.bash", argv)
+        self.assertEqual(argv[-6:], ["-m", "agent_harness.lightnav_preview", "--rounds", "3", "--instruction", "走向门口"])
+        self.assertEqual(env["CYCLONEDDS_URI"], "file://" + setup.dds_config)
 
     def test_local_line_editor_packages_are_only_visible_to_the_console(self):
         setup = config.new_deployment("old-g1")

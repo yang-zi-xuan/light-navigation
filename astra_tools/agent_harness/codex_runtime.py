@@ -59,8 +59,7 @@ class RobotRuntime:
         self.owner = saved.get("owner") or "codex_" + uuid.uuid4().hex
         self.task_id = saved.get("task_id") or task_id or os.getenv("LONGAN_NAVIGATION_TASK_ID") or self.owner
         self.task_started_at_ns = saved.get("task_started_at_ns") or time.time_ns()
-        self.archive_model = {"doubao_realtime": "doubao", "lightnav_console": "lightnav",
-                              "netnav_cli": "lightnav"}.get(source, "codex")
+        self.archive_model = {"doubao_realtime": "doubao", "lightnav_console": "lightnav"}.get(source, "codex")
         self.dispatched = saved.get("dispatched", False)
         self.motion_lock = asyncio.Lock()
         self.depth = None
@@ -139,21 +138,12 @@ class RobotRuntime:
             result["robot"] = results[-1]
         return result, images
 
-    async def navigate(self, instruction, observation_tokens=None, observation_token=None):
-        tokens = observation_tokens if observation_tokens is not None else [observation_token]
-        return await self._dispatch_motion("lightnav_navigate", instruction=instruction, observation_tokens=tokens)
+    async def navigate(self, instruction):
+        return await self._dispatch_motion("lightnav_navigate", instruction=instruction)
 
-    async def netnav_submit(self, instruction, *, call_id=None, **selection):
-        return await self._dispatch_motion("netnav_navigate", instruction=instruction, call_id=call_id, **selection)
-
-    async def netnav_preview(self, instruction, *, frames, call_id=None):
-        payload = {"op": "netnav_preview", "instruction": instruction, "frames": frames}
-        if call_id is not None:
-            payload["call_id"] = call_id
-        return await self.rpc(payload, timeout_ms=60_000)
-
-    async def netnav_turn(self, angle_deg, *, call_id=None):
-        return await self._dispatch_motion("netnav_turn", angle_deg=angle_deg, call_id=call_id)
+    async def netnav_submit(self, instruction, *, call_id=None, preview=False):
+        return await self._dispatch_motion("netnav_preview" if preview else "lightnav_navigate",
+                                           instruction=instruction, call_id=call_id)
 
     async def _dispatch_motion(self, operation, *, call_id=None, **arguments):
         payload = {"op": operation, "owner_id": self.owner, **arguments}

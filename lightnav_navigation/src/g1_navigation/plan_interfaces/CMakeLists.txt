@@ -14,7 +14,7 @@ find_package(builtin_interfaces REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/CancelLightNavTracking.srv"
-  "msg/MincoTrajectory.msg"
+  "msg/LightNavTrajectory.msg"
   "msg/CmdVelOri.msg"
 
   DEPENDENCIES

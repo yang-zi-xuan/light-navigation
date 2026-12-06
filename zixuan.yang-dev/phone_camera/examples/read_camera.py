@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import selectors
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,8 +20,83 @@ from typing import Iterator, Optional
 import cv2
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRCPY = ROOT / "bin" / "scrcpy"
+SCRCPY = ROOT.parents[1] / ".runtime" / "phone-camera" / "bin" / "scrcpy"
 SERVER = ROOT / "bin" / "scrcpy-server"
+
+
+def phone_clock_sample(serial):
+    """Bound Android CLOCK_MONOTONIC -> host Unix time during one ADB round trip."""
+    start = time.time_ns()
+    mono = time.monotonic_ns()
+    reply = subprocess.run(["adb", "-s", serial, "shell",
+                            "dumpsys gfxinfo com.android.systemui 2>/dev/null | head -n 2"],
+                           capture_output=True, text=True, check=True, timeout=2)
+    end_mono = time.monotonic_ns()
+    end = time.time_ns()
+    match = re.search(r"(?m)^Uptime:\s*(\d+)\s+Realtime:", reply.stdout)
+    if not match or abs((end-start)-(end_mono-mono))>2000000:
+        raise ValueError("Android Uptime unavailable or host realtime clock stepped")
+    android = int(match.group(1))*1000000
+    # Android reports truncated milliseconds. Encoder surfaces use MONOTONIC
+    # (Uptime), while /proc/uptime and SystemClock.elapsedRealtime include suspend.
+    low, high = start-android-1000000, end-android
+    return (low+high)//2, (high-low+1)//2, end_mono, end-end_mono
+
+
+class MediaClock:
+    def __init__(self,serial,closed):
+        self.serial=serial
+        self.closed=closed
+        self.best=None
+        self.thread=None
+
+    def start(self):
+        if self.thread is None:
+            self.thread=threading.Thread(target=self._sync, name="phone-pts-clock", daemon=True)
+            self.thread.start()
+
+    def _sync(self):
+        while not self.closed.is_set():
+            observations=[]
+            for _ in range(4):
+                if self.closed.is_set():
+                    return
+                try:
+                    observations.append(phone_clock_sample(self.serial))
+                    self.best=min(observations, key=lambda item:item[1])
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    continue
+            if self.closed.wait(15 if observations else 2):
+                return
+
+    def map(self,pts_ns,sequence):
+        received=time.time_ns()
+        now=time.monotonic_ns()
+        meta={"sequence":sequence, "device_pts_ns":pts_ns, "received_unix_ns":received,
+              "source":"android_mediacodec_monotonic", "capture_unix_ns":None, "uncertainty_ns":None}
+        sample=self.best
+        if sample is None:
+            meta["state"]="clock_unavailable"
+            return meta
+        offset,bound,sampled,wall_minus_mono=sample
+        age=now-sampled
+        if age>45000000000 or abs((received-now)-wall_minus_mono)>3000000:
+            meta["state"]="clock_mapping_expired"
+            return meta
+        capture=pts_ns+offset
+        # Include Matroska's millisecond quantization and drift between synchronizations.
+        uncertainty=bound+1000000+max(0,age)//5000
+        if capture>received+uncertainty or received-capture>5000000000:
+            meta["state"]="encoder_clock_mismatch"
+            return meta
+        meta.update(state="mapped",capture_unix_ns=capture,uncertainty_ns=uncertainty)
+        return meta
+
+
+def gdp_header(raw):
+    if len(raw)!=62 or raw[:2]!=b"\x01\x00":
+        raise ValueError("invalid GStreamer GDP header")
+    return struct.unpack_from(">HIQ",raw,4)
 
 
 class ScrcpyCamera:
@@ -73,6 +150,8 @@ class ScrcpyCamera:
         self.frame_timeout_sec = frame_timeout_sec
         self._stop_event = stop_event
         self._closed = threading.Event()
+        self._clock = MediaClock(self.serial,self._closed)
+        self.last_frame_timing = None
         self._process_lock = threading.RLock()
         self._fifo: Optional[Path] = None
         self._tempdir: Optional[tempfile.TemporaryDirectory] = None
@@ -139,6 +218,8 @@ class ScrcpyCamera:
         os.mkfifo(fifo)
         env = os.environ.copy()
         env["SCRCPY_SERVER_PATH"] = str(SERVER)
+        self._origin_file = fifo.with_suffix(".origin")
+        env["ASTRA_SCRCPY_PTS_ORIGIN"] = str(self._origin_file)
         args = [
             str(SCRCPY), "-s", self.serial,
             "--video-source=camera", "--camera-size=%dx%d" % (self.capture_width, self.capture_height),
@@ -166,7 +247,8 @@ class ScrcpyCamera:
         gst += ["!", "videoscale", "!", "videoconvert", "!",
                 f"video/x-raw,format=BGR,width={self.width},height={self.height}",
                 "!", "queue", "leaky=downstream", "max-size-buffers=1",
-                "max-size-bytes=0", "max-size-time=0", "!", "fdsink", "fd=1", "sync=false"]
+                "max-size-bytes=0", "max-size-time=0", "!", "gdppay", "crc-header=false",
+                "!", "fdsink", "fd=1", "sync=false"]
         gst_env = env.copy()
         if not self.gst_debug:
             gst_env["GST_DEBUG"] = "0"
@@ -190,14 +272,16 @@ class ScrcpyCamera:
         row_stride = (row_bytes + 3) & ~3
         frame_bytes = row_stride * self.height
         first_frame = True
+        sequence = 0
+        origin_ns = None
+        previous_pts = None
+        self._clock.start()
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(descriptor, selectors.EVENT_READ)
-                while not self._stopping():
-                    timeout = self.startup_timeout_sec if first_frame else self.frame_timeout_sec
-                    deadline = time.monotonic() + timeout
+                def read_packet_bytes(size,deadline):
                     data = bytearray()
-                    while len(data) < frame_bytes:
+                    while len(data) < size:
                         if self._stopping():
                             return
                         for name, process in (("scrcpy", scrcpy), ("GStreamer", gst)):
@@ -212,16 +296,39 @@ class ScrcpyCamera:
                         if self._stopping():
                             return
                         try:
-                            chunk = os.read(descriptor, frame_bytes - len(data))
+                            chunk = os.read(descriptor, size - len(data))
                         except BlockingIOError:
                             continue
                         if not chunk:
                             return
                         data.extend(chunk)
+                    return data
+
+                deadline = time.monotonic() + self.startup_timeout_sec
+                while not self._stopping():
+                    header = read_packet_bytes(62,deadline)
+                    if header is None:
+                        return
+                    kind,size,relative_pts = gdp_header(header)
+                    if size>max(1024*1024,frame_bytes) or (kind==1 and size!=frame_bytes):
+                        raise ValueError("unexpected GStreamer frame payload size")
+                    data=read_packet_bytes(size,deadline)
+                    if data is None:
+                        return
+                    if kind!=1:  # Stream-start, caps and segment records precede pixel buffers.
+                        continue
+                    if relative_pts>=2**63 or (previous_pts is not None and relative_pts<=previous_pts):
+                        raise ValueError("missing or nonmonotonic camera PTS")
+                    previous_pts=relative_pts
+                    if origin_ns is None:
+                        origin_ns=int(self._origin_file.read_text(encoding="ascii").strip())*1000
+                    sequence+=1
+                    self.last_frame_timing=self._clock.map(origin_ns+relative_pts,sequence)
                     first_frame = False
                     rows = __import__("numpy").frombuffer(data, dtype="uint8").reshape((self.height, row_stride))
                     frame = rows[:, :row_bytes].reshape((self.height, self.width, 3))
                     yield frame
+                    deadline=time.monotonic()+self.frame_timeout_sec
         except (OSError, ValueError):
             # close() may close the descriptor while a selector is waiting.
             if not self._stopping():
