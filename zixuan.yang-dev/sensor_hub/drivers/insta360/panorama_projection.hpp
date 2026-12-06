@@ -24,6 +24,16 @@ constexpr double pi = 3.14159265358979323846;
 struct Axis { double x, y, z; };
 struct Pixel { double x, y; bool valid; };
 
+inline Axis unit(Axis a) {
+    const double length = std::sqrt(a.x*a.x + a.y*a.y + a.z*a.z);
+    if (!std::isfinite(length) || length < 1e-8) throw std::invalid_argument("Undefined gravity direction");
+    return {a.x/length,a.y/length,a.z/length};
+}
+
+inline Axis cross(Axis a, Axis b) {
+    return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};
+}
+
 inline double bounded(double value, double low, double high) {
     return std::max(low, std::min(high, value));
 }
@@ -89,27 +99,37 @@ inline Pixel project(const Lens& l, Axis ray, int lens, int width, int height,
 }
 }  // namespace detail
 
-// Equirectangular longitude runs left to right from -pi to +pi. The centre
-// faces the first lens on this mount. A positive optional heading moves the
-// centre of the exported panorama to the right around the camera's vertical.
+// ERP longitude increases to the right. A 0-degree heading centres the
+// horizontal projection of lens A; 180 degrees centres lens B (G1 forward
+// on the X4 Air mount). Gravity sets the vertical axis independently.
 inline Map calibrated_map(const std::string& calibration_v3, int src_w, int src_h,
                           int dst_w, int dst_h, int offset_x, int offset_y, int width, int height,
-                          double centre_heading_deg = 0) {
+                          double centre_heading_deg = 0, std::array<double,3> camera_down = {{0,1,0}}) {
     if (width <= 0 || height <= 0 || width%2 || width/2 != height || !std::isfinite(centre_heading_deg) ||
         src_w < dst_w || src_h < dst_h ||
         dst_w <= 0 || dst_h <= 0)
         throw std::invalid_argument("Expected full dual-fisheye preview and valid crop dimensions");
     const auto lenses = detail::read_v3(calibration_v3);
+    const auto axis_down = detail::unit({camera_down[0],camera_down[1],camera_down[2]});
+    // Put both poles on gravity and preserve the horizontal projection of lens A.
+    // With the lens nearly vertical, its projection is undefined: use rig right.
+    detail::Axis axis_right = detail::cross(axis_down, {0,0,1});
+    if (axis_right.x*axis_right.x + axis_right.y*axis_right.y < 1e-8)
+        axis_right = {1-axis_down.x*axis_down.x,-axis_down.x*axis_down.y,-axis_down.x*axis_down.z};
+    axis_right = detail::unit(axis_right);
+    const auto axis_front = detail::cross(axis_right, axis_down);
     Map result{width,height,{}};
     result.points.reserve(static_cast<std::size_t>(width)*height);
     const double overlap = std::sin(3.0*detail::pi/180.0);
     for (int row = 0; row < height; ++row) {
         const double latitude = detail::pi*((row+.5)/height-.5);
-        const double down = std::sin(latitude), horizontal = std::cos(latitude);
+        const double vertical = std::sin(latitude), horizontal = std::cos(latitude);
         for (int col = 0; col < width; ++col) {
             const double longitude = 2*detail::pi*((col+.5)/width-.5) + centre_heading_deg*detail::pi/180;
-            const double right = horizontal*std::sin(longitude);
-            const double front = horizontal*std::cos(longitude);
+            const double east = horizontal*std::sin(longitude), north = horizontal*std::cos(longitude);
+            const double right = east*axis_right.x + vertical*axis_down.x + north*axis_front.x;
+            const double down = east*axis_right.y + vertical*axis_down.y + north*axis_front.y;
+            const double front = east*axis_right.z + vertical*axis_down.z + north*axis_front.z;
             const auto a = detail::project(lenses[0], {right,down,front}, 0, width,height,
                                            src_w,src_h,dst_w,dst_h,offset_x,offset_y);
             const auto b = detail::project(lenses[1], {-right,down,-front}, 1, width,height,

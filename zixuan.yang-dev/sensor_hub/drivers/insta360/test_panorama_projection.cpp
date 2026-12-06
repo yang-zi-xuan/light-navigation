@@ -35,6 +35,20 @@ int main() {
         expect(shifted.points[h/2*w+w/2].ax<front.ax-1.5, "Sensor window offset");
         const auto rotated = panorama::calibrated_map(calibration,480,480,480,480,0,0,w,h,180);
         expect(rotated.points[h/2*w+w/2].weight==0, "Heading selects the actual opposite lens");
+        const auto levelled = panorama::calibrated_map(calibration,480,480,480,480,0,0,w,h,0,{{-1,0,0}});
+        const auto below = levelled.points[(h-40)*w+w/2];
+        expect(below.ay>front.ay+60 && std::abs(below.ax-front.ax)<2, "Gravity sets nadir on the sphere");
+        const auto robot = panorama::calibrated_map(calibration,480,480,480,480,0,0,w,h,180,{{-1,0,0}});
+        expect(robot.points[h/2*w+w/2].weight==0, "Levelled robot forward faces lens B");
+        for (int column : {w/4,w/2,3*w/4}) {
+            const auto reference = levelled.points[h/2*w+(column+w/2)%w];
+            const auto sample = robot.points[h/2*w+column];
+            expect(std::abs(sample.ax-reference.ax)<1e-3 && std::abs(sample.bx-reference.bx)<1e-3 &&
+                   std::abs(sample.ay-reference.ay)<1e-3 && std::abs(sample.by-reference.by)<1e-3,
+                   "Mount heading preserves left and right and the levelled horizon");
+        }
+        const auto vertical = panorama::calibrated_map(calibration,480,480,480,480,0,0,w,h,0,{{0,0,1}});
+        expect(vertical.points[(h-1)*w+w/2].weight==1, "Vertical optical axis still covers the sphere");
         for (const auto& bad : {std::string("2_0"), calibration.substr(0,calibration.rfind('_'))+"_131072"}) {
             bool rejected = false;
             try { panorama::calibrated_map(bad,480,480,480,480,0,0,w,h); }

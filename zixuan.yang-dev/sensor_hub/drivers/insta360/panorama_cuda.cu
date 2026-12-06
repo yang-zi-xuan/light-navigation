@@ -84,7 +84,7 @@ struct PanoramaCuda::State {
 
 PanoramaCuda::PanoramaCuda(const PanoramaCalibration& c) : state_(new State) {
     const auto maps = panorama::calibrated_map(c.v3, c.src_w, c.src_h, c.dst_w, c.dst_h,
-                                               c.offset_x, c.offset_y, width, height);
+                                               c.offset_x, c.offset_y, width, height, 180.0, c.camera_down);
     if (maps.points.size() != static_cast<size_t>(width * height))
         throw std::runtime_error("insufficient panorama map");
     auto& s = *state_;

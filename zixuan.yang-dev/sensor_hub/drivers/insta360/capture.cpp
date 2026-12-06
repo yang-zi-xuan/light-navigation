@@ -10,9 +10,13 @@
 #include "panorama_cuda.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -32,8 +36,7 @@ template <class T> using GstPtr = std::unique_ptr<T, GstUnref>;
 // ingress time through NVDEC and NVJPEG without mapping the camera clock.
 class Preview : public ins_camera::StreamDelegate {
 public:
-    Preview(const std::string& codec, const PanoramaCalibration& calibration, rclcpp::Clock::SharedPtr clock)
-        : clock_(std::move(clock)), panorama_(calibration) {
+    Preview(const std::string& codec, rclcpp::Clock::SharedPtr clock) : clock_(std::move(clock)) {
         const std::string pipeline =
             "appsrc name=usb is-live=true format=time caps=video/x-" + codec +
             ",stream-format=byte-stream,alignment=au ! " + codec +
@@ -65,7 +68,44 @@ public:
     void stop() { gst_element_set_state(pipe_.get(), GST_STATE_NULL); }
     void set_video_output(bool enabled) { video_output_ = enabled; }
     void OnAudioData(const uint8_t*, size_t, int64_t) override {}
-    void OnGyroData(const std::vector<ins_camera::GyroData>&) override {}
+    void OnGyroData(const std::vector<ins_camera::GyroData>& packet) override {
+        if (orientation_ready_) return;
+        std::lock_guard<std::mutex> lock(gyro_mutex_);
+        for (const auto& g : packet) {
+            const double norm = std::sqrt(g.ax*g.ax + g.ay*g.ay + g.az*g.az);
+            if (!(norm >= 0.8 && norm <= 1.2)) {
+                sum_ = {};
+                n_samples_ = 0;
+                continue;
+            }
+            const std::array<double, 3> v{{g.ax/norm, g.ay/norm, g.az/norm}};
+            if (n_samples_ && (sum_[0]*v[0] + sum_[1]*v[1] + sum_[2]*v[2]) < 0.98*n_samples_) {
+                sum_ = {};
+                n_samples_ = 0;
+            }
+            if (!n_samples_) sample_start_ = Steady::now();
+            for (size_t axis = 0; axis < 3; ++axis) sum_[axis] += v[axis];
+            ++n_samples_;
+        }
+        if (n_samples_ >= 32 && Steady::now() - sample_start_ >= std::chrono::milliseconds(160)) {
+            orientation_ready_ = true;
+            gyro_ready_.notify_one();
+        }
+    }
+    std::array<double, 3> level(PanoramaCalibration calibration) {
+        std::array<double, 3> imu;
+        {
+            std::unique_lock<std::mutex> lock(gyro_mutex_);
+            if (!gyro_ready_.wait_for(lock, std::chrono::seconds(6), [this] { return orientation_ready_.load(); }))
+                throw std::runtime_error("no stable startup gravity sample from Insta360 IMU");
+            const double length = std::sqrt(sum_[0]*sum_[0] + sum_[1]*sum_[1] + sum_[2]*sum_[2]);
+            for (size_t i = 0; i < 3; ++i) imu[i] = sum_[i]/length;
+        }
+        calibration.camera_down = {{imu[0], imu[2], -imu[1]}};
+        panorama_.reset(new PanoramaCuda(calibration));
+        map_ready_ = true;
+        return imu;
+    }
     void OnExposureData(const ins_camera::ExposureData&) override {}
 
     void OnVideoData(const uint8_t* data, size_t bytes, int64_t, uint8_t, int stream) override {
@@ -107,8 +147,9 @@ public:
 private:
     static GstPadProbeReturn project(GstPad*, GstPadProbeInfo* info, gpointer data) {
         auto& self = *static_cast<Preview*>(data);
+        if (!self.map_ready_) return GST_PAD_PROBE_DROP;
         try {
-            self.panorama_.render(GST_PAD_PROBE_INFO_BUFFER(info));
+            self.panorama_->render(GST_PAD_PROBE_INFO_BUFFER(info));
             return GST_PAD_PROBE_OK;
         } catch (const std::exception& e) {
             GST_ELEMENT_ERROR(self.pipe_.get(), STREAM, FAILED, ("%s", e.what()), (nullptr));
@@ -125,7 +166,13 @@ private:
         return GST_PAD_PROBE_OK;
     }
     rclcpp::Clock::SharedPtr clock_;
-    PanoramaCuda panorama_;
+    std::unique_ptr<PanoramaCuda> panorama_;
+    std::mutex gyro_mutex_;
+    std::condition_variable gyro_ready_;
+    std::array<double, 3> sum_{};
+    size_t n_samples_ = 0;
+    Steady::time_point sample_start_;
+    std::atomic<bool> orientation_ready_{false}, map_ready_{false};
     GstPtr<GstElement> pipe_, src_, sink_;
     GstPtr<GstBus> bus_;
     std::atomic<bool> failed_{false};
@@ -157,7 +204,7 @@ public:
         camera_->SetStreamDelegate(delegate);
         ins_camera::LiveStreamParam params{};
         params.enable_audio = false;
-        params.enable_gyro = false;
+        params.enable_gyro = true;
         params.using_lrv = false;
         params.video_resolution = ins_camera::VideoResolution::RES_1920_960P30;
         params.lrv_video_resulution = params.video_resolution;
@@ -187,8 +234,11 @@ int main(int argc, char** argv) {
         PanoramaCalibration calibration{params.GetCalibration(2), static_cast<int>(params.GetCropSrcWidth()),
             static_cast<int>(params.GetCropSrcHeight()), static_cast<int>(params.GetCropDstWidth()),
             static_cast<int>(params.GetCropDstHeight()), params.GetCropOffsetX(), params.GetCropOffsetY()};
-        preview = std::make_shared<Preview>(codec, calibration, node->get_clock());
+        preview = std::make_shared<Preview>(codec, node->get_clock());
         camera.start(preview);
+        auto gravity = preview->level(calibration);
+        RCLCPP_INFO(node->get_logger(), "Panorama level set from startup gravity [%.4f, %.4f, %.4f]",
+                    gravity[0], gravity[1], gravity[2]);
         RCLCPP_INFO(node->get_logger(), "Insta360 X4 Air USB %s -> NVDEC/VIC/CUDA/NVJPEG, %dx%d equirectangular panorama",
                     codec.c_str(), PanoramaCuda::width, PanoramaCuda::height);
         auto last = Steady::now();
