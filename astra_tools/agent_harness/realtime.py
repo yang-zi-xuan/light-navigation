@@ -88,7 +88,7 @@ def catalogue(sources, *, waypoints_only=False):
     )}
     tools.update(VOICE_TOOLS)
     tools["navigation_observe"] = {
-        "description": "发送指定来源的单张 JPEG，返回 frame_id。insta360 为图像采集，insta360_video 为连续视频的最新一帧。",
+        "description": "发送指定来源的单张 JPEG，返回 frame_id。insta360 是相机坐标系的 360° 全景图，insta360_video 取同一投影的最新视频帧。",
         "inputSchema": _schema({"source": {"type": "string", "enum": list(sources)}}, ["source"]),
     }
     video_schema = _schema({"enabled": {"type": "boolean"}}, ["enabled"])
@@ -97,7 +97,7 @@ def catalogue(sources, *, waypoints_only=False):
                                 "inputSchema": video_schema}
     if "insta360_video" in sources:
         tools["insta360_video"] = {
-            "description": "开启或关闭 Insta360 持续视频画面，X4 Air 的两个鱼眼视图左右并排。通话同时启用一路连续画面。",
+            "description": "开启或关闭 Insta360 的 2:1 等距柱状全景视频，图像左右边缘相接。通话同时启用一路连续画面。",
             "inputSchema": video_schema,
         }
     pocket = _pocket_source(sources)
@@ -133,12 +133,17 @@ def _pocket_view_tool():
     }
 
 
-def create_session(tools, voice, *, waypoints_only=False):
+def create_session(tools, voice, *, waypoints_only=False, video_source=None):
     instructions = PREVIEW_INSTRUCTIONS if waypoints_only else INSTRUCTIONS
     if "netnav_submit" not in tools:
         instructions = "你通过 G1 的麦克风、扬声器和摄像头与用户通话。这是无电机输出的音视频测试会话。"
     instructions += ("客户端会按用户明确的语音命令切换持续视频来源。"
                      "可用 navigation_status 核对当前来源。navigation_observe 只取单张图片。")
+    if "insta360_video" in tools:
+        instructions += ("影石全景覆盖水平 360°、垂直 180°，上极在图像顶端，最左和最右的画面相邻。"
+                         "全景中的方向以相机为参考。")
+        if video_source == "insta360_video":
+            instructions += "本次通话的初始持续画面来自影石全景相机。"
     if "pocket_set_view" in tools:
         instructions += ("用户要求 Pocket 云台向左或向右转时，调用 pocket_set_view 并用 pan_delta_deg，左正右负。"
                          "用户说往上抬一点或往下低一点时，用 tilt_delta_deg，上正下负。"
@@ -308,6 +313,8 @@ class Session:
         }
         if frame.view_pose is not None:
             details["view_pose"] = frame.view_pose
+        if frame.projection is not None:
+            details.update(projection=frame.projection, bearing_frame=frame.bearing_frame)
         return details
 
     async def _upload(self, frame, *, live=False):
@@ -605,7 +612,8 @@ class Session:
                 self.accept_calls(event)
 
     async def run(self, shutdown):
-        await self.websocket.send(_dumps(create_session(self.tools, self.voice, waypoints_only=self.waypoints_only)))
+        await self.websocket.send(_dumps(create_session(self.tools, self.voice, waypoints_only=self.waypoints_only,
+                                                        video_source=self.source)))
         first = _json(await asyncio.wait_for(self.websocket.recv(), timeout=10))
         if first.get("type") == "error":
             raise ProviderError(first)

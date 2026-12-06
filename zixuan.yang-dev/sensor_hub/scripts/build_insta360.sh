@@ -10,6 +10,7 @@ fi
 source /opt/ros/foxy/setup.bash
 build="$root/.runtime/insta360/build"
 cmake -S "$here/../drivers/insta360" -B "$build" \
+    -DCMAKE_CUDA_COMPILER="${CUDACXX:-/usr/local/cuda/bin/nvcc}" \
     -DINSTA360_SDK_ROOT="$sdk" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$root/.runtime/insta360"
 cmake --build "$build" --parallel 2

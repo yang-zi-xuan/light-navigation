@@ -27,6 +27,8 @@ class VideoFrame:
     jpeg_base64: str
     sha256: str
     view_pose: dict | None = None
+    projection: str | None = None
+    bearing_frame: str | None = None
 
 
 async def _sample(runtime, source):
@@ -48,7 +50,8 @@ async def _sample(runtime, source):
         return None
     return {"source": source, "stamp_ns": stamp_ns, "capture_stamp_ns": capture_stamp_ns,
             "jpeg_base64": encoded, "sha256": hashlib.sha256(jpeg).hexdigest(),
-            "view_pose": metadata.get("view_pose")}
+            "view_pose": metadata.get("view_pose"), "projection": metadata.get("projection"),
+            "bearing_frame": metadata.get("bearing_frame")}
 
 
 async def _worker():

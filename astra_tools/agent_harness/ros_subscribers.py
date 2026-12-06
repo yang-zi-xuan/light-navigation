@@ -400,10 +400,15 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
         now = time.monotonic_ns()
         record = {"topic": self.insta360_topics[sensor], "receive_time_ns": now,
                   "stamp_ns": _stamp_ns(msg), "frame_id": str(msg.header.frame_id),
-                  "encoding": str(msg.format), "projection": "dual_fisheye", "stamp_basis": "host_video_ingest"}
-        if not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9"):
+                  "encoding": str(msg.format), "stamp_basis": "host_video_ingest"}
+        if record["frame_id"] != "insta360_panorama_optical":
+            record["error"] = "Expected a stitched Insta360 panorama"
+            jpeg = None
+        elif not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9"):
             record["error"] = "Invalid Insta360 JPEG"
             jpeg = None
+        else:
+            record.update(projection="equirectangular", bearing_frame="camera")
         with self._lock:
             self._sensors[sensor] = record
             self._insta360_jpegs[sensor] = jpeg

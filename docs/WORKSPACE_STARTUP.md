@@ -29,7 +29,7 @@ LightNav 使用一个持续的原生 WebSocket 会话，默认通过既有 SSH �
 
 各路采集可独立启动。`./astra phone start` 采集胸前手机，`./astra pocket start` 采集配置的 Pocket。Insta360 使用 `./astra insta360 image start` 和 `./astra insta360 video start`，两者共用一个 USB 会话，停止一路时另一路继续工作。各命令均可使用 `status` 和 `stop`。项目启动命令 `./astra start` 启动已配置的手机、Pocket、定位和工具桥，加 `--voice` 可一并启动语音。旧 G1 的 LightNav 网关继续使用既有 SSH 隧道。
 
-X4 Air 使用 CameraSDK 的 Jetson aarch64 构建。采集从 NVDEC 解码 H.264，经 VIC 缩放、硬件 JPEG 编码，两路观察复用同一帧。图像独开时按 1 Hz 选帧，视频启用时按 6 Hz 选帧。CUDA 运算资源留给机载推理与运控。板上可用 `tegrastats --interval 1000` 查看 GR3D 与内存，并结合采集进程实际打开的媒体设备核对硬件使用。[SDK 安装、话题和权限](../zixuan.yang-dev/sensor_hub/README.md)
+X4 Air 使用官方 Jetson CameraSDK。NVDEC 解码 H.264，VIC 转换像素格式，低优先级 CUDA 流按两枚镜头的工厂标定重投影、融合接缝，NVJPEG 编码 1664×832 全景。图像独开时约 1 Hz，视频启用时约 6 Hz，两路复用同一拼接结果。仅在录制 MP4 时启用 NVENC。可用 `tegrastats --interval 1000` 查看板上 GR3D、温度及内存。[SDK 安装、话题和权限](../zixuan.yang-dev/sensor_hub/README.md)
 
 胸前手机通过 USB 接入 G1，开启 USB 调试并授权，保持手机已解锁。必要时用 `adb install -r releases/phone-gps-helper-latest.apk` 安装辅助应用，并在手机上授予应用和定位权限。胸前普通图为 640×360、10 Hz，`navigation_observe` 可读取普通图、高清图及当前部署配置中的辅助 RGB。G1 #15 使用 [相机配置](../zixuan.yang-dev/sensor_hub/config/sensors_g1_15_navigation.yaml)。Pocket 3 和 Pocket 4 都通过 USB 以网络摄像头模式接入。
 

@@ -10,8 +10,8 @@ navigation_observe 按来源返回图片和采集时间。navigation_status 提�
 | --- | --- |
 | phone | 朝前的胸前手机普通图。 |
 | phone_hd | 胸前手机同一机位的高清图。 |
-| insta360 | Insta360 图像采集提供的最新 JPEG。X4 Air 的两个鱼眼视图左右并排。 |
-| insta360_video | Insta360 连续视频的最新一帧 JPEG。 |
+| insta360 | X4 Air 拼接后的 2:1 等距柱状全景 JPEG。视野水平 360°、垂直 180°，图像顶端为上极，左右边缘相接。方向以相机为参考。 |
+| insta360_video | X4 Air 全景连续视频的最新一帧 JPEG，投影与单图相同。 |
 | color / depth | RealSense 脚前的彩色图和深度观测。 |
 | pocket3 / pocket3_hd / camera_state | Pocket 3 画面和状态，启用时可用。 | <!--pocket3-->
 | pocket4 / pocket4_hd / camera_state | Pocket 4 画面和状态，启用时可用。 | <!--pocket4-->

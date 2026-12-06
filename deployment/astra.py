@@ -373,6 +373,10 @@ def parser():
         if component != "voice":
             actions.add_parser("stop", help=f"stop {description}")
             actions.add_parser("status", help=f"show {description} state")
+        if component == "insta360":
+            clip = actions.add_parser("record", help="save the active panorama video as an MP4")
+            clip.add_argument("--seconds", type=float, default=10)
+            clip.add_argument("--output", type=Path, required=True)
     for name in ("status", "stop"):
         commands.add_parser(name)
     log_parser = commands.add_parser("logs")
@@ -394,7 +398,6 @@ def parser():
     lightnav.add_argument("--preview", action="store_true", help="infer and track on private motorless topics")
     lightnav.add_argument("--source", choices=("phone", "insta360", "insta360_video"),
                           help="preview camera; Insta360 returns model output in image view only")
-    lightnav.add_argument("--lens", choices=("left", "right"), help="half of the Insta360 dual-fisheye frame")
     lightnav.add_argument("--rounds", type=int, help="number of preview inferences")
     lightnav.add_argument("--instruction", help="non-interactive preview instruction")
     lightnav.add_argument("--output", type=Path, help="preview archive root")
@@ -442,6 +445,16 @@ def main(argv=None):
         if args.command == "start":
             start(setup, args.voice)
         elif args.command in ("phone", "pocket", "insta360"):
+            if args.operation == "record":
+                if args.mode != "video":
+                    raise ValueError("Use ./astra insta360 video record for an MP4")
+                env = setup.environment()
+                env["CYCLONEDDS_URI"] = "file://" + setup.dds_config
+                exec_enrolled("realtime-video", ["/bin/bash", "-c",
+                              'set -e; source "$1"; source "$2"; shift 2; exec "$@"', "astra",
+                              ROOT / "hiking_deploy_g1/setup_g1_foxy.sh", setup.sensor_setup, "/usr/bin/python3",
+                              "-m", "sensor_hub.insta360_record", "--seconds", str(args.seconds),
+                              "--output", str(args.output.resolve())], env)
             return camera_command(setup, args.command, args.operation, getattr(args, "mode", None))
         elif args.command == "voice":
             start_voice(setup)
@@ -477,14 +490,14 @@ def main(argv=None):
                     raise ValueError("Build this release with ./astra build before preview")
                 argsv = []
                 for flag, value in (("--rounds", args.rounds), ("--instruction", args.instruction),
-                                    ("--output", args.output), ("--source", args.source), ("--lens", args.lens)):
+                                    ("--output", args.output), ("--source", args.source)):
                     if value is not None:
                         argsv.extend([flag, str(value)])
                 exec_enrolled("navigation", ["/bin/bash", "-c",
                               'set -e; source /opt/ros/foxy/setup.bash; source "$2"; source "$1"; shift 2; exec "$@"', "astra",
                               setup.dds_setup, overlay, setup.ros_python, "-m", "agent_harness.lightnav_preview", *argsv], env)
-            if any(value is not None for value in (args.rounds, args.instruction, args.output, args.source, args.lens)):
-                raise ValueError("--source, --lens, --rounds, --instruction and --output require --preview")
+            if any(value is not None for value in (args.rounds, args.instruction, args.output, args.source)):
+                raise ValueError("--source, --rounds, --instruction and --output require --preview")
             launch_tool(setup, "lightnav")
         elif args.command == "realtime":
             launch_realtime(setup, args)

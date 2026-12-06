@@ -7,6 +7,7 @@
 #include <gst/app/gstappsrc.h>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
+#include "panorama_cuda.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -31,13 +32,14 @@ template <class T> using GstPtr = std::unique_ptr<T, GstUnref>;
 // ingress time through NVDEC and NVJPEG without mapping the camera clock.
 class Preview : public ins_camera::StreamDelegate {
 public:
-    Preview(const std::string& codec, rclcpp::Clock::SharedPtr clock)
-        : clock_(std::move(clock)) {
+    Preview(const std::string& codec, const PanoramaCalibration& calibration, rclcpp::Clock::SharedPtr clock)
+        : clock_(std::move(clock)), panorama_(calibration) {
         const std::string pipeline =
             "appsrc name=usb is-live=true format=time caps=video/x-" + codec +
             ",stream-format=byte-stream,alignment=au ! " + codec +
             "parse ! nvv4l2decoder drop-frame-interval=5 ! nvvidconv name=scale ! "
-            "video/x-raw(memory:NVMM),format=I420,width=960,height=480 ! "
+            "video/x-raw(memory:NVMM),format=I420,width=" + std::to_string(PanoramaCuda::width) +
+            ",height=" + std::to_string(PanoramaCuda::height) + " ! "
             "nvjpegenc quality=85 ! appsink name=jpeg sync=false max-buffers=1 drop=true";
         GError* error = nullptr;
         pipe_.reset(gst_parse_launch(pipeline.c_str(), &error));
@@ -52,6 +54,9 @@ public:
         GstPtr<GstElement> scale(gst_bin_get_by_name(GST_BIN(pipe_.get()), "scale"));
         auto* pad = gst_element_get_static_pad(scale.get(), "sink");
         gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, select_output, this, nullptr);
+        gst_object_unref(pad);
+        pad = gst_element_get_static_pad(scale.get(), "src");
+        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, project, this, nullptr);
         gst_object_unref(pad);
         if (gst_element_set_state(pipe_.get(), GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE)
             throw std::runtime_error("Jetson preview pipeline could not enter PLAYING");
@@ -92,7 +97,7 @@ public:
         auto* buf = gst_sample_get_buffer(sample.get());
         if (!GST_BUFFER_PTS_IS_VALID(buf)) throw std::runtime_error("decoded image lost its G1 ingress stamp");
         image.header.stamp = rclcpp::Time(static_cast<int64_t>(GST_BUFFER_PTS(buf)));
-        image.header.frame_id = "insta360_dual_fisheye";
+        image.header.frame_id = "insta360_panorama_optical";
         image.format = "jpeg";
         image.data.resize(gst_buffer_get_size(buf));
         gst_buffer_extract(buf, 0, image.data.data(), image.data.size());
@@ -100,6 +105,16 @@ public:
     }
 
 private:
+    static GstPadProbeReturn project(GstPad*, GstPadProbeInfo* info, gpointer data) {
+        auto& self = *static_cast<Preview*>(data);
+        try {
+            self.panorama_.render(GST_PAD_PROBE_INFO_BUFFER(info));
+            return GST_PAD_PROBE_OK;
+        } catch (const std::exception& e) {
+            GST_ELEMENT_ERROR(self.pipe_.get(), STREAM, FAILED, ("%s", e.what()), (nullptr));
+            return GST_PAD_PROBE_DROP;
+        }
+    }
     // NVDEC keeps consuming the predictive bitstream. Skip decoded surfaces
     // before VIC and NVJPEG when only the low-rate image output is requested.
     static GstPadProbeReturn select_output(GstPad*, GstPadProbeInfo*, gpointer data) {
@@ -110,6 +125,7 @@ private:
         return GST_PAD_PROBE_OK;
     }
     rclcpp::Clock::SharedPtr clock_;
+    PanoramaCuda panorama_;
     GstPtr<GstElement> pipe_, src_, sink_;
     GstPtr<GstBus> bus_;
     std::atomic<bool> failed_{false};
@@ -135,9 +151,7 @@ public:
         if (streaming_) camera_->StopLiveStreaming();
         camera_->Close();
     }
-    std::string codec() const {
-        return camera_->GetPreviewParam().encode_type == ins_camera::VideoEncodeType::H265 ? "h265" : "h264";
-    }
+    ins_camera::PreviewParam params() const { return camera_->GetPreviewParam(); }
     void start(const std::shared_ptr<Preview>& preview) {
         std::shared_ptr<ins_camera::StreamDelegate> delegate = preview;
         camera_->SetStreamDelegate(delegate);
@@ -167,10 +181,16 @@ int main(int argc, char** argv) {
     try {
         ins_camera::SetLogLevel(ins_camera::LogLevel::ERR);
         Camera camera;
-        const auto codec = camera.codec();
-        preview = std::make_shared<Preview>(codec, node->get_clock());
+        auto params = camera.params();
+        const std::string codec = params.encode_type == ins_camera::VideoEncodeType::H265 ? "h265" : "h264";
+        if (params.GetCalibrationCount() < 3) throw std::runtime_error("camera did not return its V3 lens calibration");
+        PanoramaCalibration calibration{params.GetCalibration(2), static_cast<int>(params.GetCropSrcWidth()),
+            static_cast<int>(params.GetCropSrcHeight()), static_cast<int>(params.GetCropDstWidth()),
+            static_cast<int>(params.GetCropDstHeight()), params.GetCropOffsetX(), params.GetCropOffsetY()};
+        preview = std::make_shared<Preview>(codec, calibration, node->get_clock());
         camera.start(preview);
-        RCLCPP_INFO(node->get_logger(), "Insta360 X4 Air USB %s -> NVDEC/VIC/NVJPEG, 960x480 dual fisheye", codec.c_str());
+        RCLCPP_INFO(node->get_logger(), "Insta360 X4 Air USB %s -> NVDEC/VIC/CUDA/NVJPEG, %dx%d equirectangular panorama",
+                    codec.c_str(), PanoramaCuda::width, PanoramaCuda::height);
         auto last = Steady::now();
         auto check_mode = Steady::time_point{};
         while (rclcpp::ok()) {

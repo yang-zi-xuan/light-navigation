@@ -189,6 +189,8 @@ class Insta360RealtimeTests(unittest.IsolatedAsyncioTestCase):
         try:
             await socket.video_frame(video.current["insta360_video"])
             self.assertEqual(video.read_sources[0], "insta360_video")
+            _, hello = await socket.wait_for(lambda event: event["type"] == "session.create")
+            self.assertIn("初始持续画面来自影石全景相机", hello["session"]["instructions"])
             self.assertNotIn("insta360", video.read_sources)
             socket.call("still", "navigation_observe", source="insta360")
             self.assertEqual((await socket.result("still"))["error"], "camera_unavailable")
@@ -198,7 +200,8 @@ class Insta360RealtimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_video_switch_uses_live_capture_and_stills_use_the_other_input(self):
         socket, runtime, video = Socket(), Runtime(), Video()
-        video.current["insta360"] = frame("insta360", 201, b"still")
+        video.current["insta360"] = frame("insta360", 201, b"still",
+                                         projection="equirectangular", bearing_frame="camera")
         shutdown = asyncio.Event()
         session = Session(socket, runtime, Audio(socket), video,
                           sources=("phone", "insta360", "insta360_video"), video_interval=.02)
@@ -208,7 +211,10 @@ class Insta360RealtimeTests(unittest.IsolatedAsyncioTestCase):
             socket.call("offline", "insta360_video", enabled=True)
             self.assertEqual((await socket.result("offline"))["active_source"], "phone")
             socket.call("photo", "navigation_observe", source="insta360")
-            self.assertEqual((await socket.result("photo"))["source"], "insta360")
+            receipt = await socket.result("photo")
+            self.assertEqual(receipt["source"], "insta360")
+            self.assertEqual(receipt["projection"], "equirectangular")
+            self.assertEqual(receipt["bearing_frame"], "camera")
             self.assertEqual(session.source, "phone")
             video.current["insta360_video"] = frame("insta360_video", 300, b"video one")
             socket.transcribe("switch", "请切到影石相机。")

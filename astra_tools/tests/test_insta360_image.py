@@ -29,10 +29,10 @@ class Insta360CameraTests(unittest.IsolatedAsyncioTestCase):
     def request(self, payload, timeout):
         return dispatch_request(json.dumps(payload), self.node, None, None, None)
 
-    def receive(self, sensor, data, stamp=None):
+    def receive(self, sensor, data, stamp=None, frame_id="insta360_panorama_optical"):
         stamp = time.time_ns() if stamp is None else stamp
         sec, nanosec = divmod(stamp, 1_000_000_000)
-        header = SimpleNamespace(frame_id="insta360_dual_fisheye", stamp=SimpleNamespace(sec=sec, nanosec=nanosec))
+        header = SimpleNamespace(frame_id=frame_id, stamp=SimpleNamespace(sec=sec, nanosec=nanosec))
         self.node._insta360_cb(sensor, SimpleNamespace(header=header, format="jpeg", data=data))
         return stamp
 
@@ -54,6 +54,8 @@ class Insta360CameraTests(unittest.IsolatedAsyncioTestCase):
         sample = await _sample(self.runtime, "insta360_video")
         self.assertEqual(base64.b64decode(sample["jpeg_base64"]), video)
         self.assertEqual(sample["source"], "insta360_video")
+        self.assertEqual(sample["projection"], "equirectangular")
+        self.assertEqual(sample["bearing_frame"], "camera")
         self.assertNotIn("view_pose", metadata["observations"][1])
 
     async def test_invalid_or_stale_video_never_reuses_previous_or_still(self):
@@ -61,6 +63,8 @@ class Insta360CameraTests(unittest.IsolatedAsyncioTestCase):
         self.receive("insta360_image", data)
         self.receive("insta360_video_frame", data)
         self.receive("insta360_video_frame", b"broken")
+        self.assertIsNone(await _sample(self.runtime, "insta360_video"))
+        self.receive("insta360_video_frame", data, frame_id="insta360_dual_fisheye")
         self.assertIsNone(await _sample(self.runtime, "insta360_video"))
         self.receive("insta360_video_frame", data, time.time_ns() - 10_000_000_000)
         reply, frames = await self.runtime.observation("insta360_video")
