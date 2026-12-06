@@ -17,6 +17,7 @@ import sys
 from .g1_voice_protocol import (
     DEFAULT_SOCKET_PATH, MAX_MESSAGE_BYTES, dump_json_line, load_json_line, validate_request,
 )
+from .realtime_audio import serve_realtime
 
 
 REQUEST_TIMEOUT = 2.0
@@ -34,8 +35,12 @@ class NativeSpeaker:
     def __init__(self, executable, interface):
         self.command = (os.fspath(executable), interface)
         self.process = None
+        self._lock = asyncio.Lock()
+        self._streaming = False
+        self._stream_idle = asyncio.Event()
+        self._stream_idle.set()
 
-    async def speak(self, text):
+    async def _exchange(self, request, timeout=SPEAKER_TIMEOUT):
         if self.process is None or self.process.returncode is not None:
             try:
                 self.process = await asyncio.create_subprocess_exec(
@@ -46,8 +51,8 @@ class NativeSpeaker:
             except OSError:
                 return failure("speaker_unavailable")
         try:
-            async with asyncio.timeout(SPEAKER_TIMEOUT):
-                self.process.stdin.write(dump_json_line({"text": text}))
+            async with asyncio.timeout(timeout):
+                self.process.stdin.write(dump_json_line(request))
                 await self.process.stdin.drain()
                 result = load_json_line(await self.process.stdout.readline())
             code = result["code"]
@@ -58,10 +63,36 @@ class NativeSpeaker:
             return failure("outcome_unknown")
         if code == 0:
             return {"ok": True, "status": "accepted"}
-        if code in {100, 3103, 3203, 3204}:
+        if "text" in request and code in {100, 3103, 3203, 3204}:
             return failure("tts_rejected", sdk_code=code)
         # A transport failure or timeout does not establish whether audio played.
         return failure("outcome_unknown", sdk_code=code)
+
+    async def speak(self, text):
+        try:
+            await asyncio.wait_for(self._stream_idle.wait(), timeout=1.0)
+        except TimeoutError:
+            return failure("speaker_busy")
+        async with self._lock:
+            if self._streaming:
+                return failure("speaker_busy")
+            return await self._exchange({"text": text})
+
+    async def stream(self, stream_id, pcm):
+        async with self._lock:
+            self._streaming = True
+            self._stream_idle.clear()
+            return await self._exchange({"op": "play", "stream_id": stream_id, "pcm": pcm.hex()}, timeout=1.0)
+
+    async def stop_stream(self):
+        async with self._lock:
+            try:
+                if self._streaming:
+                    return await self._exchange({"op": "stop"}, timeout=1.0)
+                return {"ok": True, "status": "idle"}
+            finally:
+                self._streaming = False
+                self._stream_idle.set()
 
     async def close(self):
         process, self.process = self.process, None
@@ -229,7 +260,11 @@ async def serve(path, state_dir, capture, speaker, stop):
                 raw = await asyncio.wait_for(reader.readline(), REQUEST_TIMEOUT)
                 if not raw:
                     return
-                request = validate_request(load_json_line(raw))
+                request = load_json_line(raw)
+                if request == {"op": "realtime"}:
+                    await serve_realtime(reader, writer, capture, speaker)
+                    return
+                request = validate_request(request)
             except (ValueError, TimeoutError, RecursionError):
                 result = failure("invalid_request")
             else:
@@ -259,7 +294,6 @@ async def serve(path, state_dir, capture, speaker, stop):
                                                  start_serving=False)
         created_socket = path.lstat()
         path.chmod(0o600)
-        await capture.start()
         await server.start_serving()
         await stop.wait()
     finally:

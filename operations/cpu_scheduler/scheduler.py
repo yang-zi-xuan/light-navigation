@@ -15,11 +15,12 @@ import time
 
 DEFAULT_CONFIG = Path("/etc/astra-cpu-scheduler.json")
 NORMAL = {"control": 8192, "critical-sensors": 4096,
-          "navigation": 2048, "phone": 1024, "background": 512}
+          "realtime-audio": 4096, "navigation": 2048, "phone": 1024,
+          "realtime-video": 1024, "background": 512}
 PRESSURE = dict(NORMAL, background=128)
 PROFILES = {"normal": NORMAL, "pressure": PRESSURE}
 FALLBACK_NICE = dict.fromkeys(NORMAL, 0)
-FALLBACK_NICE["background"] = 8
+FALLBACK_NICE.update({"realtime-video": 4, "background": 8})
 DEFAULTS = {
     "cgroup_mount": "/sys/fs/cgroup/cpu",
     "state_dir": "/run/astra-cpu-scheduler",

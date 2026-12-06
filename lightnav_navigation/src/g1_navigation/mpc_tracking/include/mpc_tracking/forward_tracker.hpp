@@ -78,30 +78,15 @@ public:
       [](const Segment &segment) { return segment.pivot; });
     if (first_turn != segments.end()) segments.erase(first_turn + 1, segments.end());
 
-    double elapsed = 0.0;
-    double progress = 0.0;
-    for (auto &segment : segments) {
-      double duration = segment.distance > 0.0 ? segment.distance / kPlanarSpeed : pivot_duration;
-      if (segment.pivot) {
-        const double angle = std::abs(segment.yaw_delta);
-        segment.peak_yaw_speed = std::min(std::sqrt(angle * kPivotYawAcceleration), kPivotYawSpeed);
-        const double ramp = segment.peak_yaw_speed / kPivotYawAcceleration;
-        segment.turn_duration = angle / segment.peak_yaw_speed + ramp;
-        duration = std::max(duration, segment.turn_duration);
-      }
-      const double end = elapsed + duration;
-      if (!std::isfinite(end) || end <= elapsed || !std::isfinite(progress + segment.distance) ||
-          !std::isfinite(segment.yaw_delta / duration)) return false;
+    return setSegments(std::move(segments), pivot_duration);
+  }
 
-      segment.start = elapsed;
-      segment.end = end;
-      segment.progress = progress;
-      elapsed = end;
-      progress += segment.distance;
-    }
-
-    segments_ = std::move(segments);
-    return true;
+  bool setTurn(double angle) {
+    if (!std::isfinite(angle) || angle == 0.0) return false;
+    std::vector<Segment> segments;
+    double heading = 0.0;
+    appendTurn(segments, heading, angle);
+    return setSegments(std::move(segments), 0.0);
   }
 
   bool hasPath() const { return !segments_.empty(); }
@@ -147,6 +132,33 @@ private:
     bool pivot;
     double start{0}, end{0}, progress{0}, peak_yaw_speed{0}, turn_duration{0};
   };
+
+  bool setSegments(std::vector<Segment> segments, double pivot_duration) {
+    double elapsed = 0.0;
+    double progress = 0.0;
+    for (auto &segment : segments) {
+      double duration = segment.distance > 0.0 ? segment.distance / kPlanarSpeed : pivot_duration;
+      if (segment.pivot) {
+        const double angle = std::abs(segment.yaw_delta);
+        segment.peak_yaw_speed = std::min(std::sqrt(angle * kPivotYawAcceleration), kPivotYawSpeed);
+        const double ramp = segment.peak_yaw_speed / kPivotYawAcceleration;
+        segment.turn_duration = angle / segment.peak_yaw_speed + ramp;
+        duration = std::max(duration, segment.turn_duration);
+      }
+      const double end = elapsed + duration;
+      if (!std::isfinite(end) || end <= elapsed || !std::isfinite(progress + segment.distance) ||
+          !std::isfinite(segment.yaw_delta / duration)) return false;
+
+      segment.start = elapsed;
+      segment.end = end;
+      segment.progress = progress;
+      elapsed = end;
+      progress += segment.distance;
+    }
+
+    segments_ = std::move(segments);
+    return true;
+  }
 
   static void appendTurn(std::vector<Segment> &segments, double &heading, double angle) {
     if (angle == 0.0) return;

@@ -7,9 +7,16 @@ astra_cpu_enroll() {
   scheduler_program="$scheduler_root/scheduler.py"
   if [[ -e /etc/astra-cpu-scheduler.json || -L /etc/astra-cpu-scheduler.json ]]; then
     scheduler_program=/usr/local/lib/astra-cpu-scheduler/scheduler.py
-    if [[ "$role" == navigation ]]; then
+    if [[ "$role" == navigation || "$role" == realtime-audio || "$role" == realtime-video ]]; then
       role_help=$(/usr/bin/python3 "$scheduler_program" join --help) || return
-      if [[ "$role_help" != *navigation* ]]; then
+      if [[ "$role" != navigation && "$role_help" != *"$role"* ]]; then
+        case "$role" in
+          realtime-audio) role=navigation ;;
+          realtime-video) role=phone ;;
+        esac
+        echo "[CPU 调度] 系统调度器使用兼容角色 $role。" >&2
+      fi
+      if [[ "$role" == navigation && "$role_help" != *navigation* ]]; then
         # Version 1 installations can serve the new bridge until the administrator upgrades.
         role=phone
         echo '[CPU 调度] 系统调度器尚未支持 navigation，暂用采集组。' >&2

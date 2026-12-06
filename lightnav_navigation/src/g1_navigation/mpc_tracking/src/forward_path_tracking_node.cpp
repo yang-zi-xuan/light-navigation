@@ -38,9 +38,11 @@ private:
 
   void onTrajectory(const plan_interfaces::msg::MincoTrajectory &msg) {
     const auto fence = cancelled_.find(msg.navigation_session);
+    const bool standalone_turn = msg.turn_angle_rad != 0.0;
     if (msg.header.frame_id != kBodyFrame || msg.goal_id.empty() ||
         (fence != cancelled_.end() && msg.navigation_generation <= fence->second) ||
-        (last_turn_completed_stamp_ns_ && msg.observation_capture_stamp_ns <= last_turn_completed_stamp_ns_)) return;
+        (!standalone_turn && last_turn_completed_stamp_ns_ &&
+         msg.observation_capture_stamp_ns <= last_turn_completed_stamp_ns_)) return;
 
     if (tracker_.hasPath()) {
       // Check the current phase even if the timer has not published it yet.
@@ -55,7 +57,9 @@ private:
     std::vector<g1_forward::Waypoint> waypoints;
     waypoints.reserve(msg.waypoints.size());
     for (const auto &point : msg.waypoints) waypoints.push_back({point.x, point.y, point.theta});
-    if (!tracker_.setPath(waypoints, msg.waypoint_dt_s)) {
+    const bool accepted = standalone_turn ? (waypoints.empty() && tracker_.setTurn(msg.turn_angle_rad)) :
+                                           tracker_.setPath(waypoints, msg.waypoint_dt_s);
+    if (!accepted) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Rejected invalid LightNav trajectory");
       return;
     }

@@ -7,6 +7,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 import gzip
+import hashlib
 from http.client import HTTPException, HTTPSConnection, RemoteDisconnected
 import json
 import math
@@ -124,7 +125,7 @@ class LightNavClient:
         with self._connection_lock:
             self._disconnect()
 
-    def _request(self, address, body, headers):
+    def _request(self, address, body, headers, *, retry_reused):
         target = address.path + "/chat/completions"
         origin = (address.hostname, address.port)
         if self._connection is not None and (self._connection.host, self._connection.port) != (
@@ -144,7 +145,7 @@ class LightNavClient:
                 break
             except _CLOSED_CONNECTION:
                 self._disconnect()
-                if not reused_socket or attempt:
+                if not retry_reused or not reused_socket or attempt:
                     raise
 
         with response:
@@ -153,7 +154,7 @@ class LightNavClient:
                                 response.headers, None)
             return json.load(response)
 
-    def predict(self, instruction, frames):
+    def predict(self, instruction, frames, *, retry_reused=True):
         if not 1 <= len(frames) <= 64:
             raise ValueError("invalid frame count")
         content = [{"type": "text", "text": instruction}]
@@ -182,7 +183,7 @@ class LightNavClient:
             headers["Content-Encoding"] = "gzip"
         with self._connection_lock:
             try:
-                value = self._request(address, body, headers)
+                value = self._request(address, body, headers, retry_reused=retry_reused)
             except HTTPError as error:
                 self._disconnect()
                 raise RuntimeError(f"LightNav HTTP {error.code}") from error
@@ -202,6 +203,8 @@ class LightNavTrajectory:
     archive_context: dict = field(default_factory=dict, compare=False, repr=False)
     attempt_id: Optional[str] = field(default=None, compare=False)
     observation_capture_stamp_ns: int = 0
+    turn_angle_rad: float = 0.0
+    one_shot: bool = False
 
 
 @dataclass(frozen=True)
@@ -227,6 +230,7 @@ class _Task:
     instruction: str
     first_frames: tuple[_Frame, ...]
     archive_context: dict
+    one_shot: bool = False
 
     @property
     def sources(self):
@@ -331,10 +335,9 @@ class LightNavNavigation:
         if not tokens or any(not isinstance(token, str) or not token for token in tokens):
             return {"ok": False, "reason": "invalid_observation_tokens"}
         with self._motion, self._ready:
-            if self._closed:
-                return {"ok": False, "reason": "closed"}
-            if self._manual_blocked:
-                return {"ok": False, "reason": "manual_control_active"}
+            rejection = self._motion_rejection()
+            if rejection:
+                return rejection
             frames = tuple(self._observations.get(token) for token in tokens)
             if any(frame is None for frame in frames):
                 return {"ok": False, "reason": "camera_observation_unavailable"}
@@ -350,24 +353,74 @@ class LightNavNavigation:
                 sync_error = self._multiview_sync_error(frames)
                 if sync_error is not None:
                     return {"ok": False, "reason": sync_error}
-            if self._desired and (self._tracking is None or self._desired.request_id != self._tracking.request_id):
-                self._receipt(self._desired.request_id, "superseded", log_reason="request_replaced",
-                              log_generation=self._request_generation(self._desired.request_id))
-            context = {}
-            if isinstance(task_id, str) and task_id and type(task_started_at_ns) is int and task_started_at_ns > 0:
-                context.update(task_id=task_id, task_started_at_ns=task_started_at_ns)
-            if isinstance(source, str) and source:
-                context["source"] = source
-            if isinstance(call_id, str) and call_id:
-                context["call_id"] = call_id
-            task = _Task(uuid.uuid4().hex, instruction, frames, context)
-            self._request_contexts[task.request_id] = context
-            self._desired = task
-            self._last_sent_stamps = None
-            self._prediction_error = None
-            receipt = self._receipt(task.request_id, "pending")
-            self._ready.notify()
-            return receipt
+            task = _Task(uuid.uuid4().hex, instruction, frames,
+                         self._archive_context(task_id, task_started_at_ns, source, call_id))
+            return self._set_desired(task)
+
+    @staticmethod
+    def _archive_context(task_id=None, task_started_at_ns=None, source=None, call_id=None):
+        context = {}
+        if isinstance(task_id, str) and task_id and type(task_started_at_ns) is int and task_started_at_ns > 0:
+            context.update(task_id=task_id, task_started_at_ns=task_started_at_ns)
+        if isinstance(source, str) and source:
+            context["source"] = source
+        if isinstance(call_id, str) and call_id:
+            context["call_id"] = call_id
+        return context
+
+    def _motion_rejection(self):
+        if self._closed:
+            return {"ok": False, "reason": "closed"}
+        if self._manual_blocked:
+            return {"ok": False, "reason": "manual_control_active"}
+        return None
+
+    def _set_desired(self, task):
+        if self._desired and (self._tracking is None or self._desired.request_id != self._tracking.request_id):
+            self._receipt(self._desired.request_id, "superseded", log_reason="request_replaced",
+                          log_generation=self._request_generation(self._desired.request_id))
+        self._request_contexts[task.request_id] = task.archive_context
+        self._desired = task
+        self._last_sent_stamps = None
+        self._prediction_error = None
+        receipt = self._receipt(task.request_id, "pending")
+        self._ready.notify()
+        return receipt
+
+    def navigate_selected(self, instruction, frame_id, camera_source, jpeg, capture_stamp_ns, **context):
+        frame = _Frame.from_image(camera_source, capture_stamp_ns, jpeg, capture_stamp_ns)
+        if frame is None:
+            return {"ok": False, "reason": "navigation_image_unavailable"}
+        if not isinstance(instruction, str) or not instruction.strip():
+            return {"ok": False, "reason": "empty_instruction"}
+        with self._motion, self._ready:
+            rejection = self._motion_rejection()
+            if rejection:
+                return rejection
+            if self._turning_sequence is not None or not self._is_fresh_after_turn(capture_stamp_ns):
+                return {"ok": False, "reason": "awaiting_post_turn_frame",
+                        "turn_completed_stamp_ns": self._post_turn_capture_ns}
+            archive_context = dict(self._archive_context(**context), frame_id=frame_id,
+                                   image_sha256=hashlib.sha256(jpeg).hexdigest())
+            task = _Task(uuid.uuid4().hex, instruction.strip(), (frame,), archive_context, one_shot=True)
+            return self._set_desired(task)
+
+    def turn(self, angle_deg, **context):
+        if (type(angle_deg) not in (int, float) or not -180 <= angle_deg <= 180 or angle_deg == 0):
+            return {"ok": False, "reason": "invalid_turn_angle"}
+        with self._motion:
+            with self._ready:
+                rejection = self._motion_rejection()
+                if rejection:
+                    return rejection
+                if self._turning_sequence is not None or any(
+                        trajectory and trajectory.turn_angle_rad for trajectory in (self._tracking, self._submitted)):
+                    return {"ok": False, "reason": "turn_in_progress"}
+                task = _Task(uuid.uuid4().hex, "", (), self._archive_context(**context), one_shot=True)
+                self._set_desired(task)
+            angle_rad = math.radians(angle_deg)
+            self._publish_path(task, time.time_ns(), (), 0.0, turn_angle_rad=angle_rad)
+            return self.query(task.request_id)
 
     def _log_state(self, request_id, state, *, generation=None, reason=None):
         model = "lightnav" if state in {"pending", "predicting", "prediction_failed"} else "ros_bridge"
@@ -533,13 +586,20 @@ class LightNavNavigation:
                     tracking is None or tracking.sequence <= sequence):
                 if self._turning_sequence != sequence:
                     self._turning_sequence = sequence
-                    self._log_state(request_id, "turning", generation=sequence)
+                    if tracking and tracking.one_shot:
+                        self._receipt(request_id, "turning", sequence=sequence)
+                    else:
+                        self._log_state(request_id, "turning", generation=sequence)
             if elapsed and tracking and (request_id, sequence) == (tracking.request_id, tracking.sequence):
                 self._tracking = None
+                if self._desired and self._desired.request_id == request_id and tracking.one_shot:
+                    self._desired = None
                 self._receipt(tracking.request_id, "completed", sequence=tracking.sequence,
                               log_reason="trajectory_elapsed", reason="trajectory_elapsed")
 
     def _finish_turn(self, request_id, sequence):
+        one_shot = any(trajectory and trajectory.sequence == sequence and trajectory.one_shot
+                       for trajectory in (self._tracking, self._submitted))
         self._last_turn_sequence = sequence
         if self._turning_sequence is not None and self._turning_sequence <= sequence:
             self._turning_sequence = None
@@ -547,14 +607,29 @@ class LightNavNavigation:
             self._tracking = None
         if self._submitted and self._submitted.observation_capture_stamp_ns <= self._post_turn_capture_ns:
             self._submitted = None
-        self._log_state(request_id, "turn_completed", generation=sequence)
         receipt = self._receipts.get(request_id, {})
-        if (self._desired and self._desired.request_id != request_id and
+        if one_shot and receipt.get("state") not in {"stopped", "stop_unconfirmed"}:
+            self._receipt(request_id, "turn_completed", sequence=sequence, reason="turn_completed",
+                          log_reason="turn_completed", turn_completed_stamp_ns=self._post_turn_capture_ns)
+            if self._desired and self._desired.request_id == request_id:
+                self._desired = None
+        elif not one_shot:
+            self._log_state(request_id, "turn_completed", generation=sequence)
+        if (not one_shot and self._desired and self._desired.request_id != request_id and
                 receipt.get("state") not in {"stopped", "stop_unconfirmed"}):
             self._receipt(request_id, "superseded", log_generation=sequence, log_reason="request_replaced")
         if self._desired and self._request_generation(self._desired.request_id) is None:
-            self._receipt(self._desired.request_id, "awaiting_post_turn_frame", reason="turn_completed")
+            task = self._desired
+            if not task.one_shot:
+                self._receipt(task.request_id, "awaiting_post_turn_frame", reason="turn_completed")
+            elif not task.first_frames or not self._is_fresh_after_turn(self._oldest_capture(task.first_frames)):
+                self._require_new_frame(task)
         self._ready.notify()
+
+    def _require_new_frame(self, task):
+        self._receipt(task.request_id, "awaiting_post_turn_frame", reason="turn_completed",
+                      turn_completed_stamp_ns=self._post_turn_capture_ns)
+        self._desired = None
 
     def _log_tracker_feedback(self, trajectory, status):
         metrics = {key: status[key] for key in (
@@ -578,11 +653,13 @@ class LightNavNavigation:
 
     def _pending(self):
         task = self._desired
-        if task is None or self._manual_blocked or self._turning_sequence is not None:
+        if task is None or not task.first_frames or self._manual_blocked or self._turning_sequence is not None:
             return None
         sent = self._last_sent_stamps
         if sent is None and self._is_fresh_after_turn(self._oldest_capture(task.first_frames)):
             return task, task.first_frames
+        if task.one_shot:
+            return None
         frames = tuple(self._latest_frames[source] for source in task.sources)
         if sent is not None and any(frame.stamp_ns <= stamp for frame, stamp in zip(frames, sent)):
             return None
@@ -631,8 +708,12 @@ class LightNavNavigation:
             failure_details = None
             images = tuple(frame.jpeg for frame in frames)
             try:
-                predict = self._predict if len(frames) == 1 else self._multiview.predict
-                prediction = predict(task.instruction, images)
+                if task.one_shot and self._http_client is not None:
+                    # A lost response can precede a successful inference at the provider.
+                    prediction = self._http_client.predict(task.instruction, images, retry_reused=False)
+                else:
+                    predict = self._predict if len(frames) == 1 else self._multiview.predict
+                    prediction = predict(task.instruction, images)
             except Exception as failure:
                 prediction = None
                 error = str(failure)
@@ -658,6 +739,8 @@ class LightNavNavigation:
                         if generation is None:
                             self._receipt(task.request_id, "prediction_failed", log_reason="prediction_failed",
                                           reason=error)
+                            if task.one_shot:
+                                self._desired = None
                         else:
                             self._log_state(task.request_id, "prediction_failed", generation=generation,
                                             reason="prediction_failed")
@@ -703,11 +786,21 @@ class LightNavNavigation:
                     self._receipt(task.request_id, "stop_unconfirmed", log_generation=generation,
                                   log_reason=_cancel_log_reason(reply), reason=reply.get("reason", "model_stop"))
             return
-        self._sequence += 1
-        trajectory = LightNavTrajectory(task.request_id, self._sequence, stamp_ns,
-                                        prediction.waypoints, prediction.waypoint_dt_s,
-                                        task.archive_context, attempt_id, capture_stamp_ns)
+        self._publish_path(task, stamp_ns, prediction.waypoints, prediction.waypoint_dt_s,
+                           attempt_id=attempt_id, capture_stamp_ns=capture_stamp_ns)
+
+    def _publish_path(self, task, stamp_ns, waypoints, waypoint_dt_s, *, attempt_id=None,
+                      capture_stamp_ns=0, turn_angle_rad=0.0):
         with self._ready:
+            if self._desired is not task or self._manual_blocked or self._closed:
+                return
+            if task.one_shot and not turn_angle_rad and not self._is_fresh_after_turn(capture_stamp_ns):
+                self._require_new_frame(task)
+                return
+            self._sequence += 1
+            trajectory = LightNavTrajectory(task.request_id, self._sequence, stamp_ns,
+                                            waypoints, waypoint_dt_s, task.archive_context, attempt_id,
+                                            capture_stamp_ns, turn_angle_rad, task.one_shot)
             previous = self._submitted
             self._submitted = trajectory
             if self._tracking is None or self._tracking.request_id != task.request_id:
@@ -724,6 +817,8 @@ class LightNavNavigation:
                     if self._tracking is None or self._tracking.request_id != task.request_id:
                         self._receipt(task.request_id, "publish_failed", log_generation=trajectory.sequence,
                                       log_reason="publish_failed", reason=str(error))
+                        if task.one_shot:
+                            self._desired = None
                         return
                 self._log_state(task.request_id, "publish_failed", generation=trajectory.sequence,
                                 reason="publish_failed")

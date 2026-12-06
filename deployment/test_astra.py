@@ -34,7 +34,25 @@ class AstraDeploymentTests(unittest.TestCase):
         self.assertEqual(old.dds_config, str(Path.home() / "cyclonedds_ws/cyclonedds.xml"))
         self.assertEqual(Path(old.environment()["G1_SENSOR_CONFIG"]).name, "sensors_phone.yaml")
         self.assertEqual(Path(g1.environment()["G1_SENSOR_CONFIG"]).name, "sensors_g1_15_navigation.yaml")
+        self.assertEqual(config.new_deployment("g1-15", pocket4=True).sensor_config, g1.sensor_config)
         self.assertTrue(Path(g1.dds_config).is_absolute())
+
+    def test_pocket3_selection_is_exclusive_and_requires_a_supported_profile(self):
+        with patch("sys.stderr", new=io.StringIO()), self.assertRaises(SystemExit) as error:
+            astra.parser().parse_args(["install", "--profile", "old-g1", "--pocket3", "--pocket4"])
+        self.assertEqual(error.exception.code, 2)
+        with self.assertRaisesRegex(ValueError, "Pocket 3 capture is unavailable.*g1-15"):
+            config.new_deployment("g1-15", pocket3=True)
+
+        state_file = Path("deployment.json")
+        saved = asdict(config.new_deployment("old-g1", pocket4=True))
+        saved.pop("pocket3_enabled")
+        previous = config.parse_deployment(json.dumps(saved), state_file)
+        self.assertEqual(previous.sensor_config.name, "sensors_phone_pocket4.yaml")
+        self.assertFalse(previous.pocket3_enabled)
+        saved["pocket3_enabled"] = True
+        with self.assertRaisesRegex(ValueError, "at most one optional Pocket camera"):
+            config.parse_deployment(json.dumps(saved), state_file)
 
     def test_generated_mcp_and_voice_socket_from_same_profile(self):
         default = config.new_deployment("g1-15")
@@ -67,7 +85,7 @@ class AstraDeploymentTests(unittest.TestCase):
                 result_code = astra.main([
                     "install", "--profile", "old-g1", "--render-only", "--output-dir", str(result),
                     "--lightnav-env", str(lightnav), "--mcp-python", str(python),
-                    "--ros-domain", "24",
+                    "--ros-domain", "24", "--pocket3",
                 ])
             self.assertEqual(result_code, 0)
             board.assert_not_called()
@@ -76,6 +94,8 @@ class AstraDeploymentTests(unittest.TestCase):
             self.assertEqual(state["lightnav_env"], str(lightnav))
             self.assertEqual(state["mcp_python"], str(python))
             self.assertEqual(state["ros_domain"], 24)
+            self.assertTrue(state["pocket3_enabled"])
+            self.assertFalse(state["pocket4_enabled"])
             self.assertNotIn("archive_enabled", state)
             unit = (result / "config/systemd/user" / config.BRIDGE).read_text(encoding="utf-8")
             self.assertIn("EnvironmentFile=-" + str(lightnav).replace("%", "%%"), unit.splitlines())
@@ -111,7 +131,9 @@ class AstraDeploymentTests(unittest.TestCase):
                                'command = "/bin/bash"\nargs = ' + json.dumps(archive_args) + "\n")
                 config.write_atomic(claude, json.dumps(legacy_json))
                 config.write_atomic(codex, legacy_toml)
-                legacy_state = json.dumps({**asdict(setup), "archive_enabled": True})
+                legacy_fields = asdict(setup)
+                legacy_fields.pop("pocket3_enabled")
+                legacy_state = json.dumps({**legacy_fields, "archive_enabled": True})
                 config.write_atomic(config.state_path(), legacy_state)
                 args = ["install", "--profile", "old-g1", "--with-voice"]
                 self.assertEqual(astra.main(args), 0)
@@ -163,13 +185,32 @@ class AstraDeploymentTests(unittest.TestCase):
             self.assertNotIn(call("astra-lightnav-pro6000-control.service"), active.call_args_list)
 
     def test_managed_old_g1_capture_never_replaces_other_owners(self):
-        setup = config.new_deployment("old-g1")
-        with patch.object(astra, "exec_process") as execute:
-            astra.service(setup, "sensors")
-        args, env = execute.call_args.args
-        self.assertEqual(Path(args[1]).name, "run_phone_sensors.sh")
-        self.assertTrue(args[-1].endswith("sensors_phone.yaml"))
-        self.assertEqual(env["SENSOR_HUB_REPLACE_EXISTING"], "0")
+        for flags, profile in (({}, "sensors_phone.yaml"), ({"pocket3": True}, "sensors_codex.yaml"),
+                               ({"pocket4": True}, "sensors_phone_pocket4.yaml")):
+            with self.subTest(flags=flags), patch.object(astra, "exec_process") as execute:
+                astra.service(config.new_deployment("old-g1", **flags), "sensors")
+                args, env = execute.call_args.args
+                self.assertEqual(Path(args[1]).name, "run_phone_sensors.sh")
+                self.assertTrue(args[-1].endswith(profile))
+                self.assertEqual(Path(env["G1_SENSOR_CONFIG"]).name, profile)
+                self.assertEqual(env["SENSOR_HUB_REPLACE_EXISTING"], "0")
+
+    def test_phone_start_starts_managed_capture_and_bridge_without_restarting_voice(self):
+        setup = config.new_deployment("old-g1", voice=True, pocket4=True)
+        with patch.object(astra, "read_deployment", return_value=setup), patch.object(astra, "select_profile"), \
+             patch.object(Path, "is_file", return_value=True), patch.object(astra, "run"), \
+             patch.object(astra, "unit_ctl") as ctl, \
+             patch.object(astra, "active", side_effect=lambda unit: unit in (config.SENSORS, config.BRIDGE)):
+            self.assertEqual(astra.main(["phone", "start"]), 0)
+        ctl.assert_called_once_with("start", config.SENSORS, config.BRIDGE)
+
+    def test_voice_start_starts_only_voice(self):
+        setup = config.new_deployment("old-g1", voice=True)
+        with patch.object(astra, "read_deployment", return_value=setup), patch.object(astra, "select_profile"), \
+             patch.object(astra, "active", side_effect=lambda unit: unit == config.VOICE), \
+             patch.object(astra, "unit_ctl") as ctl:
+            self.assertEqual(astra.main(["voice", "start"]), 0)
+        ctl.assert_called_once_with("start", config.VOICE)
 
     def test_control_uses_installed_ros_environment_and_requires_actuation_flag(self):
         setup = config.new_deployment("old-g1", domain=24, ros_python="old g1/venv/bin/python",
@@ -246,12 +287,27 @@ class AstraDeploymentTests(unittest.TestCase):
         self.assertEqual(console_env["PYTHONPATH"].split(os.pathsep)[0], str(packages))
         self.assertNotIn(str(packages), navigation_env["PYTHONPATH"].split(os.pathsep))
 
-    def test_optional_voice_uses_background_scheduling(self):
+    def test_optional_voice_service_uses_realtime_scheduling(self):
         setup = config.new_deployment("old-g1", voice=True)
         with patch.object(astra, "exec_enrolled") as execute:
             astra.service(setup, "voice")
             astra.launch_tool(setup, "voice")
-        self.assertEqual([call.args[0] for call in execute.call_args_list], ["background"] * 2)
+        self.assertEqual([call.args[0] for call in execute.call_args_list], ["realtime-audio", "background"])
+
+    def test_realtime_uses_voice_socket_and_configured_key_path(self):
+        for camera, profile in (("pocket3", "sensors_codex.yaml"), ("pocket4", "sensors_phone_pocket4.yaml")):
+            with self.subTest(camera=camera):
+                setup = config.new_deployment("old-g1", voice=True, doubao_api_key_file="private-key", **{camera: True})
+                args = astra.parser().parse_args(["realtime", "--source", camera, "--observe-only"])
+                with patch.object(astra, "active", return_value=True), patch.object(astra, "exec_enrolled") as execute:
+                    astra.launch_realtime(setup, args)
+                role, argv, env = execute.call_args.args
+                self.assertEqual(role, "realtime-audio")
+                self.assertEqual(argv[1:5], ["-m", "agent_harness.realtime", "--source", camera])
+                self.assertEqual(argv[-3:], ["--api-key-file", setup.doubao_api_key_file, "--observe-only"])
+                self.assertEqual(env["G1_VOICE_SOCKET"], setup.voice_socket)
+                self.assertEqual(Path(env["G1_SENSOR_CONFIG"]).name, profile)
+                self.assertTrue(Path(env["ASTRA_CPU_ENROLL"]).is_file())
 
     def test_archive_reader_remains_explicitly_available_with_an_installed_profile(self):
         setup = config.new_deployment("old-g1")

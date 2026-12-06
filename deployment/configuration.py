@@ -49,10 +49,28 @@ class Deployment:
     voice_socket: str
     voice_enabled: bool = False
     endpoint: str = DEFAULT_ENDPOINT
+    pocket4_enabled: bool = False
+    doubao_api_key_file: str = ""
+    pocket3_enabled: bool = False
+
+    def __post_init__(self):
+        if self.pocket3_enabled and self.pocket4_enabled:
+            raise ValueError("Select at most one optional Pocket camera")
+        if self.pocket3_enabled and not PROFILES.get(self.profile, {}).get("pocket3_sensor_config"):
+            raise ValueError(f"Pocket 3 capture is unavailable for the {self.profile} profile")
 
     @property
     def board(self):
         return PROFILES[self.profile]
+
+    @property
+    def sensor_config(self):
+        name = self.board["sensor_config"]
+        if self.pocket3_enabled:
+            name = self.board["pocket3_sensor_config"]
+        elif self.pocket4_enabled:
+            name = self.board.get("pocket4_sensor_config", name)
+        return ROOT / "zixuan.yang-dev/sensor_hub/config" / name
 
     @property
     def units(self):
@@ -78,7 +96,7 @@ class Deployment:
             "G1_DDS_SETUP": self.dds_setup,
             "G1_DDS_CONFIG": self.dds_config,
             "G1_SDK_INTERFACE": self.sdk_interface,
-            "G1_SENSOR_CONFIG": str(ROOT / "zixuan.yang-dev/sensor_hub/config" / self.board["sensor_config"]),
+            "G1_SENSOR_CONFIG": str(self.sensor_config),
             "RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp",
         }
 
@@ -113,7 +131,8 @@ def absolute(path):
 
 def new_deployment(profile, domain=None, lightnav_env=None, python=None, *, ros_python=None,
                    robot_interfaces_setup=None, sensor_setup=None, navigation_setup=None,
-                   dds_setup=None, dds_config=None, voice_socket=None, voice=False):
+                   dds_setup=None, dds_config=None, voice_socket=None, voice=False, pocket4=False,
+                   doubao_api_key_file=None, pocket3=False):
     if domain is None:
         domain = os.getenv("G1_ROS_DOMAIN_ID", os.getenv("ROS_DOMAIN_ID", "0"))
     if not str(domain).isdigit() or not 0 <= int(domain) <= 232:
@@ -152,6 +171,9 @@ def new_deployment(profile, domain=None, lightnav_env=None, python=None, *, ros_
         voice_socket=absolute(voice_socket or os.getenv("G1_VOICE_SOCKET") or
                               Path(os.getenv("G1_VOICE_RUNTIME") or ROOT / ".runtime/g1-voice") / "service.sock"),
         voice_enabled=voice,
+        pocket4_enabled=pocket4,
+        doubao_api_key_file=absolute(doubao_api_key_file) if doubao_api_key_file else "",
+        pocket3_enabled=pocket3,
     )
 
 

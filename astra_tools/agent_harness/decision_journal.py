@@ -36,7 +36,7 @@ _IMAGE_FIELDS = frozenset(("image_paths", "image_archive_status", "image_mime_ty
 _CORRELATION_KEYS = frozenset(("call_id", "request_id", "command_id", "task_id", "owner_id",
                                "snapshot_id", "observation_id", "input_id", "attempt_id", "tool",
                                "phase", "source", "archive_model", "task_started_at_ns"))
-_ARCHIVE_MODELS = ("codex", "lightnav", "ros_bridge")
+_ARCHIVE_MODELS = ("codex", "doubao", "lightnav", "ros_bridge")
 _ARCHIVE_TIMEZONE = timezone(timedelta(hours=8))
 _IMAGE_BATCH_KEYS = ("attempt_id", "observation_id", "call_id")
 _PRIORITY_FIELDS = ("archive_model", "task_id", "task_started_at_ns") + _IMAGE_BATCH_KEYS

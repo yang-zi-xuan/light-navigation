@@ -1,4 +1,5 @@
 import gzip
+import hashlib
 from http.client import RemoteDisconnected
 from io import BytesIO
 import json
@@ -122,6 +123,15 @@ class ClientTest(unittest.TestCase):
         old.close.assert_called_once()
         self.assertEqual(replacement.request.call_args, old.request.call_args)
 
+    def test_netnav_does_not_replay_a_post_after_a_lost_response(self):
+        client, factory, _ = self.client()
+        connection = factory.return_value = self.connection(self.response(), RemoteDisconnected("lost reply"))
+        client.predict("first", (b"a",))
+        with self.assertRaisesRegex(RuntimeError, "LightNav connection failed"):
+            client.predict("pinned", (b"b",), retry_reused=False)
+        self.assertEqual(connection.request.call_count, 2)
+        factory.assert_called_once()
+
     def test_does_not_retry_fresh_disconnect_or_timeout(self):
         for responses in ((RemoteDisconnected("fresh socket closed"),),
                           (self.response(), TimeoutError("prediction took too long"))):
@@ -243,6 +253,75 @@ class SchedulingTest(unittest.TestCase):
         self.assertGreater(replacement.sequence, first_path.sequence)
         with self.assertRaises(Empty):
             self.calls.get(timeout=0.08)
+
+    def test_netnav_uses_only_the_selected_image_through_receipt(self):
+        image = b"selected"
+        self.navigator.add_frame("phone", 200, b"newer", 2_000)
+        request_id = self.navigator.navigate_selected("door", "picked", "phone", image, 1_000,
+                                                      call_id="tool-call")["request_id"]
+        self.assertEqual(self.calls.get(timeout=2), ("door", (image,)))
+        self.navigator.add_frame("phone", 300, b"latest", 3_000)
+        self.answers.put(FORWARD)
+        curve = self.trajectories.get(timeout=2)
+        self.assertTrue(curve.one_shot)
+        self.assertEqual(curve.observation_capture_stamp_ns, 1_000)
+        self.navigator.update_tracker_status({"request_id": request_id, "trajectory_sequence": curve.sequence,
+                                              "reason": "trajectory_elapsed", "has_path": False})
+        self.assertEqual(self.navigator.query(request_id)["state"], "completed")
+        self.assertIsNone(self.navigator.active_source())
+        finished = next(event for event in self.events if event["event"] == "lightnav.inference.finished")
+        self.assertEqual((finished["frame_id"], finished["image_sha256"], finished["call_id"]),
+                         ("picked", hashlib.sha256(image).hexdigest(), "tool-call"))
+        with self.assertRaises(Empty):
+            self.calls.get(timeout=0.08)
+
+    def test_netnav_turn_completion_requires_a_new_selection(self):
+        request_id = self.navigator.navigate_selected("turn", "picked", "phone", b"selected", 1_000)["request_id"]
+        self.calls.get(timeout=2)
+        self.answers.put(TURN_THEN_FORWARD)
+        curve = self.trajectories.get(timeout=2)
+        status = {"request_id": request_id, "trajectory_sequence": curve.sequence}
+        self.navigator.update_tracker_status({**status, "has_path": True, "phase": "turning"})
+        self.assertEqual(self.navigator.query(request_id)["state"], "turning")
+        self.navigator.update_tracker_status({**status, "has_path": False, "reason": "turn_completed",
+                                              "turn_completed_stamp_ns": 2_000})
+        result = self.navigator.query(request_id)
+        self.assertEqual((result["state"], result["turn_completed_stamp_ns"]), ("turn_completed", 2_000))
+        self.navigator.add_frame("phone", 300, b"new", 2_001)
+        rejected = self.navigator.navigate_selected("walk", "before-turn", "phone", b"too old", 2_000)
+        self.assertEqual(rejected["reason"], "awaiting_post_turn_frame")
+        with self.assertRaises(Empty):
+            self.calls.get(timeout=0.08)
+
+        standalone = self.navigator.turn(-45)
+        turn = self.trajectories.get(timeout=2)
+        self.assertEqual(turn.waypoints, ())
+        self.assertAlmostEqual(turn.turn_angle_rad, -math.pi / 4)
+        self.assertEqual(self.navigator.turn(30)["reason"], "turn_in_progress")
+        self.assertTrue(self.navigator.manual_takeover()["ok"])
+        self.navigator.update_tracker_status({"request_id": standalone["request_id"],
+                                              "trajectory_sequence": turn.sequence, "has_path": False,
+                                              "reason": "turn_completed", "turn_completed_stamp_ns": 3_000})
+        self.assertEqual(self.navigator.query(standalone["request_id"])["state"], "stopped")
+        self.assertTrue(self.calls.empty())
+
+    def test_netnav_queued_during_walking_discards_pre_turn_inference(self):
+        first = self.navigator.navigate_selected("first", "frame1", "phone", b"first", 1_000)["request_id"]
+        self.calls.get(timeout=2)
+        self.answers.put(TURN_THEN_FORWARD)
+        curve = self.trajectories.get(timeout=2)
+        status = {"request_id": first, "trajectory_sequence": curve.sequence}
+        self.navigator.update_tracker_status({**status, "has_path": True, "phase": "walking"})
+        queued = self.navigator.navigate_selected("next", "frame2", "phone", b"queued", 1_500)["request_id"]
+        self.calls.get(timeout=2)
+        self.navigator.update_tracker_status({**status, "has_path": True, "phase": "turning"})
+        self.navigator.update_tracker_status({**status, "has_path": False, "reason": "turn_completed",
+                                              "turn_completed_stamp_ns": 2_000})
+        self.answers.put(FORWARD)
+        self.waiter(lambda: self.navigator.status()["inference_request_id"] is None)
+        self.assertEqual(self.navigator.query(first)["state"], "turn_completed")
+        self.assertEqual(self.navigator.query(queued)["state"], "awaiting_post_turn_frame")
+        self.assertTrue(self.trajectories.empty())
 
     def test_turn_waits_for_a_frame_captured_after_completion(self):
         self.assertTrue(self.navigator.bind_observation("obs", "phone", 100, b"start", 1_000))

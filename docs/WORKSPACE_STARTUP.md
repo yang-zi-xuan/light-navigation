@@ -27,11 +27,11 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 
 ## 相机与工具桥
 
-`./astra start` 默认启动相机与导航工具桥。用 `./astra logs --follow` 查看日志，`./astra stop` 关闭服务。若同一机器仍在运行上一版独立的手机采集或工具桥用户服务，先结束导航会话，再按原流程停止旧服务并切换。旧 G1 的 LightNav 网关 SSH 隧道属于网关连接，需保持运行。
+`./astra phone start` 启动已配置的相机采集和导航工具桥。启用了 Pocket 3 或 Pocket 4 的 G1 会同时采集手机和所选 Pocket 相机。也可以用 `./astra start` 启动采集和工具桥，加 `--voice` 可一并启动语音。用 `./astra logs --follow` 查看日志，`./astra stop` 关闭服务。若同一机器仍在运行上一版独立的手机采集或工具桥用户服务，先结束导航会话，再按原流程停止旧服务并切换。旧 G1 的 LightNav 网关 SSH 隧道属于网关连接，需保持运行。
 
-胸前手机通过 USB 接入 G1，开启 USB 调试并授权，保持手机已解锁。必要时用 `adb install -r releases/phone-gps-helper-latest.apk` 安装辅助应用，并在手机上授予应用和定位权限。胸前普通图为 640×360、10 Hz，`navigation_observe` 可读取普通图、高清图及当前部署配置中的辅助 RGB。G1 #15 使用 [相机配置](../zixuan.yang-dev/sensor_hub/config/sensors_g1_15_navigation.yaml)。Pocket 4 选择网络摄像头模式后通过 USB 接入。
+胸前手机通过 USB 接入 G1，开启 USB 调试并授权，保持手机已解锁。必要时用 `adb install -r releases/phone-gps-helper-latest.apk` 安装辅助应用，并在手机上授予应用和定位权限。胸前普通图为 640×360、10 Hz，`navigation_observe` 可读取普通图、高清图及当前部署配置中的辅助 RGB。G1 #15 使用 [相机配置](../zixuan.yang-dev/sensor_hub/config/sensors_g1_15_navigation.yaml)。Pocket 3 和 Pocket 4 都通过 USB 以网络摄像头模式接入。
 
-旧 G1 在约 30 秒内收不到必需画面时会退出采集。重新接入并授权胸前手机后，在项目根目录运行 `./astra start`。
+旧 G1 在约 30 秒内收不到必需的手机画面时会退出采集。重新接入并授权胸前手机后，在项目根目录运行 `./astra phone start`。
 
 机体诊断使用 `bash spatial_memory/run_body.sh`，见[只读关节和指尖反馈](../spatial_memory/README.md)。用 `./astra cpu status --sample-seconds 10` 查看各核负载与角色调度。安装和策略见[动态 CPU 调度](../operations/cpu_scheduler/README.md)。
 
@@ -44,6 +44,7 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 | 来源目录 | 保存内容 |
 | --- | --- |
 | `codex/` | Astra 工具的调用参数、结果、回执和返回的相机图像。图片与详细取图记录位于任务目录下的 `提取信息/`。 |
+| `doubao/` | 豆包实时会话的工具调用、选帧和媒体统计。按 `call_id`、`request_id` 关联 LightNav 推理和执行回执。 |
 | `lightnav/` | 直连终端的指令、取图、提交和停止回执，以及模型的实际输入图、帧时间戳、响应、耗时和预测航点。 |
 | `ros_bridge/` | 桥接请求与回执、下发航点、换轨和执行状态。开环参考位置和存在新鲜定位数据时的实测位置分别标记。 |
 
@@ -52,6 +53,28 @@ LIGHTNAV_CA_FILE=/path/to/lightnav-ca.pem
 JSONL 日志由后台线程写入。用 `call_id` 关联工具调用和桥接回执，用 `request_id` 查同一条指令的提交、推理和执行事件，用 `attempt_id` 查单轮推理。`archive_model` 标记记录来源。`lightnav.inference.finished` 中的 `image_paths` 相对于该 JSONL 所在的任务目录，顺序和该轮帧时间戳一致。日志附带的图片随对应 JSONL 分片轮转，`image_archive_status` 记录归档结果。队列满或写入失败时累计丢失计数，导航继续运行。历史平铺日志可直接在 `.runtime/decision_logs/*.jsonl` 查看。
 
 可直接查看文件，也可用 `./astra mcp archive` 启动只读历史查询服务。`archive_overview` 列出任务，`archive_list` 用 `source` 筛选单个来源，`archive_read` 分页读取记录原文，`archive_read_image` 返回归档图片。服务也可读取原有 `.runtime/navigation_maps/` 中的观测及旧版 SQLite。`ASTRA_TASK_ARCHIVE_ROOT` 可指定旧版归档根目录，已有 `VLN_MEMORY_DIR` 和 `VLN_MEMORY_TASK_ID` 配置继续有效。Codex 和 Claude Code 的对话记录见[对话自动归档](../operations/conversation_archive/README.md)。
+
+## 豆包实时通话与 NetNav
+
+在 G1 安装 `astra_tools/requirements-codex.txt` 到部署使用的 MCP Python 环境。实时通话需要语音构建与服务。将豆包 API Key 写入 `~/.config/astra/doubao-api-key`，文件权限设为 `600`。安装参数 `--doubao-api-key-file` 或通话参数 `--api-key-file` 可指定其他私有路径。
+
+```bash
+./astra build --profile old-g1 --voice
+./astra install --profile old-g1 --with-voice --pocket4
+```
+
+旧 G1 安装时按设备选 `--pocket3` 或 `--pocket4`。更换相机型号后按原部署参数重新生成配置，并重新连接导航 MCP 客户端。语音服务、相机采集和实时通话分别启动。
+
+| 用途 | 命令 |
+| --- | --- |
+| 启动本地语音服务 | `./astra voice start` |
+| 采集已配置的相机画面 | `./astra phone start` |
+| 测试对话和画面 | `./astra realtime --observe-only` |
+| 开启普通通话和云台控制 | `./astra realtime` |
+
+启动实时通话后，对着 G1 麦克风说话。双相机配置会在 G1 本地采集两路画面，通话持续上传当前选中的一路。默认使用手机画面，也可用与设备匹配的 `--source pocket3` 或 `--source pocket4`。说「切到 Pocket 3」「切到 Pocket 4」或「切回手机」可以切换画面。两种 Pocket 共用 `pocket_video` 和 `pocket_set_view`。云台工具支持绝对角和相对角，回传设备已接收的目标及最新读数。当前 NetNav 行走使用胸前前向图，云台画面用于观察。
+
+开环执行器启动后，运行 `./astra realtime` 进行语音导航。豆包通过独立会话选定一张图和一段指令，NetNav 依次回报 LightNav 推理、行走或转身结果。用 `./astra netnav turn --degrees ANGLE` 单独试转，正值左转、负值右转，范围为 ±180°。两种入口都使用现有导航执行器。用 `Ctrl+C` 退出，并停止该终端发出的任务。
 
 ## 开环执行和停止
 

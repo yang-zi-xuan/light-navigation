@@ -150,6 +150,25 @@ struct ForwardNodeTestPeer {
     require(reply.stopped && !node->tracker_.hasPath() && commands.back().v_yaw == 0 &&
             statuses.back().find("\"reason\":\"lightnav_cancelled\"") != std::string::npos,
             "explicit cancel did not interrupt a protected turn");
+
+    auto standalone = makePath(6, 0, 0);
+    standalone.observation_capture_stamp_ns = 0;
+    standalone.waypoints.clear();
+    standalone.turn_angle_rad = -0.7;
+    standalone.waypoint_dt_s = 0.0;
+    node->onTrajectory(standalone);
+    require(node->tracker_.hasPath() && node->output_.turning, "standalone turn required an image");
+    node->started_ -= std::chrono::milliseconds(450);
+    node->tick();
+    receive();
+    require(commands.back().v_x == 0 && commands.back().v_y == 0 && commands.back().v_yaw < 0,
+            "standalone turn issued translation or used the wrong sign");
+    node->started_ -= std::chrono::seconds(2);
+    node->tick();
+    receive();
+    require(!node->tracker_.hasPath() && commands.back().v_yaw == 0 &&
+            node->last_turn_completed_stamp_ns_ > turn_boundary,
+            "standalone turn did not stop and establish a new image boundary");
     std::cout << "open-loop trajectory, turn boundary and scoped stop checks passed\n";
   }
 };

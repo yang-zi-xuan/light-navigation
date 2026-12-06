@@ -9,25 +9,34 @@ import uuid
 import zmq
 from .config import RGB_FRAME_SOURCES, Settings, bridge_endpoint
 from .decision_journal import safe_emit, safe_emit_with_images
+from .lightnav_ros import image_capture_stamp
 from .pocket3_control import Pocket3Controller
 from .pocket4_control import Pocket4Controller
+from .pocket_camera import active_pocket_camera
+from .pocket_view import VIEW_FIELDS as GIMBAL_AXES
 from .ros_subscribers import RosSensorNode, ROS_AVAILABLE, SingleThreadedExecutor, rclpy
 
 ENDPOINT = bridge_endpoint()
 
-MOTION_WRITES = frozenset({"lightnav_navigate", "lightnav_stop"})
+MOTION_WRITES = frozenset({"lightnav_navigate", "lightnav_stop", "netnav_navigate", "netnav_turn"})
 MOTION_OPS = MOTION_WRITES | {"lightnav_status", "lightnav_query"}
+GIMBAL_WRITE = "pocket_set_view"
+LEGACY_GIMBAL_WRITE = "pocket4_set_view"
+GIMBAL_WRITES = frozenset({GIMBAL_WRITE, LEGACY_GIMBAL_WRITE})
 CAMERA_READS = frozenset(RGB_FRAME_SOURCES) | {"pocket3_state", "pocket4_state"}
 CACHE_READS = CAMERA_READS | {"snapshot"}
 CACHE_READ_OPS = frozenset({"capabilities", "lightnav_status", "archive_information"})
-JSON_REQUEST_OPS = MOTION_OPS | CACHE_READ_OPS | CACHE_READS
-LOGGED_OPS = MOTION_WRITES | CAMERA_READS | {"archive_information"}
+JSON_REQUEST_OPS = MOTION_OPS | CACHE_READ_OPS | CACHE_READS | GIMBAL_WRITES
+LOGGED_OPS = MOTION_WRITES | CAMERA_READS | {"archive_information"} | GIMBAL_WRITES
 TASK_LOGGED_OPS = LOGGED_OPS | {"lightnav_status", "lightnav_query", "snapshot"}
 _TASK_FIELDS = ("task_id", "task_started_at_ns", "owner_id", "source", "call_id")
 _MOTION_ARGUMENTS = {
     "lightnav_navigate": ("op", "owner_id", "instruction", "observation_token"),
-    "lightnav_stop": ("op", "owner_id", "reason"),
+    "lightnav_stop": ("op", "owner_id", "reason", "close_session"),
     "lightnav_query": ("op", "owner_id", "request_id"),
+    "netnav_navigate": ("op", "owner_id", "instruction", "frame_id", "camera_source", "capture_stamp_ns"),
+    "netnav_turn": ("op", "owner_id", "angle_deg"),
+    **{operation: ("op", *GIMBAL_AXES) for operation in GIMBAL_WRITES},
 }
 _RESULT_FIELDS = ("ok", "error", "exception")
 _ARCHIVE_ARGUMENT_FIELDS = ("observation_id", "task_id", "owner_id", "requested_ns", "returned_ns")
@@ -39,7 +48,7 @@ _CAMERA_FIELDS = _RESULT_FIELDS + ("sensor", "device", "topic", "snapshot_id", "
     "fresh", "available", "connected", "valid", "pan_deg",
     "tilt_deg", "zoom_ratio", "observation_token", "navigation_observation_error")
 _MOTION_FIELDS = _RESULT_FIELDS + ("accepted", "cancelled", "stopped", "state", "request_id",
-    "sequence", "reason", "command_outcome_unknown")
+    "sequence", "reason", "command_outcome_unknown", "turn_completed_stamp_ns")
 _STATUS_FIELDS = _RESULT_FIELDS + ("model", "state", "camera_frames", "camera_window_size", "camera_source",
     "multiview_available", "multiview_max_sync_skew_ns", "execution_mode", "active_request_id",
     "tracking_request_id", "submitted_request_id", "inference_request_id", "model_state")
@@ -109,6 +118,15 @@ def _logged_arguments(request):
 def _logged_result(operation, response):
     if not isinstance(response, dict):
         return {}
+    if operation in GIMBAL_WRITES:
+        result = _metadata(response, _RESULT_FIELDS + ("camera", "accepted", "partial", "clamped",
+                                                     "command_outcome_unknown"))
+        if isinstance(response.get("targets_sent"), dict):
+            result["targets_sent"] = _metadata(response["targets_sent"], GIMBAL_AXES)
+        if isinstance(response.get("axes"), dict):
+            result["axes"] = {name: _metadata(receipt, ("requested_target", "accepted_target", "readback", "outcome"))
+                              for name, receipt in response["axes"].items()}
+        return result
     if operation in MOTION_WRITES or operation == "lightnav_query":
         result = _metadata(response, _MOTION_FIELDS)
         if result.get("state") in {"prediction_failed", "publish_failed", "stop_unconfirmed"}:
@@ -158,12 +176,13 @@ def with_pocket3_heading(frame, pocket3):
     except Exception as exc:
         state = {"ok": False, "error": type(exc).__name__}
     controls = state.get("controls") if isinstance(state.get("controls"), dict) else {}
-    pan = (controls.get("pan_deg") or {}).get("value")
-    tilt = (controls.get("tilt_deg") or {}).get("value")
+    raw_pan = (controls.get("pan_deg") or {}).get("value")
+    pan = state.get("pan_deg", -raw_pan if isinstance(raw_pan, (int, float)) else None)
+    tilt = state.get("tilt_deg", (controls.get("tilt_deg") or {}).get("value"))
     frame["gimbal"] = {"ok": bool(state.get("ok")), "pan_deg": pan, "tilt_deg": tilt,
                        "zoom_ratio": state.get("zoom_ratio"), "age_ms": state.get("age_ms")}
     if isinstance(pan, (int, float)):
-        frame["view_heading"] = {"body_bearing_deg": round(-pan, 1)}
+        frame["view_heading"] = {"body_bearing_deg": round(pan, 1)}
     return frame
 
 
@@ -192,12 +211,30 @@ def dispatch_request(request, node, navigation, pocket3, cfg):
                 pan = state.get("pan_deg")
                 if state.get("ok") and isinstance(pan, (float, int)):
                     frame["view_heading"] = {"body_bearing_deg": pan}
+        if payload and payload.get("media") is True:
+            if frame.get("ok"):
+                capture = image_capture_stamp(frame)
+                if capture is not None:
+                    frame["capture_stamp_ns"] = capture
+            return frame
         return navigation.bind_frame(source, frame) if navigation is not None else frame
     if operation == "pocket3_state":
         return pocket3.state()
     if operation == "pocket4_state":
         pocket4 = getattr(node, "pocket4", None)
         return pocket4.state() if pocket4 is not None else {"ok": False, "error": "pocket4_unavailable"}
+    if operation in GIMBAL_WRITES:
+        camera = active_pocket_camera()
+        if operation == LEGACY_GIMBAL_WRITE and camera != "pocket4":
+            return {"ok": False, "error": "pocket4_unavailable"}
+        controller = {"pocket3": pocket3, "pocket4": getattr(node, "pocket4", None)}.get(camera)
+        if controller is None:
+            error = "pocket4_unavailable" if operation == LEGACY_GIMBAL_WRITE else "pocket_camera_unavailable"
+            return {"ok": False, "error": error}
+        if operation == GIMBAL_WRITE and payload.keys() - {"op", *_TASK_FIELDS, *GIMBAL_AXES}:
+            return {"ok": False, "error": "invalid_pocket_targets", "camera": camera}
+        response = controller.set_view({axis: payload[axis] for axis in GIMBAL_AXES if axis in payload})
+        return {"camera": camera, **response} if operation == GIMBAL_WRITE else response
     if operation == "capabilities":
         return {"ok": True, "protocol_version": 3, "motion_backend": "lightnav",
                 "information_archive": getattr(node, "information_archive", None) is not None,
@@ -234,7 +271,11 @@ def encode_response(request, node, navigation, pocket3, cfg, received_ns=None):
     trace = _metadata(request.payload or {}, _TASK_FIELDS)
     has_task = (isinstance(trace.get("task_id"), str) and bool(trace["task_id"])
                 and type(trace.get("task_started_at_ns")) is int and trace["task_started_at_ns"] > 0)
-    if journal is not None and (operation in LOGGED_OPS or (has_task and operation in TASK_LOGGED_OPS)):
+    payload = request.payload or {}
+    media_read = operation in RGB_FRAME_SOURCES and payload.get("media") is True
+    quiet_query = operation == "lightnav_query" and payload.get("quiet") is True
+    if (journal is not None and not media_read and not quiet_query
+            and (operation in LOGGED_OPS or (has_task and operation in TASK_LOGGED_OPS))):
         try:
             started_ns = time.monotonic_ns()
             rpc_id = uuid.uuid4().hex
@@ -256,7 +297,7 @@ def encode_response(request, node, navigation, pocket3, cfg, received_ns=None):
     except Exception as exc:
         response = {"ok": False, "error": "bridge_request_failed",
                     "exception": type(exc).__name__}
-        if operation in MOTION_WRITES:
+        if operation in MOTION_WRITES or operation in GIMBAL_WRITES:
             # The handler may have dispatched before failing, or only its
             # reply encoding failed. Never report rejection or retry motion.
             response["command_outcome_unknown"] = True
@@ -284,10 +325,10 @@ def encode_response(request, node, navigation, pocket3, cfg, received_ns=None):
 
 
 def serve_requests(socket, executor_thread, node, navigation, pocket3, cfg, ros_ok):
-    # ROS caches return locked snapshots. Keep all service calls (including
-    # queries) and writes in one FIFO lane; no new rclpy Client concurrency.
+    # Serialize each command client. A camera receipt must not delay a motion stop.
     readers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bridge-read")
     commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-command")
+    gimbal = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-gimbal")
     pending = {}
     try:
         while ros_ok():
@@ -309,7 +350,12 @@ def serve_requests(socket, executor_thread, node, navigation, pocket3, cfg, ros_
                 frames = socket.recv_multipart()
                 received_ns = time.monotonic_ns()
                 request = _parse_request(frames[-1])
-                pool = readers if request.operation in CACHE_READS or request.operation in CACHE_READ_OPS else commands
+                if request.operation in CACHE_READS or request.operation in CACHE_READ_OPS:
+                    pool = readers
+                elif request.operation in GIMBAL_WRITES:
+                    pool = gimbal
+                else:
+                    pool = commands
                 future = pool.submit(encode_response, request, node, navigation, pocket3, cfg, received_ns)
                 # Preserve the REQ identity/delimiter (and optional request ID).
                 # Only this thread touches the ZeroMQ socket.
@@ -319,6 +365,7 @@ def serve_requests(socket, executor_thread, node, navigation, pocket3, cfg, ros_
             future.cancel()
         readers.shutdown(wait=True)
         commands.shutdown(wait=True)
+        gimbal.shutdown(wait=True)
 
 
 def main():

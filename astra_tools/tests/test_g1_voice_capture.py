@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 import struct
 import unittest
 from unittest.mock import patch
@@ -127,3 +127,22 @@ class CaptureTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(capture.close)
         self.assertFalse(await capture.start())
         self.assertEqual((await capture.listen(1))["error"], "asr_unavailable")
+
+    async def test_live_session_shares_its_microphone_with_listen_tool(self):
+        speech = SPEECH * (voice.REALTIME_FRAME_BYTES // len(SPEECH))
+        silence = bytes(voice.REALTIME_FRAME_BYTES)
+        fake_source = source(speech, silence)
+        with patch.object(voice, "g1_pcm", side_effect=fake_source) as opened:
+            async with self.capture.realtime() as live, aclosing(live.frames()) as frames:
+                task = asyncio.create_task(self.capture.listen(1))
+                try:
+                    async with asyncio.timeout(.5):
+                        while live.sink is None:
+                            await asyncio.sleep(.001)
+                    self.assertEqual(await anext(frames), (speech, False))
+                    self.assertEqual(await anext(frames), (silence, False))
+                    self.assertEqual(await task, {"ok": True, "status": "heard", "text": "你好", "source": "g1_mic"})
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            opened.assert_called_once_with("eth0")

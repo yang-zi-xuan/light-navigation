@@ -4,12 +4,21 @@ import base64
 import binascii
 from collections import OrderedDict
 import json
+import re
 import threading
 import uuid
 
 from .decision_journal import safe_emit
-from .lightnav import LightNavNavigation
+from .config import RGB_CAMERA_OPERATIONS
+from .lightnav import LightNavNavigation, MAX_REQUEST_BYTES
 from .lightnav_multiview import LightNavMultiviewClient
+
+
+def image_capture_stamp(frame):
+    capture = frame.get("stamp_ns")
+    if frame.get("source") == "zmq":
+        capture = frame.get("capture_time_ns") if frame.get("clock") == "unix_time" else None
+    return capture if type(capture) is int and capture > 0 else None
 
 
 class LightNavRosBridge:
@@ -31,6 +40,7 @@ class LightNavRosBridge:
         self.last_command_stamp = 0
         self.generations = OrderedDict()
         self.request_owners = OrderedDict()
+        self.closed_owners = OrderedDict()
         self.motion_owner = None
         self.publish_lock = threading.Lock()
         self.multiview_config_error = None
@@ -74,13 +84,8 @@ class LightNavRosBridge:
         encoded = frame.get("jpeg_base64")
         if not isinstance(encoded, str) or not encoded:
             raise ValueError("navigation_image_unavailable")
-        capture = frame.get("stamp_ns")
-        if frame.get("source") == "zmq":
-            capture = frame.get("capture_time_ns") if frame.get("clock") == "unix_time" else None
-        if type(capture) is not int or capture <= 0:
-            capture = None
         try:
-            return stamp, base64.b64decode(encoded, validate=True), capture
+            return stamp, base64.b64decode(encoded, validate=True), image_capture_stamp(frame)
         except (binascii.Error, ValueError) as error:
             raise ValueError("invalid_navigation_image") from error
 
@@ -206,6 +211,7 @@ class LightNavRosBridge:
             path.navigation_generation = curve.sequence
             path.goal_id = curve.request_id
             path.observation_capture_stamp_ns = curve.observation_capture_stamp_ns
+            path.turn_angle_rad = curve.turn_angle_rad
             path.waypoints = [self.Pose2D(x=float(point.x), y=float(point.y), theta=float(point.yaw))
                               for point in curve.waypoints]
             path.waypoint_dt_s = curve.waypoint_dt_s
@@ -215,14 +221,15 @@ class LightNavRosBridge:
             if len(self.generations) > 64:
                 self.generations.popitem(last=False)
             self.trajectory.publish(path)
+            turn = {"turn_angle_rad": curve.turn_angle_rad} if curve.turn_angle_rad else {}
             safe_emit(getattr(self.node, "decision_journal", None), "lightnav.request.state",
                       archive_model="ros_bridge", request_id=curve.request_id, attempt_id=curve.attempt_id,
                       generation=curve.sequence, state="published", topic="/minco_trajectory",
                       command_stamp_ns=command_stamp, frame_stamp_ns=curve.stamp_ns,
-                      waypoint_source="lightnav", waypoint_frame=path.header.frame_id,
+                      waypoint_source="netnav" if turn else "lightnav", waypoint_frame=path.header.frame_id,
                       waypoint_dt_s=curve.waypoint_dt_s,
                       waypoints=[[point.x, point.y, point.yaw] for point in curve.waypoints],
-                      **curve.archive_context)
+                      **turn, **curve.archive_context)
 
     def cancel_tracker(self):
         with self.publish_lock:
@@ -252,13 +259,28 @@ class LightNavRosBridge:
         owner = payload.get("owner_id")
         if not isinstance(owner, str) or not owner:
             return {"ok": False, "error": "session_owner_missing"}
-        if operation == "lightnav_navigate":
-            tokens = payload.get("observation_tokens")
-            if "observation_tokens" not in payload and "observation_token" in payload:
-                tokens = [payload["observation_token"]]
+        if operation in ("lightnav_navigate", "netnav_navigate", "netnav_turn"):
+            if owner in self.closed_owners:
+                return {"ok": False, "reason": "session_closed"}
             context = {key: payload[key] for key in ("task_id", "task_started_at_ns", "source", "call_id")
                        if key in payload}
-            result = self.navigation.navigate(payload["instruction"], tokens, **context)
+            if operation == "lightnav_navigate":
+                tokens = payload.get("observation_tokens")
+                if "observation_tokens" not in payload and "observation_token" in payload:
+                    tokens = [payload["observation_token"]]
+                result = self.navigation.navigate(payload["instruction"], tokens, **context)
+            else:
+                if not self.cancel.service_is_ready():
+                    return {"ok": False, "reason": "motion_executor_unavailable"}
+                if self.motion_owner is not None and self.motion_owner != owner:
+                    state = self.navigation.status()
+                    if any(state.get(field) for field in ("active_request_id", "tracking_request_id",
+                                                          "submitted_request_id")):
+                        return {"ok": False, "reason": "motion_session_busy"}
+                if operation == "netnav_turn":
+                    result = self.navigation.turn(payload.get("angle_deg"), **context)
+                else:
+                    result = self._navigate_selected(payload, context)
             request_id = result.get("request_id")
             if request_id:
                 self.request_owners[request_id] = owner
@@ -274,6 +296,11 @@ class LightNavRosBridge:
                 return {"ok": False, "error": "request_id_unknown"}
             return self.navigation.query(request_id)
         if operation == "lightnav_stop":
+            if payload.get("close_session") is True:
+                self.closed_owners[owner] = None
+                self.closed_owners.move_to_end(owner)
+                if len(self.closed_owners) > 4096:
+                    self.closed_owners.popitem(last=False)
             if self.motion_owner != owner:
                 if self.motion_owner is None and owner not in self.request_owners.values():
                     return {"ok": False, "cancelled": False, "error": "session_motion_unknown",
@@ -284,6 +311,29 @@ class LightNavRosBridge:
                 self.motion_owner = None
             return result
         return {"ok": False, "error": "unknown_operation"}
+
+    def _navigate_selected(self, payload, context):
+        frame_id = payload.get("frame_id")
+        camera_source = payload.get("camera_source")
+        encoded = payload.get("jpeg_base64")
+        capture_stamp_ns = payload.get("capture_stamp_ns")
+        instruction = payload.get("instruction")
+        if (not isinstance(frame_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", frame_id)
+                or not isinstance(camera_source, str) or camera_source not in RGB_CAMERA_OPERATIONS
+                or type(capture_stamp_ns) is not int or not 0 < capture_stamp_ns < 2**64):
+            return {"ok": False, "reason": "invalid_selected_frame"}
+        if not isinstance(instruction, str) or not 0 < len(instruction.strip()) <= 2000:
+            return {"ok": False, "reason": "invalid_instruction"}
+        if not isinstance(encoded, str) or not encoded or len(encoded) >= MAX_REQUEST_BYTES:
+            return {"ok": False, "reason": "invalid_navigation_image"}
+        try:
+            jpeg = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            return {"ok": False, "reason": "invalid_navigation_image"}
+        if not jpeg.startswith(b"\xff\xd8"):
+            return {"ok": False, "reason": "invalid_navigation_image"}
+        return self.navigation.navigate_selected(instruction, frame_id, camera_source, jpeg, capture_stamp_ns,
+                                                 **context)
 
     def close(self):
         with self._manual_changed:

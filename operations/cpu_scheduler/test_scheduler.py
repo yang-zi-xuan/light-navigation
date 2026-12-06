@@ -188,11 +188,11 @@ class FallbackTests(FakeTree):
             set_priority.assert_called_once_with(os.PRIO_PROCESS, pid, 8)
             self.assertEqual(get.call_args_list, [mock.call(os.PRIO_PROCESS, pid)] * 2)
 
-    def test_no_fallback_role_raises_priority_and_only_background_can_lower_it(self):
+    def test_unrestricted_fallback_roles_do_not_raise_priority(self):
         pid = os.getpid()
         self.make_process(pid)
         for role, inherited in (('background', 12), ('control', -5), ('control', 8), ('critical-sensors', 8),
-                                ('navigation', 0), ('phone', 0)):
+                                ('navigation', 0), ('phone', 0), ('realtime-audio', 0), ('realtime-video', 8)):
             with self.subTest(role=role), \
                     mock.patch.object(scheduler.os, 'getpriority', return_value=inherited), \
                     mock.patch.object(scheduler.os, 'setpriority') as set_priority:
@@ -256,7 +256,8 @@ class GroupTests(FakeTree):
         self.assertEqual(set(delegated), {'cpu.shares', 'cgroup.procs'})
 
     def test_profile_preserves_sensor_and_control_weights_and_unlimited_quotas(self):
-        normal = {'control': 8192, 'critical-sensors': 4096, 'navigation': 2048, 'phone': 1024, 'background': 512}
+        normal = {'control': 8192, 'critical-sensors': 4096, 'realtime-audio': 4096,
+                  'navigation': 2048, 'phone': 1024, 'realtime-video': 1024, 'background': 512}
         self.assertEqual(scheduler.NORMAL, normal)
         self.groups.set_profile('pressure')
         for role, shares in dict(normal, background=128).items():
@@ -505,7 +506,8 @@ class CommandTests(unittest.TestCase):
         self.assertFalse(result['daemon_fresh'])
         self.assertEqual(result['policy'], 'nice_fallback')
         self.assertEqual(result['nice_minimums'], {'control': 0, 'critical-sensors': 0,
-                                                 'navigation': 0, 'phone': 0, 'background': 8})
+                                                 'navigation': 0, 'phone': 0, 'realtime-audio': 0,
+                                                 'realtime-video': 4, 'background': 8})
         self.assertEqual(result['cpu_sample'], sample)
         measure.assert_called_once_with(0.4)
 

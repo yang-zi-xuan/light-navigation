@@ -1,16 +1,17 @@
+import base64
 from collections import OrderedDict
 import json
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from agent_harness.codex_runtime import RobotRuntime
 from agent_harness.codex_tools import TOOLS, validate
 from agent_harness.lightnav import LightNavTrajectory, Pose2D
 from agent_harness.lightnav_ros import LightNavRosBridge
 from agent_harness.navigation_manual import read_manual
-from agent_harness.ros_sensor_bridge import dispatch_request
+from agent_harness.ros_sensor_bridge import dispatch_request, encode_response
 
 
 TOOL_NAMES = {"navigation_observe", "navigation_status", "navigation_submit", "navigation_query", "navigation_stop"}
@@ -90,6 +91,22 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(runtime.dispatched)
         await runtime.close()
 
+    async def test_netnav_sends_exact_selected_image_and_closes_its_owner(self):
+        request = Mock(side_effect=[{"ok": True, "accepted": True, "request_id": "nav"},
+                                    {"ok": True, "stopped": True}])
+        runtime = RobotRuntime(request=request, source="doubao_realtime")
+        reply = await runtime.netnav_submit("walk", frame_id="picked", jpeg_base64="image",
+                                           camera_source="phone", capture_stamp_ns=500, call_id="fc-5")
+        self.assertEqual(reply["request_id"], "nav")
+        await runtime.close()
+        submit, stop = [item.args[0] for item in request.call_args_list]
+        self.assertEqual({key: submit[key] for key in (
+            "op", "frame_id", "jpeg_base64", "camera_source", "capture_stamp_ns", "call_id",
+        )}, {"op": "netnav_navigate", "frame_id": "picked", "jpeg_base64": "image",
+             "camera_source": "phone", "capture_stamp_ns": 500, "call_id": "fc-5"})
+        self.assertTrue(stop["close_session"])
+        self.assertEqual(submit["owner_id"], stop["owner_id"])
+
 
 class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_mcp_lists_five_tools_and_returns_phone_image(self):
@@ -121,8 +138,11 @@ class BridgeTests(unittest.TestCase):
         bridge = LightNavRosBridge.__new__(LightNavRosBridge)
         bridge.navigation = Mock()
         bridge.request_owners = OrderedDict()
+        bridge.closed_owners = OrderedDict()
         bridge.motion_owner = None
         bridge.multiview_config_error = None
+        bridge.cancel = Mock()
+        bridge.cancel.service_is_ready.return_value = True
         self.bridge = bridge
 
     def test_owner_queries_and_stops_only_own_request(self):
@@ -148,6 +168,89 @@ class BridgeTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(result["command_outcome_unknown"])
         self.bridge.navigation.stop.assert_not_called()
+
+    def test_netnav_validates_and_dispatches_only_the_pinned_jpeg(self):
+        jpeg = b"\xff\xd8mock-camera"
+        self.bridge.navigation.navigate_selected.return_value = {"ok": True, "request_id": "nav"}
+        payload = {"op": "netnav_navigate", "owner_id": "session", "frame_id": "picked",
+                   "instruction": "walk", "camera_source": "phone", "capture_stamp_ns": 500,
+                   "jpeg_base64": base64.b64encode(jpeg).decode(), "call_id": "fc-5"}
+        result = dispatch_request(json.dumps(payload), SimpleNamespace(), self.bridge, None, None)
+        self.assertTrue(result["accepted"])
+        self.bridge.navigation.navigate_selected.assert_called_once_with(
+            "walk", "picked", "phone", jpeg, 500, call_id="fc-5")
+        self.assertEqual(self.bridge.request_owners["nav"], "session")
+        self.assertEqual(self.bridge.request({**payload, "jpeg_base64": "YQ=="})["reason"],
+                         "invalid_navigation_image")
+
+    def test_close_fences_an_owner_before_a_late_motion_write(self):
+        self.bridge.request({"op": "lightnav_stop", "owner_id": "closed", "reason": "disconnected",
+                             "close_session": True})
+        reply = self.bridge.request({"op": "netnav_turn", "owner_id": "closed", "angle_deg": 30})
+        self.assertEqual(reply["reason"], "session_closed")
+        self.bridge.navigation.turn.assert_not_called()
+
+    def test_media_sample_preserves_capture_time_without_logging_or_binding(self):
+        journal = Mock()
+        payload = {"op": "phone_image", "media": True, "task_id": "session", "task_started_at_ns": 10}
+        node = SimpleNamespace(phone_frame=lambda: {"ok": True, "stamp_ns": 20, "jpeg_base64": "YQ=="},
+                               decision_journal=journal)
+        reply = json.loads(encode_response(json.dumps(payload), node, self.bridge, None, None))
+        self.assertEqual(reply["capture_stamp_ns"], 20)
+        self.assertEqual(reply["jpeg_base64"], "YQ==")
+        self.bridge.navigation.bind_observation.assert_not_called()
+        journal.emit.assert_not_called()
+
+    def test_gimbal_targets_route_only_when_pocket4_is_configured(self):
+        camera = Mock()
+        camera.set_view.return_value = {"ok": True}
+        node = SimpleNamespace(pocket4=camera)
+        payload = json.dumps({"op": "pocket4_set_view", "pan_deg": -25, "zoom_ratio": 2})
+        with patch("agent_harness.ros_sensor_bridge.active_pocket_camera", return_value="none"):
+            self.assertFalse(dispatch_request(payload, node, self.bridge, None, None)["ok"])
+        with patch("agent_harness.ros_sensor_bridge.active_pocket_camera", return_value="pocket4"):
+            self.assertTrue(dispatch_request(payload, node, self.bridge, None, None)["ok"])
+        camera.set_view.assert_called_once_with({"pan_deg": -25, "zoom_ratio": 2})
+
+    def test_relative_angles_reach_the_gimbal_controller(self):
+        camera = Mock()
+        camera.set_view.return_value = {"ok": True}
+        node = SimpleNamespace(pocket4=camera)
+        targets = {"pan_delta_deg": -10, "tilt_delta_deg": 10}
+        payload = json.dumps({"op": "pocket4_set_view", **targets})
+        with patch("agent_harness.ros_sensor_bridge.active_pocket_camera", return_value="pocket4"):
+            self.assertTrue(dispatch_request(payload, node, self.bridge, None, None)["ok"])
+        camera.set_view.assert_called_once_with(targets)
+
+    def test_shared_gimbal_routes_to_only_the_configured_camera(self):
+        pocket3 = Mock()
+        pocket4 = Mock()
+        for controller in (pocket3, pocket4):
+            controller.set_view.return_value = {"ok": True}
+        node = SimpleNamespace(pocket4=pocket4)
+        targets = {"pan_delta_deg": -10, "tilt_delta_deg": 5}
+        payload = json.dumps({"op": "pocket_set_view", **targets, "call_id": "view-1"})
+        for camera, controller in (("pocket3", pocket3), ("pocket4", pocket4)):
+            with self.subTest(camera=camera):
+                with patch("agent_harness.ros_sensor_bridge.active_pocket_camera", return_value=camera):
+                    reply = dispatch_request(payload, node, self.bridge, pocket3, None)
+                self.assertEqual(reply, {"ok": True, "camera": camera})
+                controller.set_view.assert_called_once_with(targets)
+        with patch("agent_harness.ros_sensor_bridge.active_pocket_camera", return_value="none"):
+            reply = dispatch_request(payload, node, self.bridge, pocket3, None)
+        self.assertEqual(reply["error"], "pocket_camera_unavailable")
+        pocket3.set_view.assert_called_once()
+        pocket4.set_view.assert_called_once()
+
+    def test_shared_gimbal_rejects_unknown_arguments_and_legacy_pocket4_never_moves_pocket3(self):
+        pocket3 = Mock()
+        with patch("agent_harness.ros_sensor_bridge.active_pocket_camera", return_value="pocket3"):
+            for operation, error in (("pocket_set_view", "invalid_pocket_targets"),
+                                     ("pocket4_set_view", "pocket4_unavailable")):
+                payload = json.dumps({"op": operation, "pan_deg": -10, "roll_deg": 5})
+                reply = dispatch_request(payload, SimpleNamespace(), self.bridge, pocket3, None)
+                self.assertEqual(reply["error"], error)
+        pocket3.set_view.assert_not_called()
 
     def test_old_bridge_motion_requests_do_not_dispatch(self):
         for name in ("set_lidar_goal", "manage_lidar_queue", "direct_step", "arm_submit"):

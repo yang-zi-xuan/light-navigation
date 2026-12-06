@@ -14,6 +14,9 @@ import sys
 
 SAMPLE_RATE = 16_000
 PCM_BLOCK_BYTES = 5_120
+REALTIME_FRAME_S = .020
+REALTIME_FRAME_BYTES = 640
+REALTIME_BUFFER_BYTES = 2 * PCM_BLOCK_BYTES
 G1_GROUP = "239.168.123.161"
 G1_PORT = 5555
 G1_SIGNAL_TIMEOUT_S = 1.5
@@ -54,17 +57,18 @@ async def g1_pcm(interface: str):
 
 
 @asynccontextmanager
-async def usb_pcm(device: str):
+async def usb_pcm(device: str, *, block_bytes=PCM_BLOCK_BYTES):
     """Yield raw PCM from the configured ALSA capture device."""
+    timing = ("--period-time=20000", "--buffer-time=80000") if block_bytes == REALTIME_FRAME_BYTES else ()
     process = await asyncio.create_subprocess_exec(
         "arecord", "-q", "-D", device, "-t", "raw", "-f", "S16_LE",
-        "-r", str(SAMPLE_RATE), "-c", "1",
+        "-r", str(SAMPLE_RATE), "-c", "1", *timing,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
 
     async def receive():
         try:
-            return await process.stdout.readexactly(PCM_BLOCK_BYTES)
+            return await process.stdout.readexactly(block_bytes)
         except asyncio.IncompleteReadError as exc:
             raise AudioUnavailable from exc
 
@@ -82,18 +86,120 @@ async def usb_pcm(device: str):
             await process.communicate()
 
 
-async def _next_pcm(receive):
+async def _next_block(receive):
     while True:
         frame = await receive()
         if 4 <= len(frame) <= 32_768 and len(frame) % 2 == 0:
-            samples = array("h", frame)
-            if sys.byteorder != "little":
-                samples.byteswap()
-            return samples
+            return frame
+
+
+async def _next_pcm(receive):
+    samples = array("h", await _next_block(receive))
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples
 
 
 def _failure(error: str):
     return {"ok": False, "status": error, "error": error}
+
+
+class LiveMicrophone:
+    """Fan out one physical microphone at the cadence of the remote API."""
+
+    def __init__(self, interface, usb_device):
+        self.interface = interface
+        self.usb_device = usb_device
+        self.source = None
+        self.buffer = bytearray()
+        self.ready = asyncio.Event()
+        self.sink = None
+        self.dropped_frames = 0
+
+    def _append(self, block):
+        self.buffer.extend(block)
+        overflow = len(self.buffer) - REALTIME_BUFFER_BYTES
+        if overflow > 0:
+            frames = (overflow + REALTIME_FRAME_BYTES - 1) // REALTIME_FRAME_BYTES
+            del self.buffer[:frames * REALTIME_FRAME_BYTES]
+            self.dropped_frames += frames
+        self.ready.set()
+
+    async def _capture(self, audio, source):
+        async with audio as receive:
+            async with asyncio.timeout(G1_SIGNAL_TIMEOUT_S):
+                block = await _next_block(receive)
+                while source == "g1_mic" and block == block[:2] * (len(block) // 2):
+                    block = await _next_block(receive)
+            if self.source is not None:
+                self.buffer.clear()
+            self.source = source
+            self._append(block)
+            while True:
+                self._append(await asyncio.wait_for(_next_block(receive), G1_SIGNAL_TIMEOUT_S))
+
+    async def _run(self):
+        try:
+            await self._capture(g1_pcm(self.interface), "g1_mic")
+        except (OSError, TimeoutError):
+            if self.usb_device:
+                try:
+                    await self._capture(usb_pcm(self.usb_device, block_bytes=REALTIME_FRAME_BYTES), "usb_mic")
+                except (OSError, TimeoutError) as exc:
+                    raise AudioUnavailable("audio_unavailable") from exc
+            else:
+                raise AudioUnavailable("audio_unavailable") from None
+        finally:
+            self.ready.set()
+
+    @asynccontextmanager
+    async def subscribe(self):
+        queue = asyncio.Queue(maxsize=16)
+        self.sink = queue
+
+        async def receive():
+            frame = await queue.get()
+            if frame is None:
+                raise AudioUnavailable("audio_unavailable")
+            return frame
+
+        try:
+            yield receive
+        finally:
+            self.sink = None
+
+    def _share(self, frame):
+        queue = self.sink
+        if queue is not None:
+            if queue.full():
+                queue.get_nowait()
+            queue.put_nowait(frame)
+
+    async def frames(self):
+        producer = asyncio.create_task(self._run())
+        loop = asyncio.get_running_loop()
+        try:
+            await self.ready.wait()
+            deadline = loop.time()
+            while True:
+                if producer.done():
+                    producer.result()
+                await asyncio.sleep(max(0.0, deadline - loop.time()))
+                missing = len(self.buffer) < REALTIME_FRAME_BYTES
+                frame = bytes(REALTIME_FRAME_BYTES) if missing else bytes(self.buffer[:REALTIME_FRAME_BYTES])
+                if not missing:
+                    del self.buffer[:REALTIME_FRAME_BYTES]
+                self._share(frame)
+                yield frame, missing
+                # Never burst old microphone packets after an event-loop stall.
+                now = loop.time()
+                deadline = deadline + REALTIME_FRAME_S
+                if now - deadline >= REALTIME_FRAME_S:
+                    deadline = now + REALTIME_FRAME_S
+        finally:
+            self._share(None)
+            producer.cancel()
+            await asyncio.gather(producer, return_exceptions=True)
 
 
 class Capture:
@@ -108,6 +214,7 @@ class Capture:
         self._loading = None
         self._recognizer = None
         self._listening = False
+        self._live = None
         self._closed = False
 
     def _load_recognizer(self):
@@ -176,6 +283,16 @@ class Capture:
                         return text
                     samples = await _next_pcm(receive)
 
+    @asynccontextmanager
+    async def realtime(self):
+        if self._live is not None or self._listening:
+            raise AudioUnavailable("busy")
+        self._live = LiveMicrophone(self.interface, self.usb_device)
+        try:
+            yield self._live
+        finally:
+            self._live = None
+
     async def listen(self, timeout_s: float):
         if self._listening:
             return _failure("busy")
@@ -189,6 +306,10 @@ class Capture:
                         return _failure("asr_unavailable")
             except TimeoutError:
                 return _failure("asr_unavailable")
+            live = self._live
+            if live is not None:
+                text = await self._listen_source(live.subscribe(), deadline, require_signal=False)
+                return {"ok": True, "status": "heard", "text": text, "source": live.source}
             try:
                 source = "g1_mic"
                 text = await self._listen_source(g1_pcm(self.interface), deadline, require_signal=True)

@@ -4,6 +4,8 @@
     "sdk_interface": "eth0",
     "sensor_launcher": "run_phone_sensors.sh",
     "sensor_config": "sensors_phone.yaml",
+    "pocket3_sensor_config": "sensors_codex.yaml",
+    "pocket4_sensor_config": "sensors_phone_pocket4.yaml",
     "legacy_lightnav_env": ".runtime/old-g1/lightnav.env",
     "dds_config_home": "cyclonedds_ws/cyclonedds.xml"
   },

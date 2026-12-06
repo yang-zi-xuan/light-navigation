@@ -143,6 +143,17 @@ int main() {
   near(command.vy, 0.0);
   assertTurnCompleted(tracker.sample(1.0 + pivotDuration(kPi / 4) + 1e-9), kPi / 4, 1.2);
 
+  for (const double angle : {-kPi / 4, kPi / 4}) {
+    assert(tracker.setTurn(angle));
+    const double duration = pivotDuration(angle);
+    const auto turning = tracker.sample(duration / 2);
+    assert(turning.turning && std::signbit(turning.yaw_rate) == std::signbit(angle));
+    near(turning.vx, 0.0);
+    near(turning.vy, 0.0);
+    assertTurnCompleted(tracker.sample(duration + 1e-9), angle);
+  }
+  assert(!tracker.setTurn(0.0));
+
   assert(tracker.setPath({{0, 0, 0}}, 0.2));
   command = tracker.sample(0.1);
   assert(!command.finished && command.vx == 0.0 && command.vy == 0.0 && command.yaw_rate == 0.0);

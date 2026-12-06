@@ -1,0 +1,455 @@
+import asyncio
+import base64
+import functools
+import hashlib
+import json
+import time
+import unittest
+
+from agent_harness.realtime import Session, catalogue
+from agent_harness.realtime_video import VideoFrame
+from agent_harness.codex_runtime import RobotRuntime
+
+
+def frame(source, stamp, data):
+    return VideoFrame(source, stamp, stamp, base64.b64encode(data).decode("ascii"),
+                      hashlib.sha256(data).hexdigest())
+
+
+class Socket:
+    def __init__(self):
+        self.inbox = asyncio.Queue()
+        self.sent = []
+        self.ready_received = False
+
+    async def send(self, payload):
+        message = json.loads(payload)
+        self.sent.append((time.monotonic(), message))
+        if message["type"] == "session.create":
+            self.push("session.created")
+        elif message["type"] == "session.close":
+            self.push("session.closed")
+
+    async def recv(self):
+        message = await self.inbox.get()
+        if json.loads(message)["type"] == "session.created":
+            self.ready_received = True
+        return message
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self.recv()
+
+    def push(self, kind, **data):
+        self.inbox.put_nowait(json.dumps({"type": kind, **data}))
+
+    def call(self, call_id, name, **args):
+        self.push("response.function_call_arguments.done", items=[
+            {"call_id": call_id, "name": name, "arguments": json.dumps(args)}
+        ])
+
+    def transcribe(self, item_id, transcript):
+        self.push("conversation.item.input_audio_transcription.started", item_id=item_id)
+        self.push("conversation.item.input_audio_transcription.completed", item_id=item_id,
+                  text=transcript)
+
+    async def wait_for(self, predicate):
+        async def poll():
+            while True:
+                for timestamp, event in self.sent:
+                    if predicate(event):
+                        return timestamp, event
+                await asyncio.sleep(.002)
+        return await asyncio.wait_for(poll(), timeout=1)
+
+    async def result(self, call_id):
+        _, event = await self.wait_for(
+            lambda event: event["type"] == "conversation.item.create"
+            and any(item["call_id"] == call_id for item in event["items"])
+        )
+        item = next(item for item in event["items"] if item["call_id"] == call_id)
+        assert item["role"] == "tool" and item["content"][0]["type"] == "input_text"
+        return json.loads(item["content"][0]["text"])
+
+    async def video_frame(self, frame):
+        return await self.wait_for(lambda event: event["type"] == "input_image_buffer.append"
+                                   and event.get("image") == frame.jpeg_base64)
+
+
+class Runtime:
+    def __init__(self):
+        self.submitted = []
+        self.finished = {}
+        self.stops = []
+        self.events = []
+        self.journal_runtime = RobotRuntime(source="doubao_realtime", journal_enabled=False)
+
+    async def status(self):
+        return {"ok": True}
+
+    async def netnav_submit(self, instruction, **selected):
+        self.submitted.append((instruction, selected))
+        return {"accepted": True, "request_id": str(len(self.submitted))}
+
+    async def query(self, request_id, quiet=False):
+        return self.finished.get(request_id, {"state": "tracking"})
+
+    async def stop(self, reason, *, close_session=False):
+        self.stops.append(reason)
+        return {"ok": True}
+
+    async def rpc(self, command):
+        return {"ok": True, "command": command}
+
+    def emit(self, name, **fields):
+        self.journal_runtime.emit(name, **fields)
+        self.events.append((name, fields))
+
+
+class Audio:
+    def __init__(self, socket=None):
+        self.metrics = {}
+        self.playback = []
+        self.socket = socket
+
+    async def __aenter__(self):
+        if self.socket is not None:
+            assert self.socket.ready_received, "subscribe after consuming session.created"
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    async def microphone(self):
+        while True:
+            await asyncio.sleep(.005)
+            yield bytes(640)
+
+    def begin_response(self, response_id):
+        self.playback.append(("begin", response_id))
+
+    async def play(self, response_id, pcm):
+        self.playback.append(("play", response_id, pcm))
+
+    async def end_response(self, response_id):
+        self.playback.append(("end", response_id))
+
+    async def cancel_response(self, response_id):
+        self.playback.append(("cancel", response_id))
+
+    async def tool(self, name, args):
+        return {"ok": True, "tool": name}
+
+
+class Video:
+    def __init__(self):
+        self.read_sources = []
+        self.current = {
+            "phone": frame("phone", 100, b"first phone jpeg"),
+            "pocket3": frame("pocket3", 201, b"pocket3 jpeg"),
+            "pocket4": frame("pocket4", 200, b"first pocket jpeg"),
+        }
+
+    async def read(self, source):
+        self.read_sources.append(source)
+        return self.current.get(source)
+
+
+class Pocket3RealtimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_configured_pocket3_has_generic_tools_and_switches_by_voice(self):
+        self.assertNotIn("pocket_video", catalogue(("phone",)))
+        self.assertNotIn("pocket_set_view", catalogue(("phone",)))
+        socket = Socket()
+        runtime = Runtime()
+        video = Video()
+        shutdown = asyncio.Event()
+        session = Session(socket, runtime, Audio(socket), video, sources=("phone", "pocket3", "pocket3_hd"),
+                          navigation_sources=("phone",), video_interval=.015)
+        task = asyncio.create_task(session.run(shutdown))
+        try:
+            await socket.video_frame(video.current["phone"])
+            self.assertIn("pocket_video", session.tools)
+            self.assertIn("pocket_set_view", session.tools)
+            self.assertNotIn("pocket4_video", session.tools)
+            self.assertNotIn("pocket4_set_view", session.tools)
+            socket.transcribe("wrong-model", "切到 Pocket 四")
+            socket.call("still-phone", "navigation_status")
+            self.assertEqual((await socket.result("still-phone"))["active_video_source"], "phone")
+            socket.transcribe("to-pocket3", "请切到大疆 Pocket 三")
+            await socket.video_frame(video.current["pocket3"])
+            socket.call("view", "pocket_set_view", tilt_delta_deg=-10)
+            self.assertEqual((await socket.result("view"))["command"],
+                             {"op": "pocket_set_view", "tilt_delta_deg": -10})
+            video.current["phone"] = frame("phone", 300, b"phone after switching back")
+            socket.transcribe("back-phone", "切回手机")
+            await socket.video_frame(video.current["phone"])
+            self.assertNotIn("pocket4", video.read_sources)
+        finally:
+            shutdown.set()
+            await asyncio.wait_for(task, timeout=1)
+
+
+class RealtimeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.socket = Socket()
+        self.runtime = Runtime()
+        self.audio = Audio(self.socket)
+        self.video = Video()
+        self.shutdown = asyncio.Event()
+        self.session = Session(
+            self.socket, self.runtime, self.audio, self.video, sources=("phone", "pocket4"),
+            navigation_sources=("phone",), video_interval=.015, query_interval=.005,
+        )
+        task = asyncio.create_task(self.session.run(self.shutdown))
+        self.addCleanup(self.shutdown.set)
+        self.addAsyncCleanup(functools.partial(self.close_session, task))
+        _, handshake = await self.socket.wait_for(lambda event: event["type"] == "session.create")
+        self.assertEqual(handshake["session"]["model"], "1.3.0.0")
+        self.assertEqual(handshake["extension"]["video"]["frame_rate"], 2)
+        self.assertIn("netnav_submit", [tool["name"] for tool in handshake["session"]["tools"]])
+
+    async def close_session(self, task):
+        self.shutdown.set()
+        await asyncio.wait_for(task, timeout=1)
+        self.assertEqual(self.runtime.stops[-1], "doubao_session_closed")
+        self.assertEqual(self.socket.sent[-1][1]["type"], "session.close")
+
+    async def test_pinned_selected_image_and_automatic_next_function_result(self):
+        self.socket.push("input_audio_buffer.committed")
+        self.socket.call("observe", "navigation_observe", source="phone")
+        selected = await self.socket.result("observe")
+        identifier = selected["frame_id"]
+        self.video.current["phone"] = frame("phone", 300, b"newest phone jpeg")
+        self.socket.call("walk", "netnav_submit", instruction="walk forward", frame_id=identifier)
+        self.socket.call("walk", "netnav_submit", instruction="walk forward", frame_id=identifier)
+        async def wait_for_submission():
+            while not self.runtime.submitted:
+                await asyncio.sleep(.002)
+        await asyncio.wait_for(wait_for_submission(), timeout=1)
+        self.assertFalse(any(msg["type"] == "conversation.item.create"
+                             and msg["items"][0]["call_id"] == "walk" for _, msg in self.socket.sent))
+        before = self.session.metrics["audio_packets_sent"]
+        await asyncio.sleep(.025)
+        self.assertGreater(self.session.metrics["audio_packets_sent"], before)
+        _, selected_image = await self.socket.wait_for(lambda event: event.get("frame_id") == identifier)
+        self.assertEqual(self.runtime.submitted[0][1]["jpeg_base64"], selected_image["image"])
+        self.assertEqual(base64.b64decode(selected_image["image"]), b"first phone jpeg")
+        self.assertEqual(len(self.runtime.submitted), 1)
+        self.runtime.finished["1"] = {"state": "turn_completed", "turn_completed_stamp_ns": 350}
+        self.assertEqual((await self.socket.result("walk"))["state"], "turn_completed")
+        accepted = next(fields for name, fields in self.runtime.events if name == "realtime.netnav.accepted")
+        self.assertEqual(accepted["camera_source"], "phone")
+        self.assertEqual(accepted["image_sha256"], hashlib.sha256(b"first phone jpeg").hexdigest())
+        self.socket.call("old_frame", "navigation_observe", source="phone")
+        old = await self.socket.result("old_frame")
+        self.assertFalse(old["navigation_eligible"])
+        self.socket.call("stale", "netnav_submit", instruction="go", frame_id=old["frame_id"])
+        self.assertEqual((await self.socket.result("stale"))["error"], "awaiting_post_turn_frame")
+        self.video.current["phone"] = frame("phone", 401, b"post-turn jpeg")
+        self.socket.call("new_frame", "navigation_observe", source="phone")
+        new = await self.socket.result("new_frame")
+        self.assertTrue(new["navigation_eligible"])
+        self.runtime.finished["2"] = {"state": "completed"}
+        self.socket.call("next", "netnav_submit", instruction="go", frame_id=new["frame_id"])
+        self.assertEqual((await self.socket.result("next"))["state"], "completed")
+        replies = [msg for _, msg in self.socket.sent if msg["type"] == "conversation.item.create"
+                   and msg["items"][0]["call_id"] == "walk"]
+        self.assertEqual(len(replies), 1)
+
+    async def test_switch_rate_and_view_only_pocket(self):
+        await self.socket.wait_for(lambda event: event["type"] == "input_image_buffer.append")
+        self.video.current.pop("pocket4")
+        self.socket.call("unplugged", "pocket_video", enabled=True)
+        self.assertEqual((await self.socket.result("unplugged"))["active_source"], "phone")
+        self.video.current["pocket4"] = frame("pocket4", 200, b"first pocket jpeg")
+        self.socket.call("switch", "pocket_video", enabled=True)
+        self.assertEqual((await self.socket.result("switch"))["active_source"], "pocket4")
+        self.socket.call("gimbal", "pocket_set_view", pan_deg=10)
+        self.assertEqual((await self.socket.result("gimbal"))["command"],
+                         {"op": "pocket_set_view", "pan_deg": 10})
+        self.socket.call("gimbal-relative", "pocket_set_view", pan_delta_deg=-10)
+        self.assertEqual((await self.socket.result("gimbal-relative"))["command"],
+                         {"op": "pocket_set_view", "pan_delta_deg": -10})
+        self.socket.call("gimbal-ambiguous", "pocket_set_view", pan_deg=10, pan_delta_deg=-10)
+        self.assertEqual((await self.socket.result("gimbal-ambiguous"))["error"], "invalid_arguments")
+        self.socket.call("pocket", "navigation_observe", source="pocket4")
+        selected = await self.socket.result("pocket")
+        self.assertFalse(selected["navigation_eligible"])
+        self.socket.push("input_audio_buffer.committed")
+        self.socket.call("try", "netnav_submit", instruction="go", frame_id=selected["frame_id"])
+        self.assertEqual((await self.socket.result("try"))["error"], "frame_not_navigation_eligible")
+        sent = [when for when, msg in self.socket.sent if msg["type"] == "input_image_buffer.append"]
+        self.assertEqual(len(sent), 2)
+        self.assertGreaterEqual(sent[1] - sent[0], self.session.video_interval - .002)
+
+    async def test_gimbal_relative_and_absolute_tilt(self):
+        for label, arguments in (
+            ("raise", {"tilt_delta_deg": 10}),
+            ("lower", {"tilt_delta_deg": -10}),
+            ("absolute", {"tilt_deg": 0}),
+            ("mixed-axes", {"pan_deg": 5, "tilt_delta_deg": -10}),
+        ):
+            self.socket.call(label, "pocket_set_view", **arguments)
+            self.assertEqual((await self.socket.result(label))["command"],
+                             {"op": "pocket_set_view", **arguments})
+        self.socket.call("tilt-ambiguous", "pocket_set_view", tilt_deg=0, tilt_delta_deg=10)
+        self.assertEqual((await self.socket.result("tilt-ambiguous"))["error"], "invalid_arguments")
+
+    async def test_final_voice_commands_switch_continuous_video_both_ways(self):
+        await self.socket.video_frame(self.video.current["phone"])
+        self.socket.push("conversation.item.input_audio_transcription.started", item_id="to-pocket")
+        self.socket.push("conversation.item.input_audio_transcription.delta", item_id="to-pocket",
+                         delta="切到 Pocket 4")
+        self.socket.call("before-final", "navigation_status")
+        self.assertEqual((await self.socket.result("before-final"))["active_video_source"], "phone")
+        self.socket.push("conversation.item.input_audio_transcription.completed", item_id="to-pocket",
+                         text="切到 Pocket 4。")
+        _, first = await self.socket.video_frame(self.video.current["pocket4"])
+        self.video.current["pocket4"] = frame("pocket4", 300, b"second pocket jpeg")
+        _, second = await self.socket.video_frame(self.video.current["pocket4"])
+        self.assertNotEqual(first["frame_id"], second["frame_id"])
+
+        self.video.current["phone"] = frame("phone", 400, b"phone on return")
+        self.socket.transcribe("to-phone", "切回手机")
+        await self.socket.video_frame(self.video.current["phone"])
+        self.video.current["phone"] = frame("phone", 500, b"next phone jpeg")
+        await self.socket.video_frame(self.video.current["phone"])
+
+        self.socket.push("conversation.item.input_audio_transcription.completed", item_id="to-pocket",
+                         text="切到 Pocket 4。")
+        self.socket.call("after-late-final", "navigation_status")
+        self.assertEqual((await self.socket.result("after-late-final"))["active_video_source"], "phone")
+        receipts = [fields for event, fields in self.runtime.events if event == "realtime.voice_video_switch"]
+        self.assertEqual([(item["requested_source"], item["active_source"], item["ok"]) for item in receipts],
+                         [("pocket4", "pocket4", True), ("phone", "phone", True)])
+        self.assertEqual(self.runtime.submitted, [])
+
+    async def test_voice_switch_ignores_noncommands_and_keeps_video_if_target_is_unavailable(self):
+        await self.socket.video_frame(self.video.current["phone"])
+        self.socket.transcribe("description", "我刚才切到 Pocket 4 了。")
+        self.socket.transcribe("negative", "不要切到 Pocket 4。")
+        self.socket.call("after-noncommands", "navigation_status")
+        self.assertEqual((await self.socket.result("after-noncommands"))["active_video_source"], "phone")
+        self.assertNotIn("pocket4", self.video.read_sources)
+
+        self.video.current.pop("pocket4")
+        self.socket.transcribe("unplugged-pocket", "切到 Pocket 4")
+
+        async def wait_for_pocket_probe():
+            while "pocket4" not in self.video.read_sources:
+                await asyncio.sleep(.002)
+
+        await asyncio.wait_for(wait_for_pocket_probe(), timeout=1)
+        self.video.current["phone"] = frame("phone", 300, b"phone with pocket missing")
+        await self.socket.video_frame(self.video.current["phone"])
+        self.socket.call("after-unplugged", "navigation_status")
+        self.assertEqual((await self.socket.result("after-unplugged"))["active_video_source"], "phone")
+        receipts = [fields for event, fields in self.runtime.events if event == "realtime.voice_video_switch"]
+        self.assertEqual([(item["requested_source"], item["active_source"], item["ok"]) for item in receipts],
+                         [("pocket4", "phone", False)])
+        self.assertEqual(receipts[0]["error"], "camera_unavailable")
+        self.assertEqual(self.runtime.submitted, [])
+
+    async def test_same_response_video_tool_cannot_override_explicit_voice_switch(self):
+        self.socket.push("conversation.item.input_audio_transcription.started", item_id="switch-request")
+        self.socket.push("response.created", response={"id": "switch-response"})
+        self.socket.push("response.function_call_arguments.done", response_id="switch-response", items=[{
+            "call_id": "early-tool", "name": "phone_video", "arguments": '{"enabled":"False"}',
+        }])
+        self.socket.call("while-transcribing", "navigation_status")
+        self.assertEqual((await self.socket.result("while-transcribing"))["active_video_source"], "phone")
+        self.assertFalse(any(event["type"] == "conversation.item.create"
+                             and any(item["call_id"] == "early-tool" for item in event["items"])
+                             for _, event in self.socket.sent))
+
+        self.socket.push("conversation.item.input_audio_transcription.completed", item_id="switch-request",
+                         transcript="请切到 Pocket 四！")
+        await self.socket.video_frame(self.video.current["pocket4"])
+        self.assertEqual(await self.socket.result("early-tool"), {"ok": True, "active_source": "pocket4"})
+
+        self.socket.push("response.function_call_arguments.done", response_id="switch-response", items=[{
+            "call_id": "conflicting-tool", "name": "phone_video", "arguments": '{"enabled":"True"}',
+        }])
+        self.assertEqual((await self.socket.result("conflicting-tool"))["error"], "voice_video_source_selected")
+        self.socket.call("after-conflict", "navigation_status")
+        self.assertEqual((await self.socket.result("after-conflict"))["active_video_source"], "pocket4")
+
+        self.socket.transcribe("later-request", "我们继续观察。")
+        self.socket.push("response.created", response={"id": "later-response"})
+        self.socket.push("response.function_call_arguments.done", response_id="later-response", items=[{
+            "call_id": "later-tool", "name": "phone_video", "arguments": '{"enabled":"True"}',
+        }])
+        self.assertEqual((await self.socket.result("later-tool"))["active_source"], "phone")
+
+    async def test_interrupt_flushes_buffer_and_old_audio_is_dropped(self):
+        audio = base64.b64encode(b"\x00\x01").decode("ascii")
+        self.socket.push("response.created", response={"id": "old"})
+        self.socket.push("response.output_audio.delta", response_id="old", delta=audio)
+        self.socket.push("response.done", response={"id": "old"})
+        self.socket.push("response.canceled", response={"id": "old"})
+        self.socket.push("response.output_audio.delta", response_id="old", delta=audio)
+        self.socket.call("speak", "voice_speak", text="hello", request_id="speak1")
+        self.assertTrue((await self.socket.result("speak"))["ok"])
+        self.assertEqual(self.audio.playback, [
+            ("begin", "old"), ("play", "old", b"\x00\x01"), ("end", "old"), ("cancel", "old")
+        ])
+
+    async def test_stop_blocks_follow_up_until_next_utterance(self):
+        self.socket.push("input_audio_buffer.committed")
+        self.socket.call("stop", "navigation_stop", reason="user stop")
+        await self.socket.result("stop")
+        self.socket.call("no", "netnav_submit", instruction="go", frame_id="some_frame")
+        self.assertEqual((await self.socket.result("no"))["error"], "awaiting_user_instruction")
+        self.socket.push("input_audio_buffer.committed")
+        self.socket.call("new", "netnav_submit", instruction="go", frame_id="some_frame")
+        self.assertEqual((await self.socket.result("new"))["error"], "frame_reference_expired")
+
+    async def test_old_response_cannot_dispatch_after_stop_and_next_utterance(self):
+        self.socket.push("input_audio_buffer.committed")
+        self.socket.push("response.created", response={"id": "old"})
+        self.socket.call("stop", "navigation_stop", reason="user stop")
+        await self.socket.result("stop")
+        self.socket.push("input_audio_buffer.committed")
+        self.socket.push("response.function_call_arguments.done", response_id="old", items=[{
+            "call_id": "delayed", "name": "netnav_submit",
+            "arguments": '{"instruction":"go","frame_id":"old_frame"}'
+        }])
+        self.assertEqual((await self.socket.result("delayed"))["error"], "awaiting_user_instruction")
+
+    async def test_observe_only_catalogue_has_no_motion_or_gimbal_write(self):
+        session = Session(
+            self.socket, self.runtime, self.audio, self.video, sources=("phone", "pocket4"),
+            navigation_sources=("phone",), observe_only=True,
+        )
+        self.assertNotIn("netnav_submit", session.tools)
+        self.assertNotIn("pocket_set_view", session.tools)
+
+    async def test_auto_vad_tools_can_precede_final_transcription_without_commit(self):
+        self.socket.push("conversation.item.input_audio_transcription.started", item_id="speech1")
+        self.socket.push("response.created", response={"id": "response1"})
+        self.socket.call("select", "navigation_observe", source="phone")
+        selected = await self.socket.result("select")
+        self.runtime.finished["1"] = {"state": "completed"}
+        self.socket.push("response.function_call_arguments.done", response_id="response1", items=[{
+            "call_id": "navigation", "name": "netnav_submit",
+            "arguments": json.dumps({"instruction": "go", "frame_id": selected["frame_id"]}),
+        }])
+        self.assertEqual((await self.socket.result("navigation"))["state"], "completed")
+        self.assertIsNone(self.session.last_utterance_ns)
+        self.socket.push("conversation.item.input_audio_transcription.completed", item_id="speech1")
+        self.socket.push("response.output_audio.delta", response_id="response1", delta="AAAAAA==")
+        self.socket.call("status", "navigation_status")
+        await self.socket.result("status")
+        self.assertIsNotNone(self.session.last_utterance_ns)
+        self.assertTrue(any(name == "realtime.first_audio" for name, _ in self.runtime.events))
+
+    async def test_late_commit_from_same_utterance_does_not_rearm_after_stop(self):
+        self.socket.push("conversation.item.input_audio_transcription.started", item_id="speech1")
+        self.socket.call("stop", "navigation_stop", reason="user stop")
+        await self.socket.result("stop")
+        self.socket.push("input_audio_buffer.committed", item_id="speech1")
+        self.socket.push("conversation.item.input_audio_transcription.completed", item_id="speech1")
+        self.socket.call("late", "netnav_submit", instruction="go", frame_id="frame2")
+        self.assertEqual((await self.socket.result("late"))["error"], "awaiting_user_instruction")

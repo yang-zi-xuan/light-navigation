@@ -13,56 +13,12 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool, ToolAnnotations
 
 from .g1_voice_protocol import (
-    MAX_MESSAGE_BYTES,
-    PLAYBACK_TIMEOUT_S,
     TOOLS,
     default_socket_path,
     dump_json_line,
-    load_json_line,
+    request_service,
     tool_request,
 )
-
-
-def _connected_reply(reply: dict, request: dict) -> dict:
-    if reply.get("ok") is False and isinstance(reply.get("error"), str) and reply["error"]:
-        return reply
-    if reply.get("ok") is not True:
-        raise ValueError("invalid_service_reply")
-    if request["op"] == "listen":
-        if (reply.get("status") != "heard" or reply.get("source") not in ("g1_mic", "usb_mic")
-                or not isinstance(reply.get("text"), str) or not reply["text"].strip()):
-            raise ValueError("invalid_service_reply")
-    elif reply.get("status") != "accepted" or reply.get("request_id") != request["request_id"]:
-        raise ValueError("invalid_service_reply")
-    return reply
-
-
-async def request_service(socket_path: str, request: dict) -> dict:
-    data = dump_json_line(request)
-    try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_unix_connection(socket_path, limit=MAX_MESSAGE_BYTES), 1)
-    except (OSError, TimeoutError):
-        return {"ok": False, "error": "voice_service_unavailable"}
-    try:
-        writer.write(data)
-        await asyncio.wait_for(writer.drain(), 1)
-        timeout = request["timeout_s"] + 2 if request["op"] == "listen" else PLAYBACK_TIMEOUT_S
-        reply = await asyncio.wait_for(reader.readline(), timeout)
-        return _connected_reply(load_json_line(reply), request)
-    except (OSError, TimeoutError, ValueError):
-        if request["op"] == "speak":
-            return {
-                "ok": False,
-                "status": "outcome_unknown",
-                "error": "outcome_unknown",
-                "request_id": request["request_id"],
-            }
-        return {"ok": False, "error": "voice_service_interrupted"}
-    finally:
-        writer.close()
-        with suppress(OSError):
-            await writer.wait_closed()
 
 
 def _result(data: dict) -> CallToolResult:

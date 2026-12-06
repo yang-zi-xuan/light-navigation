@@ -59,22 +59,23 @@ class RobotRuntime:
         self.owner = saved.get("owner") or "codex_" + uuid.uuid4().hex
         self.task_id = saved.get("task_id") or task_id or os.getenv("LONGAN_NAVIGATION_TASK_ID") or self.owner
         self.task_started_at_ns = saved.get("task_started_at_ns") or time.time_ns()
-        self.archive_model = "lightnav" if source == "lightnav_console" else "codex"
+        self.archive_model = {"doubao_realtime": "doubao", "lightnav_console": "lightnav",
+                              "netnav_cli": "lightnav"}.get(source, "codex")
         self.dispatched = saved.get("dispatched", False)
         self.motion_lock = asyncio.Lock()
         self.depth = None
         self.journal = journal if journal_enabled else None
         if journal_enabled and self.journal is None and request is None:
             try:
-                component = "lightnav_console" if source == "lightnav_console" else "codex_tools"
+                component = "codex_tools" if self.archive_model == "codex" else source
                 self.journal = DecisionJournal(component, archive_model=self.archive_model)
             except Exception:
                 pass
         self.emit("runtime.started", restored=bool(saved))
 
     def emit(self, event, **fields):
-        safe_emit(self.journal, event, **self.task_context(), backend=self.backend,
-                  archive_model=self.archive_model, **fields)
+        context = {**fields, **self.task_context(), "backend": self.backend, "archive_model": self.archive_model}
+        safe_emit(self.journal, event, **context)
 
     def task_context(self):
         return {"task_id": self.task_id, "task_started_at_ns": self.task_started_at_ns,
@@ -101,7 +102,7 @@ class RobotRuntime:
         result = await self.rpc({"op": "lightnav_status"}, 800)
         return {**result, "backend": self.backend}
 
-    async def observation(self, source):
+    async def observation(self, source, *, media=False):
         if source == "depth":
             from .codex_depth import CodexDepthReader
             if self.depth is None:
@@ -109,8 +110,9 @@ class RobotRuntime:
             return await self.depth.read()
         command = (ACTIVE_POCKET_CAMERA + "_state" if source == "camera_state"
                    else RGB_CAMERA_OPERATIONS[source])
-        reply = dict(await self.rpc(command, 1500))
-        if reply.get("error") in ("unknown request", "unknown_operation"):
+        payload = {"op": command, "media": True} if media else command
+        reply = dict(await self.rpc(payload, 1500))
+        if not media and reply.get("error") in ("unknown request", "unknown_operation"):
             # A tool client can start before the deployed bridge has been upgraded.
             try:
                 reply = dict(await asyncio.to_thread(self.request, command, 1500))
@@ -139,12 +141,32 @@ class RobotRuntime:
 
     async def navigate(self, instruction, observation_tokens=None, observation_token=None):
         tokens = observation_tokens if observation_tokens is not None else [observation_token]
+        return await self._dispatch_motion("lightnav_navigate", instruction=instruction, observation_tokens=tokens)
+
+    async def netnav_submit(self, instruction, *, frame_id, jpeg_base64, camera_source, capture_stamp_ns,
+                            call_id=None):
+        return await self._dispatch_motion("netnav_navigate", instruction=instruction, frame_id=frame_id,
+                                           jpeg_base64=jpeg_base64, camera_source=camera_source,
+                                           capture_stamp_ns=capture_stamp_ns, call_id=call_id)
+
+    async def netnav_turn(self, angle_deg, *, call_id=None):
+        return await self._dispatch_motion("netnav_turn", angle_deg=angle_deg, call_id=call_id)
+
+    async def _dispatch_motion(self, operation, *, call_id=None, **arguments):
+        payload = {"op": operation, "owner_id": self.owner, **arguments}
+        if call_id is not None:
+            payload["call_id"] = call_id
         async with self.motion_lock:
             previous_dispatch = self.dispatched
             self.dispatched = True
             self.checkpoint(self.export())
-            result = await self.rpc({"op": "lightnav_navigate", "owner_id": self.owner,
-                                     "instruction": instruction, "observation_tokens": tokens})
+            dispatch = asyncio.create_task(self.rpc(payload))
+            try:
+                result = await asyncio.shield(dispatch)
+            except asyncio.CancelledError:
+                # Keep a concurrent stop behind this write in the bridge command lane.
+                await dispatch
+                raise
             if result.get("transport_unknown"):
                 result["command_outcome_unknown"] = True
             elif not result.get("accepted") and not result.get("command_outcome_unknown"):
@@ -152,14 +174,20 @@ class RobotRuntime:
                 self.checkpoint(self.export())
             return result
 
-    async def query(self, request_id):
-        return await self.rpc({"op": "lightnav_query", "owner_id": self.owner, "request_id": request_id}, 800)
+    async def query(self, request_id, *, quiet=False):
+        payload = {"op": "lightnav_query", "owner_id": self.owner, "request_id": request_id}
+        if quiet:
+            payload["quiet"] = True
+        return await self.rpc(payload, 800)
 
-    async def stop(self, reason):
+    async def stop(self, reason, *, close_session=False):
         async with self.motion_lock:
             if not self.dispatched:
                 return {"ok": True, "cancelled": False, "reason": "no_session_motion", "scope": "this_session"}
-            result = await self.rpc({"op": "lightnav_stop", "owner_id": self.owner, "reason": reason})
+            payload = {"op": "lightnav_stop", "owner_id": self.owner, "reason": reason}
+            if close_session:
+                payload["close_session"] = True
+            result = await self.rpc(payload)
             if result.get("ok"):
                 self.dispatched = False
                 self.checkpoint(self.export())
@@ -257,7 +285,7 @@ class RobotRuntime:
     async def close(self, cancel=True):
         try:
             if cancel:
-                result = await self.stop("codex_connection_closed")
+                result = await self.stop("codex_connection_closed", close_session=True)
                 self.emit("runtime.shutdown_stop", result=result)
             if self.depth is not None:
                 self.depth.close()

@@ -12,7 +12,7 @@ from .decision_journal import default_log_dir, task_directory
 from .memory_store import MemoryStore
 
 
-_JOURNAL_MODELS = ("codex", "lightnav", "ros_bridge")
+_JOURNAL_MODELS = ("codex", "doubao", "lightnav", "ros_bridge")
 _IMAGE_EXTENSIONS = {"image/jpeg": ".jpg", "image/png": ".png"}
 
 

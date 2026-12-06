@@ -13,3 +13,6 @@ geometry_msgs/Pose2D[] waypoints
 
 # Segment duration for successive poses with identical XY positions.
 float64 waypoint_dt_s
+
+# Standalone NetNav pivot in radians. A nonzero angle requires an empty waypoint array.
+float64 turn_angle_rad

@@ -10,9 +10,8 @@ import sys
 import time
 
 from configuration import (BRIDGE, MARKER, MCP_NAMES, PROFILES, ROOT, SENSORS, TOOLS, UNITS,
-                           config_home,
-                           VOICE, generated_files, new_deployment, parse_deployment, read_deployment,
-                           select_profile, state_path, write_atomic)
+                           VOICE, config_home, generated_files, new_deployment,
+                           parse_deployment, read_deployment, select_profile, state_path, write_atomic)
 
 
 FUSION = ROOT / "lightnav_navigation/scripts/fusion_control.sh"
@@ -67,7 +66,8 @@ def install(args):
         profile, args.ros_domain, args.lightnav_env, args.mcp_python, ros_python=args.ros_python,
         robot_interfaces_setup=args.robot_interfaces_setup, sensor_setup=args.sensor_setup,
         navigation_setup=args.navigation_setup, dds_setup=args.dds_setup, dds_config=args.dds_config,
-        voice_socket=args.voice_socket, voice=args.with_voice,
+        voice_socket=args.voice_socket, voice=args.with_voice, pocket3=args.pocket3, pocket4=args.pocket4,
+        doubao_api_key_file=args.doubao_api_key_file,
     )
     output = (args.output_dir or ROOT / ".runtime/astra-render").resolve() if args.render_only else None
     files = generated_files(setup, output)
@@ -127,9 +127,7 @@ def build(args):
         run(["cmake", "--build", build_dir, "-j2"], env=env)
 
 
-def start(setup, voice):
-    if voice and not setup.voice_enabled:
-        raise ValueError("Astra voice is not installed; rerun install with --with-voice")
+def start_cameras(setup, action):
     for path in (setup.mcp_python, setup.ros_python, setup.robot_interfaces_setup, setup.sensor_setup,
                  setup.navigation_setup, setup.dds_setup, setup.dds_config):
         if not Path(path).is_file():
@@ -140,12 +138,28 @@ def start(setup, voice):
                  "astra-lightnav-old-g1-phone.service", "astra-lightnav-old-g1-bridge.service"):
         if active(unit):
             raise ValueError(f"{unit} is active; stop it through its owning launcher before starting Astra")
-    unit_ctl("restart", SENSORS, BRIDGE)
-    for unit in (SENSORS, BRIDGE):
+    start_units(action, SENSORS, BRIDGE)
+
+
+def start_units(action, *units):
+    unit_ctl(action, *units)
+    for unit in units:
         if not active(unit):
             raise ValueError(f"{unit} failed to stay active. Check ./astra logs.")
+
+
+def start(setup, voice):
+    if voice and not setup.voice_enabled:
+        raise ValueError("Astra voice is not installed; rerun install with --with-voice")
+    start_cameras(setup, "restart")
     if voice:
         unit_ctl("restart", VOICE)
+
+
+def start_voice(setup):
+    if not setup.voice_enabled:
+        raise ValueError("Astra voice is not installed; rerun install with --with-voice")
+    start_units("start", VOICE)
 
 
 def native(setup, *args, check=True):
@@ -160,6 +174,7 @@ def tools_env(setup):
     env = setup.environment()
     previous = env.get("PYTHONPATH")
     env["PYTHONPATH"] = str(TOOLS) + (os.pathsep + previous if previous else "")
+    env["G1_VOICE_SOCKET"] = setup.voice_socket
     return env
 
 
@@ -177,14 +192,14 @@ def service(setup, component):
     if component == "sensors":
         board = setup.board
         env["SENSOR_HUB_REPLACE_EXISTING"] = "0"
-        config = ROOT / "zixuan.yang-dev/sensor_hub/config" / board["sensor_config"]
-        exec_process(["/bin/bash", ROOT / board["sensor_launcher"], f"config:={config}"], env)
+        exec_process(["/bin/bash", ROOT / board["sensor_launcher"], f"config:={setup.sensor_config}"], env)
     elif component == "bridge":
         exec_process(["/bin/bash", ROOT / "deployment/run_bridge.sh"], env)
     else:
         runtime = voice_runtime(env)
+        voice_python = runtime / "venv/bin/python"
         arguments = [
-            env.get("G1_VOICE_PYTHON") or runtime / "venv/bin/python",
+            env.get("G1_VOICE_PYTHON") or (voice_python if voice_python.is_file() else setup.mcp_python),
             "-m", "agent_harness.g1_voice_service",
             "--socket", setup.voice_socket,
             "--model-dir", env.get("G1_VOICE_MODEL_DIR") or runtime / "model",
@@ -193,7 +208,7 @@ def service(setup, component):
         ]
         if env.get("G1_VOICE_USB_DEVICE"):
             arguments.extend(["--usb-device", env["G1_VOICE_USB_DEVICE"]])
-        exec_enrolled("background", arguments, env)
+        exec_enrolled("realtime-audio", arguments, env)
 
 
 def wait_bridge(setup):
@@ -235,10 +250,29 @@ def launch_tool(setup, name, arguments=()):
     exec_enrolled(role, [setup.mcp_python, "-m", "agent_harness." + modules[name], *args], env)
 
 
+def launch_realtime(setup, args):
+    if not setup.voice_enabled or not active(VOICE):
+        raise ValueError("Astra voice is inactive. Install with --with-voice and run ./astra voice start")
+    env = tools_env(setup)
+    packages = ROOT / ".runtime/realtime-python"
+    if packages.is_dir():
+        env["PYTHONPATH"] = os.pathsep.join((str(packages), env["PYTHONPATH"]))
+    env["ASTRA_CPU_ENROLL"] = str(ROOT / "operations/cpu_scheduler/enroll.sh")
+    arguments = [setup.mcp_python, "-m", "agent_harness.realtime", "--source", args.source]
+    key_file = args.api_key_file or setup.doubao_api_key_file
+    if key_file:
+        arguments.extend(["--api-key-file", key_file])
+    if args.voice:
+        arguments.extend(["--voice", args.voice])
+    if args.observe_only:
+        arguments.append("--observe-only")
+    exec_enrolled("realtime-audio", arguments, env)
+
+
 def parser():
     top = argparse.ArgumentParser(description=__doc__)
     commands = top.add_subparsers(dest="command", required=True,
-                                 metavar="{build,install,start,status,stop,logs,control,motion,mcp,call,lightnav,cpu}")
+                                 metavar="{build,install,start,phone,voice,status,stop,logs,control,motion,mcp,call,lightnav,realtime,netnav,cpu}")
     build_parser = commands.add_parser("build", help="build the Astra ROS packages")
     build_parser.add_argument("--profile", choices=PROFILES)
     build_parser.add_argument("--voice", action="store_true", help="also build the voice speaker helper")
@@ -252,10 +286,19 @@ def parser():
         installer.add_argument(option, type=Path)
     installer.add_argument("--voice-socket", type=Path)
     installer.add_argument("--with-voice", action="store_true")
+    pocket = installer.add_mutually_exclusive_group()
+    pocket.add_argument("--pocket3", action="store_true", help="use the old G1 profile with Pocket 3 capture")
+    pocket.add_argument("--pocket4", action="store_true", help="use the board profile with Pocket 4 capture")
+    installer.add_argument("--doubao-api-key-file", type=Path)
     installer.add_argument("--render-only", action="store_true")
     installer.add_argument("--output-dir", type=Path)
     start_parser = commands.add_parser("start", help="start or replace camera capture and the Astra tool bridge")
     start_parser.add_argument("--voice", action="store_true")
+    for component, description in (("phone", "phone and configured auxiliary camera capture"),
+                                   ("voice", "local voice service")):
+        command = commands.add_parser(component, help=f"start {description}")
+        actions = command.add_subparsers(dest="operation", required=True)
+        actions.add_parser("start", help=f"start {description}")
     for name in ("status", "stop"):
         commands.add_parser(name)
     log_parser = commands.add_parser("logs")
@@ -275,6 +318,15 @@ def parser():
     commands.add_parser("call", help="run one JSON navigation tool call using a durable session")
     lightnav = commands.add_parser("lightnav", help="open a terminal session for direct LightNav navigation")
     lightnav.add_argument("--source", help="select the RGB camera source (default: phone)")
+    realtime = commands.add_parser("realtime", help="open a Doubao audio, video and navigation session")
+    realtime.add_argument("--source", default="phone", choices=("phone", "pocket3", "pocket4"))
+    realtime.add_argument("--api-key-file", type=Path)
+    realtime.add_argument("--voice", help="Doubao voice ID")
+    realtime.add_argument("--observe-only", action="store_true", help="enable audio and video with no actuation tools")
+    netnav = commands.add_parser("netnav", help="run an independent NetNav motion")
+    netnav_actions = netnav.add_subparsers(dest="operation", required=True)
+    turn = netnav_actions.add_parser("turn", help="turn by a signed angle, positive to the left")
+    turn.add_argument("--degrees", type=float, required=True)
     cpu = commands.add_parser("cpu", help="inspect CPU workload and scheduling")
     cpu_actions = cpu.add_subparsers(dest="operation", required=True)
     cpu_status = cpu_actions.add_parser("status", help="show CPU usage for each online core and scheduling roles")
@@ -310,6 +362,10 @@ def main(argv=None):
         select_profile(setup.profile)
         if args.command == "start":
             start(setup, args.voice)
+        elif args.command == "phone":
+            start_cameras(setup, "start")
+        elif args.command == "voice":
+            start_voice(setup)
         elif args.command == "status":
             status = unit_ctl("show", *setup.units, "-p", "Id", "-p", "ActiveState", "-p", "MainPID").returncode
             return native(setup, "lifecycle-status", check=False) or status
@@ -333,6 +389,11 @@ def main(argv=None):
             launch_tool(setup, args.server)
         elif args.command == "lightnav":
             launch_tool(setup, "lightnav", ["--source", args.source] if args.source is not None else ())
+        elif args.command == "realtime":
+            launch_realtime(setup, args)
+        elif args.command == "netnav":
+            exec_enrolled("navigation", [setup.mcp_python, "-m", "agent_harness.netnav_cli", "--degrees",
+                                         str(args.degrees)], tools_env(setup))
         elif args.command == "_service":
             service(setup, args.component)
         elif args.command == "_wait-bridge":
