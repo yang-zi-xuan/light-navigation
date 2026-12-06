@@ -291,6 +291,45 @@ class BridgeTests(unittest.TestCase):
         self.assertNotIn("observation_token", observed)
         self.bridge.navigation.bind_observation.assert_not_called()
 
+    def test_pocket3_observation_uses_only_the_gimbal_pose_of_its_jpeg(self):
+        node = SimpleNamespace(pocket3_frame=lambda: {"ok": True, "stamp_ns": 20, "jpeg_base64": "YQ=="})
+        camera = Mock()
+        camera.gimbal_at.return_value = {"pan_deg": -28.0, "tilt_deg": 5.0, "zoom_ratio": 1.0,
+                                        "gimbal_sample_before_ns": 10, "gimbal_sample_after_ns": 30}
+        request = json.dumps({"op": "pocket3_image", "media": True})
+        observed = dispatch_request(request, node, None, camera, None)
+        camera.gimbal_at.assert_called_once_with(20)
+        self.assertEqual(observed["gimbal"]["capture_stamp_ns"], observed["capture_stamp_ns"])
+        self.assertEqual(observed["view_heading"], {"body_bearing_deg": -28.0})
+        self.assertEqual(observed["stamp_basis"], "host_video_ingest")
+        self.assertEqual(observed["view_pose"], {"capture_stamp_ns": 20, "body_yaw_deg": -28.0,
+                                                "body_pitch_deg": 5.0, "calibrated": False,
+                                                "stamp_basis": "host_video_ingest"})
+        camera.gimbal_at.return_value["mount_yaw_deg"] = 30.0
+        aligned = dispatch_request(request, node, None, camera, None)
+        self.assertEqual(aligned["view_pose"]["body_yaw_deg"], 2.0)
+        self.assertTrue(aligned["view_pose"]["calibrated"])
+        camera.gimbal_at.return_value = None
+        unmatched = dispatch_request(request, node, None, camera, None)
+        self.assertTrue(unmatched["ok"])
+        self.assertEqual(unmatched["jpeg_base64"], "YQ==")
+        self.assertFalse(unmatched["gimbal"]["ok"])
+        self.assertNotIn("view_heading", unmatched)
+        self.assertNotIn("view_pose", unmatched)
+        camera.state.assert_not_called()
+
+    def test_preview_uses_its_own_bridge_operation_and_never_falls_back_to_motion(self):
+        navigation = Mock()
+        payload = {"op": "netnav_preview", "instruction": "向前", "frames": []}
+        navigation.request.return_value = {"ok": True, "state": "preview_completed"}
+        reply = dispatch_request(json.dumps(payload), SimpleNamespace(), navigation, None, None)
+        self.assertEqual(reply["state"], "preview_completed")
+        navigation.request.assert_called_once_with(payload)
+        navigation.request.side_effect = RuntimeError("preview unavailable")
+        response = json.loads(encode_response(json.dumps(payload), SimpleNamespace(), navigation, None, None))
+        self.assertEqual(response["error"], "bridge_request_failed")
+        self.assertNotIn("command_outcome_unknown", response)
+
     def test_stale_or_invalid_image_does_not_issue_a_token(self):
         for values in (
             {"fresh": False},

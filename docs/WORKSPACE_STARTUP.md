@@ -70,11 +70,16 @@ JSONL 日志由后台线程写入。用 `call_id` 关联工具调用和桥接回
 | 启动本地语音服务 | `./astra voice start` |
 | 采集已配置的相机画面 | `./astra phone start` |
 | 测试对话和画面 | `./astra realtime --observe-only` |
+| 语音预览 LightNav 航点 | `./astra realtime --waypoints-only` |
 | 开启普通通话和云台控制 | `./astra realtime` |
 
-启动实时通话后，对着 G1 麦克风说话。双相机配置会在 G1 本地采集两路画面，通话持续上传当前选中的一路。默认使用手机画面，也可用与设备匹配的 `--source pocket3` 或 `--source pocket4`。说「切到 Pocket 3」「切到 Pocket 4」或「切回手机」可以切换画面。两种 Pocket 共用 `pocket_video` 和 `pocket_set_view`。云台工具支持绝对角和相对角，回传设备已接收的目标及最新读数。当前 NetNav 行走使用胸前前向图，云台画面用于观察。
+启动实时通话后，对着 G1 麦克风说话。G1 采集已配置的相机画面，通话持续上传当前选中的一路。默认使用手机画面，也可用与设备匹配的 `--source pocket3` 或 `--source pocket4`。说「切到 Pocket 3」「切到 Pocket 4」或「切回手机」可以切换画面。两种 Pocket 共用 `pocket_video` 和 `pocket_set_view`。云台工具支持绝对角和相对角，回传设备已接收的目标及最新读数。
 
-开环执行器启动后，运行 `./astra realtime` 进行语音导航。豆包通过独立会话选定一张图和一段指令，NetNav 依次回报 LightNav 推理、行走或转身结果。用 `./astra netnav turn --degrees ANGLE` 单独试转，正值左转、负值右转，范围为 ±180°。两种入口都使用现有导航执行器。用 `Ctrl+C` 退出，并停止该终端发出的任务。
+豆包通过 `navigation_observe` 获取选定画面的 `frame_id`，再向 `netnav_submit` 传入短指令和 `frame_ids` 数组。每台物理相机可选一张，普通图和高清图属于同一相机。预览可选手机、Pocket 3 或同时选择两路。画面覆盖已标定的固定相机组且满足时间同步要求时，LightNav 通过原生 WebSocket 联合推理。其他情况按视角分别推理，返回各自的候选航点。
+
+航点预览不需要启动开环执行器。它只运行 LightNav 推理并返回结果，禁用云台控制和导航停止工具。Pocket 3 单图预览按图像关联的云台偏航角将航点换算到机身坐标。当前偏航角由主机接收时间附近的稳定样本估计，换算只考虑平面偏航。缺少关联姿态时，回执仅提供该视角的原始航点。
+
+开环执行器启动后，运行 `./astra realtime` 进行语音导航。行走使用一张可导航的图或满足标定及时间同步要求的相机组。NetNav 依次回报 LightNav 推理、行走或转身结果。用 `./astra netnav turn --degrees ANGLE` 单独试转，正值左转、负值右转，范围为 ±180°。用 `Ctrl+C` 退出通话，并停止该终端发出的导航任务。
 
 ## 开环执行和停止
 

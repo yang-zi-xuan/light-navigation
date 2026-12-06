@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import gzip
 import hashlib
 from http.client import HTTPException, HTTPSConnection, RemoteDisconnected
@@ -83,7 +83,14 @@ class Prediction:
 
 
 def _number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _waypoint_rows(prediction):
+    return [[point.x, point.y, point.yaw] for point in prediction.waypoints]
 
 
 def _cancel_log_reason(reply):
@@ -208,27 +215,70 @@ class LightNavTrajectory:
 
 
 @dataclass(frozen=True)
-class _Frame:
+class ViewPose:
+    capture_stamp_ns: int
+    body_yaw_deg: float
+    body_pitch_deg: float
+    calibrated: bool
+    stamp_basis: str
+
+    @classmethod
+    def from_payload(cls, value, capture_stamp_ns):
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("invalid_view_pose")
+        stamp, yaw, pitch = (value.get(key) for key in ("capture_stamp_ns", "body_yaw_deg", "body_pitch_deg"))
+        calibrated, basis = value.get("calibrated"), value.get("stamp_basis")
+        if (type(stamp) is not int or stamp != capture_stamp_ns or not _number(yaw)
+                or not _number(pitch) or not -90 <= pitch <= 90 or type(calibrated) is not bool
+                or not isinstance(basis, str) or not 0 < len(basis) <= 64):
+            raise ValueError("invalid_view_pose")
+        return cls(stamp, math.remainder(yaw, 360.0), float(pitch), calibrated, basis)
+
+    def body_prediction(self, prediction):
+        # The single camera view defines a virtual forward direction at the base origin.
+        # Stop cancels the path and keeps the provider's zero waypoints intact.
+        if prediction.stop:
+            return prediction
+        heading = math.radians(self.body_yaw_deg)
+        cosine, sine = math.cos(heading), math.sin(heading)
+        waypoints = tuple(
+            Pose2D(cosine * point.x - sine * point.y, sine * point.x + cosine * point.y,
+                   math.remainder(point.yaw + heading, math.tau))
+            for point in prediction.waypoints
+        )
+        return replace(prediction, waypoints=waypoints)
+
+
+@dataclass(frozen=True)
+class LightNavFrame:
     source: str
     stamp_ns: int
     jpeg: bytes
     capture_stamp_ns: Optional[int]
+    frame_id: Optional[str] = None
+    view_pose: Optional[ViewPose] = None
+
+    @property
+    def is_pocket(self):
+        return self.source.startswith("pocket")
 
     @classmethod
-    def from_image(cls, source, stamp_ns, jpeg, capture_stamp_ns):
+    def from_image(cls, source, stamp_ns, jpeg, capture_stamp_ns, *, frame_id=None, view_pose=None):
         if (not isinstance(source, str) or not source or type(stamp_ns) is not int or stamp_ns <= 0
                 or not isinstance(jpeg, (bytes, bytearray, memoryview)) or not jpeg):
             return None
         if type(capture_stamp_ns) is not int or capture_stamp_ns <= 0:
             capture_stamp_ns = None
-        return cls(source, stamp_ns, bytes(jpeg), capture_stamp_ns)
+        return cls(source, stamp_ns, bytes(jpeg), capture_stamp_ns, frame_id, view_pose)
 
 
 @dataclass(frozen=True)
 class _Task:
     request_id: str
     instruction: str
-    first_frames: tuple[_Frame, ...]
+    first_frames: tuple[LightNavFrame, ...]
     archive_context: dict
     one_shot: bool = False
 
@@ -290,14 +340,14 @@ class LightNavNavigation:
             self._ready.notify()
 
     def add_frame(self, source, stamp_ns, jpeg, capture_stamp_ns=None):
-        frame = _Frame.from_image(source, stamp_ns, jpeg, capture_stamp_ns)
+        frame = LightNavFrame.from_image(source, stamp_ns, jpeg, capture_stamp_ns)
         if frame is None:
             return
         with self._ready:
             self._update_latest_frame(frame)
 
     def bind_observation(self, token, source, stamp_ns, jpeg, capture_stamp_ns=None):
-        frame = _Frame.from_image(source, stamp_ns, jpeg, capture_stamp_ns)
+        frame = LightNavFrame.from_image(source, stamp_ns, jpeg, capture_stamp_ns)
         if frame is None:
             return False
         with self._ready:
@@ -323,6 +373,20 @@ class LightNavNavigation:
         if max(capture_stamps) - min(capture_stamps) > self._max_sync_skew_ns:
             return "multiview_capture_skew_exceeded"
         return None
+
+    def _selected_rig_frames(self, frames):
+        if self._multiview is None:
+            return None, "multiview_backend_unavailable"
+        by_source = {frame.source: frame for frame in frames}
+        if len(by_source) != len(frames) or set(by_source) != set(self._multiview_sources):
+            return None, "multiview_source_set_mismatch"
+        # The native rig assumes fixed extrinsics throughout an episode. A gimbal
+        # may change that geometry even after a frame pose has been measured.
+        if any(frame.is_pocket for frame in frames):
+            return None, "multiview_moving_camera_unsupported"
+        ordered = tuple(by_source[source] for source in self._multiview_sources)
+        error = self._multiview_sync_error(ordered)
+        return (None, error) if error else (ordered, None)
 
     def navigate(self, instruction, observation_tokens, *, task_id=None, task_started_at_ns=None,
                  source=None, call_id=None):
@@ -387,23 +451,122 @@ class LightNavNavigation:
         self._ready.notify()
         return receipt
 
-    def navigate_selected(self, instruction, frame_id, camera_source, jpeg, capture_stamp_ns, **context):
-        frame = _Frame.from_image(camera_source, capture_stamp_ns, jpeg, capture_stamp_ns)
+    def navigate_selected(self, instruction, frame_id, camera_source, jpeg, capture_stamp_ns,
+                          *, view_pose=None, **context):
+        frame = LightNavFrame.from_image(camera_source, capture_stamp_ns, jpeg, capture_stamp_ns,
+                                         frame_id=frame_id, view_pose=view_pose)
         if frame is None:
             return {"ok": False, "reason": "navigation_image_unavailable"}
+        return self.navigate_selected_frames(instruction, (frame,), **context)
+
+    def navigate_selected_frames(self, instruction, frames, **context):
         if not isinstance(instruction, str) or not instruction.strip():
             return {"ok": False, "reason": "empty_instruction"}
+        frames = tuple(frames)
+        if not frames:
+            return {"ok": False, "reason": "navigation_image_unavailable"}
+        if len(frames) > 1:
+            frames, error = self._selected_rig_frames(frames)
+            if error:
+                return {"ok": False, "reason": error, "select_one_frame": True}
+        elif frames[0].is_pocket:
+            pose = frames[0].view_pose
+            if pose is None or pose.capture_stamp_ns != frames[0].capture_stamp_ns or not pose.calibrated:
+                return {"ok": False, "reason": "pocket_navigation_pose_uncalibrated"}
         with self._motion, self._ready:
             rejection = self._motion_rejection()
             if rejection:
                 return rejection
-            if self._turning_sequence is not None or not self._is_fresh_after_turn(capture_stamp_ns):
+            if self._turning_sequence is not None or not self._is_fresh_after_turn(self._oldest_capture(frames)):
                 return {"ok": False, "reason": "awaiting_post_turn_frame",
                         "turn_completed_stamp_ns": self._post_turn_capture_ns}
-            archive_context = dict(self._archive_context(**context), frame_id=frame_id,
-                                   image_sha256=hashlib.sha256(jpeg).hexdigest())
-            task = _Task(uuid.uuid4().hex, instruction.strip(), (frame,), archive_context, one_shot=True)
+            archive_context = self._archive_context(**context)
+            if len(frames) == 1:
+                archive_context.update(frame_id=frames[0].frame_id,
+                                       image_sha256=hashlib.sha256(frames[0].jpeg).hexdigest())
+            else:
+                archive_context.update(frame_ids=[frame.frame_id for frame in frames],
+                                       image_sha256s=[hashlib.sha256(frame.jpeg).hexdigest() for frame in frames])
+            task = _Task(uuid.uuid4().hex, instruction.strip(), frames, archive_context, one_shot=True)
             return self._set_desired(task)
+
+    @staticmethod
+    def _prediction_in_body(prediction, frames):
+        if len(frames) != 1 or not frames[0].is_pocket:
+            return prediction
+        frame = frames[0]
+        pose = frame.view_pose
+        if pose is not None and pose.capture_stamp_ns == frame.capture_stamp_ns:
+            return pose.body_prediction(prediction)
+        return None
+
+    def preview_selected(self, instruction, frames, **context):
+        """Run only the model. Never enter the motion worker or its request state."""
+        if not isinstance(instruction, str) or not instruction.strip() or not frames:
+            return {"ok": False, "state": "failed", "reason": "invalid_preview_request",
+                    "motion_issued": False, "candidates": []}
+        frames = tuple(frames)
+        rig_frames, rig_error = self._selected_rig_frames(frames) if len(frames) > 1 else (None, None)
+        groups = (rig_frames,) if rig_frames is not None else tuple((frame,) for frame in frames)
+        mode = "multiview" if rig_frames else "independent" if len(frames) > 1 else "single_view"
+        # Preview gets its own connection and does not hold the motion client's lock.
+        client = LightNavClient() if self._http_client is not None else None
+        predict = client.predict if client is not None else self._predict
+        candidates = []
+        try:
+            for group in groups:
+                candidates.append(self._preview_candidate(instruction.strip(), group, predict, context))
+        finally:
+            if client is not None:
+                client.close()
+        ok = any(candidate["ok"] for candidate in candidates)
+        result = {"ok": ok, "state": "preview_completed" if ok else "failed", "mode": mode,
+                  "motion_issued": False, "candidates": candidates}
+        if not ok:
+            result["reason"] = "prediction_failed"
+        if rig_error:
+            result["warning"] = rig_error
+        return result
+
+    def _preview_candidate(self, instruction, frames, predict, context):
+        images = tuple(frame.jpeg for frame in frames)
+        candidate = {"mode": "single_view" if len(frames) == 1 else "multiview",
+                     "frame_ids": [frame.frame_id for frame in frames],
+                     "camera_sources": [frame.source for frame in frames],
+                     "capture_stamps_ns": [frame.capture_stamp_ns for frame in frames]}
+        if len(frames) == 1:
+            frame = frames[0]
+            candidate.update(frame_id=frame.frame_id, camera_source=frame.source)
+            if frame.view_pose is not None:
+                pose = frame.view_pose
+                candidate["view_pose"] = {
+                    "body_yaw_deg": pose.body_yaw_deg, "body_pitch_deg": pose.body_pitch_deg,
+                    "calibrated": pose.calibrated, "stamp_basis": pose.stamp_basis,
+                    "capture_stamp_ns": pose.capture_stamp_ns,
+                }
+        started = time.monotonic()
+        try:
+            infer = self._multiview.predict if len(frames) > 1 else predict
+            raw = infer(instruction, images)
+            body = self._prediction_in_body(raw, frames)
+        except Exception as failure:
+            candidate.update(ok=False, reason="prediction_failed", **_failure_log_details(failure))
+        else:
+            candidate.update(ok=True, raw_waypoints=_waypoint_rows(raw),
+                             body_waypoints=_waypoint_rows(body) if body is not None else None,
+                             waypoint_frame="g1_base_link" if body is not None else None,
+                             waypoint_dt_s=raw.waypoint_dt_s, stop=raw.stop)
+            candidate["waypoints"] = candidate["body_waypoints"]
+            if body is None:
+                candidate["warning"] = "pocket_capture_pose_unavailable"
+            elif len(frames) == 1 and frames[0].is_pocket and not frames[0].view_pose.calibrated:
+                candidate["warning"] = "pocket_navigation_pose_uncalibrated"
+        candidate["elapsed_ms"] = (time.monotonic() - started) * 1000
+        safe_emit_with_images(self._journal, "lightnav.preview.finished", images,
+                              **self._archive_context(**context), archive_model="lightnav", instruction=instruction,
+                              attempt_id=uuid.uuid4().hex, image_sources=candidate["camera_sources"],
+                              motion_issued=False, **candidate)
+        return candidate
 
     def turn(self, angle_deg, **context):
         if (type(angle_deg) not in (int, float) or not -180 <= angle_deg <= 180 or angle_deg == 0):
@@ -706,14 +869,16 @@ class LightNavNavigation:
             started_ns = time.monotonic_ns() if attempt is not None else None
             error = None
             failure_details = None
+            raw_prediction = None
             images = tuple(frame.jpeg for frame in frames)
             try:
-                if task.one_shot and self._http_client is not None:
+                if task.one_shot and len(frames) == 1 and self._http_client is not None:
                     # A lost response can precede a successful inference at the provider.
-                    prediction = self._http_client.predict(task.instruction, images, retry_reused=False)
+                    raw_prediction = self._http_client.predict(task.instruction, images, retry_reused=False)
                 else:
                     predict = self._predict if len(frames) == 1 else self._multiview.predict
-                    prediction = predict(task.instruction, images)
+                    raw_prediction = predict(task.instruction, images)
+                prediction = self._prediction_in_body(raw_prediction, frames) if task.one_shot else raw_prediction
             except Exception as failure:
                 prediction = None
                 error = str(failure)
@@ -730,7 +895,8 @@ class LightNavNavigation:
                         self._prediction_error = error
                         self._model_state = "error" if error is not None else "responding"
                 if attempt is not None:
-                    self._log_prediction(attempt, prediction, failure_details, elapsed_ms, outdated, images)
+                    self._log_prediction(attempt, prediction, failure_details, elapsed_ms, outdated, images,
+                                         raw_prediction=raw_prediction)
                 if outdated:
                     continue
                 if prediction is None:
@@ -749,12 +915,14 @@ class LightNavNavigation:
                              attempt_id=attempt["attempt_id"] if attempt else None,
                              capture_stamp_ns=oldest_capture)
 
-    def _log_prediction(self, attempt, prediction, failure_details, elapsed_ms, outdated, images):
+    def _log_prediction(self, attempt, prediction, failure_details, elapsed_ms, outdated, images, *, raw_prediction):
         result = failure_details or {}
         if isinstance(prediction, Prediction):
-            result.update(waypoints=[[point.x, point.y, point.yaw] for point in prediction.waypoints],
+            result.update(waypoints=_waypoint_rows(prediction),
                           waypoint_dt_s=prediction.waypoint_dt_s, stop=prediction.stop,
                           waypoint_frame="g1_base_link", position_kind="model_prediction")
+            if raw_prediction is not prediction:
+                result["raw_waypoints"] = _waypoint_rows(raw_prediction)
             if prediction.response_metadata:
                 result["response_metadata"] = prediction.response_metadata
         safe_emit_with_images(self._journal, "lightnav.inference.finished", images, **attempt, **result,

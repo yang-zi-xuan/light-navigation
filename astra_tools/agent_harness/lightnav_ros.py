@@ -10,8 +10,11 @@ import uuid
 
 from .decision_journal import safe_emit
 from .config import RGB_CAMERA_OPERATIONS
-from .lightnav import LightNavNavigation, MAX_REQUEST_BYTES
+from .lightnav import LightNavFrame, LightNavNavigation, MAX_REQUEST_BYTES, ViewPose
 from .lightnav_multiview import LightNavMultiviewClient
+
+
+MAX_SELECTED_FRAMES = 4
 
 
 def image_capture_stamp(frame):
@@ -256,14 +259,21 @@ class LightNavRosBridge:
             if self.multiview_config_error is not None:
                 status["multiview_config_error"] = self.multiview_config_error
             return status
+        context = {key: payload[key] for key in ("task_id", "task_started_at_ns", "source", "call_id")
+                   if key in payload}
+        if operation == "netnav_preview":
+            try:
+                instruction, frames = self._selected_input(payload)
+            except ValueError as error:
+                return {"ok": False, "state": "failed", "reason": str(error),
+                        "motion_issued": False, "candidates": []}
+            return self.navigation.preview_selected(instruction, frames, **context)
         owner = payload.get("owner_id")
         if not isinstance(owner, str) or not owner:
             return {"ok": False, "error": "session_owner_missing"}
         if operation in ("lightnav_navigate", "netnav_navigate", "netnav_turn"):
             if owner in self.closed_owners:
                 return {"ok": False, "reason": "session_closed"}
-            context = {key: payload[key] for key in ("task_id", "task_started_at_ns", "source", "call_id")
-                       if key in payload}
             if operation == "lightnav_navigate":
                 tokens = payload.get("observation_tokens")
                 if "observation_tokens" not in payload and "observation_token" in payload:
@@ -313,27 +323,54 @@ class LightNavRosBridge:
         return {"ok": False, "error": "unknown_operation"}
 
     def _navigate_selected(self, payload, context):
-        frame_id = payload.get("frame_id")
-        camera_source = payload.get("camera_source")
-        encoded = payload.get("jpeg_base64")
-        capture_stamp_ns = payload.get("capture_stamp_ns")
-        instruction = payload.get("instruction")
-        if (not isinstance(frame_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", frame_id)
-                or not isinstance(camera_source, str) or camera_source not in RGB_CAMERA_OPERATIONS
-                or type(capture_stamp_ns) is not int or not 0 < capture_stamp_ns < 2**64):
-            return {"ok": False, "reason": "invalid_selected_frame"}
-        if not isinstance(instruction, str) or not 0 < len(instruction.strip()) <= 2000:
-            return {"ok": False, "reason": "invalid_instruction"}
-        if not isinstance(encoded, str) or not encoded or len(encoded) >= MAX_REQUEST_BYTES:
-            return {"ok": False, "reason": "invalid_navigation_image"}
         try:
-            jpeg = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError):
-            return {"ok": False, "reason": "invalid_navigation_image"}
-        if not jpeg.startswith(b"\xff\xd8"):
-            return {"ok": False, "reason": "invalid_navigation_image"}
-        return self.navigation.navigate_selected(instruction, frame_id, camera_source, jpeg, capture_stamp_ns,
-                                                 **context)
+            instruction, frames = self._selected_input(payload)
+        except ValueError as error:
+            return {"ok": False, "reason": str(error)}
+        if "frames" in payload:
+            return self.navigation.navigate_selected_frames(instruction, frames, **context)
+        frame = frames[0]
+        if frame.view_pose is not None:
+            context = {**context, "view_pose": frame.view_pose}
+        return self.navigation.navigate_selected(instruction, frame.frame_id, frame.source, frame.jpeg,
+                                                 frame.capture_stamp_ns, **context)
+
+    @staticmethod
+    def _selected_input(payload):
+        instruction = payload.get("instruction")
+        if not isinstance(instruction, str) or not 0 < len(instruction.strip()) <= 2000:
+            raise ValueError("invalid_instruction")
+        inputs = payload.get("frames", [payload])
+        if not isinstance(inputs, list) or not 1 <= len(inputs) <= MAX_SELECTED_FRAMES:
+            raise ValueError("invalid_selected_frames")
+        frames, total_encoded_bytes = [], 0
+        for item in inputs:
+            if not isinstance(item, dict):
+                raise ValueError("invalid_selected_frame")
+            frame_id = item.get("frame_id")
+            camera_source = item.get("camera_source")
+            capture_stamp_ns = item.get("capture_stamp_ns")
+            if (not isinstance(frame_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", frame_id)
+                    or not isinstance(camera_source, str) or camera_source not in RGB_CAMERA_OPERATIONS
+                    or type(capture_stamp_ns) is not int or not 0 < capture_stamp_ns < 2**64):
+                raise ValueError("invalid_selected_frame")
+            encoded = item.get("jpeg_base64")
+            if not isinstance(encoded, str) or not encoded:
+                raise ValueError("invalid_navigation_image")
+            total_encoded_bytes += len(encoded)
+            if total_encoded_bytes >= MAX_REQUEST_BYTES:
+                raise ValueError("invalid_navigation_image")
+            try:
+                jpeg = base64.b64decode(encoded, validate=True)
+            except (binascii.Error, ValueError) as error:
+                raise ValueError("invalid_navigation_image") from error
+            if not jpeg.startswith(b"\xff\xd8"):
+                raise ValueError("invalid_navigation_image")
+            pose = ViewPose.from_payload(item.get("view_pose"), capture_stamp_ns)
+            frames.append(LightNavFrame(camera_source, capture_stamp_ns, jpeg, capture_stamp_ns, frame_id, pose))
+        if len({frame.frame_id for frame in frames}) != len(frames):
+            raise ValueError("duplicate_selected_frame")
+        return instruction.strip(), tuple(frames)
 
     def close(self):
         with self._manual_changed:

@@ -266,6 +266,8 @@ def launch_realtime(setup, args):
         arguments.extend(["--voice", args.voice])
     if args.observe_only:
         arguments.append("--observe-only")
+    if args.waypoints_only:
+        arguments.append("--waypoints-only")
     exec_enrolled("realtime-audio", arguments, env)
 
 
@@ -322,7 +324,9 @@ def parser():
     realtime.add_argument("--source", default="phone", choices=("phone", "pocket3", "pocket4"))
     realtime.add_argument("--api-key-file", type=Path)
     realtime.add_argument("--voice", help="Doubao voice ID")
-    realtime.add_argument("--observe-only", action="store_true", help="enable audio and video with no actuation tools")
+    realtime_mode = realtime.add_mutually_exclusive_group()
+    realtime_mode.add_argument("--observe-only", action="store_true", help="enable audio and video with no actuation tools")
+    realtime_mode.add_argument("--waypoints-only", action="store_true", help="preview LightNav waypoints without motion")
     netnav = commands.add_parser("netnav", help="run an independent NetNav motion")
     netnav_actions = netnav.add_subparsers(dest="operation", required=True)
     turn = netnav_actions.add_parser("turn", help="turn by a signed angle, positive to the left")

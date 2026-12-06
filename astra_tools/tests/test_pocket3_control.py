@@ -124,6 +124,52 @@ class Pocket3ControllerTests(unittest.TestCase):
         self.assertFalse(result["zoom_ratio_calibrated"])
         self.assert_json_safe(result)
 
+    def test_frame_pose_comes_from_capture_bracket_and_keeps_signed_angles(self):
+        before = time.time_ns() - 500_000_000
+        after = before + 100_000_000
+        self.receive(message(stamp_ns=before, pan_rad=math.radians(20), tilt_rad=math.radians(4)))
+        self.receive(message(stamp_ns=after, pan_rad=math.radians(20.4), tilt_rad=math.radians(4.2)))
+        self.receive(message(stamp_ns=after + 100_000_000, pan_rad=math.radians(-15)))
+        pose = self.controller.gimbal_at(before + 50_000_000)
+        self.assertAlmostEqual(pose["pan_deg"], -20.2)
+        self.assertAlmostEqual(pose["tilt_deg"], 4.1)
+        self.assertEqual(pose["zoom_ratio"], 1.2)
+        self.assertEqual((pose["gimbal_sample_before_ns"], pose["gimbal_sample_after_ns"]), (before, after))
+        self.assertEqual(self.controller.state()["pan_deg"], 15)
+        self.assert_json_safe(pose)
+
+    def test_navigation_mount_alignment_must_be_explicit_and_finite(self):
+        for configured, expected in (("", None), ("NaN", None), ("0", 0.0), ("-12.3", -12.3)):
+            with self.subTest(configured=configured), patch.dict(control.os.environ,
+                                                                 {"POCKET3_NAV_MOUNT_YAW_DEG": configured}):
+                controller = control.Pocket3Controller(FakeNode(), settings())
+                before = time.time_ns() - 500_000_000
+                controller._state_cb(message(stamp_ns=before))
+                controller._state_cb(message(stamp_ns=before + 100_000_000))
+                self.assertEqual(controller.gimbal_at(before + 50_000_000)["mount_yaw_deg"], expected)
+
+    def test_motion_and_large_or_missing_brackets_do_not_get_a_frame_pose(self):
+        before = time.time_ns() - 750_000_000
+        first = before + 100_000_000
+        second = first + 300_000_000
+        self.receive(message(stamp_ns=before, pan_rad=0.0))
+        self.receive(message(stamp_ns=first, pan_rad=math.radians(10)))
+        self.receive(message(stamp_ns=second, pan_rad=math.radians(10)))
+        for stamp in (before - 50_000_000, before + 50_000_000,
+                      first + 100_000_000, second + 50_000_000):
+            with self.subTest(stamp=stamp):
+                self.assertIsNone(self.controller.gimbal_at(stamp))
+
+    def test_device_loss_invalidates_history_and_duplicate_stamps_do_not_bracket(self):
+        before = time.time_ns() - 500_000_000
+        after = before + 100_000_000
+        self.receive(message(stamp_ns=before))
+        self.receive(message(stamp_ns=before, connected=False))
+        self.receive(message(stamp_ns=after))
+        self.receive(message(stamp_ns=after))
+        self.assertIsNone(self.controller.gimbal_at(before + 50_000_000))
+        self.assertIsNone(self.controller.gimbal_at(after))
+
     def test_old_missing_and_future_source_stamps_cannot_look_fresh_after_receipt(self):
         for stamp in (0, time.time_ns() - 3000000000, time.time_ns() + 3000000000):
             with self.subTest(stamp=stamp):

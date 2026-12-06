@@ -1,6 +1,7 @@
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import os
 import threading
 import time
@@ -20,13 +21,14 @@ ENDPOINT = bridge_endpoint()
 
 MOTION_WRITES = frozenset({"lightnav_navigate", "lightnav_stop", "netnav_navigate", "netnav_turn"})
 MOTION_OPS = MOTION_WRITES | {"lightnav_status", "lightnav_query"}
+PREVIEW_OP = "netnav_preview"
 GIMBAL_WRITE = "pocket_set_view"
 LEGACY_GIMBAL_WRITE = "pocket4_set_view"
 GIMBAL_WRITES = frozenset({GIMBAL_WRITE, LEGACY_GIMBAL_WRITE})
 CAMERA_READS = frozenset(RGB_FRAME_SOURCES) | {"pocket3_state", "pocket4_state"}
 CACHE_READS = CAMERA_READS | {"snapshot"}
 CACHE_READ_OPS = frozenset({"capabilities", "lightnav_status", "archive_information"})
-JSON_REQUEST_OPS = MOTION_OPS | CACHE_READ_OPS | CACHE_READS | GIMBAL_WRITES
+JSON_REQUEST_OPS = MOTION_OPS | CACHE_READ_OPS | CACHE_READS | GIMBAL_WRITES | {PREVIEW_OP}
 LOGGED_OPS = MOTION_WRITES | CAMERA_READS | {"archive_information"} | GIMBAL_WRITES
 TASK_LOGGED_OPS = LOGGED_OPS | {"lightnav_status", "lightnav_query", "snapshot"}
 _TASK_FIELDS = ("task_id", "task_started_at_ns", "owner_id", "source", "call_id")
@@ -154,6 +156,10 @@ def _logged_result(operation, response):
     heading = response.get("view_heading")
     if isinstance(heading, dict):
         result["view_heading"] = _metadata(heading, ("body_bearing_deg",))
+    pose = response.get("view_pose")
+    if isinstance(pose, dict):
+        result["view_pose"] = _metadata(pose, ("capture_stamp_ns", "body_yaw_deg", "body_pitch_deg",
+                                               "calibrated", "stamp_basis"))
     if operation == "snapshot" and isinstance(response.get("sensors"), dict):
         result["sensors"] = {sensor: _metadata(value, _CAMERA_FIELDS)
                              for sensor, value in response["sensors"].items() if isinstance(value, dict)}
@@ -171,18 +177,25 @@ def with_ingest_stamp(frame):
 def with_pocket3_heading(frame, pocket3):
     if not frame.get("ok"):
         return frame
+    capture = image_capture_stamp(frame)
+    if capture is None:
+        return frame
+    frame["stamp_basis"] = "host_video_ingest"
     try:
-        state = pocket3.state()
+        gimbal = pocket3.gimbal_at(capture)
     except Exception as exc:
-        state = {"ok": False, "error": type(exc).__name__}
-    controls = state.get("controls") if isinstance(state.get("controls"), dict) else {}
-    raw_pan = (controls.get("pan_deg") or {}).get("value")
-    pan = state.get("pan_deg", -raw_pan if isinstance(raw_pan, (int, float)) else None)
-    tilt = state.get("tilt_deg", (controls.get("tilt_deg") or {}).get("value"))
-    frame["gimbal"] = {"ok": bool(state.get("ok")), "pan_deg": pan, "tilt_deg": tilt,
-                       "zoom_ratio": state.get("zoom_ratio"), "age_ms": state.get("age_ms")}
-    if isinstance(pan, (int, float)):
-        frame["view_heading"] = {"body_bearing_deg": round(pan, 1)}
+        frame["gimbal"] = {"ok": False, "error": type(exc).__name__}
+        return frame
+    if gimbal is None:
+        frame["gimbal"] = {"ok": False, "error": "pocket3_capture_pose_unavailable"}
+    else:
+        frame["gimbal"] = {"ok": True, "capture_stamp_ns": capture, **gimbal}
+        mount_yaw = gimbal.get("mount_yaw_deg")
+        yaw = math.remainder(gimbal["pan_deg"] + (mount_yaw or 0.0), 360.0)
+        frame["view_pose"] = {"capture_stamp_ns": capture, "body_yaw_deg": yaw,
+                              "body_pitch_deg": gimbal["tilt_deg"], "calibrated": mount_yaw is not None,
+                              "stamp_basis": frame["stamp_basis"]}
+        frame["view_heading"] = {"body_bearing_deg": round(yaw, 1)}
     return frame
 
 
@@ -239,7 +252,7 @@ def dispatch_request(request, node, navigation, pocket3, cfg):
         return {"ok": True, "protocol_version": 3, "motion_backend": "lightnav",
                 "information_archive": getattr(node, "information_archive", None) is not None,
                 "decision_journal": journal_status(node)}
-    if operation in MOTION_OPS:
+    if operation in MOTION_OPS or operation == PREVIEW_OP:
         return navigation.request(payload) if navigation else {"ok": False, "error": "lightnav_unavailable"}
     if operation == "archive_information":
         archive = getattr(node, "information_archive", None)
@@ -329,6 +342,7 @@ def serve_requests(socket, executor_thread, node, navigation, pocket3, cfg, ros_
     readers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bridge-read")
     commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-command")
     gimbal = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-gimbal")
+    preview = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bridge-preview")
     pending = {}
     try:
         while ros_ok():
@@ -354,6 +368,8 @@ def serve_requests(socket, executor_thread, node, navigation, pocket3, cfg, ros_
                     pool = readers
                 elif request.operation in GIMBAL_WRITES:
                     pool = gimbal
+                elif request.operation == PREVIEW_OP:
+                    pool = preview
                 else:
                     pool = commands
                 future = pool.submit(encode_response, request, node, navigation, pocket3, cfg, received_ns)
@@ -366,6 +382,7 @@ def serve_requests(socket, executor_thread, node, navigation, pocket3, cfg, ros_
         readers.shutdown(wait=True)
         commands.shutdown(wait=True)
         gimbal.shutdown(wait=True)
+        preview.shutdown(wait=True)
 
 
 def main():

@@ -143,11 +143,14 @@ class RobotRuntime:
         tokens = observation_tokens if observation_tokens is not None else [observation_token]
         return await self._dispatch_motion("lightnav_navigate", instruction=instruction, observation_tokens=tokens)
 
-    async def netnav_submit(self, instruction, *, frame_id, jpeg_base64, camera_source, capture_stamp_ns,
-                            call_id=None):
-        return await self._dispatch_motion("netnav_navigate", instruction=instruction, frame_id=frame_id,
-                                           jpeg_base64=jpeg_base64, camera_source=camera_source,
-                                           capture_stamp_ns=capture_stamp_ns, call_id=call_id)
+    async def netnav_submit(self, instruction, *, call_id=None, **selection):
+        return await self._dispatch_motion("netnav_navigate", instruction=instruction, call_id=call_id, **selection)
+
+    async def netnav_preview(self, instruction, *, frames, call_id=None):
+        payload = {"op": "netnav_preview", "instruction": instruction, "frames": frames}
+        if call_id is not None:
+            payload["call_id"] = call_id
+        return await self.rpc(payload, timeout_ms=60_000)
 
     async def netnav_turn(self, angle_deg, *, call_id=None):
         return await self._dispatch_motion("netnav_turn", angle_deg=angle_deg, call_id=call_id)

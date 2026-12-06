@@ -1,8 +1,10 @@
 """Pocket 3 camera state and calibrated view commands for the ROS bridge."""
 from __future__ import annotations
 
+from collections import deque
 import copy
 import math
+import os
 import threading
 import time
 
@@ -28,6 +30,10 @@ _AXES = {"pan_deg": "pan", "tilt_deg": "tilt", "zoom_ratio": "zoom_raw"}
 _RAW_TO_RAD = math.pi / (180.0 * 3600.0)
 _SETTLE_WINDOW_NS = 180_000_000
 _SETTLE_POLL_S = 0.03
+_POSE_HISTORY_SIZE = 256
+_POSE_MAX_SKEW_NS = 180_000_000
+_POSE_STABLE_DEG = 0.5
+_POSE_WAIT_S = 0.15
 
 
 def _degrees(value):
@@ -38,11 +44,20 @@ def _degrees(value):
     return None if result is None else round(result, 12)
 
 
+def _navigation_mount_yaw():
+    configured = os.getenv("POCKET3_NAV_MOUNT_YAW_DEG")
+    try:
+        return _finite(float(configured)) if configured is not None else None
+    except ValueError:
+        return None
+
+
 class Pocket3Controller:
     def __init__(self, node, cfg):
         self.node = node
         self.topic = cfg.pocket3_state_topic
         self.freshness_ms = float(cfg.pocket3_state_freshness_ms)
+        self._navigation_mount_yaw = _navigation_mount_yaw()
         self._calibration = {}
         for axis, default_sign in (("pan", -1), ("tilt", 1)):
             sign = _finite(getattr(cfg, f"pocket3_{axis}_sign", default_sign))
@@ -50,6 +65,8 @@ class Pocket3Controller:
             if sign in (-1, 1) and zero is not None:
                 self._calibration[axis + "_deg"] = (sign, zero)
         self._lock = threading.Lock()
+        self._pose_changed = threading.Condition(self._lock)
+        self._pose_history = deque(maxlen=_POSE_HISTORY_SIZE)
         self._record = None
         self._subscription = None
         self._view_client = None
@@ -102,8 +119,67 @@ class Pocket3Controller:
             # A malformed new sample invalidates the cache rather than extending an old one.
             record = {"receive_time_ns": received, "stamp_ns": 0,
                       "error": "Invalid Pocket 3 state message: " + str(exc)}
-        with self._lock:
+        with self._pose_changed:
             self._record = record
+            self._record_pose(record)
+
+    def _record_pose(self, record):
+        stamp = record["stamp_ns"]
+        if (not record.get("stamp_shape_valid") or stamp <= 0 or record.get("timestamp_source") != "host_receive"
+                or not record.get("connected") or not record.get("valid")
+                or not record.get("pan_valid") or not record.get("tilt_valid") or len(self._calibration) != 2):
+            if self._pose_history:
+                self._pose_history.clear()
+                self._pose_changed.notify_all()
+            return
+        if self._pose_history:
+            last_stamp = self._pose_history[-1][0]
+            if stamp == last_stamp:
+                return
+            if stamp < last_stamp:
+                self._pose_history.clear()
+        pan = self._view_angle("pan_deg", _degrees(record["pan_rad"]))
+        tilt = self._view_angle("tilt_deg", _degrees(record["tilt_rad"]))
+        if pan is None or tilt is None:
+            self._pose_history.clear()
+        else:
+            zoom = record["zoom_raw"] if record.get("zoom_valid") else None
+            self._pose_history.append((stamp, pan, tilt, None if zoom is None else zoom / 100.0))
+        self._pose_changed.notify_all()
+
+    def gimbal_at(self, capture_stamp_ns):
+        """Approximate the capture-time pose only across stable host-timestamped samples."""
+        if type(capture_stamp_ns) is not int or capture_stamp_ns <= 0 or self._closed or self._error:
+            return None
+        deadline = time.monotonic() + _POSE_WAIT_S
+        with self._pose_changed:
+            while not self._pose_history or self._pose_history[-1][0] <= capture_stamp_ns:
+                if self._closed or not 0 <= time.time_ns() - capture_stamp_ns <= _POSE_MAX_SKEW_NS:
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._pose_changed.wait(remaining)
+            after = self._pose_history[-1]
+            for before in reversed(self._pose_history):
+                if before[0] <= capture_stamp_ns:
+                    break
+                after = before
+            else:
+                return None
+        before_ns, pan_before, tilt_before, zoom_before = before
+        after_ns, pan_after, tilt_after, zoom_after = after
+        if after_ns - before_ns > _POSE_MAX_SKEW_NS:
+            return None
+        pan_delta = math.remainder(pan_after - pan_before, 360.0)
+        tilt_delta = tilt_after - tilt_before
+        if max(abs(pan_delta), abs(tilt_delta)) > _POSE_STABLE_DEG:
+            return None
+        weight = (capture_stamp_ns - before_ns) / (after_ns - before_ns)
+        return {"pan_deg": pan_before + weight * pan_delta, "tilt_deg": tilt_before + weight * tilt_delta,
+                "zoom_ratio": zoom_before if zoom_before == zoom_after else None,
+                "mount_yaw_deg": self._navigation_mount_yaw,
+                "gimbal_sample_before_ns": before_ns, "gimbal_sample_after_ns": after_ns}
 
     def state(self) -> dict:
         with self._lock:
@@ -346,7 +422,10 @@ class Pocket3Controller:
         return minimum is not None and maximum is not None and step is not None and minimum <= maximum and step > 0
 
     def close(self):
-        self._closed = True
+        with self._pose_changed:
+            self._closed = True
+            self._pose_history.clear()
+            self._pose_changed.notify_all()
         subscription, self._subscription = self._subscription, None
         if subscription is not None:
             try:

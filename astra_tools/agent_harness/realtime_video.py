@@ -26,6 +26,7 @@ class VideoFrame:
     capture_stamp_ns: int
     jpeg_base64: str
     sha256: str
+    view_pose: dict | None = None
 
 
 async def _sample(runtime, source):
@@ -46,7 +47,8 @@ async def _sample(runtime, source):
     if len(jpeg) > MAX_JPEG_BYTES or not jpeg.startswith(b"\xff\xd8"):
         return None
     return {"source": source, "stamp_ns": stamp_ns, "capture_stamp_ns": capture_stamp_ns,
-            "jpeg_base64": encoded, "sha256": hashlib.sha256(jpeg).hexdigest()}
+            "jpeg_base64": encoded, "sha256": hashlib.sha256(jpeg).hexdigest(),
+            "view_pose": metadata.get("view_pose")}
 
 
 async def _worker():
