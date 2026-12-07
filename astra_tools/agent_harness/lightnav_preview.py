@@ -104,19 +104,24 @@ class PreviewRounds:
             return
 
 
-def motor_graph(node, tracker, namespace):
+def motor_graph(node, tracker, namespace, node_not_found):
     # Restrict the assertion to the two nodes created by this invocation. Unrelated
     # production publishers may coexist on the same ROS domain.
     publishers = {}
     for name in (node.get_name(), tracker):
-        publishers[name] = sorted(topic for topic, _ in node.get_publisher_names_and_types_by_node(name, "/"))
+        try:
+            topics = node.get_publisher_names_and_types_by_node(name, "/")
+        except node_not_found:
+            # Foxy can match DDS endpoints before it has discovered their ROS node.
+            topics = ()
+        publishers[name] = sorted(topic for topic, _ in topics)
     forbidden = {"/g1/cmd_vel_ori", "/lightnav/trajectory", namespace + "/unexpected_motor_command"}
     unsafe = [topic for topics in publishers.values() for topic in topics if topic in forbidden]
     if unsafe:
         raise RuntimeError("unexpected publisher in preview graph: " + ", ".join(unsafe))
     if (namespace + "/status" not in publishers[tracker] or
             namespace + "/trajectory" not in publishers[node.get_name()]):
-        raise RuntimeError("ROS graph has not discovered both private preview publishers")
+        return None
     return dict(preview_motor_publishers=len(unsafe), publishers=publishers,
                 domain_cmd_vel_ori_publishers=node.count_publishers("/g1/cmd_vel_ori"))
 
@@ -168,6 +173,7 @@ def preview(instruction, limit, root, source="phone"):
     import rclpy
     from ament_index_python.packages import get_package_prefix
     from rclpy.executors import SingleThreadedExecutor
+    from rclpy.impl.implementation_singleton import rclpy_implementation
 
     token = uuid.uuid4().hex
     namespace = "/lightnav/preview/p" + token
@@ -198,16 +204,18 @@ def preview(instruction, limit, root, source="phone"):
             if proc.poll() is not None:
                 raise RuntimeError("preview tracker exited with code %d" % proc.returncode)
             if time.monotonic() >= deadline:
-                raise RuntimeError("private tracker or timestamped Point-LIO history unavailable: " +
+                raise RuntimeError("private ROS graph, tracker, or timestamped Point-LIO history unavailable: " +
                                    json.dumps(dict(history_ns=receipts.history, camera=camera.copy(),
                                                    odometry_publishers=node.count_publishers("/Odometry_to_base_link"),
                                                    health_publishers=node.count_publishers("/g1/localization/status"))))
             with receipts.changed:
                 start, end = receipts.history
-                if start > 0 and end > start and bridge.cancel.service_is_ready() and bridge.trajectory.get_subscription_count() == 1:
-                    break
-                receipts.changed.wait(.1)
-        graph = motor_graph(node, tracker_name, namespace)
+            graph = motor_graph(node, tracker_name, namespace, rclpy_implementation.NodeNameNonExistentError)
+            if (graph is not None and start > 0 and end > start and bridge.cancel.service_is_ready() and
+                    bridge.trajectory.get_subscription_count() == 1):
+                break
+            with receipts.changed:
+                receipts.changed.wait(min(.1, max(0, deadline - time.monotonic())))
         submit = bridge.request(dict(op="lightnav_navigate", owner_id=token, instruction=instruction,
                                      camera_source=source, source="lightnav_preview"))
         if not submit.get("accepted"):

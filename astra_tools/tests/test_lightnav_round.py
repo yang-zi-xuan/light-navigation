@@ -81,13 +81,23 @@ class RoundTest(TestCase):
         self.assertFalse(final.is_alive())
 
     def test_preview_requires_an_isolated_graph_before_navigation(self):
-        topics = {"tracker":[("/isolated/status", [])], "preview":[("/isolated/trajectory", [])]}
+        topics = {"preview":[("/isolated/trajectory", [])]}
         node = SimpleNamespace(get_name=lambda:"preview", count_publishers=lambda topic:1,
                                get_publisher_names_and_types_by_node=lambda name, namespace:topics[name])
-        self.assertEqual(motor_graph(node, "tracker", "/isolated")["preview_motor_publishers"], 0)
-        topics["tracker"].append(("/g1/cmd_vel_ori", []))
-        with self.assertRaisesRegex(RuntimeError, "unexpected publisher"):
-            motor_graph(node, "tracker", "/isolated")
+        check = lambda: motor_graph(node, "tracker", "/isolated", KeyError)
+        self.assertIsNone(check())  # ROS has not discovered the tracking node.
+        topics["tracker"] = [("/rosout", [])]
+        self.assertIsNone(check())  # Its status publisher is still missing.
+        topics["tracker"].append(("/isolated/status", []))
+        self.assertEqual(check()["preview_motor_publishers"], 0)
+
+    def test_preview_rejects_motor_publisher_even_when_other_node_is_undiscovered(self):
+        for unsafe in ("/g1/cmd_vel_ori", "/lightnav/trajectory", "/isolated/unexpected_motor_command"):
+            topics = {"tracker":[(unsafe, [])]}
+            node = SimpleNamespace(get_name=lambda:"preview",
+                                   get_publisher_names_and_types_by_node=lambda name, namespace:topics[name])
+            with self.subTest(unsafe=unsafe), self.assertRaisesRegex(RuntimeError, "unexpected publisher"):
+                motor_graph(node, "tracker", "/isolated", KeyError)
 
     def test_absent_or_wrong_geometry_leaves_scene_unmarked(self):
         for p in (None, dict(self.points, frame_size=[64,32]),
