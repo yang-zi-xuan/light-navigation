@@ -1,4 +1,4 @@
-"""Run a camera-selected LightNav episode against a private, motorless Point-LIO tracker."""
+"""Run LightNav with a selected camera and odometry source on a private, motorless tracker."""
 import argparse
 from collections import OrderedDict
 import hashlib
@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 
+from .lightnav import ODOMETRY_SOURCES, configured_odometry_source
 from .lightnav_ros import LightNavRosBridge
 from .lightnav_round import RoundArchive
 
@@ -92,16 +93,12 @@ class TrackerReceipts:
 
 
 class PreviewBridge(LightNavRosBridge):
-    def __init__(self, node, rounds, receipts):
+    def __init__(self, node, rounds, receipts, odometry_source):
         self.receipts = receipts
-        super().__init__(node, preview=True, archive=rounds)
+        super().__init__(node, preview=True, archive=rounds, odometry_source=odometry_source)
 
-    def on_tracker_status(self, message):
-        super().on_tracker_status(message)
-        try:
-            value = json.loads(message.data)
-        except (ValueError, TypeError):
-            return
+    def on_tracker_report(self, value):
+        super().on_tracker_report(value)
         self.receipts.observe(value)
 
 
@@ -216,7 +213,7 @@ def attach_camera(node, bridge, source):
     return stats
 
 
-def preview(instruction, limit, root, source="phone"):
+def preview(instruction, limit, root, source="phone", odometry_source=None):
     # Import the camera codec before rclpy on JetPack/Foxy (libgomp static TLS).
     from . import ros_subscribers
     import rclpy
@@ -224,13 +221,15 @@ def preview(instruction, limit, root, source="phone"):
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.impl.implementation_singleton import rclpy_implementation
 
+    odometry_source = configured_odometry_source(odometry_source)
     token = uuid.uuid4().hex
     namespace = "/lightnav/preview/p" + token
     tracker_name = "preview_tracker_" + token
     remaps = []
     for suffix in ("trajectory", "status", "cancel"):
         remaps.extend(("-r", "/lightnav/preview/{0}:={1}/{0}".format(suffix, namespace)))
-    tracker_args = ["--ros-args", "-p", "preview:=true", "-r", "__node:=" + tracker_name,
+    tracker_args = ["--ros-args", "-p", "preview:=true", "-p", "odometry_source:=" + odometry_source,
+                    "-r", "__node:=" + tracker_name,
                     "-r", "/g1/cmd_vel_ori:=" + namespace + "/unexpected_motor_command", *remaps]
     exe = Path(get_package_prefix("mpc_tracking")) / "lib/mpc_tracking/forward_path_tracking"
     rclpy.init(args=[])
@@ -242,7 +241,7 @@ def preview(instruction, limit, root, source="phone"):
     receipts = TrackerReceipts()
     bridge = proc = worker = request = None
     try:
-        bridge = PreviewBridge(node, rounds, receipts)
+        bridge = PreviewBridge(node, rounds, receipts, odometry_source)
         camera = attach_camera(node, bridge, source)
         proc = subprocess.Popen([str(exe), *tracker_args])
         worker = threading.Thread(target=executor.spin, daemon=True)
@@ -252,10 +251,12 @@ def preview(instruction, limit, root, source="phone"):
             if proc.poll() is not None:
                 raise RuntimeError("preview tracker exited with code %d" % proc.returncode)
             if time.monotonic() >= deadline:
-                raise RuntimeError("private ROS graph, tracker, or timestamped Point-LIO history unavailable: " +
-                                   json.dumps(dict(history_ns=receipts.history, camera=camera.copy(),
-                                                   odometry_publishers=node.count_publishers("/Odometry_to_base_link"),
-                                                   health_publishers=node.count_publishers("/g1/localization/status"))))
+                topics = (("/Odometry_to_base_link", "/g1/localization/status") if odometry_source == "lidar"
+                          else ("/g1/body_odom/tracking",))
+                raise RuntimeError("private ROS graph, tracker, or timestamped odometry unavailable: " +
+                                   json.dumps(dict(odometry_source=odometry_source, history_ns=receipts.history,
+                                                   camera=camera.copy(),
+                                                   publishers={t: node.count_publishers(t) for t in topics})))
             with receipts.changed:
                 ready = receipts.ready
             graph = motor_graph(node, tracker_name, namespace, rclpy_implementation.NodeNameNonExistentError)
@@ -282,7 +283,8 @@ def preview(instruction, limit, root, source="phone"):
                             "interrupted", "execution_failed", "stop_unconfirmed", "stopped", "superseded") or
                             time.monotonic() >= deadline):
                         status = bridge.request(dict(op="lightnav_status", owner_id=token))
-                        details = dict(camera=camera.copy(), camera_publishers=node.count_publishers(camera["topic"]),
+                        details = dict(odometry_source=odometry_source, camera=camera.copy(),
+                                       camera_publishers=node.count_publishers(camera["topic"]),
                                        frame_sync=status.get("frame_sync"), history_ns=receipts.history,
                                        inference_phase=status.get("inference_phase"),
                                        tracker_exit_code=proc.poll(), request=state)
@@ -346,11 +348,12 @@ def main():
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--source", choices=("phone", "insta360"), default="phone")
+    parser.add_argument("--odometry-source", choices=ODOMETRY_SOURCES)
     args = parser.parse_args()
     instruction = (args.instruction or input("lightnav preview> ")).strip()
     if not instruction or (args.rounds is not None and args.rounds < 1):
         parser.error("a nonempty instruction and positive round count are required")
-    preview(instruction, args.rounds, args.output, args.source)
+    preview(instruction, args.rounds, args.output, args.source, args.odometry_source)
 
 
 if __name__ == "__main__":

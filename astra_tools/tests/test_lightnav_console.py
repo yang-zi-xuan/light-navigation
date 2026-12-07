@@ -84,8 +84,9 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
             for request_id in ("resume", "cancel"):
                 notices.track(request_id, "走到门口")
                 for state in ("waiting_localization", "waiting_localization", "waiting_frame", "submitted"):
-                    notices.observe(request_id, dict(ok=True, request_id=request_id, state=state))
+                    notices.observe(request_id, dict(ok=True, request_id=request_id, state=state, odometry_source="body"))
             self.assertEqual(len(messages), 2)
+            self.assertIn("等待机身里程计恢复", messages[0])
             notices.observe("cancel", dict(ok=True, request_id="cancel", state="stopped", reason="manual_takeover"))
             for request_id in ("cancel", "resume", "resume"):
                 notices.observe(request_id, dict(ok=True, request_id=request_id, state="tracking"))

@@ -82,13 +82,13 @@ JSONL 日志由后台线程写入。用 `call_id` 关联工具调用和桥接回
 
 ## 闭环执行、预览和停止
 
-`./astra start` 启动相机、Point-LIO 与工具桥。通过 `./astra status` 查看服务，通过 `./astra lightnav --preview --rounds 4` 在专用话题上运行无电机输出预览。交互提示接收一条完整指令。指定 `--instruction` 可直接送入文本，`--output PATH` 可保存该次预览的任务目录树。
+`./astra start` 启动相机、已配置的定位服务与工具桥。通过 `./astra status` 查看服务，通过 `./astra lightnav --preview --rounds 4` 在专用话题上运行无电机输出预览。交互提示接收一条完整指令。指定 `--instruction` 可直接送入文本，`--output PATH` 可保存该次预览的任务目录树。
 
-正式终端和预览均接受 `--source phone` 或 `--source insta360`。全景使用 `./astra insta360 video start` 的连续拼接输出。终端内的 `/source` 显示下一条任务选用的相机，`/source insta360` 和 `/source phone` 改变下一次提交的来源。每个任务固定相机和模型投影方式。当前安装的全景中心已对准机身前方。全景按 G1 收到相机压缩帧的时间对齐雷达位姿，USB 传输引入的延迟会影响运动时的对齐精度。
+正式终端和预览均接受 `--source phone` 或 `--source insta360`。全景使用 `./astra insta360 video start` 的连续拼接输出。终端内的 `/source` 显示下一条任务选用的相机，`/source insta360` 和 `/source phone` 改变下一次提交的来源。每个任务固定相机和模型投影方式。当前安装的全景中心已对准机身前方。全景按 G1 收到相机压缩帧的时间对齐所选里程计的位姿，USB 传输引入的延迟会影响运动时的对齐精度。
 
 真机行走由现场操作员分别启用 `./astra control --actuate` 和 `./astra motion start --actuate`。
-执行器按拍照时间匹配雷达里程计，将累计航点投影到连续定位坐标系，新回包在控制周期整条接替。显式停止或手柄接管清空任务。用 `./astra motion shutdown` 退出执行器。
+执行器按拍照时间匹配所选里程计，将累计航点投影到连续定位坐标系，新回包在控制周期整条接替。显式停止或手柄接管清空任务。用 `./astra motion shutdown` 退出执行器。
 
-雷达位姿跳变、定位中断或 Point-LIO 重启时，执行器清空旧轨迹并发零速。终端显示“等待雷达定位恢复”时，原请求 ID、指令和相机选择仍有效。定位恢复后，LightNav 自动用新的相机画面重新规划；跟踪器接入新轨迹后，终端会提示恢复。等待期间同样可以用 `/stop` 或手柄结束任务。
+所选里程计位姿跳变、定位中断或估计器重启时，执行器清空旧轨迹并发零速。终端提示等待定位恢复时，原请求 ID、指令和相机选择仍有效。定位恢复后，LightNav 自动用新的相机画面重新规划；跟踪器接入新轨迹后，终端会提示恢复。等待期间同样可以用 `/stop` 或手柄结束任务。
 
-定位读取 MID-360 点云、雷达 IMU 和经腰部三轴运动学换算的机身速度观测。`/g1/body_odom/lio_velocity` 在雷达 IMU 坐标系表达速度并携带协方差。`./astra status` 显示定位状态、机身辅助统计和手机采集时钟。
+`./astra odometry status` 查看当前来源。导航任务结束且执行器已退出后，使用 `./astra odometry set body` 或 `./astra odometry set lidar` 切换。雷达模式使用 MID-360 点云、雷达 IMU 和 `/g1/body_odom/lio_velocity` 提供的机身速度辅助观测。机身模式独立使用骨盆 IMU、腿部关节和足底支撑估计，根据腰部关节姿态将结果换算到 `g1_base_link`。两种模式分别维护自己的局部坐标系。

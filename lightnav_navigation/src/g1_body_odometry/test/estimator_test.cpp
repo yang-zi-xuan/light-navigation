@@ -416,6 +416,30 @@ void constant_imu_input() {
   check(result.position.norm() < 1e-9, "Constant IMU payload created displacement");
 }
 
+void navigation_base_kinematics() {
+  Estimate pelvis;
+  pelvis.position = Vec3{1., 2., 3.};
+  pelvis.orientation = Eigen::AngleAxisd(0.5, Vec3::UnitZ());
+  const LidarMount mount{Eigen::AngleAxisd(kPi, Vec3::UnitX()).toRotationMatrix(), {0., 0., 0.30}};
+  const std::array<double, 3> joints{0.4, -0.12, 0.18};
+  const std::array<double, 3> rates{0.7, -0.2, 0.3};
+  const auto base = mounted_frame_state(pelvis, joints, rates, mount);
+  auto displaced = joints;
+  const double dt = 1e-6;
+  for (std::size_t i = 0; i < 3; ++i) displaced[i] += dt * rates[i];
+  const auto next = mounted_frame_state(pelvis, displaced, rates, mount);
+  const Vec3 derivative = (next.position - base.position) / dt;
+  check((derivative - base.orientation * base.linear).norm() < 1e-6,
+        "Base twist must include the moving waist and its lever arm");
+  const Eigen::AngleAxisd rotation_difference(base.orientation.conjugate() * next.orientation);
+  check((rotation_difference.axis() * (rotation_difference.angle()/dt) - base.angular).norm() < 1e-6,
+        "Base yaw/rotation must follow all three waist joints");
+  const auto lidar = mounted_frame_state(pelvis, joints, rates, {Mat3::Identity(), Vec3::Zero()});
+  check((base.position + base.orientation * mount.translation - lidar.position).norm() < 1e-10 &&
+        (base.orientation * Quat(mount.rotation)).angularDistance(lidar.orientation) < 1e-10,
+        "Body tracking must express the same base_link as lidar tracking");
+}
+
 void lio_imu_velocity_kinematics() {
   Estimate est;
   est.attitude_valid = true;
@@ -508,6 +532,7 @@ int main() {
     {"inertial bridge expiration", bridge_expiration},
     {"constant IMU payload with fresh timestamps", constant_imu_input},
     {"waist-compensated LIO IMU velocity kinematics", lio_imu_velocity_kinematics},
+    {"navigation base pose and twist through moving waist", navigation_base_kinematics},
     {"core CPU timing", measure_core},
   };
   int failures = 0;

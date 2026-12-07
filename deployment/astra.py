@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Astra deployment and lifecycle entry point for G1."""
 import argparse
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,8 @@ import subprocess
 import sys
 import time
 
-from configuration import (BRIDGE, INSTA_CAPTURE, INSTA_OUTPUTS, LOCALIZATION, MARKER, MCP_NAMES, POCKET,
+from configuration import (BODY_ODOMETRY, BRIDGE, INSTA_CAPTURE, INSTA_OUTPUTS, LOCALIZATION, MARKER, MCP_NAMES,
+                           ODOMETRY_SOURCES, POCKET,
                            PROFILES, ROOT, SENSORS, TOOLS, UNITS,
                            VOICE, config_home, generated_files, new_deployment,
                            parse_deployment, read_deployment, select_profile, state_path, write_atomic)
@@ -63,12 +65,18 @@ def install(args):
     profile = select_profile(args.profile, verify=not args.render_only)
     if args.output_dir and not args.render_only:
         raise ValueError("--output-dir requires --render-only")
+    source = args.odometry_source
+    if source is None and not args.render_only and state_path().is_file():
+        previous = json.loads(state_path().read_text(encoding="utf-8"))
+        if previous.get("profile") == profile:
+            source = previous.get("odometry_source")
     setup = new_deployment(
         profile, args.ros_domain, args.lightnav_env, args.mcp_python, ros_python=args.ros_python,
         robot_interfaces_setup=args.robot_interfaces_setup, sensor_setup=args.sensor_setup,
         navigation_setup=args.navigation_setup, dds_setup=args.dds_setup, dds_config=args.dds_config,
         voice_socket=args.voice_socket, voice=args.with_voice, pocket3=args.pocket3, pocket4=args.pocket4,
         doubao_api_key_file=args.doubao_api_key_file,
+        odometry_source=source or "lidar",
     )
     output = (args.output_dir or ROOT / ".runtime/astra-render").resolve() if args.render_only else None
     files = generated_files(setup, output)
@@ -156,8 +164,10 @@ def start(setup, voice):
     if voice and not setup.voice_enabled:
         raise ValueError("Astra voice is not installed; rerun install with --with-voice")
     check_capture_environment(setup)
+    if setup.odometry_source == "body" and active(LOCALIZATION):
+        unit_ctl("stop", LOCALIZATION)
     start_units("restart", SENSORS, *((POCKET,) if setup.pocket_camera else ()), BRIDGE)
-    start_units("restart", LOCALIZATION)
+    start_units("restart", BODY_ODOMETRY, *((LOCALIZATION,) if setup.odometry_source == "lidar" else ()))
     if voice:
         unit_ctl("restart", VOICE)
 
@@ -190,6 +200,68 @@ def camera_command(setup, component, operation, mode=None):
 
 def native(setup, *args, check=True):
     return run(["/bin/bash", FUSION, *args], env=setup.environment(), check=check).returncode
+
+
+def odometry_lock(exclusive):
+    """Serialize source changes with new previews, executor startups and each other."""
+    import fcntl
+    directory = Path.home() / ".cache/g1-debug-locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    lock = (directory / "odometry-source.lock").open("a")
+    try:
+        fcntl.flock(lock, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        os.set_inheritable(lock.fileno(), True)  # private preview continues via exec()
+    except BlockingIOError as exc:
+        lock.close()
+        raise ValueError("里程计来源正在使用或切换。请结束预览，并用 ./astra motion shutdown 退出导航执行器") from exc
+    except BaseException:
+        lock.close()
+        raise
+    return lock
+
+
+def check_odometry_idle(setup, bridge_active):
+    motion = subprocess.run(["/bin/bash", str(FUSION), "lifecycle-status"], env=setup.environment(),
+                            check=True, capture_output=True, text=True, timeout=8)
+    state = json.loads(motion.stdout)
+    if state.get("phase") != "stopped" or state.get("owner_alive") or state.get("owned_pids"):
+        raise ValueError("请先运行 ./astra motion shutdown，再切换里程计来源")
+    if bridge_active:
+        query = subprocess.run([str(ROOT / "astra"), "call", "--session", "odometry-source",
+                                "navigation_status", "{}"], check=True, capture_output=True, text=True, timeout=15)
+        reply = json.loads(query.stdout)
+        if (reply.get("ok") is not True or reply.get("active_request_id") or reply.get("preview_active_request_id")
+                or reply.get("inference_phase") != "idle"):
+            raise ValueError("请先结束当前 LightNav 任务，再切换里程计来源")
+
+
+def set_odometry(setup, source):
+    if setup.odometry_source == source:
+        print(json.dumps({"odometry_source": source}))
+        return
+    previous = state_path().read_text(encoding="utf-8")
+    bridge = active(BRIDGE)
+    check_odometry_idle(setup, bridge)
+    body, lidar = active(BODY_ODOMETRY), active(LOCALIZATION)
+    updated = replace(setup, odometry_source=source)
+    try:
+        if lidar and source == "body":
+            unit_ctl("stop", LOCALIZATION)
+        write_atomic(state_path(), json.dumps(asdict(updated), ensure_ascii=False, indent=2) + "\n")
+        if body or lidar:
+            start_units("start", BODY_ODOMETRY)
+            if source == "lidar":
+                start_units("start", LOCALIZATION)
+        if bridge:
+            start_units("restart", BRIDGE)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        write_atomic(state_path(), previous)
+        unit_ctl("start" if lidar else "stop", LOCALIZATION)
+        unit_ctl("start" if body else "stop", BODY_ODOMETRY)
+        if bridge:
+            start_units("restart", BRIDGE)
+        raise
+    print(json.dumps({"odometry_source": source}))
 
 
 def voice_runtime(env):
@@ -237,11 +309,13 @@ def service(setup, component):
                       'set -e; source "$1"; source "$2"; shift 2; exec "$@"',
                       "astra", ROOT / "hiking_deploy_g1/setup_g1_foxy.sh",
                       setup.sensor_setup, *command], env)
-    elif component == "localization":
+    elif component in ("localization", "body-odometry"):
         env["CYCLONEDDS_URI"] = "file://" + setup.dds_config
+        launch = ("g1_navigation_bringup", "localization.launch.py") if component == "localization" else (
+            "g1_body_odometry", "body_odometry.launch.py")
         exec_enrolled("localization", ["/bin/bash", "-c",
-                      'set -e; source /opt/ros/foxy/setup.bash; source "$3"; source "$2"; source "$1"; exec ros2 launch g1_navigation_bringup localization.launch.py',
-                      "astra", setup.dds_setup, setup.navigation_setup, setup.robot_interfaces_setup], env)
+                      'set -e; source /opt/ros/foxy/setup.bash; source "$3"; source "$2"; source "$1"; shift 3; exec ros2 launch "$@"',
+                      "astra", setup.dds_setup, setup.navigation_setup, setup.robot_interfaces_setup, *launch], env)
     elif component == "bridge":
         exec_process(["/bin/bash", ROOT / "deployment/run_bridge.sh"], env)
     else:
@@ -274,7 +348,8 @@ def localization_status(setup):
             return
     except (OSError, subprocess.TimeoutExpired):
         pass
-    print(json.dumps({"localization": {"available": False}, "phone_timing": {"available": False}}))
+    print(json.dumps({"odometry_source": setup.odometry_source, "localization": {"available": False},
+                      "phone_timing": {"available": False}}))
 
 
 def wait_bridge(setup):
@@ -340,7 +415,7 @@ def launch_realtime(setup, args):
 def parser():
     top = argparse.ArgumentParser(description=__doc__)
     commands = top.add_subparsers(dest="command", required=True,
-                                 metavar="{build,install,start,phone,pocket,insta360,voice,status,stop,logs,control,motion,mcp,call,lightnav,realtime,cpu}")
+                                 metavar="{build,install,start,phone,pocket,insta360,voice,status,stop,logs,control,motion,odometry,mcp,call,lightnav,realtime,cpu}")
     build_parser = commands.add_parser("build", help="build the Astra ROS packages")
     build_parser.add_argument("--profile", choices=PROFILES)
     build_parser.add_argument("--voice", action="store_true", help="also build the voice speaker helper")
@@ -348,6 +423,7 @@ def parser():
     installer = commands.add_parser("install", help="generate the selected board configuration and units")
     installer.add_argument("--profile", required=True, choices=PROFILES)
     installer.add_argument("--ros-domain")
+    installer.add_argument("--odometry-source", choices=ODOMETRY_SOURCES)
     installer.add_argument("--lightnav-env", type=Path)
     installer.add_argument("--mcp-python", type=Path)
     for option in ("--ros-python", "--robot-interfaces-setup", "--sensor-setup",
@@ -391,6 +467,10 @@ def parser():
     motion_start.add_argument("--pocket4", action="store_true")
     for name in ("pause", "resume", "shutdown", "status"):
         actions.add_parser(name)
+    odometry = commands.add_parser("odometry", help="show or select the navigation odometry source")
+    odometry_actions = odometry.add_subparsers(dest="operation")
+    odometry_actions.add_parser("status")
+    odometry_actions.add_parser("set").add_argument("source", choices=ODOMETRY_SOURCES)
     mcp = commands.add_parser("mcp")
     mcp.add_argument("server", choices=(*MCP_NAMES, "archive"))
     commands.add_parser("call", help="run one JSON navigation tool call using a durable session")
@@ -412,17 +492,18 @@ def parser():
     cpu_actions = cpu.add_subparsers(dest="operation", required=True)
     cpu_status = cpu_actions.add_parser("status", help="show CPU usage for each online core and scheduling roles")
     cpu_status.add_argument("--sample-seconds", type=float, default=1.0)
-    for name in ("_service", "_wait-bridge"):
+    for name in ("_service", "_wait-bridge", "_lidar-selected"):
         internal = commands.add_parser(name)
         internal.add_argument("--state-file", type=Path, required=True)
         if name == "_service":
-            internal.add_argument("component", choices=("sensors", "bridge", "localization", "voice", "pocket",
+            internal.add_argument("component", choices=("sensors", "bridge", "localization", "body-odometry", "voice", "pocket",
                                                        "insta360-capture", "insta360-image", "insta360-video"))
     return top
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    lock = None
     try:
         if argv[:1] == ["call"]:
             setup = read_deployment()
@@ -440,6 +521,11 @@ def main(argv=None):
             exec_process(["/usr/bin/python3", ROOT / "operations/cpu_scheduler/scheduler.py",
                           "status", "--sample-seconds", str(args.sample_seconds)], os.environ)
             return 0
+        change = args.command == "odometry" and args.operation == "set"
+        private_preview = (args.command == "lightnav" and args.preview) or (
+            args.command == "realtime" and args.waypoints_only)
+        if change or private_preview or args.command == "start" or (args.command == "motion" and args.operation == "start"):
+            lock = odometry_lock(change)
         setup = read_deployment(getattr(args, "state_file", None))
         select_profile(setup.profile)
         if args.command == "start":
@@ -478,6 +564,12 @@ def main(argv=None):
                 return native(setup, "start", "--actuate", *options, check=False)
             operation = "lifecycle-status" if args.operation == "status" else args.operation
             return native(setup, operation, check=False)
+        elif args.command == "odometry":
+            if args.operation == "set":
+                set_odometry(setup, args.source)
+            else:
+                print(json.dumps({"odometry_source": setup.odometry_source,
+                                  "body_active": active(BODY_ODOMETRY), "lidar_active": active(LOCALIZATION)}))
         elif args.command == "mcp":
             launch_tool(setup, args.server)
         elif args.command == "lightnav":
@@ -489,7 +581,7 @@ def main(argv=None):
                 overlay = ROOT / "lightnav_navigation/install/setup.bash"
                 if not overlay.is_file():
                     raise ValueError("Build this release with ./astra build before preview")
-                argsv = []
+                argsv = ["--odometry-source", setup.odometry_source]
                 for flag, value in (("--rounds", args.rounds), ("--instruction", args.instruction),
                                     ("--output", args.output), ("--source", source)):
                     if value is not None:
@@ -507,13 +599,18 @@ def main(argv=None):
             service(setup, args.component)
         elif args.command == "_wait-bridge":
             wait_bridge(setup)
+        elif args.command == "_lidar-selected":
+            return 0 if setup.odometry_source == "lidar" else 1
         return 0
     except subprocess.CalledProcessError as error:
         print("Astra command failed: " + shlex.join(error.cmd), file=sys.stderr)
         return error.returncode
-    except (ImportError, OSError, TypeError, ValueError) as error:
+    except (ImportError, OSError, TypeError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"Astra: {error}", file=sys.stderr)
         return 1
+    finally:
+        if lock is not None:
+            lock.close()
 
 
 if __name__ == "__main__":

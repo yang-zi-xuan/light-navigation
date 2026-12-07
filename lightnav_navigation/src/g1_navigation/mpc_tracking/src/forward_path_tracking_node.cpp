@@ -1,6 +1,7 @@
 #include "mpc_tracking/measured_motion.hpp"
 
 #include <nav_msgs/msg/odometry.hpp>
+#include <plan_interfaces/msg/body_tracking_sample.hpp>
 #include <plan_interfaces/msg/cmd_vel_ori.hpp>
 #include <plan_interfaces/msg/light_nav_trajectory.hpp>
 #include <plan_interfaces/navigation_identity.hpp>
@@ -30,10 +31,18 @@ public:
         preview_ ? "/lightnav/preview/status" : "/g1/controller/status", 10);
     paths_ = create_subscription<Path>(preview_ ? "/lightnav/preview/trajectory" : "/lightnav/trajectory", 10,
         [this](Path::ConstSharedPtr msg) { queuePath(std::move(msg)); });
-    odometry_ = create_subscription<nav_msgs::msg::Odometry>("/Odometry_to_base_link", rclcpp::SensorDataQoS(),
-        [this](nav_msgs::msg::Odometry::ConstSharedPtr msg) { onOdom(*msg); });
-    localization_ = create_subscription<std_msgs::msg::String>("/g1/localization/status", 5,
-        [this](std_msgs::msg::String::ConstSharedPtr msg) { onLocalization(msg->data); });
+    odometry_source_ = declare_parameter<std::string>("odometry_source", "lidar");
+    if (odometry_source_ == "lidar") {
+      odometry_ = create_subscription<nav_msgs::msg::Odometry>("/Odometry_to_base_link", rclcpp::SensorDataQoS(),
+          [this](nav_msgs::msg::Odometry::ConstSharedPtr msg) { onOdom(*msg); });
+      localization_ = create_subscription<std_msgs::msg::String>("/g1/localization/status", 5,
+          [this](std_msgs::msg::String::ConstSharedPtr msg) { onLocalization(msg->data); });
+    } else if (odometry_source_ == "body") {
+      body_odometry_ = create_subscription<BodySample>("/g1/body_odom/tracking", rclcpp::SensorDataQoS(),
+          [this](BodySample::ConstSharedPtr msg) { onBodyOdometry(*msg); });
+    } else {
+      throw std::invalid_argument("odometry_source must be lidar or body");
+    }
     cancel_ = create_service<Cancel>(preview_ ? "/lightnav/preview/cancel" : "/g1/navigation/lightnav_cancel",
         [this](const std::shared_ptr<Cancel::Request> req, std::shared_ptr<Cancel::Response> resp) {
           cancelPath(*req,*resp);
@@ -44,6 +53,7 @@ public:
 private:
   friend struct ForwardNodeTestPeer;
   using Path=plan_interfaces::msg::LightNavTrajectory;
+  using BodySample=plan_interfaces::msg::BodyTrackingSample;
   using Cancel=plan_interfaces::srv::CancelLightNavTracking;
   using Pose=g1_forward::Pose;
   using Clock=std::chrono::steady_clock;
@@ -71,13 +81,7 @@ private:
     if(epoch_pos==record.npos || stamp_pos==record.npos || valid_pos==record.npos) return;
     std::int64_t epoch=0;
     const auto parsed=std::from_chars(record.data()+epoch_pos,record.data()+record.size(),epoch);
-    if(parsed.ec!=std::errc() || epoch<=0 || epoch<localization_epoch_) return;
-    const bool changed=localization_epoch_ && epoch!=localization_epoch_;
-    localization_epoch_=epoch;
-    if(changed) {
-      clearOdometry();
-      invalidate("localization_reset");
-    }
+    if(parsed.ec!=std::errc() || epoch<=0 || !acceptEpoch(epoch)) return;
     if(record.compare(valid_pos,4,"true")!=0) return;
     char *end=nullptr;
     const double seconds=std::strtod(record.c_str()+stamp_pos,&end);
@@ -90,6 +94,35 @@ private:
   void clearOdometry() {
     history_.clear(); motion_.clear(); unconfirmed_.clear(); confirmed_stamps_.clear();
   }
+  bool acceptEpoch(std::uint64_t epoch) {
+    if (!epoch || epoch < localization_epoch_) return false;
+    const bool changed = localization_epoch_ && epoch != localization_epoch_;
+    localization_epoch_ = epoch;
+    if (changed) {
+      clearOdometry();
+      invalidate("localization_reset");
+    }
+    return true;
+  }
+  void loseOdometry(const char* reason) {
+    const bool had_state = history_.latest() || tracker_.hasPath() || pending_;
+    clearOdometry();
+    if (had_state) invalidate(reason);
+  }
+  bool acceptSample(const OdomSample& sample) {
+    const auto previous_stamp = history_.lastStamp();
+    const Pose previous = previous_stamp ? history_.latest()->pose : Pose{};
+    const auto update = history_.push(sample.stamp, sample.pose);
+    if (update == g1_forward::OdomHistory::Update::Discarded) return false;
+    const bool reset = update == g1_forward::OdomHistory::Update::Reset;
+    motion_.update(reset ? 0 : previous_stamp, previous, sample.stamp, sample.pose, sample.twist);
+    if (reset) {
+      unconfirmed_.clear();
+      confirmed_stamps_.clear();
+      invalidate("localization_reset");
+    }
+    return reset;
+  }
   void matchOdometry() {
     // The LIO publishes pose and health separately on DDS. Pair using its
     // scan timestamp before admitting a pose to the current map epoch.
@@ -98,42 +131,50 @@ private:
         return std::abs(s-p->stamp)<=2000;  // double seconds to ROS nanoseconds rounding
       });
       if(match==confirmed_stamps_.end()) {++p;continue;}
-      const auto previous_stamp=history_.lastStamp();
-      const Pose previous=previous_stamp ? history_.latest()->pose : Pose{};
-      const auto update=history_.push(p->stamp,p->pose);
-      if (update!=g1_forward::OdomHistory::Update::Discarded) {
-        const bool reset=update==g1_forward::OdomHistory::Update::Reset;
-        motion_.update(reset ? 0 : previous_stamp,previous,p->stamp,p->pose,p->twist);
-      }
+      const auto sample=*p;
       confirmed_stamps_.erase(match);
       p=unconfirmed_.erase(p);
-      if(update==g1_forward::OdomHistory::Update::Reset) {
-        // push() retained only the first sample of the new segment.
-        unconfirmed_.clear();
-        confirmed_stamps_.clear();
-        invalidate("localization_reset");
-        return;
-      }
+      if (acceptSample(sample)) return;
     }
   }
   void onOdom(const nav_msgs::msg::Odometry &msg) {
     if (msg.header.frame_id!="map" || msg.child_frame_id!="g1_base_link") {
-      const bool had_samples=history_.latest()!=nullptr;
-      clearOdometry();
-      if (had_samples || tracker_.hasPath() || pending_) invalidate("localization_reset");
+      loseOdometry("localization_reset");
       return;
     }
-    const auto &p=msg.pose.pose.position;
-    const auto &q=msg.pose.pose.orientation;
-    const double norm=q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w;
-    if (!std::isfinite(norm) || norm<1e-9) return;
-    const auto ns=rclcpp::Time(msg.header.stamp).nanoseconds();
-    const double yaw=std::atan2(2.0*(q.w*q.z+q.x*q.y), norm-2.0*(q.y*q.y+q.z*q.z));
-    // Point-LIO transforms the IMU twist to the base origin and child axes.
-    const auto &twist=msg.twist.twist;
-    unconfirmed_.push_back({ns,{p.x,p.y,yaw},{twist.linear.x,twist.linear.y,twist.angular.z}});
+    auto sample = planarSample(msg.header, msg.pose.pose, msg.twist.twist);
+    if (!sample) return;
+    unconfirmed_.push_back(*sample);
     if(unconfirmed_.size()>32) unconfirmed_.pop_front();
     matchOdometry();
+  }
+  static std::optional<OdomSample> planarSample(const std_msgs::msg::Header& header,
+      const geometry_msgs::msg::Pose& pose, const geometry_msgs::msg::Twist& twist) {
+    const auto& q = pose.orientation;
+    const double norm = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+    if (!std::isfinite(norm) || norm < 1e-9 || header.stamp.sec < 0 ||
+        header.stamp.nanosec >= 1000000000u) return {};
+    const double yaw = std::atan2(2.0*(q.w*q.z+q.x*q.y), norm-2.0*(q.y*q.y+q.z*q.z));
+    return OdomSample{rclcpp::Time(header.stamp).nanoseconds(), {pose.position.x, pose.position.y, yaw},
+                      {twist.linear.x, twist.linear.y, twist.angular.z}};
+  }
+  void onBodyOdometry(const BodySample& msg) {
+    if (msg.epoch_ns > localization_epoch_) last_body_stamp_ = 0;
+    if (!acceptEpoch(msg.epoch_ns)) return;
+    if (msg.header.stamp.sec < 0 || msg.header.stamp.nanosec >= 1000000000u) {
+      loseOdometry("localization_lost");
+      return;
+    }
+    const auto stamp = rclcpp::Time(msg.header.stamp).nanoseconds();
+    if (stamp < last_body_stamp_) return;
+    last_body_stamp_ = stamp;
+    if (!msg.valid || msg.header.frame_id != "body_odom") {
+      loseOdometry("localization_lost");
+      return;
+    }
+    const auto sample = planarSample(msg.header, msg.pose, msg.twist);
+    if (sample && g1_forward::finite(sample->pose)) acceptSample(*sample);
+    else loseOdometry("localization_lost");
   }
   void resetPath(const std::string &reason) {
     tracker_.clear();
@@ -188,6 +229,7 @@ private:
     os<<"{\"session_id\":"<<std::quoted(msg.navigation_session)<<",\"request_id\":"<<std::quoted(msg.goal_id)
       <<",\"generation\":"<<msg.navigation_generation<<",\"sequence\":"<<msg.inference_sequence
       <<",\"localization_revision_ns\":"<<msg.localization_revision_ns
+      <<",\"odometry_source\":"<<std::quoted(odometry_source_)
       <<",\"reason\":"<<std::quoted(reason)<<",\"accepted\":false,\"preview\":"<<(preview_?"true":"false")
       <<",\"active_generation\":"<<id_.generation<<"}";
     std_msgs::msg::String status;
@@ -308,6 +350,7 @@ private:
       <<",\"reason\":"<<std::quoted(reason_)<<",\"capture_stamp_ns\":"<<capture_stamp_
       <<",\"odom_history_start_ns\":"<<history_.firstStamp()<<",\"odom_history_end_ns\":"<<history_.lastStamp()
       <<",\"localization_epoch_ns\":"<<localization_epoch_
+      <<",\"odometry_source\":"<<std::quoted(odometry_source_)
       <<",\"localization_revision_ns\":"<<localization_revision_ns_
       <<",\"localization_ready\":"<<(localizationReady()?"true":"false")
       <<",\"switched_at_ns\":"<<switched_at_<<",\"capture_pose\":";
@@ -338,7 +381,9 @@ private:
   g1_forward::OdomHistory history_;
   g1_forward::MotionEstimate motion_;
   std::optional<double> entry_progress_;
-  std::int64_t localization_epoch_{};
+  std::string odometry_source_;
+  std::int64_t last_body_stamp_{};
+  std::uint64_t localization_epoch_{};
   std::uint64_t localization_revision_ns_{};
   std::deque<OdomSample> unconfirmed_;
   std::deque<std::int64_t> confirmed_stamps_;
@@ -360,6 +405,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_;
   rclcpp::Subscription<Path>::SharedPtr paths_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odometry_;
+  rclcpp::Subscription<BodySample>::SharedPtr body_odometry_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr localization_;
   rclcpp::Service<Cancel>::SharedPtr cancel_;
   rclcpp::TimerBase::SharedPtr timer_;

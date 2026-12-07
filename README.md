@@ -26,7 +26,7 @@ X4 Air 的图像和视频都返回一张 2:1 等距柱状全景图。当前 G1 �
 
 ### `navigation_submit` 提交导航
 
-必填参数 `instruction` 是完整导航指令。可选参数 `source` 为 `phone`（默认，胸前手机）或 `insta360`（Insta360 连续视频的完整拼接全景）。调用格式为 `{"instruction":"完整导航指令","source":"insta360"}`。同一任务持续使用选定相机的新帧。跟踪器按帧时间与雷达位姿换算模型返回的十个相对航点。成功受理返回 `accepted` 和 `request_id`。同一会话的新任务可以接替旧任务。
+必填参数 `instruction` 是完整导航指令。可选参数 `source` 为 `phone`（默认，胸前手机）或 `insta360`（Insta360 连续视频的完整拼接全景）。调用格式为 `{"instruction":"完整导航指令","source":"insta360"}`。同一任务持续使用选定相机的新帧。跟踪器按帧时间和当前配置的里程计位姿换算模型返回的十个相对航点。成功受理返回 `accepted` 和 `request_id`。同一会话的新任务可以接替旧任务。
 
 ### `navigation_query` 查询一条请求
 

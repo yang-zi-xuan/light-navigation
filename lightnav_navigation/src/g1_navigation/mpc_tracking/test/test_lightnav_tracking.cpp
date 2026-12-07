@@ -6,8 +6,60 @@ static void check(bool value) {
   if (!value) throw std::runtime_error("tracker node regression");
 }
 struct ForwardNodeTestPeer {
+  static void runBody(ForwardPathNode& node) {
+    check(node.body_odometry_ && !node.odometry_ && !node.localization_);
+    const auto now = node.now().nanoseconds();
+    ForwardPathNode::BodySample sample;
+    sample.header.frame_id = "body_odom";
+    sample.epoch_ns = 77;
+    sample.pose.orientation.w = 1;
+    auto pose = [&](std::int64_t stamp, double x) {
+      sample.header.stamp = rclcpp::Time(stamp);
+      sample.pose.position.x = x;
+      node.onBodyOdometry(sample);
+    };
+    pose(now-150000000, 0.);
+    check(!node.localizationReady());
+    sample.valid = true;
+    pose(now-110000000, 1.);
+    pose(now-100000000, 1.01);
+    check(node.localizationReady() && node.history_.firstStamp() == now-110000000);
+    ForwardPathNode::Path path;
+    path.header.stamp = rclcpp::Time(now);
+    path.header.frame_id = "g1_base_link";
+    path.navigation_session = "body-test"; path.goal_id = "same-request";
+    path.navigation_generation = 1; path.inference_sequence = 1;
+    path.observation_capture_stamp_ns = now-105000000;
+    path.waypoint_dt_s = 0.1;
+    path.localization_revision_ns = node.localization_revision_ns_;
+    for (int i=1; i<=10; ++i) {
+      geometry_msgs::msg::Pose2D p; p.x=0.1*i; path.waypoints.push_back(p);
+    }
+    auto submit = [&]{ node.queuePath(std::make_shared<ForwardPathNode::Path>(path)); node.tick(); };
+    submit();
+    check(node.tracker_.hasPath() && std::abs(node.capture_.x - 1.005) < 1e-9);
+    sample.valid = false;
+    pose(now-120000000, 1.);
+    check(node.tracker_.hasPath());  // Older invalid status arrives after healthy poses.
+    sample.epoch_ns++;
+    pose(now-90000000, 1.02);
+    check(!node.tracker_.hasPath() && !node.localizationReady() && node.output_.vx == 0.);
+    const auto revision = node.localization_revision_ns_;
+    sample.valid = true; sample.epoch_ns--;
+    pose(now-80000000, 1.03);
+    check(!node.history_.latest());  // A delayed sample from before the loss.
+    sample.epoch_ns++;
+    pose(now-50000000, 5.); pose(now-40000000, 5.01);
+    check(node.localizationReady());
+    path.navigation_generation++; path.inference_sequence++;
+    submit(); check(!node.tracker_.hasPath());
+    path.localization_revision_ns = revision;
+    submit(); check(!node.tracker_.hasPath());  // Old capture is outside the new history.
+    path.observation_capture_stamp_ns = now-45000000;
+    submit(); check(node.tracker_.hasPath() && std::abs(node.capture_.x - 5.005) < 1e-9);
+  }
   static void run(ForwardPathNode &node) {
-    check(node.preview_ && !node.commands_ && node.status_);
+    check(node.preview_ && !node.commands_ && node.status_ && node.odometry_ && node.localization_ && !node.body_odometry_);
     const auto stamp=node.now().nanoseconds();
     std::int64_t epoch=stamp-1000000000;
     auto report=[&](std::int64_t ns,bool valid=true) {
@@ -156,5 +208,9 @@ int main(int argc,char **argv) {
   auto opts=rclcpp::NodeOptions().parameter_overrides({rclcpp::Parameter("preview",true)});
   auto n=std::make_shared<ForwardPathNode>(opts);
   ForwardNodeTestPeer::run(*n);
+  n.reset();
+  opts.append_parameter_override("odometry_source", std::string("body"));
+  n=std::make_shared<ForwardPathNode>(opts);
+  ForwardNodeTestPeer::runBody(*n);
   n.reset();rclcpp::shutdown();return 0;
 }

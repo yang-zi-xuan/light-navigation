@@ -10,12 +10,14 @@
   <depend>rclcpp</depend>
   <depend>unitree_hg</depend>
   <depend>nav_msgs</depend>
+  <depend>plan_interfaces</depend>
   <depend>diagnostic_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>tf2_ros</depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <exec_depend>point_lio_enhance</exec_depend>
   <export>
     <build_type>ament_cmake</build_type>
   </export>

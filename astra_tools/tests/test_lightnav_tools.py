@@ -130,6 +130,7 @@ class BridgeTests(unittest.TestCase):
     def setUp(self):
         bridge = LightNavRosBridge.__new__(LightNavRosBridge)
         bridge.navigation = Mock()
+        bridge.navigation.odometry_source = "body"
         bridge.request_owners = OrderedDict()
         bridge.closed_owners = OrderedDict()
         bridge.motion_owner = None
@@ -299,7 +300,11 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(msg.localization_revision_ns,7)
         self.assertEqual(msg.header.frame_id,"g1_base_link")
         self.assertEqual(msg.waypoints[-1].y,-10)
-        status = {"session_id":"session","generation":1,"reason":"trajectory_replaced","localization_revision_ns":7}
+        status = {"session_id":"session","generation":1,"reason":"trajectory_replaced","localization_revision_ns":7,
+                  "odometry_source":"body"}
+        bridge.on_tracker_status(SimpleNamespace(data=json.dumps(dict(status, odometry_source="lidar"))))
+        bridge.navigation.update_localization.assert_not_called()
+        bridge.navigation.update_tracker_status.assert_not_called()
         bridge.on_tracker_status(SimpleNamespace(data=json.dumps(status)))
         bridge.navigation.update_tracker_status.assert_called_once_with(
             dict(status,request_id="nav1",trajectory_sequence=1))
@@ -307,6 +312,15 @@ class BridgeTests(unittest.TestCase):
         bridge.on_tracker_status(SimpleNamespace(data=json.dumps(restarted)))
         bridge.navigation.update_localization.assert_called_with(restarted)
         self.assertEqual(bridge.navigation.update_tracker_status.call_count, 1)
+
+    def test_service_status_accounts_for_another_owners_preview(self):
+        self.bridge.navigation.status.return_value = {"camera_source":"phone", "active_request_id":None}
+        self.bridge.frame_join = Mock()
+        self.bridge.shadow = Mock(motion_owner="voice-owner")
+        self.bridge.shadow.navigation.status.return_value = {"active_request_id":"voice-preview"}
+        status = self.bridge.request({"op":"lightnav_status"})
+        self.assertIsNone(status["active_request_id"])
+        self.assertEqual(status["preview_active_request_id"], "voice-preview")
 
     def test_model_stop_checks_capture_and_revision_while_explicit_stop_is_unconditional(self):
         from concurrent.futures import Future

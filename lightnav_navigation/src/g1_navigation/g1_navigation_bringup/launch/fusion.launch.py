@@ -40,7 +40,8 @@ def _tracker_nodes(context):
         raise ValueError("LightNav requires the custom motion controller")
     share = get_package_share_directory("g1_navigation_bringup")
     tracker = Node(package="mpc_tracking", executable="forward_path_tracking",
-                   name="forward_path_tracking", output="both")
+                   name="forward_path_tracking", output="both",
+                   parameters=[{"odometry_source": LaunchConfiguration("odometry_source").perform(context)}])
     diagnostics = Node(package="g1_navigation_bringup", executable="navigation_diagnostics.py",
                        name="navigation_diagnostics", parameters=[os.path.join(
                            share, "config", "diagnostic_logging.yaml")], output="both",
@@ -53,6 +54,7 @@ def _tracker_nodes(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("actuate", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("odometry_source", default_value="lidar", choices=["lidar", "body"]),
         DeclareLaunchArgument("pocket3_config", default_value=""),
         DeclareLaunchArgument("pocket4_config", default_value=""),
         OpaqueFunction(function=_pocket_nodes),

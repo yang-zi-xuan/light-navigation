@@ -65,7 +65,8 @@ class TaskNotices:
             state = receipt.get("state")
             if state == "waiting_localization" and request_id not in self.waiting_localization:
                 self.waiting_localization.add(request_id)
-                self.output(f"等待雷达定位恢复，已保留任务 · {self.pending[request_id]}（请求 {request_id}）")
+                source = {"lidar": "雷达定位", "body": "机身里程计"}.get(receipt.get("odometry_source"), "定位")
+                self.output(f"等待{source}恢复，已保留任务 · {self.pending[request_id]}（请求 {request_id}）")
             elif state == "tracking" and request_id in self.waiting_localization:
                 self.waiting_localization.remove(request_id)
                 self.output(f"定位已恢复，已接入新轨迹 · {self.pending[request_id]}（请求 {request_id}）")

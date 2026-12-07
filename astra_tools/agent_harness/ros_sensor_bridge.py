@@ -47,10 +47,11 @@ _CAMERA_FIELDS = _RESULT_FIELDS + ("sensor", "device", "topic", "snapshot_id", "
     "width", "height", "jpeg_width", "jpeg_height", "encoding", "mime_type", "freshness_limit_ms",
     "fresh", "available", "connected", "valid", "pan_deg",
     "tilt_deg", "zoom_ratio")
-_MOTION_FIELDS = _RESULT_FIELDS + ("accepted", "cancelled", "stopped", "state", "request_id", "camera_source",
+_MOTION_FIELDS = _RESULT_FIELDS + ("accepted", "cancelled", "stopped", "state", "request_id", "camera_source", "odometry_source",
     "sequence", "reason", "command_outcome_unknown")
 _STATUS_FIELDS = _RESULT_FIELDS + ("camera_source", "latest_capture_stamp_ns", "execution_mode", "inference_phase",
-                                  "active_request_id", "submitted_request_id")
+                                  "odometry_source", "localization_ready", "localization_revision_ns",
+                                  "active_request_id", "submitted_request_id", "preview_active_request_id")
 
 
 class _RpcRequest(NamedTuple):

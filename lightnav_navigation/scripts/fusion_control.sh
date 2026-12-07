@@ -189,6 +189,7 @@ fi
 export G1_CONTROLLER=custom
 launch=("$lifecycle" "$lifecycle_script" --startup-lock-fd 7 "${companion[@]}" --run-owned "$ROOT"
         -- ros2 launch g1_navigation_bringup fusion.launch.py "actuate:=$actuate"
+        "odometry_source:=${ASTRA_ODOMETRY_SOURCE:-lidar}"
         "${pocket_arguments[@]}")
 if (( ${#pockets[@]} )); then
   exec /usr/bin/python3 -c 'import os, sys; os.set_inheritable(19, False); os.execv(sys.argv[1], sys.argv[1:])' "${launch[@]}"

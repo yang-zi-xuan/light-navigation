@@ -16,10 +16,12 @@ SENSORS = "astra-sensors.service"
 BRIDGE = "astra-navigation-bridge.service"
 VOICE = "astra-voice.service"
 LOCALIZATION = "astra-localization.service"
+BODY_ODOMETRY = "astra-body-odometry.service"
+ODOMETRY_SOURCES = ("lidar", "body")
 POCKET = "astra-pocket.service"
 INSTA_CAPTURE = "astra-insta360-capture.service"
 INSTA_OUTPUTS = {"image": "astra-insta360-image.service", "video": "astra-insta360-video.service"}
-UNITS = (SENSORS, POCKET, INSTA_CAPTURE, *INSTA_OUTPUTS.values(), BRIDGE, LOCALIZATION, VOICE)
+UNITS = (SENSORS, POCKET, INSTA_CAPTURE, *INSTA_OUTPUTS.values(), BRIDGE, BODY_ODOMETRY, LOCALIZATION, VOICE)
 MCP_NAMES = {
     "navigation": ("astra-navigation", 20, 240),
     "voice": ("astra-voice", 10, 40),
@@ -56,8 +58,11 @@ class Deployment:
     pocket4_enabled: bool = False
     doubao_api_key_file: str = ""
     pocket3_enabled: bool = False
+    odometry_source: str = "lidar"
 
     def __post_init__(self):
+        if self.odometry_source not in ODOMETRY_SOURCES:
+            raise ValueError(f"Unknown odometry source: {self.odometry_source}")
         if self.pocket3_enabled and self.pocket4_enabled:
             raise ValueError("Select at most one optional Pocket camera")
         if self.pocket3_enabled and not PROFILES.get(self.profile, {}).get("pocket3_sensor_config"):
@@ -99,6 +104,7 @@ class Deployment:
             "G1_ROS_DOMAIN_ID": str(self.ros_domain),
             "VLN_SENSOR_BRIDGE_ENDPOINT": self.endpoint,
             "VLN_MOTION_BACKEND": "lightnav",
+            "ASTRA_ODOMETRY_SOURCE": self.odometry_source,
             "VLN_CODEX_PYTHON": self.mcp_python,
             "G1_VOICE_MCP_PYTHON": self.mcp_python,
             "HIKING_ROS_PYTHON": self.ros_python,
@@ -144,7 +150,7 @@ def absolute(path):
 def new_deployment(profile, domain=None, lightnav_env=None, python=None, *, ros_python=None,
                    robot_interfaces_setup=None, sensor_setup=None, navigation_setup=None,
                    dds_setup=None, dds_config=None, voice_socket=None, voice=False, pocket4=False,
-                   doubao_api_key_file=None, pocket3=False):
+                   doubao_api_key_file=None, pocket3=False, odometry_source="lidar"):
     if domain is None:
         domain = os.getenv("G1_ROS_DOMAIN_ID", os.getenv("ROS_DOMAIN_ID", "0"))
     if not str(domain).isdigit() or not 0 <= int(domain) <= 232:
@@ -186,6 +192,7 @@ def new_deployment(profile, domain=None, lightnav_env=None, python=None, *, ros_
         pocket4_enabled=pocket4,
         doubao_api_key_file=absolute(doubao_api_key_file) if doubao_api_key_file else "",
         pocket3_enabled=pocket3,
+        odometry_source=odometry_source,
     )
 
 
@@ -242,6 +249,7 @@ def units(setup, deployment_file):
         **{unit: ("insta360-" + mode, "Astra Insta360 " + mode) for mode, unit in INSTA_OUTPUTS.items()},
         BRIDGE: ("bridge", "Astra navigation tool bridge"),
         LOCALIZATION: ("localization", "Astra MID-360 localization"),
+        BODY_ODOMETRY: ("body-odometry", "Astra G1 body odometry"),
         VOICE: ("voice", "Astra voice service"),
     }
     output = {}
@@ -254,6 +262,8 @@ def units(setup, deployment_file):
             lines += [f"Requires={INSTA_CAPTURE}", f"After={INSTA_CAPTURE}"]
         if name == INSTA_CAPTURE:
             lines.append("StopWhenUnneeded=yes")
+        if name == LOCALIZATION:
+            lines += [f"Wants={BODY_ODOMETRY}", f"After={BODY_ODOMETRY}"]
         lines += [
             "", "[Service]", "Type=exec",
             f"WorkingDirectory={unit_path(ROOT / '.runtime/insta360' if name == INSTA_CAPTURE else ROOT)}",
@@ -275,7 +285,10 @@ def units(setup, deployment_file):
                 "TimeoutStartSec=30", "TimeoutStopSec=10",
             ]
         if name == LOCALIZATION:
-            # Foxy launch can exit successfully when the LIO child asks for a full restart.
+            lines.append("ExecCondition=" + unit_command("/usr/bin/python3", service_path, "_lidar-selected",
+                                                         "--state-file", deployment_file))
+        if name in (LOCALIZATION, BODY_ODOMETRY):
+            # Foxy launch can exit successfully when a child requests a restart.
             lines += ["KillSignal=SIGINT", "Restart=always", "RestartSec=2"]
         if name == VOICE:
             lines += [f"EnvironmentFile={unit_path(config_home() / 'astra/voice.env', optional=True)}",

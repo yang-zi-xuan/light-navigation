@@ -20,6 +20,15 @@ from .decision_journal import safe_emit
 HORIZON = 10
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 NAVIGATION_CAMERAS = {"phone": "pinhole", "insta360": "panorama"}
+ODOMETRY_SOURCES = ("lidar", "body")
+
+
+def configured_odometry_source(source=None):
+    if source is None:
+        source = os.environ.get("ASTRA_ODOMETRY_SOURCE", "lidar")
+    if source not in ODOMETRY_SOURCES:
+        raise ValueError("invalid odometry source: %s" % source)
+    return source
 
 
 @dataclass(frozen=True)
@@ -175,7 +184,9 @@ class _Task:
 class LightNavNavigation:
     """Serialize ownership and publication, leaving network I/O outside the control lock."""
     def __init__(self, publish, cancel, *, session_factory=LightNavSession, round_sink=None, journal=None,
-                 require_localization=True):
+                 require_localization=True, odometry_source=None):
+        self.odometry_source = configured_odometry_source(odometry_source)
+        self.require_localization = require_localization
         self.publish = publish
         self.cancel = cancel
         self.session_factory = session_factory
@@ -222,7 +233,8 @@ class LightNavNavigation:
             return True
 
     def _record(self, task, state, **details):
-        reply = {"ok": True, "request_id": task.request_id, "state": state, "camera_source": task.camera_source, **details}
+        reply = {"ok": True, "request_id": task.request_id, "state": state, "camera_source": task.camera_source,
+                 "odometry_source": self.active_odometry_source, **details}
         self.receipts[task.request_id] = reply
         self.receipts.move_to_end(task.request_id)
         if len(self.receipts) > 4096:
@@ -264,14 +276,21 @@ class LightNavNavigation:
                 reply["prediction"] = self.latest_prediction.copy()
             return reply
 
+    @property
+    def active_odometry_source(self):
+        return self.odometry_source if self.require_localization or self.localization_revision_ns else None
+
     def status(self):
         with self.ready:
-            return {"ok": True, "camera_source": self.camera_source, "execution_mode": "lidar_closed_loop",
+            source = self.active_odometry_source
+            return {"ok": True, "camera_source": self.camera_source, "odometry_source": source,
+                    "execution_mode": f"{source}_closed_loop" if source else "inference_only",
                     "inference_phase": self.inference_phase if self.task else "idle",
                     "active_request_id": self.task.request_id if self.task else None,
                     "submitted_request_id": self.curve.request_id if self.curve else None,
                     "latest_capture_stamp_ns": self.last_frame_ns[self.camera_source],
-                    "localization_ready": self.localization_ready, "localization_revision_ns": self.localization_revision_ns,
+                    "localization_ready": source is not None and self.localization_ready,
+                    "localization_revision_ns": self.localization_revision_ns,
                     "latest_prediction": self.latest_prediction.copy(), "tracker": self.last_status.copy()}
 
     def set_manual_blocked(self, blocked):
@@ -451,6 +470,7 @@ class LightNavNavigation:
                 next_tick = time.monotonic() + session.waypoint_dt_s
                 record = dict(task.context, request_id=task.request_id, seq=seq, inference_sequence=seq,
                               model_sequence=model_sequence, localization_revision_ns=revision,
+                              odometry_source=self.odometry_source if revision else None,
                               camera_source=task.camera_source, camera_model=camera_model,
                               instruction=task.instruction, capture_stamp_ns=capture, sent_ns=sent_ns,
                               pointing=None, visible=None, stop=None, waypoints=[], frame_timing=frame_timing)

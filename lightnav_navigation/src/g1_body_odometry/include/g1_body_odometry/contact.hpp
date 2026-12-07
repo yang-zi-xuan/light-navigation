@@ -24,6 +24,24 @@ struct ContactFrame {
 Mat3 torso_rotation(const std::array<double, 3>& waist);
 Vec3 pelvis_to_imu();
 
+// Rigid transform from the lidar point frame to a target fixed on the torso.
+// Pass the configured lidar pose in g1_base_link for the navigation reference.
+struct LidarMount {
+  Mat3 rotation = Mat3::Identity();
+  Vec3 translation = Vec3::Zero();
+};
+struct MountedFrameState {
+  Vec3 position;
+  Quat orientation;
+  Vec3 linear;   // Velocity of the target origin, in target axes.
+  Vec3 angular;
+  Mat3 target_in_pelvis;
+  Vec3 origin_in_pelvis;
+};
+
+MountedFrameState mounted_frame_state(const Estimate& estimate, const std::array<double, 3>& waist_q,
+    const std::array<double, 3>& waist_dq, const LidarMount& lidar_in_target);
+
 struct LioImuVelocity {
   Vec3 linear_imu = Vec3::Zero();   // Mid-360 IMU origin velocity in g1_lio_imu frame, m/s.
   Vec3 angular_imu = Vec3::Zero();  // Mid-360 IMU angular velocity in g1_lio_imu frame, rad/s.

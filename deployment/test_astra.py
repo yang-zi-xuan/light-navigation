@@ -13,6 +13,79 @@ import configuration as config
 
 
 class AstraDeploymentTests(unittest.TestCase):
+    def setUp(self):
+        # CLI wiring tests use a private dummy lock; the actual POSIX lock is tested separately.
+        guard = patch.object(astra, "odometry_lock")
+        self.guard = guard.start()
+        self.addCleanup(guard.stop)
+
+    def test_old_profile_defaults_to_lidar_and_rejects_invalid_sources(self):
+        saved = asdict(config.new_deployment("old-g1"))
+        saved.pop("odometry_source")
+        self.assertEqual(config.parse_deployment(json.dumps(saved), config.state_path()).odometry_source, "lidar")
+        with self.assertRaisesRegex(ValueError, "Unknown odometry source"):
+            config.parse_deployment(json.dumps(dict(saved, odometry_source="other")), config.state_path())
+
+    def test_body_mode_starts_independently_and_lidar_condition_skips(self):
+        body = config.new_deployment("old-g1", odometry_source="body")
+        with patch.object(astra, "check_capture_environment"), patch.object(astra, "active", return_value=False), \
+             patch.object(astra, "start_units") as units, patch.object(astra, "unit_ctl") as ctl:
+            astra.start(body, False)
+            self.assertEqual(units.call_args_list[-1], call("restart", config.BODY_ODOMETRY))
+            ctl.assert_not_called()
+        with patch.object(astra, "read_deployment", return_value=body), patch.object(astra, "select_profile"):
+            self.assertEqual(astra.main(["_lidar-selected", "--state-file", "site.json"]), 1)
+        with patch.object(astra, "exec_enrolled") as launch:
+            astra.service(body, "body-odometry")
+        _, argv, env = launch.call_args.args
+        self.assertEqual(env["ASTRA_ODOMETRY_SOURCE"], "body")
+        self.assertEqual(argv[-2:], ["g1_body_odometry", "body_odometry.launch.py"])
+
+    def test_source_switch_persists_and_updates_only_idle_localization_and_bridge(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(config, "config_home", return_value=Path(temporary)), \
+             patch.object(astra, "check_odometry_idle") as idle, patch.object(astra, "select_profile"), \
+             patch.object(astra, "active", return_value=True), patch.object(astra, "unit_ctl") as ctl, \
+             patch("sys.stdout", new=io.StringIO()):
+            setup = config.new_deployment("old-g1", voice=True, pocket3=True)
+            config.write_atomic(config.state_path(), json.dumps(asdict(setup)))
+            self.assertEqual(astra.main(["odometry", "set", "body"]), 0)
+            idle.assert_called_once_with(setup, True)
+            self.assertEqual(ctl.call_args_list, [call("stop", config.LOCALIZATION), call("start", config.BODY_ODOMETRY),
+                            call("restart", config.BRIDGE)])
+            self.assertEqual(asdict(config.read_deployment()), dict(asdict(setup), odometry_source="body"))
+            ctl.reset_mock()
+            self.assertEqual(astra.main(["odometry", "set", "lidar"]), 0)
+            self.assertEqual(ctl.call_args_list, [call("start", config.BODY_ODOMETRY), call("start", config.LOCALIZATION),
+                            call("restart", config.BRIDGE)])
+            self.assertEqual(config.read_deployment(), setup)
+
+    def test_failed_start_restores_original_source_and_service_states(self):
+        setup = config.new_deployment("old-g1", odometry_source="body")
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(config, "config_home", return_value=Path(temporary)), \
+             patch.object(astra, "check_odometry_idle"), \
+             patch.object(astra, "active", side_effect=lambda name: name != config.LOCALIZATION), \
+             patch.object(astra, "unit_ctl") as ctl:
+            original = json.dumps(asdict(setup))
+            config.write_atomic(config.state_path(), original)
+            with self.assertRaisesRegex(ValueError, "failed to stay active"):
+                astra.set_odometry(setup, "lidar")
+            self.assertEqual(config.state_path().read_text(encoding="utf-8"), original)
+            self.assertEqual(ctl.call_args_list[-3:], [call("stop", config.LOCALIZATION),
+                             call("start", config.BODY_ODOMETRY), call("restart", config.BRIDGE)])
+
+    def test_refuse_running_executor_and_active_formal_or_preview_request(self):
+        setup = config.new_deployment("old-g1")
+        stopped = subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(phase="stopped")))
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout='{"phase":"running"}')):
+            with self.assertRaisesRegex(ValueError, "motion shutdown"):
+                astra.check_odometry_idle(setup, True)
+        for key in ("active_request_id", "preview_active_request_id"):
+            receipt = subprocess.CompletedProcess([], 0, stdout=json.dumps({"ok":True, "inference_phase":"idle", key:"active"}))
+            with patch.object(subprocess, "run", side_effect=[stopped, receipt]), self.assertRaisesRegex(ValueError, "LightNav"):
+                astra.check_odometry_idle(setup, True)
+
     def test_localization_recovers_when_foxy_launch_exits_cleanly(self):
         files = config.generated_files(config.new_deployment("old-g1"))
         unit = config.config_home() / "systemd/user" / config.LOCALIZATION
@@ -180,10 +253,12 @@ class AstraDeploymentTests(unittest.TestCase):
         for voice in (False, True):
             with self.subTest(voice=voice), patch.object(Path, "is_file", return_value=True), \
                  patch.object(astra, "run") as run, patch.object(astra, "unit_ctl") as ctl, \
-                 patch.object(astra, "active", side_effect=lambda unit: unit in (config.SENSORS, config.BRIDGE, config.LOCALIZATION)) as active:
+                 patch.object(astra, "active", side_effect=lambda unit: unit in (
+                     config.SENSORS, config.BRIDGE, config.BODY_ODOMETRY, config.LOCALIZATION)) as active:
                 astra.start(setup, voice)
             run.assert_called_once()
-            expected = [call("restart", config.SENSORS, config.BRIDGE), call("restart", config.LOCALIZATION)]
+            expected = [call("restart", config.SENSORS, config.BRIDGE),
+                        call("restart", config.BODY_ODOMETRY, config.LOCALIZATION)]
             if voice:
                 expected.append(call("restart", config.VOICE))
             self.assertEqual(ctl.call_args_list, expected)
@@ -243,7 +318,7 @@ class AstraDeploymentTests(unittest.TestCase):
         with patch.object(astra, "check_capture_environment"), patch.object(astra, "start_units") as start:
             astra.start(setup, False)
         self.assertEqual(start.call_args_list, [call("restart", config.SENSORS, config.POCKET, config.BRIDGE),
-                                               call("restart", config.LOCALIZATION)])
+                                               call("restart", config.BODY_ODOMETRY, config.LOCALIZATION)])
 
     def test_voice_start_starts_only_voice(self):
         setup = config.new_deployment("old-g1", voice=True)
@@ -325,7 +400,8 @@ class AstraDeploymentTests(unittest.TestCase):
         role, argv, env = execute.call_args.args
         self.assertEqual(role, "navigation")
         self.assertIn(config.ROOT / "lightnav_navigation/install/setup.bash", argv)
-        self.assertEqual(argv[-6:], ["-m", "agent_harness.lightnav_preview", "--rounds", "3", "--instruction", "走向门口"])
+        self.assertEqual(argv[-8:], ["-m", "agent_harness.lightnav_preview", "--odometry-source", "lidar",
+                                     "--rounds", "3", "--instruction", "走向门口"])
         self.assertEqual(env["CYCLONEDDS_URI"], "file://" + setup.dds_config)
 
     def test_camera_selection_routes_to_requested_mode(self):
@@ -338,9 +414,9 @@ class AstraDeploymentTests(unittest.TestCase):
                      patch.object(astra, "exec_enrolled") as execute:
                     self.assertEqual(astra.main(["lightnav", *flags, "--source", name]), 0)
                     execute.assert_called_once()
-                    self.assertEqual(execute.call_args.args[1][-3:], [
-                        "agent_harness." + module, "--source", "phone" if name == "phone" else "insta360",
-                    ])
+                    options = (["--odometry-source", "lidar"] if flags else []) + [
+                        "--source", "phone" if name == "phone" else "insta360"]
+                    self.assertEqual(execute.call_args.args[1][-len(options)-1:], ["agent_harness." + module, *options])
 
     def test_local_line_editor_packages_are_only_visible_to_the_console(self):
         setup = config.new_deployment("old-g1")
@@ -395,6 +471,18 @@ class AstraDeploymentTests(unittest.TestCase):
         read.assert_not_called()
         self.assertEqual(execute.call_args.args[0], ["/usr/bin/python3", config.ROOT / "operations/cpu_scheduler/scheduler.py",
                                                     "status", "--sample-seconds", "2.0"])
+
+
+@unittest.skipUnless(os.name == "posix", "operator lifecycle uses POSIX locks")
+class OdometryLockTests(unittest.TestCase):
+    def test_executor_and_previews_share_ownership_and_exclude_source_switch(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(Path, "home", return_value=Path(temporary)):
+            with astra.odometry_lock(False), astra.odometry_lock(False):
+                with self.assertRaisesRegex(ValueError, "odometry|里程计"):
+                    astra.odometry_lock(True)
+            with astra.odometry_lock(True):
+                with self.assertRaisesRegex(ValueError, "odometry|里程计"):
+                    astra.odometry_lock(False)
 
 
 if __name__ == "__main__":

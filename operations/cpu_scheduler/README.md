@@ -25,7 +25,7 @@ sudo /usr/bin/python3 operations/cpu_scheduler/install.py --user unitree
 | 角色 | 自动接入的入口 / 进程 | 正常权重 | 拥挤时权重 |
 | --- | --- | ---: | ---: |
 | control | 自研运控、闭环跟踪器和 SDK 运动桥 | 8192 | 8192 |
-| localization | Point-LIO 和项目管理的机身里程计辅助节点 | 4096 | 4096 |
+| localization | 机身里程计及雷达模式使用的 Point-LIO | 4096 | 4096 |
 | critical-sensors | 深度配置所用的共享 D435 采集 | 4096 | 4096 |
 | realtime-audio | 豆包实时通话、麦克风和扬声器服务 | 4096 | 4096 |
 | navigation | Astra 导航桥、导航工具客户端和 LightNav 终端 | 2048 | 2048 |

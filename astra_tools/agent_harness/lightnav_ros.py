@@ -109,7 +109,7 @@ class PhoneFrameJoin:
 
 
 class LightNavRosBridge:
-    def __init__(self, node, *, preview=False, archive=None, require_localization=True):
+    def __init__(self, node, *, preview=False, archive=None, require_localization=True, odometry_source=None):
         from geometry_msgs.msg import Pose2D
         from plan_interfaces.msg import LightNavTrajectory
         from plan_interfaces.srv import CancelLightNavTracking
@@ -147,7 +147,8 @@ class LightNavRosBridge:
             String, "/sensors/phone/frame_timing", self.on_frame_timing, qos_profile_sensor_data)
         self.navigation = LightNavNavigation(self.publish, self.cancel_tracker,
                                             round_sink=self.archive_round if self.archive is not None else None,
-                                            journal=self.journal, require_localization=require_localization)
+                                            journal=self.journal, require_localization=require_localization,
+                                            odometry_source=odometry_source)
         self.status_subscription = node.create_subscription(
             String, "/lightnav/preview/status" if preview else "/g1/controller/status", self.on_tracker_status, 10)
         if preview:
@@ -200,8 +201,11 @@ class LightNavRosBridge:
             value = json.loads(message.data)
         except (ValueError, TypeError):
             return
-        if not isinstance(value, dict):
+        if not isinstance(value, dict) or value.get("odometry_source") != self.navigation.odometry_source:
             return
+        self.on_tracker_report(value)
+
+    def on_tracker_report(self, value):
         # The odometry buffer belongs to the tracker even before its first owned trajectory.
         self.navigation.update_localization(value)
         with self.publish_lock:
@@ -316,11 +320,15 @@ class LightNavRosBridge:
         owner = payload.get("owner_id")
         if operation == "netnav_preview" and not self.preview:
             if self.shadow is None:
-                self.shadow = LightNavRosBridge(self.node, preview=True, archive=self.archive, require_localization=False)
+                self.shadow = LightNavRosBridge(self.node, preview=True, archive=self.archive, require_localization=False,
+                                                odometry_source=self.navigation.odometry_source)
             return self.shadow.request(dict(payload, op="lightnav_navigate"))
         if operation == "lightnav_status":
-            target = self.shadow if self.shadow and self.shadow.motion_owner == owner else self
+            target = self.shadow if owner and self.shadow and self.shadow.motion_owner == owner else self
             status = target.navigation.status()
+            if self.shadow:
+                preview_status = status if target is self.shadow else self.shadow.navigation.status()
+                status["preview_active_request_id"] = preview_status["active_request_id"]
             if target.preview:
                 status["preview"] = True
             if status["camera_source"] == "phone":

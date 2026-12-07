@@ -15,6 +15,7 @@
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <plan_interfaces/msg/body_tracking_sample.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <unitree_hg/msg/imu_state.hpp>
@@ -28,6 +29,7 @@ using LowState = unitree_hg::msg::LowState;
 using Odometry = nav_msgs::msg::Odometry;
 using Diagnostics = diagnostic_msgs::msg::DiagnosticArray;
 using Diagnostic = diagnostic_msgs::msg::DiagnosticStatus;
+using TrackingSample = plan_interfaces::msg::BodyTrackingSample;
 
 double seconds(Clock::duration d) { return std::chrono::duration<double>(d).count(); }
 
@@ -47,6 +49,22 @@ void fill_quaternion(geometry_msgs::msg::Quaternion& msg, const Quat& q) {
   msg.x = q.x();
   msg.y = q.y();
   msg.z = q.z();
+}
+
+LidarMount read_navigation_mount(rclcpp::Node& node) {
+  const auto t = node.declare_parameter<std::vector<double>>(
+      "mapping.extrinsic_T_pl_wrt_base_link", {0.0, 0.0, 0.30});
+  const auto r = node.declare_parameter<std::vector<double>>(
+      "mapping.extrinsic_R_pl_wrt_base_link", {1., 0., 0., 0., -1., 0., 0., 0., -1.});
+  if (t.size() != 3 || r.size() != 9) throw std::invalid_argument("invalid lidar-to-base extrinsic dimensions");
+  LidarMount mount{Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(r.data()),
+                   Eigen::Map<const Vec3>(t.data())};
+  if (!mount.translation.allFinite() || !mount.rotation.allFinite() ||
+      !(mount.rotation.transpose() * mount.rotation).isIdentity(1e-6) ||
+      std::abs(mount.rotation.determinant() - 1.) > 1e-6) {
+    throw std::invalid_argument("invalid lidar-to-base extrinsics");
+  }
+  return mount;
 }
 
 Config read_config(rclcpp::Node& node) {
@@ -165,7 +183,8 @@ private:
 class BodyOdometryNode final : public rclcpp::Node {
 public:
   BodyOdometryNode()
-      : Node("body_odometry"), config_(read_config(*this)), estimator_(config_) {
+      : Node("body_odometry"), config_(read_config(*this)), estimator_(config_),
+        navigation_mount_(read_navigation_mount(*this)) {
     const auto output_period = period(declare_parameter<double>("output_hz", 100.0), 200);
     const auto status_period = period(declare_parameter<double>("status_hz", 10.0), 100);
     const auto depth = declare_parameter<int>("input_history_depth", 32);
@@ -173,6 +192,7 @@ public:
     input_depth_ = static_cast<std::size_t>(depth);
     poll_period_ = period(declare_parameter<double>("input_poll_hz", 250.0), 500);
     odom_ = create_publisher<Odometry>("/g1/body_odom", rclcpp::SensorDataQoS());
+    tracking_ = create_publisher<TrackingSample>("/g1/body_odom/tracking", rclcpp::SensorDataQoS());
     const auto lio_vel_topic =
         declare_parameter<std::string>("lio_velocity_topic", "/g1/body_odom/lio_velocity");
     if (!lio_vel_topic.empty()) {
@@ -325,6 +345,7 @@ private:
 
   void publish_odometry() {
     const auto o = snapshot();
+    publish_tracking(o);
     if (o.clock_epoch != published_clock_epoch_) {
       last_published_ns_ = 0;
       published_clock_epoch_ = o.clock_epoch;
@@ -363,6 +384,42 @@ private:
       transform.transform.rotation = m.pose.pose.orientation;
       tf_->sendTransform(transform);
     }
+  }
+
+  void publish_tracking(const Output& o) {
+    if (!tracking_->get_subscription_count()) return;
+    const auto& e = o.estimate;
+    const bool fresh_pose = fresh(o) && e.attitude_valid && e.translation_valid;
+    TrackingSample sample;
+    sample.header.frame_id = "body_odom";
+    sample.header.stamp = rclcpp::Time(o.mapped_ns);
+    if (fresh_pose) {
+      const auto frame = mounted_frame_state(e, o.waist_q, o.waist_dq, navigation_mount_);
+      sample.valid = frame.position.allFinite() && frame.orientation.coeffs().allFinite() &&
+                     frame.linear.allFinite() && frame.angular.allFinite();
+      if (sample.valid) {
+        fill_vector(sample.pose.position, frame.position);
+        fill_quaternion(sample.pose.orientation, frame.orientation);
+        fill_vector(sample.twist.linear, frame.linear);
+        fill_vector(sample.twist.angular, frame.angular);
+      }
+    }
+    if (o.clock_epoch != tracking_clock_epoch_ || e.epoch != tracking_estimator_epoch_ ||
+        (tracking_valid_ && !sample.valid)) {
+      tracking_epoch_ns_ = std::max(tracking_epoch_ns_ + 1, segmentTime());
+      tracking_stamp_ = 0;
+    }
+    tracking_clock_epoch_ = o.clock_epoch;
+    tracking_estimator_epoch_ = e.epoch;
+    tracking_valid_ = sample.valid;
+    if (sample.valid && o.mapped_ns <= tracking_stamp_) return;
+    tracking_stamp_ = o.mapped_ns;
+    sample.epoch_ns = tracking_epoch_ns_;
+    tracking_->publish(sample);
+  }
+
+  static std::uint64_t segmentTime() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
   }
 
   void publish_status() {
@@ -414,6 +471,11 @@ private:
 
   const Config config_;
   Estimator estimator_;
+  const LidarMount navigation_mount_;
+  std::uint64_t tracking_epoch_ns_ = segmentTime();
+  std::uint64_t tracking_clock_epoch_ = 0, tracking_estimator_epoch_ = 0;
+  std::int64_t tracking_stamp_ = 0;
+  bool tracking_valid_ = false;
   std::mutex output_mutex_;
   std::size_t input_depth_ = 32;
   std::chrono::nanoseconds poll_period_{};
@@ -427,6 +489,7 @@ private:
   rclcpp::Subscription<LowState>::SharedPtr low_sub_;
   rclcpp::Subscription<SensorImu>::SharedPtr torso_sub_;
   rclcpp::Publisher<Odometry>::SharedPtr odom_;
+  rclcpp::Publisher<TrackingSample>::SharedPtr tracking_;
   rclcpp::Publisher<Odometry>::SharedPtr lio_vel_;
   rclcpp::Publisher<Diagnostics>::SharedPtr status_;
   rclcpp::TimerBase::SharedPtr odom_timer_, status_timer_;

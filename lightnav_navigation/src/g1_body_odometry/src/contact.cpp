@@ -68,26 +68,8 @@ Vec3 pelvis_to_imu() {
   return Eigen::Map<const Vec3>(urdf_geometry::kPelvisToImu);
 }
 
-LioImuVelocity compute_lio_imu_velocity(
-    const Estimate& estimate,
-    const std::array<double, 3>& waist_q,
-    const std::array<double, 3>& waist_dq,
-    const Vec3& lidar_t_wrt_imu) {
-  LioImuVelocity out;
-  using Cov6 = Eigen::Matrix<double, 6, 6, Eigen::RowMajor>;
-  Eigen::Map<Cov6> cov_out(out.twist_covariance.data());
-  cov_out.setZero();
-  cov_out.diagonal().setConstant(100.0);
-
-  const bool waist_finite =
-      std::all_of(waist_q.begin(), waist_q.end(), [](double x) { return std::isfinite(x); }) &&
-      std::all_of(waist_dq.begin(), waist_dq.end(), [](double x) { return std::isfinite(x); }) &&
-      lidar_t_wrt_imu.allFinite();
-  if (!waist_finite || !estimate.attitude_valid || !estimate.linear_body.allFinite() ||
-      !estimate.angular_body.allFinite()) {
-    return out;
-  }
-
+MountedFrameState mounted_frame_state(const Estimate& estimate, const std::array<double, 3>& waist_q,
+    const std::array<double, 3>& waist_dq, const LidarMount& lidar_in_target) {
   // Pinned g1_29dof URDF waist chain (pelvis -> waist_yaw -> waist_roll -> torso_link -> mid360_link).
   const Vec3 p0 = Vec3::Zero();
   const Vec3 a0 = Eigen::Map<const Vec3>(urdf_geometry::kWaistAxes[0]);
@@ -110,25 +92,39 @@ LioImuVelocity compute_lio_imu_velocity(
       Eigen::AngleAxisd(kPi, Vec3::UnitX()).toRotationMatrix();
   const Vec3 t_mid360_in_torso{0.0002835, 3e-5, 0.428434};
 
-  // mid360_link -> g1_lio_imu: p_imu = I * p_lidar + lidar_t_wrt_imu => imu origin in lidar is -lidar_t_wrt_imu.
-  const Vec3 p_imu_in_torso = t_mid360_in_torso + r_mid360_in_torso * (-lidar_t_wrt_imu);
-  const Vec3 r_imu_in_pelvis = p2 + r_torso_in_pelvis * p_imu_in_torso;
-  const Mat3 rot_imu_in_pelvis = r_torso_in_pelvis * r_mid360_in_torso;
-  const Mat3 r_pelvis_to_imu = rot_imu_in_pelvis.transpose();
+  const Mat3 target_in_torso = r_mid360_in_torso * lidar_in_target.rotation.transpose();
+  MountedFrameState state;
+  state.target_in_pelvis = r_torso_in_pelvis * target_in_torso;
+  const Vec3 target_in_torso_position = t_mid360_in_torso - target_in_torso * lidar_in_target.translation;
+  state.origin_in_pelvis = p2 + r_torso_in_pelvis * target_in_torso_position;
+  state.position = estimate.position + estimate.orientation * state.origin_in_pelvis;
+  state.orientation = estimate.orientation * Quat(state.target_in_pelvis);
 
-  // Waist joint velocity contribution at the IMU origin, in pelvis frame.
-  const Vec3 v_waist =
-      waist_dq[0] * a0.cross(r_imu_in_pelvis - p0) +
-      waist_dq[1] * a1.cross(r_imu_in_pelvis - p1) +
-      waist_dq[2] * a2.cross(r_imu_in_pelvis - p2);
-  const Vec3 w_waist = waist_dq[0] * a0 + waist_dq[1] * a1 + waist_dq[2] * a2;
+  const Vec3& r = state.origin_in_pelvis;
+  const Vec3 v_waist = waist_dq[0]*a0.cross(r-p0) + waist_dq[1]*a1.cross(r-p1) + waist_dq[2]*a2.cross(r-p2);
+  const Vec3 w_waist = waist_dq[0]*a0 + waist_dq[1]*a1 + waist_dq[2]*a2;
+  state.linear = state.target_in_pelvis.transpose() *
+      (estimate.linear_body + estimate.angular_body.cross(r) + v_waist);
+  state.angular = state.target_in_pelvis.transpose() * (estimate.angular_body + w_waist);
+  return state;
+}
 
-  const Vec3 v_imu_pelvis =
-      estimate.linear_body + estimate.angular_body.cross(r_imu_in_pelvis) + v_waist;
-  const Vec3 w_imu_pelvis = estimate.angular_body + w_waist;
+LioImuVelocity compute_lio_imu_velocity(
+    const Estimate& estimate, const std::array<double, 3>& waist_q,
+    const std::array<double, 3>& waist_dq, const Vec3& lidar_t_wrt_imu) {
+  LioImuVelocity out;
+  using Cov6 = Eigen::Matrix<double, 6, 6, Eigen::RowMajor>;
+  Eigen::Map<Cov6> cov_out(out.twist_covariance.data());
+  cov_out.setZero();
+  cov_out.diagonal().setConstant(100.0);
+  if (!estimate.attitude_valid || !lidar_t_wrt_imu.allFinite()) return out;
 
-  out.linear_imu = r_pelvis_to_imu * v_imu_pelvis;
-  out.angular_imu = r_pelvis_to_imu * w_imu_pelvis;
+  const auto frame = mounted_frame_state(estimate, waist_q, waist_dq, {Mat3::Identity(), lidar_t_wrt_imu});
+  if (!frame.linear.allFinite() || !frame.angular.allFinite()) return out;
+  out.linear_imu = frame.linear;
+  out.angular_imu = frame.angular;
+  const auto& r_imu_in_pelvis = frame.origin_in_pelvis;
+  const Mat3 r_pelvis_to_imu = frame.target_in_pelvis.transpose();
 
   Mat3 skew_r;
   skew_r << 0.0, -r_imu_in_pelvis.z(), r_imu_in_pelvis.y(),

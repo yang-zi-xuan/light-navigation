@@ -3,7 +3,7 @@
 <package format="3">
   <name>mpc_tracking</name>
   <version>0.0.1</version>
-  <description>Capture-aligned LightNav tracking with Point-LIO pose feedback</description>
+  <description>Capture-aligned LightNav tracking with selectable lidar or body odometry</description>
   <maintainer email="kevinshaoyy2003@gmail.com">Yiyang Shao</maintainer>
   <license>TODO</license>
 

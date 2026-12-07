@@ -11,15 +11,21 @@ TRACKER = os.environ.get("LIGHTNAV_REPLAY_TRACKER")
 
 @unittest.skipUnless(TRACKER, "requires the built tracker and ROS Foxy")
 class LightNavFoxyReplay(unittest.TestCase):
-    def test_capture_pose_replacement_and_no_motion_publisher(self):
-        os.environ.update(ROS_DOMAIN_ID="118", ROS_LOCALHOST_ONLY="0",
+    def test_lidar_only_tracking(self):
+        self.replay("lidar", "118")
+
+    def test_body_only_tracking(self):
+        self.replay("body", "119")
+
+    def replay(self, source, domain):
+        os.environ.update(ROS_DOMAIN_ID=domain, ROS_LOCALHOST_ONLY="0",
                           CYCLONEDDS_URI=('<CycloneDDS><Domain><General><NetworkInterfaceAddress>lo</NetworkInterfaceAddress>'
                           '<AllowMulticast>false</AllowMulticast></General><Discovery><Peers><Peer address="127.0.0.1"/>'
                           '</Peers><ParticipantIndex>auto</ParticipantIndex></Discovery></Domain></CycloneDDS>'))
         import rclpy
         from geometry_msgs.msg import Pose2D
         from nav_msgs.msg import Odometry
-        from plan_interfaces.msg import LightNavTrajectory
+        from plan_interfaces.msg import BodyTrackingSample, LightNavTrajectory
         from std_msgs.msg import String
 
         rclpy.init()
@@ -29,20 +35,33 @@ class LightNavFoxyReplay(unittest.TestCase):
                                  lambda msg: feedback.append(json.loads(msg.data)), 50)
         odom = node.create_publisher(Odometry, "/Odometry_to_base_link", 10)
         health = node.create_publisher(String, "/g1/localization/status", 5)
+        body = node.create_publisher(BodyTrackingSample, "/g1/body_odom/tracking", 10)
         epoch = node.get_clock().now().nanoseconds
         paths = node.create_publisher(LightNavTrajectory, "/lightnav/preview/trajectory", 10)
-        tracker = subprocess.Popen([TRACKER, "--ros-args", "-p", "preview:=true"])
+        tracker = subprocess.Popen([TRACKER, "--ros-args", "-p", "preview:=true", "-p", "odometry_source:=" + source])
+        selected_enabled = False
         def tick():
-            sample = Odometry()
             stamp = node.get_clock().now()
-            sample.header.stamp = stamp.to_msg()
-            sample.header.frame_id = "map"
-            sample.child_frame_id = "g1_base_link"
-            sample.pose.pose.position.x = 1.0
-            sample.pose.pose.orientation.w = 1.0
-            odom.publish(sample)
-            health.publish(String(data=json.dumps({"epoch_ns": epoch, "stamp_s": stamp.nanoseconds * 1e-9,
-                                                   "tracking": True})))
+            # The unselected source resets every sample and disagrees about the world pose.
+            if selected_enabled or source != "lidar":
+                sample = Odometry()
+                sample.header.stamp = stamp.to_msg()
+                sample.header.frame_id = "map"
+                sample.child_frame_id = "g1_base_link"
+                sample.pose.pose.position.x = 1.
+                sample.pose.pose.orientation.w = 1.
+                odom.publish(sample)
+                health.publish(String(data=json.dumps({"epoch_ns": epoch if source == "lidar" else stamp.nanoseconds,
+                                                       "stamp_s": stamp.nanoseconds * 1e-9, "tracking": True})))
+            if selected_enabled or source != "body":
+                sample = BodyTrackingSample()
+                sample.header.stamp = stamp.to_msg()
+                sample.header.frame_id = "body_odom"
+                sample.epoch_ns = epoch if source == "body" else stamp.nanoseconds
+                sample.valid = True
+                sample.pose.position.x = 4.
+                sample.pose.orientation.w = 1.
+                body.publish(sample)
             rclpy.spin_once(node, timeout_sec=.024)
             time.sleep(.005)
         def wait(predicate):
@@ -53,8 +72,11 @@ class LightNavFoxyReplay(unittest.TestCase):
                     return
             self.fail("missing tracker event; recent feedback: " + str(feedback[-3:]))
         try:
-            wait(lambda: paths.get_subscription_count() == 1 and odom.get_subscription_count() == 1 and
-                 health.get_subscription_count() == 1)
+            counts = (1, 1, 0) if source == "lidar" else (0, 0, 1)
+            wait(lambda: feedback and paths.get_subscription_count() == 1 and
+                 tuple(pub.get_subscription_count() for pub in (odom, health, body)) == counts)
+            self.assertFalse(any(v["localization_ready"] for v in feedback))
+            selected_enabled = True
             start = time.monotonic()
             wait(lambda: time.monotonic() - start > .4 and feedback and feedback[-1].get("localization_ready"))
             first_revision = feedback[-1]["localization_revision_ns"]
@@ -78,6 +100,8 @@ class LightNavFoxyReplay(unittest.TestCase):
                 receipt = next(v for v in feedback if v.get("reason") == expected and v.get("generation") == seq)
                 self.assertLessEqual(abs(receipt["steering_yaw_rad"]), math.pi)
                 self.assertAlmostEqual(receipt["lateral_intent"], 0. if seq == 1 else 1.)
+                self.assertEqual(receipt["odometry_source"], source)
+                self.assertAlmostEqual(receipt["capture_pose"][0], 1. if source == "lidar" else 4.)
             epoch += 1
             wait(lambda: any(v.get("reason") == "localization_reset" for v in feedback))
             reset = next(v for v in feedback if v.get("reason") == "localization_reset")

@@ -143,6 +143,15 @@ class SchedulerTests(unittest.TestCase):
     def frame(self,stamp,description,source="phone"):
         return self.nav.add_frame(source,stamp,b"\xff\xd8"+description,stamp)
 
+    def test_body_source_status_and_trackerless_preview(self):
+        with patch.dict("os.environ", {"ASTRA_ODOMETRY_SOURCE": "body"}):
+            for required, mode, source in ((True, "body_closed_loop", "body"), (False, "inference_only", None)):
+                nav = LightNavNavigation(Mock(), Mock(), require_localization=required)
+                self.addCleanup(nav.close)
+                status = nav.status()
+                self.assertEqual((status["execution_mode"], status["odometry_source"]), (mode, source))
+                self.assertFalse(status["localization_ready"])
+
     def test_freshest_pending_and_inflight_both_execute_in_one_episode(self):
         reply=self.nav.navigate("walk then turn")
         self.assertTrue(self.frame(1,b"hold"))
@@ -213,6 +222,7 @@ class SchedulerTests(unittest.TestCase):
         def report(start):
             # The tracker has no owner until its first valid trajectory is accepted.
             message = SimpleNamespace(data=json.dumps({"accepted": True, "session_id": "", "odom_history_start_ns": start,
+                                  "odometry_source": self.nav.odometry_source,
                                   "odom_history_end_ns": 17_000_000_100 if start else 0,
                                   "localization_revision_ns": 2, "localization_ready": bool(start)}))
             LightNavRosBridge.on_tracker_status(ros, message)
