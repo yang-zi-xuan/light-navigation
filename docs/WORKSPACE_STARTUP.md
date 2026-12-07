@@ -13,7 +13,7 @@
 
 G1 #15 选 `--profile g1-15`。安装时按板卡序列号检查目标，并使用该配置的 Python、ROS overlay、相机和网卡。先用 `./astra install --help` 检查可覆盖的部署参数。用 `--render-only --output-dir /path/to/preview` 可以预览配置和客户端清单。
 
-G1 #15 的开发工作区 `~/astra-navigation` 和 LightNav 共用相机及 ROS 导航资源。在 LightNav 目录运行 `./astra start --takeover --dry-run` 可列出将退出的服务、采集启动器、融合导航启动器和仍在占用电机的控制器。预览退出码为 0 时可以接管，列有阻碍时为 1。
+G1 #15 的开发工作区 `~/astra-navigation` 和 LightNav 共用相机及 ROS 导航资源。接管会检查这个仓库及其已登记的 Git 工作树，按具体启动程序和服务归属识别冲突。在 LightNav 目录运行 `./astra start --takeover --dry-run` 可列出将退出的服务、采集启动器、融合导航启动器和仍在占用电机的控制器。预览退出码为 0 时可以接管，列有阻碍时为 1。
 
 `./astra start --takeover` 先核对现场占用，正常退出已识别的旧工作区资源，复查后启动本项目采集、所选定位和工具桥。检查发现旧运控持有电机时，命令会列出 PID，现场操作员让机器人停稳并在原运控终端正常退出后可重试。原始雷达驱动、其他开发终端及无关任务继续运行。Insta360 按下文单独启动，实机步态仍由操作员启用。
 

@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import shlex
 from dataclasses import replace
 from pathlib import Path
 import subprocess
@@ -75,7 +76,7 @@ class WorkspaceTakeoverTests(unittest.TestCase):
         def state(name):
             return {"ActiveState": "active" if name == "astra-phone-sensors.service" else "inactive"}
         with patch.object(take, "unit_state", side_effect=state), patch.object(Path, "iterdir", return_value=[]):
-            units, owners, blockers = take.discover(self.legacy)
+            units, owners, blockers = take.discover((self.legacy,))
         self.assertEqual((units, owners), ([], []))
         self.assertIn("astra-phone-sensors.service", blockers[0])
 
@@ -129,7 +130,8 @@ class WorkspaceTakeoverTests(unittest.TestCase):
     def test_preflight_before_any_stop(self):
         for dry in [False, True]:
             with patch("workspace_takeover.select_profile", return_value="g1-15"), \
-                 patch("workspace_takeover.discover", return_value=(["bridge.service"], [], ["active motor"])), \
+                 patch("workspace_takeover.legacy_checkouts", return_value=(self.legacy,)), \
+                 patch("workspace_takeover.discover", return_value=([("bridge.service", self.legacy)], [], ["active motor"])), \
                  patch("workspace_takeover.subprocess.run") as systemctl, \
                  patch("workspace_takeover.interrupt_owner") as interrupt, \
                  contextlib.redirect_stdout(io.StringIO()):
@@ -143,15 +145,69 @@ class WorkspaceTakeoverTests(unittest.TestCase):
 
     def test_graceful_shutdown_then_final_rescan(self):
         passive = self.fusion("actuate:=false")
-        plan = (["robot-navigation-bridge.service"], [("fusion", passive)], [])
+        plan = ([("robot-navigation-bridge.service", self.legacy)], [("fusion", passive, self.legacy)], [])
         with patch("workspace_takeover.select_profile", return_value="g1-15"), \
+             patch("workspace_takeover.legacy_checkouts", return_value=(self.legacy,)), \
              patch("workspace_takeover.discover", side_effect=[plan, plan, ([], [], [])]), \
              patch("workspace_takeover.subprocess.run") as systemctl, \
              patch("workspace_takeover.interrupt_owner") as interrupt, \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(take.prepare_takeover(self.legacy, "g1-15"))
-            systemctl.assert_called_once_with(["systemctl", "--user", "stop", *plan[0]], check=True, timeout=100)
-            interrupt.assert_called_once_with(passive, "fusion", (Path.home()/"astra-navigation").resolve())
+            systemctl.assert_called_once_with(["systemctl", "--user", "stop", "robot-navigation-bridge.service"], check=True, timeout=100)
+            interrupt.assert_called_once_with(passive, "fusion", self.legacy)
+
+    @unittest.skipUnless(sys.platform == "linux", "verify real Git metadata and owner UID")
+    def test_registered_checkout_identity_and_nested_paths(self):
+        main = self.legacy / "legacy"
+        main.mkdir()
+        def git(root, *args):
+            subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@localhost",
+                            "-C", str(root), *args], check=True, capture_output=True)
+        git(main, "init")
+        for name in ("lidar_navigation/scripts/g1_process_lifecycle.py", "zixuan.yang-dev/sensor_hub/marker"):
+            f = main / name
+            f.parent.mkdir(parents=True)
+            f.touch()
+        git(main, "add", ".")
+        git(main, "commit", "-m", "base")
+        nested = main / ".runtime/test branch"
+        active = self.legacy / "active"
+        stale = self.legacy / "reused"
+        for path in (nested, active, stale):
+            git(main, "worktree", "add", "--detach", str(path), "HEAD")
+        stale.rename(self.legacy / "moved")
+        git(main, "clone", str(main), str(stale))
+        self.assertEqual(take.legacy_checkouts(main, active), (nested, main))
+
+    def test_motor_in_other_worktree_blocks_all_passive_owners(self):
+        main = self.legacy
+        child = main / ".runtime/replay"
+        camera = self.proc("python3", take.ROS_CLI, "launch", "sensor_hub", "sensor_hub.launch.py",
+                           "config:=" + str(main / "cfg"), cwd=self.camera)
+        motor = replace(self.proc("python3", (child / "lidar_navigation/scripts/run_sonic_motion.py").as_posix()), pid=102)
+        # Pretend a known same-name service is actually installed from the nested checkout.
+        sig = take.LEGACY_UNITS["astra-spatial-body.service"]
+        def state(name):
+            if name != "astra-spatial-body.service":
+                return {"ActiveState":"inactive"}
+            return {"ActiveState":"active", "ExecStart":"{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 " +
+                    shlex.quote(str(child / sig[0])) + " run-body ; pid=1 }"}
+        table = {p.pid:p for p in (camera, motor)}
+        with patch.object(take, "unit_state", side_effect=state), \
+             patch.object(Path, "iterdir", return_value=[Path(str(pid)) for pid in table]), \
+             patch.object(take, "process", side_effect=table.get), \
+             patch.object(take, "legacy_checkouts", return_value=(child, main)), \
+             patch.object(take, "select_profile", return_value="g1-15"), \
+             patch.object(take.subprocess, "run") as stop, patch.object(take, "interrupt_owner") as signal_owner, \
+             contextlib.redirect_stdout(io.StringIO()):
+            units, owners, blockers = take.discover((child, main))
+            self.assertEqual(units, [("astra-spatial-body.service",child)])
+            self.assertEqual(owners, [("camera",camera,main)])
+            self.assertIn("PID 102", blockers[0])
+            with self.assertRaisesRegex(ValueError, "接管尚未开始"):
+                take.prepare_takeover(self.legacy / "active", "g1-15")
+            stop.assert_not_called()
+            signal_owner.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux pidfd and procfs")
     def test_interrupt_signals_only_the_verified_generation(self):

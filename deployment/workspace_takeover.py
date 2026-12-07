@@ -160,7 +160,39 @@ def owns_unit(state, legacy, signature):
             and args[2:] == list(signature[1:]))
 
 
-def discover(legacy):
+def legacy_checkouts(main, active):
+    """Use the old repository's own registrations, never a scan of the home directory."""
+    if not (main / ".git").is_dir():
+        return ()
+    env = {k: v for k, v in os.environ.items() if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"}}
+    listing = subprocess.run(["git", "-C", str(main), "worktree", "list", "--porcelain"],
+                             check=True, capture_output=True, text=True, env=env, timeout=5).stdout
+    common = (main / ".git").resolve()
+    roots = set()
+    for line in listing.splitlines():
+        if not line.startswith("worktree "):
+            continue
+        path = Path(line[len("worktree "):])
+        if not path.is_absolute() or path.resolve() != path or path == active or not path.is_dir():
+            continue
+        if path.stat().st_uid != os.getuid() or not (path / ".git").exists():
+            continue
+        lifecycle = path / "lidar_navigation/scripts/g1_process_lifecycle.py"
+        sensors = path / "zixuan.yang-dev/sensor_hub"
+        if not lifecycle.is_file() or not sensors.is_dir() or path not in lifecycle.resolve().parents or path not in sensors.resolve().parents:
+            continue
+        # A prunable registration may now point at an unrelated clone or at
+        # a subdirectory of the main checkout. Verify both Git identities.
+        found = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel", "--git-common-dir"],
+                               capture_output=True, text=True, env=env, timeout=5)
+        lines = found.stdout.splitlines()
+        if (found.returncode == 0 and len(lines) == 2 and Path(lines[0]).resolve() == path
+                and (path / lines[1]).resolve() == common):
+            roots.add(path)
+    return tuple(sorted(roots, key=lambda p: (-len(p.parts), str(p))))
+
+
+def discover(roots):
     units, owners, blockers = [], [], []
     for name in OTHER_CAPTURE_UNITS:
         if unit_state(name).get("ActiveState") in ACTIVE:
@@ -168,20 +200,28 @@ def discover(legacy):
     for name, signature in LEGACY_UNITS.items():
         state = unit_state(name)
         if state.get("ActiveState") in ACTIVE:
-            if owns_unit(state, legacy, signature):
-                units.append(name)
+            owner = next((root for root in roots if owns_unit(state, root, signature)), None)
+            if owner:
+                units.append((name, owner))
             else:
                 blockers.append("同名服务归属不同，请核实 " + name)
     table = {p.pid: p for d in Path("/proc").iterdir() if d.name.isdecimal()
              for p in [process(int(d.name))] if p is not None}
-    roles = {p.pid: role(p, legacy) for p in table.values()}
-    for pid, value in roles.items():
+    roles = {}
+    for p in table.values():
+        for root in roots:
+            value = role(p, root)
+            if value:
+                roles[p.pid] = (value, root)
+                break
+    unit_roots = dict(units)
+    for pid, (value, root) in roles.items():
         p = table[pid]
         if value == "motor":
             blockers.append(f"旧运控 PID {pid}。请让机器人停稳，在原运控终端正常退出后重试")
         elif value in {"fusion", "camera"} and not p.user_unit:
-            owners.append((value, p))
-        elif value == "unknown-owner" or (value in {"fusion", "camera"} and p.user_unit not in units):
+            owners.append((value, p, root))
+        elif value == "unknown-owner" or (value in {"fusion", "camera"} and unit_roots.get(p.user_unit) != root):
             blockers.append(f"启动器归属或参数不明确，检查 PID {pid}")
         elif value == "worker":
             parent = p
@@ -189,10 +229,11 @@ def discover(legacy):
             # under the motor owner is covered by the motor blocker above.
             while parent.ppid in table and parent.ppid != parent.pid:
                 parent = table[parent.ppid]
-                if roles[parent.pid] in {"fusion", "camera", "motor", "unknown-owner"}:
+                parent_role, parent_root = roles.get(parent.pid, ("", None))
+                if parent_root == root and parent_role in {"fusion", "camera", "motor", "unknown-owner"}:
                     break
             else:
-                if p.user_unit not in units and p.user_unit != "astra-mid360s.service":
+                if unit_roots.get(p.user_unit) != root and p.user_unit != "astra-mid360s.service":
                     blockers.append(f"旧节点缺少已识别的启动器，检查 PID {pid}")
     return units, owners, blockers
 
@@ -239,13 +280,16 @@ def prepare_takeover(root, profile, dry_run=False):
     if profile != "g1-15" or select_profile(profile) != "g1-15":
         raise ValueError("跨工作区接管仅用于新 G1 (g1-15)")
     legacy = (Path.home() / "astra-navigation").resolve()
-    if Path(root).resolve() == legacy:
+    active = Path(root).resolve()
+    if active == legacy:
         raise ValueError("请从独立的 LightNav 工作区执行接管")
-    units, owners, blockers = discover(legacy)
-    for name in units:
-        print("将停止用户服务", name)
-    for kind, p in owners:
-        print("将正常退出", "相机采集" if kind == "camera" else "融合导航", "PID", p.pid)
+    def snapshot():
+        return discover(legacy_checkouts(legacy, active))
+    units, owners, blockers = snapshot()
+    for name, checkout in units:
+        print("将停止用户服务", name, checkout)
+    for kind, p, checkout in owners:
+        print("将正常退出", "相机采集" if kind == "camera" else "融合导航", "PID", p.pid, checkout)
     for message in blockers:
         print("需先处理", message)
     if not (units or owners or blockers):
@@ -255,19 +299,19 @@ def prepare_takeover(root, profile, dry_run=False):
     if blockers:
         raise ValueError("接管尚未开始，请处理上述冲突后重试")
     if units or owners:
-        current_units, current_owners, blocked = discover(legacy)
+        current_units, current_owners, blocked = snapshot()
         if blocked or current_units != units or current_owners != owners:
             raise ValueError("运行状态在接管前已改变，请重新预览")
     if units:
-        subprocess.run(["systemctl", "--user", "stop", *units], check=True, timeout=100)
-    for kind, p in owners:
-        interrupt_owner(p, kind, legacy)
+        subprocess.run(["systemctl", "--user", "stop", *(name for name, _ in units)], check=True, timeout=100)
+    for kind, p, checkout in owners:
+        interrupt_owner(p, kind, checkout)
     deadline = time.monotonic() + 16
     while True:
-        units, owners, blockers = discover(legacy)
+        units, owners, blockers = snapshot()
         if not (units or owners or blockers):
             return True
         if time.monotonic() >= deadline:
-            pending = units + [f"{kind} PID {p.pid}" for kind, p in owners] + blockers
+            pending = [name for name, _ in units] + [f"{kind} PID {p.pid}" for kind, p, _ in owners] + blockers
             raise ValueError("旧工作区仍占用资源，请检查 " + "；".join(pending))
         time.sleep(.3)
