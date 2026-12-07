@@ -20,6 +20,9 @@ class TrackerReceipts:
     def __init__(self):
         self.changed = threading.Condition()
         self.history = (0, 0)
+        self.heartbeat = 0.
+        self.revision = 0
+        self.ready = False
         self.decisions = OrderedDict()
         self.previous_tick = None
 
@@ -28,8 +31,14 @@ class TrackerReceipts:
             return
         with self.changed:
             start, end = report.get("odom_history_start_ns"), report.get("odom_history_end_ns")
-            if type(start) is int and type(end) is int:
+            revision, ready = report.get("localization_revision_ns"), report.get("localization_ready")
+            if (report.get("accepted") is True and type(revision) is int and revision > 0 and
+                    revision >= self.revision and type(ready) is bool and
+                    type(start) is int and type(end) is int and 0 <= start <= end and
+                    (not ready or 0 < start < end) and
+                    (revision > self.revision or not self.ready or (ready and end >= self.history[1]))):
                 self.history = start, end
+                self.revision, self.ready, self.heartbeat = revision, ready, time.monotonic()
                 self.changed.notify_all()
             key = tuple(report.get(k) for k in ("session_id", "request_id", "generation", "sequence"))
             if (not all(isinstance(x, str) and x for x in key[:2]) or
@@ -58,17 +67,26 @@ class TrackerReceipts:
                     "command_vx_m_s", "command_vy_m_s",
                     "command_yaw_rad_s", "measured_vx_m_s", "measured_vy_m_s", "measured_yaw_rad_s")}
 
-    def wait(self, session, request, generation, sequence, capture_ns, timeout):
+    def next_deadline(self, deadline, state):
+        with self.changed:
+            if state == "waiting_localization" and not self.ready and self.heartbeat:
+                return max(deadline, self.heartbeat + 30)
+            return deadline
+
+    def wait(self, session, request, generation, sequence, capture_ns, timeout, revision=None):
         key = (session, request, generation, sequence)
         accepted, rejected = key + (capture_ns,), key + (None,)
         with self.changed:
-            self.changed.wait_for(lambda: accepted in self.decisions or rejected in self.decisions, timeout=timeout)
+            self.changed.wait_for(lambda: accepted in self.decisions or rejected in self.decisions or
+                                  (revision is not None and self.revision > revision), timeout=timeout)
             for decision, report in self.decisions.items():
                 if decision in (accepted, rejected):
                     return report
             mismatch = next((report for decision, report in self.decisions.items() if decision[:4] == key), None)
             if mismatch:
                 return dict(accepted=False, reason="capture_receipt_mismatch", received=mismatch)
+            if revision is not None and self.revision > revision:
+                return dict(accepted=False, reason="localization_changed")
             return dict(accepted=False, reason="missing_controller_receipt",
                         expected_generation=generation, expected_sequence=sequence)
 
@@ -93,16 +111,46 @@ class PreviewRounds:
         self.limit = limit
         self.items = queue.Queue(maxsize=4)
         self.finished = threading.Event()
+        self.changed = threading.Condition()
+        self.reserved = 0
+        self.accepted = 0
 
     def __call__(self, record, jpeg):
+        candidate = record["outcome"] in ("published", "model_stop")
+        if self.limit is not None and candidate:
+            with self.changed:
+                self.reserved += 1
         while not self.finished.is_set():
             try:
                 self.items.put((record, jpeg), timeout=.25)
             except queue.Full:
                 continue
-            if self.limit is not None and record["seq"] >= self.limit:
-                self.finished.wait()
+            if self.limit is not None and candidate:
+                with self.changed:
+                    self.changed.wait_for(lambda: self.finished.is_set() or self.reserved < self.limit)
             return
+
+    def resolve(self, record, controller):
+        outcome = record["outcome"]
+        if outcome in ("discarded_localization", "inference_timeout"):
+            return False
+        if outcome == "published" and controller.get("reason") in (
+                "localization_reset", "localization_lost", "localization_unavailable", "localization_changed",
+                "capture_pose_unavailable", "capture_outside_history"):
+            if self.limit is not None:
+                with self.changed:
+                    self.reserved -= 1
+                    self.changed.notify_all()
+            return False
+        if outcome not in ("published", "model_stop") or controller.get("accepted") is not True:
+            raise RuntimeError("preview round %d failed: %s" % (record["seq"], controller))
+        self.accepted += 1
+        return outcome == "model_stop" or (self.limit is not None and self.accepted >= self.limit)
+
+    def close(self):
+        with self.changed:
+            self.finished.set()
+            self.changed.notify_all()
 
 
 def motor_graph(node, tracker, namespace, node_not_found):
@@ -193,7 +241,6 @@ def preview(instruction, limit, root, source="phone"):
     rounds = PreviewRounds(limit)
     receipts = TrackerReceipts()
     bridge = proc = worker = request = None
-    failures = []
     try:
         bridge = PreviewBridge(node, rounds, receipts)
         camera = attach_camera(node, bridge, source)
@@ -210,9 +257,9 @@ def preview(instruction, limit, root, source="phone"):
                                                    odometry_publishers=node.count_publishers("/Odometry_to_base_link"),
                                                    health_publishers=node.count_publishers("/g1/localization/status"))))
             with receipts.changed:
-                start, end = receipts.history
+                ready = receipts.ready
             graph = motor_graph(node, tracker_name, namespace, rclpy_implementation.NodeNameNonExistentError)
-            if (graph is not None and start > 0 and end > start and bridge.cancel.service_is_ready() and
+            if (graph is not None and ready and bridge.cancel.service_is_ready() and
                     bridge.trajectory.get_subscription_count() == 1):
                 break
             with receipts.changed:
@@ -222,16 +269,18 @@ def preview(instruction, limit, root, source="phone"):
         if not submit.get("accepted"):
             raise RuntimeError("preview submission failed: " + str(submit))
         request = submit["request_id"]
+        deadline = time.monotonic() + 30
         while True:
-            deadline = time.monotonic() + 30
             while True:
                 try:
                     record, jpeg = rounds.items.get(timeout=.25)
                     break
                 except queue.Empty:
                     state = bridge.request(dict(op="lightnav_query", owner_id=token, request_id=request))
+                    deadline = receipts.next_deadline(deadline, state.get("state"))
                     if (proc.poll() is not None or state.get("state") in (
-                            "interrupted", "execution_failed", "stop_unconfirmed") or time.monotonic() >= deadline):
+                            "interrupted", "execution_failed", "stop_unconfirmed", "stopped", "superseded") or
+                            time.monotonic() >= deadline):
                         status = bridge.request(dict(op="lightnav_status", owner_id=token))
                         details = dict(camera=camera.copy(), camera_publishers=node.count_publishers(camera["topic"]),
                                        frame_sync=status.get("frame_sync"), history_ns=receipts.history,
@@ -243,27 +292,24 @@ def preview(instruction, limit, root, source="phone"):
                 with bridge.publish_lock:
                     generation = next((g for g, curve in reversed(bridge.generations.items())
                                        if curve.request_id == request and curve.inference_sequence == seq), None)
-                outcome = receipts.wait(bridge.session_id, request, generation, seq, record["capture_stamp_ns"], 3)
-                if outcome.get("accepted") is not True:
-                    failures.append((seq, outcome.get("reason")))
+                outcome = receipts.wait(bridge.session_id, request, generation, seq, record["capture_stamp_ns"], 3,
+                                        revision=record["localization_revision_ns"])
             elif record.get("outcome") == "model_stop":
                 state = bridge.request(dict(op="lightnav_query", owner_id=token, request_id=request))
-                outcome = dict(reason="model_stop", cancel_reply=state.get("cancel_reply"))
-                if state.get("state") != "completed":
-                    failures.append((seq, state.get("state")))
+                outcome = dict(reason="model_stop", accepted=state.get("state") == "completed",
+                               cancel_reply=state.get("cancel_reply"))
             else:
                 outcome = dict(reason=record.get("outcome"), error=record.get("error"))
-                failures.append((seq, outcome["reason"]))
             record = dict(record, controller=outcome, preview=True, motor_graph=graph,
                           roundtrip_ms=(record["received_ns"] - record["sent_ns"]) * 1e-6)
             if not archive(record, jpeg):
                 raise RuntimeError("preview archive could not enqueue round %d" % seq)
             print(json.dumps(dict(record, input_sha256=hashlib.sha256(jpeg).hexdigest()),
                              ensure_ascii=False), flush=True)
-            if record.get("stop") is True or (limit is not None and seq >= limit):
+            if rounds.resolve(record, outcome):
                 break
-        if failures:
-            raise RuntimeError("preview round failures: " + str(failures))
+            if outcome.get("accepted") is True:
+                deadline = time.monotonic() + 30
     finally:
         try:
             if request and bridge.request(dict(op="lightnav_status", owner_id=token)).get("active_request_id") == request:
@@ -272,7 +318,7 @@ def preview(instruction, limit, root, source="phone"):
                 if not stopped.get("ok"):
                     raise RuntimeError("private tracker cancellation unconfirmed")
         finally:
-            rounds.finished.set()
+            rounds.close()
             if bridge:
                 bridge.close()
             if proc and proc.poll() is None:

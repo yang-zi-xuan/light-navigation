@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import ipaddress
 import json
@@ -53,17 +53,24 @@ class LightNavSession:
         self.timeout = timeout
         self.connector = connector
         self.connection = None
+        self._socket = None
+        self.interrupted = threading.Event()
         self.horizon = None
         self.waypoint_dt_s = None
 
     def __enter__(self):
+        if self.interrupted.is_set():
+            raise InterruptedError("LightNav episode invalidated")
         endpoint = urlsplit(self.url)
         if (endpoint.scheme not in {"ws", "wss"} or not endpoint.hostname or endpoint.username is not None
                 or endpoint.password is not None or endpoint.query or endpoint.fragment):
             raise ValueError("invalid LightNav WebSocket endpoint")
         sock = socket.create_connection((endpoint.hostname, endpoint.port or (443 if endpoint.scheme == "wss" else 80)),
                                         timeout=self.timeout)
+        self._socket = sock
         try:
+            if self.interrupted.is_set():
+                raise InterruptedError("LightNav episode invalidated")
             if endpoint.scheme == "ws" and not ipaddress.ip_address(sock.getpeername()[0]).is_loopback:
                 raise ValueError("cleartext LightNav requires a loopback SSH relay")
             if self.connector is None:
@@ -128,6 +135,17 @@ class LightNavSession:
                 self.connection.close()
             finally:
                 self.connection = None
+        self._socket = None
+
+    def interrupt(self):
+        """Wake a blocked send or receive; the inference thread owns WebSocket teardown."""
+        self.interrupted.set()
+        sock = self._socket
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def __exit__(self, *exc):
         self.close()
@@ -142,19 +160,22 @@ class LightNavTrajectory:
     waypoints: tuple
     waypoint_dt_s: float
     task_started_at_ns: int = 0
+    localization_revision_ns: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Task:
     request_id: str
     instruction: str
     camera_source: str
     context: dict
+    inference_sequence: int = 0
 
 
 class LightNavNavigation:
     """Serialize ownership and publication, leaving network I/O outside the control lock."""
-    def __init__(self, publish, cancel, *, session_factory=LightNavSession, round_sink=None, journal=None):
+    def __init__(self, publish, cancel, *, session_factory=LightNavSession, round_sink=None, journal=None,
+                 require_localization=True):
         self.publish = publish
         self.cancel = cancel
         self.session_factory = session_factory
@@ -163,7 +184,8 @@ class LightNavNavigation:
         self.ready = threading.Condition()
         self.motion = threading.Lock()
         self.task = None
-        self.frame = None
+        # A newer camera sample may still be ahead of the tracker's latest odometry.
+        self.frames = deque(maxlen=12)
         self.curve = None
         self.last_status = {}
         self.receipts = OrderedDict()
@@ -174,8 +196,12 @@ class LightNavNavigation:
         self.blocked = False
         self.camera_source = "phone"
         self.inference_phase = "idle"
+        self.interrupt_episode = None
         self.last_frame_ns = dict.fromkeys(NAVIGATION_CAMERAS, 0)
-        self.odom_history_start_ns = None
+        self.localization_revision_ns = 0
+        self.localization_ready = not require_localization
+        self.odom_history_start_ns = 0
+        self.odom_history_end_ns = 0
         self.worker = threading.Thread(target=self._run, name="lightnav-inference", daemon=True)
         self.worker.start()
 
@@ -188,9 +214,10 @@ class LightNavNavigation:
             if self.closed or capture_stamp_ns <= self.last_frame_ns[source]:
                 return False
             self.last_frame_ns[source] = capture_stamp_ns
-            if self.task is None or source != self.task.camera_source:
+            if (self.task is None or source != self.task.camera_source or not self.localization_ready
+                    or capture_stamp_ns < self.odom_history_start_ns):
                 return False
-            self.frame = (capture_stamp_ns, jpeg, frame_timing)
+            self.frames.append((capture_stamp_ns, jpeg, frame_timing))
             self.ready.notify_all()
             return True
 
@@ -216,6 +243,8 @@ class LightNavNavigation:
                 return {"ok": False, "reason": "session_closed" if self.closed else "manual_control_active"}
             if self.task is not None:
                 self._record(self.task, "superseded")
+                if self.interrupt_episode:
+                    self.interrupt_episode()
             request_id = uuid.uuid4().hex
             context = dict(context)
             if "task_id" in context:
@@ -223,10 +252,10 @@ class LightNavNavigation:
             context.update(task_started_at_ns=time.time_ns(), task_id=request_id)
             self.camera_source = camera_source
             self.task = _Task(request_id, instruction.strip(), camera_source, context)
-            self.inference_phase = "connecting"
-            self.frame = None
+            self.inference_phase = "waiting_frame" if self.localization_ready else "waiting_localization"
+            self.frames.clear()
             self.ready.notify_all()
-            return self._record(self.task, "waiting_frame", accepted=True)
+            return self._record(self.task, self.inference_phase, accepted=True)
 
     def query(self, request_id):
         with self.ready:
@@ -242,6 +271,7 @@ class LightNavNavigation:
                     "active_request_id": self.task.request_id if self.task else None,
                     "submitted_request_id": self.curve.request_id if self.curve else None,
                     "latest_capture_stamp_ns": self.last_frame_ns[self.camera_source],
+                    "localization_ready": self.localization_ready, "localization_revision_ns": self.localization_revision_ns,
                     "latest_prediction": self.latest_prediction.copy(), "tracker": self.last_status.copy()}
 
     def set_manual_blocked(self, blocked):
@@ -249,28 +279,72 @@ class LightNavNavigation:
             self.blocked = bool(blocked)
             self.ready.notify_all()
 
-    def update_odom_history(self, start_ns):
-        if type(start_ns) is int and start_ns >= 0:
-            with self.ready:
-                self.odom_history_start_ns = start_ns
-                self.ready.notify_all()
+    def update_localization(self, status):
+        # Rejections describe one path. Only tracker heartbeats describe the current odometry.
+        revision = status.get("localization_revision_ns")
+        ready = status.get("localization_ready")
+        begin, end = status.get("odom_history_start_ns"), status.get("odom_history_end_ns")
+        if (status.get("accepted") is not True or type(revision) is not int or revision <= 0
+                or type(ready) is not bool or type(begin) is not int or type(end) is not int
+                or not 0 <= begin <= end or (ready and not begin)):
+            return
+        with self.ready:
+            if revision < self.localization_revision_ns:
+                return
+            if revision == self.localization_revision_ns and self.localization_ready:
+                # A loss of continuity always has a new revision. Ignore a delayed
+                # heartbeat from the start of this segment or an older sample range.
+                if not ready or end < self.odom_history_end_ns:
+                    return
+            changed = revision != self.localization_revision_ns or ready != self.localization_ready
+            self.localization_revision_ns = revision
+            self.localization_ready = ready
+            self.odom_history_start_ns, self.odom_history_end_ns = begin, end
+            if changed:
+                if self.interrupt_episode:
+                    self.interrupt_episode()
+                self.curve = None
+                self.frames.clear()
+                self.latest_prediction = {}
+                self.last_status = {}
+                if self.task:
+                    self.inference_phase = "waiting_frame" if ready else "waiting_localization"
+                    self._record(self.task, self.inference_phase, localization_revision_ns=revision,
+                                 reason="localization_ready" if ready else status.get("reason", "localization_lost"))
+            self.ready.notify_all()
 
-    def _stop(self, reason, expected=None, success_state="stopped"):
+    def _stop(self, reason, expected=None, success_state="stopped", expected_revision=None, capture=0):
         # motion is held by the caller. Never wait for a ROS service under the condition lock.
+        guarded_stop = bool(capture and expected_revision)
         with self.ready:
             if expected is not None and self.task is not expected:
                 return {"ok": False, "reason": "superseded"}
+            if expected_revision is not None and (expected_revision != self.localization_revision_ns or not self.localization_ready):
+                return {"ok": False, "reason": "localization_changed"}
             task = self.task or self.unconfirmed_task
-            self.task = self.frame = None
-            self.ready.notify_all()
+            if not guarded_stop:
+                self.task = None
+                self.frames.clear()
+                if self.interrupt_episode:
+                    self.interrupt_episode()
+                self.ready.notify_all()
         try:
-            reply = self.cancel()
+            reply = self.cancel(expected_revision, capture) if guarded_stop else self.cancel()
             if not isinstance(reply, dict):
                 raise RuntimeError("invalid tracker reply")
         except Exception:
             reply = {"stopped": False, "reason": "tracker_cancel_failed"}
         stopped = reply.get("stopped") is True
         with self.ready:
+            if guarded_stop and not stopped:
+                # A tracker restart can make its service disappear before the first
+                # heartbeat from the new process. No conditional stop was delivered.
+                if (reply.get("reason") in {"localization_changed", "lightnav_tracker_cancel_unavailable"}
+                        or self.localization_revision_ns != expected_revision):
+                    return {"ok": False, "reason": "localization_changed"}
+            self.task = None
+            self.frames.clear()
+            self.ready.notify_all()
             if stopped:
                 self.curve = None
             self.unconfirmed_task = None if stopped else task
@@ -288,22 +362,22 @@ class LightNavNavigation:
 
     def update_tracker_status(self, status):
         with self.ready:
+            if status.get("localization_revision_ns") != self.localization_revision_ns or not self.localization_ready:
+                return
             self.last_status = dict(status)
             task = self.task
             reason = status.get("reason")
             if not task:
                 return
-            if reason in {"localization_lost", "localization_reset"}:
-                # The tracker already zeroed and invalidated its path in this callback.
-                self.task = self.curve = self.frame = None
-                self._record(task, "execution_failed", reason=reason)
-                self.ready.notify_all()
-            elif (status.get("request_id") == task.request_id and self.curve is not None
+            if (status.get("request_id") == task.request_id and self.curve is not None
                     and status.get("trajectory_sequence") == self.curve.sequence):
+                receipt = self.receipts[task.request_id]
+                if receipt.get("reason") == reason and receipt.get("sequence") == self.curve.inference_sequence:
+                    return
                 if reason in {"trajectory_accepted", "trajectory_replaced", "trajectory_exhausted"}:
                     self._record(task, "waiting_trajectory" if reason == "trajectory_exhausted" else "tracking",
                                  reason=reason, sequence=self.curve.inference_sequence)
-                elif reason in {"capture_pose_unavailable", "capture_outside_history"}:
+                elif reason in {"capture_pose_unavailable", "capture_outside_history", "localization_changed"}:
                     self._record(task, "waiting_trajectory", reason=reason, sequence=self.curve.inference_sequence)
 
     def close(self):
@@ -319,75 +393,98 @@ class LightNavNavigation:
         if self.worker is not threading.current_thread():
             self.worker.join(timeout=0.5)
 
-    def _next_frame(self, task, earliest):
+    def _next_frame(self, task, revision, earliest):
         with self.ready:
-            if self.task is task:
+            while (not self.closed and self.task is task and self.localization_ready
+                   and self.localization_revision_ns == revision):
                 self.inference_phase = "waiting_frame"
-            while not self.closed and self.task is task:
                 wait = earliest - time.monotonic()
-                lower_bound = self.odom_history_start_ns
-                if self.frame is not None and lower_bound and self.frame[0] < lower_bound:
-                    self.frame = None
-                eligible = self.frame is not None and lower_bound != 0
-                if eligible and wait <= 0:
-                    selected = self.frame
-                    self.frame = None
-                    self.inference_phase = "predicting"
-                    return selected
-                self.ready.wait(timeout=wait if eligible else None)
+                if wait <= 0:
+                    selected = None
+                    while self.frames and (not revision or self.frames[0][0] <= self.odom_history_end_ns):
+                        frame = self.frames.popleft()
+                        if frame[0] >= self.odom_history_start_ns:
+                            selected = frame
+                    if selected is not None:
+                        self.inference_phase = "predicting"
+                        return selected
+                self.ready.wait(timeout=wait if wait > 0 else None)
         return None
 
-    def _commit(self, task, seq, capture, prediction):
+    def _commit(self, task, revision, seq, capture, prediction):
         with self.motion:
             with self.ready:
                 if self.task is not task or self.blocked or self.closed:
                     return "discarded"
+                if (not self.localization_ready or revision != self.localization_revision_ns
+                        or capture < self.odom_history_start_ns):
+                    return "discarded_localization"
                 if not prediction.stop:
                     self.generation += 1
                     curve = LightNavTrajectory(task.request_id, self.generation, seq, capture,
                                                prediction.waypoints, prediction.waypoint_dt_s,
-                                               task.context["task_started_at_ns"])
+                                               task.context["task_started_at_ns"], revision)
                     self.publish(curve)
                     self.curve = curve
                     self._record(task, "submitted", sequence=seq, generation=self.generation)
                     return "published"
-            self._stop("model_stop", expected=task, success_state="completed")
-            return "model_stop"
+            reply = self._stop("model_stop", expected=task, success_state="completed",
+                               expected_revision=revision, capture=capture)
+            if reply.get("reason") == "localization_changed":
+                return "discarded_localization"
+            return "model_stop" if reply["ok"] else "stop_unconfirmed"
 
-    def _episode(self, task):
+    def _episode(self, task, revision, transport):
         camera_model = NAVIGATION_CAMERAS[task.camera_source]
-        with self.session_factory(camera=camera_model) as session:
-            seq = 0
+        with transport as session:
+            model_sequence = 0
             next_tick = 0.0
             while True:
-                frame = self._next_frame(task, next_tick)
+                frame = self._next_frame(task, revision, next_tick)
                 if frame is None:
                     return
                 capture, jpeg, frame_timing = frame
-                seq += 1
+                task.inference_sequence += 1
+                seq = task.inference_sequence
+                model_sequence += 1
                 sent_ns = time.time_ns()
                 next_tick = time.monotonic() + session.waypoint_dt_s
                 record = dict(task.context, request_id=task.request_id, seq=seq, inference_sequence=seq,
+                              model_sequence=model_sequence, localization_revision_ns=revision,
                               camera_source=task.camera_source, camera_model=camera_model,
                               instruction=task.instruction, capture_stamp_ns=capture, sent_ns=sent_ns,
                               pointing=None, visible=None, stop=None, waypoints=[], frame_timing=frame_timing)
                 try:
-                    prediction = session.predict(task.instruction, seq, jpeg)
-                    record.update(prediction.response_metadata, received_ns=time.time_ns(), stop=prediction.stop,
+                    prediction = session.predict(task.instruction, model_sequence, jpeg)
+                    record.update(prediction.response_metadata, seq=seq, received_ns=time.time_ns(), stop=prediction.stop,
                                   waypoint_dt_s=prediction.waypoint_dt_s,
                                   waypoints=[[p.x, p.y, p.yaw] for p in prediction.waypoints])
-                    record["outcome"] = self._commit(task, seq, capture, prediction)
+                    record["outcome"] = self._commit(task, revision, seq, capture, prediction)
                     with self.ready:
-                        if record["outcome"] != "discarded":
+                        if (record["outcome"] in {"published", "model_stop"}
+                                and self.localization_revision_ns == revision
+                                and (self.task is task or (self.task is None and record["outcome"] == "model_stop"))):
                             self.latest_prediction = {k: record[k] for k in ("request_id", "seq", "stop", "camera_source",
                                                       "capture_stamp_ns", "waypoint_dt_s", "waypoints")}
                 except ModelReplyError as exc:
                     record.update(outcome="prediction_failed", error=str(exc))
                     with self.ready:
-                        if self.task is task:
+                        if not self.localization_ready or self.localization_revision_ns != revision:
+                            record["outcome"] = "discarded_localization"
+                        elif self.task is task:
                             self._record(task, "waiting_trajectory", sequence=seq, reason=str(exc))
+                except (TimeoutError, socket.timeout) as exc:
+                    record.update(outcome="inference_timeout", error=type(exc).__name__)
+                    raise
                 except Exception as exc:
-                    record.update(outcome="episode_interrupted", error=type(exc).__name__)
+                    with self.ready:
+                        if self.task is not task or self.closed:
+                            outcome = "discarded"
+                        elif self.localization_revision_ns != revision or not self.localization_ready:
+                            outcome = "discarded_localization"
+                        else:
+                            outcome = "episode_interrupted"
+                    record.update(outcome=outcome, error=type(exc).__name__)
                     raise
                 finally:
                     record.setdefault("received_ns", time.time_ns())
@@ -403,13 +500,31 @@ class LightNavNavigation:
     def _run(self):
         while True:
             with self.ready:
-                self.ready.wait_for(lambda: self.closed or self.task is not None)
+                self.ready.wait_for(lambda: self.closed or (self.task is not None and self.localization_ready))
                 if self.closed:
                     return
                 task = self.task
+                revision = self.localization_revision_ns
             try:
-                self._episode(task)
+                session = self.session_factory(camera=NAVIGATION_CAMERAS[task.camera_source])
+                with self.ready:
+                    if self.task is not task or not self.localization_ready or self.localization_revision_ns != revision:
+                        continue
+                    self.interrupt_episode = getattr(session, "interrupt", None)
+                self._episode(task, revision, session)
+            except (TimeoutError, socket.timeout):
+                # A timed-out reply may still be queued on the socket. A fresh model episode
+                # starts wire numbering at one, while the task and journal keep counting.
+                with self.ready:
+                    if self.task is task and self.localization_ready and self.localization_revision_ns == revision:
+                        self.inference_phase = "reconnecting"
+                        self._record(task, "waiting_frame", reason="inference_timeout")
+                        self.ready.wait_for(lambda: self.closed or self.task is not task
+                                           or self.localization_revision_ns != revision, timeout=0.5)
             except Exception as exc:
                 with self.motion:
                     self._stop("episode_interrupted:" + type(exc).__name__, expected=task,
-                               success_state="interrupted")
+                               success_state="interrupted", expected_revision=revision)
+            finally:
+                with self.ready:
+                    self.interrupt_episode = None

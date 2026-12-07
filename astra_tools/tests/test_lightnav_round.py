@@ -6,6 +6,7 @@ import threading
 import time
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -68,19 +69,54 @@ class RoundTest(TestCase):
         receipts.observe(dict(base, accepted=False, reason="capture_pose_unavailable", sequence=3, generation=4))
         self.assertFalse(receipts.wait("session","request",4,3,300,0)["accepted"])
 
-    def test_preview_fences_last_inference_until_private_cancel(self):
+    def test_preview_counts_accepted_rounds_and_fences_final_inference_until_cancel(self):
         rounds = PreviewRounds(2)
-        rounds(dict(seq=1), self.jpg)
-        self.assertEqual(rounds.items.get(timeout=1)[0]["seq"], 1)
-        final = threading.Thread(target=rounds, args=(dict(seq=2), self.jpg), daemon=True)
-        final.start()
+        advanced = []
+        def infer():
+            for seq, outcome in enumerate(("discarded_localization", "published", "published", "published"), 1):
+                rounds(dict(seq=seq, outcome=outcome, stop=seq == 1), self.jpg)
+                advanced.append(seq)
+        producer = threading.Thread(target=infer, daemon=True)
+        producer.start()
         try:
-            self.assertEqual(rounds.items.get(timeout=1)[0]["seq"], 2)
-            self.assertTrue(final.is_alive())
+            for seq, reason in enumerate(("discarded_localization", "trajectory_accepted", "localization_changed",
+                                          "trajectory_accepted"), 1):
+                record, _ = rounds.items.get(timeout=1)
+                self.assertEqual(record["seq"], seq)
+                accepted = reason == "trajectory_accepted"
+                self.assertEqual(rounds.resolve(record, dict(accepted=accepted, reason=reason)), seq == 4)
+            self.assertEqual(rounds.accepted, 2)
+            self.assertTrue(producer.is_alive())
+            self.assertNotIn(4, advanced)
         finally:
-            rounds.finished.set()
-            final.join(timeout=1)
-        self.assertFalse(final.is_alive())
+            rounds.close()
+            producer.join(timeout=1)
+        self.assertEqual(advanced, [1,2,3,4])
+
+    def test_preview_only_confirms_model_stop_after_controller_acknowledges(self):
+        rounds = PreviewRounds(None)
+        record = dict(seq=3, outcome="model_stop", stop=True)
+        with self.assertRaisesRegex(RuntimeError, "round 3 failed"):
+            rounds.resolve(record, dict(accepted=False, reason="stop_unconfirmed"))
+        self.assertTrue(rounds.resolve(record, dict(accepted=True, reason="model_stop")))
+        self.assertEqual(rounds.accepted, 1)
+
+    def test_live_recovery_extends_watchdog_and_supersedes_missing_receipts(self):
+        receipts = TrackerReceipts()
+        heartbeat = dict(preview=True, accepted=True, odom_history_start_ns=0, odom_history_end_ns=0,
+                         localization_ready=False, localization_revision_ns=7)
+        with patch("agent_harness.lightnav_preview.time.monotonic", return_value=100):
+            receipts.observe(heartbeat)
+        self.assertEqual(receipts.wait("s", "r", 1, 1, 10, 0, revision=6)["reason"], "localization_changed")
+        self.assertEqual(receipts.next_deadline(100, "waiting_localization"), 130)
+        self.assertEqual(receipts.next_deadline(130, "waiting_localization"), 130)  # No new heartbeat.
+        with patch("agent_harness.lightnav_preview.time.monotonic", return_value=125):
+            receipts.observe(heartbeat)
+        self.assertEqual(receipts.next_deadline(130, "waiting_localization"), 155)
+        receipts.observe(dict(heartbeat, localization_ready=True, odom_history_start_ns=11, odom_history_end_ns=20))
+        receipts.observe(heartbeat)  # Delayed start of the same revision.
+        self.assertTrue(receipts.ready)
+        self.assertEqual(receipts.next_deadline(155, "waiting_frame"), 155)
 
     def test_preview_requires_an_isolated_graph_before_navigation(self):
         topics = {"preview":[("/isolated/trajectory", [])]}

@@ -22,6 +22,7 @@ class ForwardPathNode : public rclcpp::Node {
 public:
   explicit ForwardPathNode(const rclcpp::NodeOptions &options = rclcpp::NodeOptions())
       : Node("forward_path_tracking", options) {
+    localization_revision_ns_=revisionTime();
     preview_ = declare_parameter<bool>("preview", false);
     if (!preview_)
       commands_ = create_publisher<plan_interfaces::msg::CmdVelOri>("/g1/cmd_vel_ori", 10);
@@ -46,6 +47,10 @@ private:
   using Cancel=plan_interfaces::srv::CancelLightNavTracking;
   using Pose=g1_forward::Pose;
   using Clock=std::chrono::steady_clock;
+  static std::uint64_t revisionTime() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        Clock::now().time_since_epoch()).count();
+  }
   struct OdomSample { std::int64_t stamp; Pose pose; g1_forward::BodyTwist twist; };
   struct Identity { std::string session,goal; std::uint64_t generation{}, seq{}; };
   static bool validId(const std::string &value) {
@@ -67,11 +72,12 @@ private:
     std::int64_t epoch=0;
     const auto parsed=std::from_chars(record.data()+epoch_pos,record.data()+record.size(),epoch);
     if(parsed.ec!=std::errc() || epoch<=0 || epoch<localization_epoch_) return;
-    if(localization_epoch_ && epoch!=localization_epoch_) {
+    const bool changed=localization_epoch_ && epoch!=localization_epoch_;
+    localization_epoch_=epoch;
+    if(changed) {
       clearOdometry();
       invalidate("localization_reset");
     }
-    localization_epoch_=epoch;
     if(record.compare(valid_pos,4,"true")!=0) return;
     char *end=nullptr;
     const double seconds=std::strtod(record.c_str()+stamp_pos,&end);
@@ -101,13 +107,20 @@ private:
       }
       confirmed_stamps_.erase(match);
       p=unconfirmed_.erase(p);
-      if(update==g1_forward::OdomHistory::Update::Reset) invalidate("localization_reset");
+      if(update==g1_forward::OdomHistory::Update::Reset) {
+        // push() retained only the first sample of the new segment.
+        unconfirmed_.clear();
+        confirmed_stamps_.clear();
+        invalidate("localization_reset");
+        return;
+      }
     }
   }
   void onOdom(const nav_msgs::msg::Odometry &msg) {
     if (msg.header.frame_id!="map" || msg.child_frame_id!="g1_base_link") {
+      const bool had_samples=history_.latest()!=nullptr;
       clearOdometry();
-      if (tracker_.hasPath() || pending_) invalidate("localization_reset");
+      if (had_samples || tracker_.hasPath() || pending_) invalidate("localization_reset");
       return;
     }
     const auto &p=msg.pose.pose.position;
@@ -129,6 +142,14 @@ private:
   }
   void cancelPath(const Cancel::Request &req,Cancel::Response &resp) {
     if (!validId(req.session_id)) { resp.reason="invalid_session"; return; }
+    if (req.expected_localization_revision_ns || req.observation_capture_stamp_ns) {
+      if (req.expected_localization_revision_ns!=localization_revision_ns_ ||
+          req.observation_capture_stamp_ns>static_cast<std::uint64_t>(INT64_MAX) ||
+          !localizationReady() || !history_.at(static_cast<std::int64_t>(req.observation_capture_stamp_ns))) {
+        resp.reason="localization_changed";
+        return;
+      }
+    }
     auto &fence=cancelled_[req.session_id];
     fence=std::max(fence,req.through_generation);
     if (pending_ && pending_->navigation_session==req.session_id &&
@@ -146,23 +167,27 @@ private:
     resp.reason="generations_cancelled";
   }
   void invalidate(const std::string &reason) {
+    localization_revision_ns_=std::max(localization_revision_ns_+1, revisionTime());
+    resetPath(reason);
+    trajectory_.clear();
+    entry_progress_.reset();
+    previous_.reset();
+    publishCommand();
     if (pending_) {
-      blocked_goal_[pending_->navigation_session]=pending_->goal_id;
       rejected(*pending_,reason.c_str());
       pending_.reset();
     }
-    if (id_.session.empty()) return;
-    // A subsequent stale inference for this interrupted task cannot restart it in another odom frame.
-    blocked_goal_[id_.session]=id_.goal;
-    resetPath(reason);
-    publishCommand();
     publishStatus();
+  }
+  bool localizationReady() {
+    return history_.lastStamp()>history_.firstStamp() && history_.fresh(now().nanoseconds());
   }
   void rejected(const Path &msg,const char *reason) {
     // A rejected replacement leaves the live reference intact. Emit an identifiable diagnostic for the sender.
     std::ostringstream os;
     os<<"{\"session_id\":"<<std::quoted(msg.navigation_session)<<",\"request_id\":"<<std::quoted(msg.goal_id)
       <<",\"generation\":"<<msg.navigation_generation<<",\"sequence\":"<<msg.inference_sequence
+      <<",\"localization_revision_ns\":"<<msg.localization_revision_ns
       <<",\"reason\":"<<std::quoted(reason)<<",\"accepted\":false,\"preview\":"<<(preview_?"true":"false")
       <<",\"active_generation\":"<<id_.generation<<"}";
     std_msgs::msg::String status;
@@ -172,10 +197,11 @@ private:
   bool validPath(const Path &msg) {
     if (!validId(msg.navigation_session) || !validId(msg.goal_id)) return false;
     const auto fence=cancelled_.find(msg.navigation_session);
-    const auto blocked=blocked_goal_.find(msg.navigation_session);
-    if ((fence!=cancelled_.end() && msg.navigation_generation<=fence->second) ||
-        (blocked!=blocked_goal_.end() && blocked->second==msg.goal_id)) {
+    if (fence!=cancelled_.end() && msg.navigation_generation<=fence->second) {
       rejected(msg,"task_fenced"); return false;
+    }
+    if (msg.localization_revision_ns!=localization_revision_ns_) {
+      rejected(msg,"localization_changed"); return false;
     }
     if (msg.header.frame_id!="g1_base_link" || !msg.observation_capture_stamp_ns ||
         msg.observation_capture_stamp_ns>static_cast<std::uint64_t>(INT64_MAX)) {
@@ -213,7 +239,7 @@ private:
     const auto &msg=*next;
     if (!validPath(msg)) return;
     const auto now_ns=now().nanoseconds();
-    if (!history_.fresh(now_ns)) {rejected(msg,"localization_unavailable");return;}
+    if (!localizationReady()) {rejected(msg,"localization_unavailable");return;}
     const auto pose=history_.at(static_cast<std::int64_t>(msg.observation_capture_stamp_ns));
     if (!pose) {rejected(msg,"capture_pose_unavailable");return;}
     std::vector<Pose> relative;
@@ -237,9 +263,13 @@ private:
     const auto instant=Clock::now();
     const double dt=std::chrono::duration<double>(instant-last_tick_).count();
     last_tick_=instant;
+    if (history_.latest() && !history_.fresh(now().nanoseconds())) {
+      clearOdometry();
+      invalidate("localization_lost");
+      return;
+    }
     applyPending();
     if (tracker_.hasPath()) {
-      if (!history_.fresh(now().nanoseconds())) {invalidate("localization_lost");return;}
       output_=tracker_.step(history_.latest()->pose,dt,motion_.value());
       if (!entry_progress_) entry_progress_=output_.progress;
       if (output_.finished) {
@@ -278,6 +308,8 @@ private:
       <<",\"reason\":"<<std::quoted(reason_)<<",\"capture_stamp_ns\":"<<capture_stamp_
       <<",\"odom_history_start_ns\":"<<history_.firstStamp()<<",\"odom_history_end_ns\":"<<history_.lastStamp()
       <<",\"localization_epoch_ns\":"<<localization_epoch_
+      <<",\"localization_revision_ns\":"<<localization_revision_ns_
+      <<",\"localization_ready\":"<<(localizationReady()?"true":"false")
       <<",\"switched_at_ns\":"<<switched_at_<<",\"capture_pose\":";
     jsonPose(os,capture_);
     os<<",\"current_pose\":";
@@ -307,6 +339,7 @@ private:
   g1_forward::MotionEstimate motion_;
   std::optional<double> entry_progress_;
   std::int64_t localization_epoch_{};
+  std::uint64_t localization_revision_ns_{};
   std::deque<OdomSample> unconfirmed_;
   std::deque<std::int64_t> confirmed_stamps_;
   g1_forward::Output output_;
@@ -322,7 +355,6 @@ private:
   Path::ConstSharedPtr pending_;
   plan_interfaces::NavigationIdentityGate gate_;
   std::unordered_map<std::string,std::uint64_t> cancelled_;
-  std::unordered_map<std::string,std::string> blocked_goal_;
   std::string reason_{"waiting_for_trajectory"};
   rclcpp::Publisher<plan_interfaces::msg::CmdVelOri>::SharedPtr commands_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_;

@@ -50,6 +50,7 @@ class TaskNotices:
         self.runtime = runtime
         self.output = output
         self.pending = {}
+        self.waiting_localization = set()
         self.worker = None
 
     def track(self, request_id, instruction):
@@ -61,14 +62,22 @@ class TaskNotices:
         if request_id not in self.pending:
             return
         if receipt.get("ok") and receipt.get("request_id") == request_id:
-            message = END_MESSAGES.get(receipt.get("state"))
-            if receipt.get("state") == "stopped" and receipt.get("reason") == "manual_takeover":
+            state = receipt.get("state")
+            if state == "waiting_localization" and request_id not in self.waiting_localization:
+                self.waiting_localization.add(request_id)
+                self.output(f"等待雷达定位恢复，已保留任务 · {self.pending[request_id]}（请求 {request_id}）")
+            elif state == "tracking" and request_id in self.waiting_localization:
+                self.waiting_localization.remove(request_id)
+                self.output(f"定位已恢复，已接入新轨迹 · {self.pending[request_id]}（请求 {request_id}）")
+            message = END_MESSAGES.get(state)
+            if state == "stopped" and receipt.get("reason") == "manual_takeover":
                 message = "任务已停止，手柄已接管"
         elif receipt.get("error") == "request_id_unknown":
             message = "已无法查询此任务的最终状态"
         else:
             return
         if message:
+            self.waiting_localization.discard(request_id)
             instruction = self.pending.pop(request_id)
             self.output(f"{message} · {instruction}（请求 {request_id}）")
 

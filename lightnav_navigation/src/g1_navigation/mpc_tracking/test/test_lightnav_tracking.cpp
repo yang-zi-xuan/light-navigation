@@ -41,6 +41,7 @@ struct ForwardNodeTestPeer {
     msg.header.frame_id="g1_base_link";msg.goal_id="request-1";
     msg.navigation_session="test";msg.navigation_generation=1;msg.inference_sequence=1;
     msg.observation_capture_stamp_ns=stamp-150000000;msg.waypoint_dt_s=0.1;
+    msg.localization_revision_ns=node.localization_revision_ns_;
     for(int i=1;i<=10;++i) {
       geometry_msgs::msg::Pose2D p;p.x=i*0.1;msg.waypoints.push_back(p);
     }
@@ -67,20 +68,72 @@ struct ForwardNodeTestPeer {
     submit();check(node.id_.seq==2 && !node.tracker_.hasPath());
     msg.navigation_generation=4;msg.inference_sequence=4;msg.goal_id="second-task";
     submit();check(node.tracker_.hasPath());
-    sample(stamp,5,-0.2);
+    const auto original_revision=node.localization_revision_ns_;
+    sample(stamp-40000000,5,-0.2);
     check(!node.tracker_.hasPath() && node.reason_=="localization_reset");
+    check(node.output_.vx==0 && node.output_.vy==0 && node.output_.yaw_rate==0 && node.trajectory_.empty());
+    check(node.localization_revision_ns_>original_revision && !node.localizationReady());
     check(node.motion_.value() && node.motion_.value()->yaw_rate==-0.2);
-    msg.navigation_generation=5;msg.inference_sequence=5;msg.observation_capture_stamp_ns=stamp;
+    msg.navigation_generation=5;msg.inference_sequence=5;
+    msg.observation_capture_stamp_ns=stamp-40000000;
     submit();check(!node.tracker_.hasPath());
-    msg.goal_id="third-task";submit();check(node.tracker_.hasPath());
+    msg.localization_revision_ns=node.localization_revision_ns_;
+    submit();check(!node.tracker_.hasPath()); // Only a single confirmed scan yet.
+    sample(stamp-10000000,5.01);
+    check(node.localizationReady());
+    msg.observation_capture_stamp_ns=stamp-70000000;
+    submit();check(!node.tracker_.hasPath()); // Would interpolate across the jump.
+    msg.observation_capture_stamp_ns=stamp-25000000;
+    submit();check(node.tracker_.hasPath() && node.id_.goal=="second-task" && !node.previous_);
+    check(node.capture_.x>5 && node.trajectory_.at(1).x>5);
+
+    // A model-stop answer for the old revision must not stop resumed motion or
+    // advance the explicit-cancel fence. A stop from a current frame still works.
+    ForwardPathNode::Cancel::Request model_stop;
+    model_stop.session_id="test";model_stop.through_generation=5;
+    model_stop.expected_localization_revision_ns=original_revision;
+    model_stop.observation_capture_stamp_ns=stamp-150000000;
+    auto conditional_stop=[&] {
+      ForwardPathNode::Cancel::Response reply;
+      node.cancelPath(model_stop,reply);
+      return reply;
+    };
+    check(conditional_stop().reason=="localization_changed" && node.tracker_.hasPath());
+    check(node.cancelled_.at("test")==3);
+    model_stop.expected_localization_revision_ns=node.localization_revision_ns_;
+    check(!conditional_stop().stopped && node.tracker_.hasPath()); // Old frame cannot be relabelled.
+    model_stop.observation_capture_stamp_ns=stamp-25000000;
+    check(conditional_stop().stopped && !node.tracker_.hasPath());
+    msg.navigation_generation=6;msg.inference_sequence=6;submit();check(node.tracker_.hasPath());
+
+    const auto same_epoch_revision=node.localization_revision_ns_;
     ++epoch;report(0,false);
     check(!node.tracker_.hasPath() && node.history_.firstStamp()==0 && node.history_.lastStamp()==0);
-    check(!node.motion_.value());
+    check(!node.motion_.value() && node.localization_revision_ns_>same_epoch_revision);
+    cancel.through_generation=7;
+    node.cancelPath(cancel,answer); // Explicit stop while waiting for localization.
+    check(answer.stopped);
     sample(stamp+1000000,5.001,std::numeric_limits<double>::quiet_NaN());
     check(node.history_.firstStamp()==stamp+1000000);
     check(!node.motion_.value()); // No valid twist or pose pair in this epoch yet.
-    msg.navigation_generation=6;msg.inference_sequence=6;
+    sample(stamp+2000000,5.002);
+    msg.localization_revision_ns=node.localization_revision_ns_;
+    msg.navigation_generation=7;msg.inference_sequence=7;
     msg.observation_capture_stamp_ns=stamp+1000000;submit();check(!node.tracker_.hasPath());
+    msg.goal_id="third-task";msg.navigation_generation=8;msg.inference_sequence=1;
+    submit();check(node.tracker_.hasPath());
+
+    node.clearOdometry();
+    sample(stamp-900000000,1);sample(stamp-800000000,1.1);
+    node.tick();
+    check(node.reason_=="localization_lost" && !node.tracker_.hasPath() && !node.localizationReady());
+    const auto lost_revision=node.localization_revision_ns_;
+    node.tick();
+    check(node.localization_revision_ns_==lost_revision);
+    sample(stamp+3000000,6);sample(stamp+4000000,6.001);
+    msg.localization_revision_ns=lost_revision;msg.navigation_generation=9;msg.inference_sequence=2;
+    msg.observation_capture_stamp_ns=stamp+3500000;
+    submit();check(node.localizationReady() && node.tracker_.hasPath() && node.id_.goal=="third-task");
   }
 };
 

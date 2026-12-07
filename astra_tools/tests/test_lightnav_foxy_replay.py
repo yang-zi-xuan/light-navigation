@@ -56,7 +56,8 @@ class LightNavFoxyReplay(unittest.TestCase):
             wait(lambda: paths.get_subscription_count() == 1 and odom.get_subscription_count() == 1 and
                  health.get_subscription_count() == 1)
             start = time.monotonic()
-            wait(lambda: time.monotonic() - start > .4)
+            wait(lambda: time.monotonic() - start > .4 and feedback and feedback[-1].get("localization_ready"))
+            first_revision = feedback[-1]["localization_revision_ns"]
             for seq, expected in [(1,"trajectory_accepted"),(2,"trajectory_replaced")]:
                 msg = LightNavTrajectory()
                 current = node.get_clock().now()
@@ -67,6 +68,7 @@ class LightNavFoxyReplay(unittest.TestCase):
                 msg.inference_sequence = seq
                 msg.goal_id = "synthetic-route"
                 msg.observation_capture_stamp_ns = current.nanoseconds - 60_000_000
+                msg.localization_revision_ns = first_revision
                 msg.waypoint_dt_s = .1
                 # The second curve requests a sidestep with unchanged body heading.
                 msg.waypoints = [Pose2D(x=.1*i if seq == 1 else 0., y=.1*i if seq == 2 else 0., theta=0.)
@@ -78,6 +80,29 @@ class LightNavFoxyReplay(unittest.TestCase):
                 self.assertAlmostEqual(receipt["lateral_intent"], 0. if seq == 1 else 1.)
             epoch += 1
             wait(lambda: any(v.get("reason") == "localization_reset" for v in feedback))
+            reset = next(v for v in feedback if v.get("reason") == "localization_reset")
+            self.assertFalse(reset["has_path"])
+            self.assertFalse(reset["localization_ready"])
+            self.assertEqual([reset[key] for key in ("command_vx_m_s","command_vy_m_s","command_yaw_rad_s")],[0,0,0])
+            new_revision = reset["localization_revision_ns"]
+            self.assertGreater(new_revision, first_revision)
+            wait(lambda: feedback[-1].get("localization_ready") and
+                 feedback[-1]["odom_history_end_ns"] - feedback[-1]["odom_history_start_ns"] > 60_000_000)
+            msg.navigation_generation = 3
+            msg.inference_sequence = 3
+            msg.header.stamp = node.get_clock().now().to_msg()
+            paths.publish(msg)  # A late result from the previous map.
+            wait(lambda: any(v.get("generation") == 3 and v.get("reason") == "localization_changed"
+                             for v in feedback))
+            ready = next(v for v in reversed(feedback) if v.get("localization_ready"))
+            msg.localization_revision_ns = new_revision
+            msg.observation_capture_stamp_ns = ready["odom_history_end_ns"]
+            msg.navigation_generation = 4
+            msg.inference_sequence = 4
+            msg.header.stamp = node.get_clock().now().to_msg()
+            paths.publish(msg)  # A fresh frame resumes the same request.
+            wait(lambda: any(v.get("generation") == 4 and v.get("reason") == "trajectory_accepted" and
+                             v.get("request_id") == "synthetic-route" for v in feedback))
             self.assertEqual(node.count_publishers("/g1/cmd_vel_ori"),0)
         finally:
             tracker.terminate()

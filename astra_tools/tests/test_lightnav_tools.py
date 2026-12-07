@@ -289,18 +289,41 @@ class BridgeTests(unittest.TestCase):
         bridge.generations = OrderedDict()
         bridge.node = Mock()
         bridge.node.get_clock().now.return_value.nanoseconds = 2_000_000_010
-        curve = LightNavTrajectory("nav1",1,3,10,tuple(Pose2D(i,-i,i/10) for i in range(1,11)),.1)
+        curve = LightNavTrajectory("nav1",1,3,10,tuple(Pose2D(i,-i,i/10) for i in range(1,11)),.1,
+                                   localization_revision_ns=7)
         bridge.publish(curve)
         msg=bridge.trajectory.publish.call_args.args[0]
         self.assertEqual(msg.inference_sequence,3)
         self.assertEqual(msg.navigation_generation,1)
         self.assertEqual(msg.observation_capture_stamp_ns,10)
+        self.assertEqual(msg.localization_revision_ns,7)
         self.assertEqual(msg.header.frame_id,"g1_base_link")
         self.assertEqual(msg.waypoints[-1].y,-10)
-        status = {"session_id":"session","generation":1,"reason":"trajectory_replaced"}
+        status = {"session_id":"session","generation":1,"reason":"trajectory_replaced","localization_revision_ns":7}
         bridge.on_tracker_status(SimpleNamespace(data=json.dumps(status)))
         bridge.navigation.update_tracker_status.assert_called_once_with(
             dict(status,request_id="nav1",trajectory_sequence=1))
+        restarted = dict(status, localization_revision_ns=8, reason="localization_reset")
+        bridge.on_tracker_status(SimpleNamespace(data=json.dumps(restarted)))
+        bridge.navigation.update_localization.assert_called_with(restarted)
+        self.assertEqual(bridge.navigation.update_tracker_status.call_count, 1)
+
+    def test_model_stop_checks_capture_and_revision_while_explicit_stop_is_unconditional(self):
+        from concurrent.futures import Future
+        bridge = self.bridge
+        bridge.publish_lock = threading.Lock()
+        bridge.CancelLightNavTracking = SimpleNamespace(Request=SimpleNamespace)
+        bridge.last_generation = 14
+        bridge.session_id = "session"
+        future = Future()
+        future.set_result(SimpleNamespace(stopped=True, reason="stopped"))
+        bridge.cancel.call_async.return_value = future
+        for guard in [(7, 9000), ()]:
+            self.assertTrue(bridge.cancel_tracker(*guard)["stopped"])
+            sent = bridge.cancel.call_async.call_args.args[0]
+            self.assertEqual((sent.session_id, sent.through_generation), ("session", 14))
+            self.assertEqual((sent.expected_localization_revision_ns, sent.observation_capture_stamp_ns),
+                             guard or (0, 0))
 
 
 if __name__ == "__main__":

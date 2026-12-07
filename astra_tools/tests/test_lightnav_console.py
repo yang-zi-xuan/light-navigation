@@ -6,7 +6,7 @@ import threading
 import unittest
 
 from agent_harness.codex_runtime import RobotRuntime
-from agent_harness.lightnav_console import run_console
+from agent_harness.lightnav_console import TaskNotices, run_console
 
 
 class FakeBridge:
@@ -77,6 +77,25 @@ def read_lines(*lines):
 
 
 class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_localization_wait_announces_resume_only_after_tracking(self):
+        messages = []
+        notices = TaskNotices(None, messages.append)
+        try:
+            for request_id in ("resume", "cancel"):
+                notices.track(request_id, "走到门口")
+                for state in ("waiting_localization", "waiting_localization", "waiting_frame", "submitted"):
+                    notices.observe(request_id, dict(ok=True, request_id=request_id, state=state))
+            self.assertEqual(len(messages), 2)
+            notices.observe("cancel", dict(ok=True, request_id="cancel", state="stopped", reason="manual_takeover"))
+            for request_id in ("cancel", "resume", "resume"):
+                notices.observe(request_id, dict(ok=True, request_id=request_id, state="tracking"))
+            self.assertEqual(len(messages), 4)
+            self.assertIn("手柄已接管", messages[2])
+            self.assertIn("已接入新轨迹", messages[3])
+            self.assertIn("resume", messages[3])
+        finally:
+            await notices.close()
+
     async def test_idle_prompt_announces_only_confirmed_task_completion(self):
         replies = iter(({"ok": True, "state": "waiting_trajectory", "reason": "trajectory_exhausted"},
                         {"ok": False, "error": "timeout", "transport_unknown": True},

@@ -109,7 +109,7 @@ class PhoneFrameJoin:
 
 
 class LightNavRosBridge:
-    def __init__(self, node, *, preview=False, archive=None):
+    def __init__(self, node, *, preview=False, archive=None, require_localization=True):
         from geometry_msgs.msg import Pose2D
         from plan_interfaces.msg import LightNavTrajectory
         from plan_interfaces.srv import CancelLightNavTracking
@@ -147,7 +147,7 @@ class LightNavRosBridge:
             String, "/sensors/phone/frame_timing", self.on_frame_timing, qos_profile_sensor_data)
         self.navigation = LightNavNavigation(self.publish, self.cancel_tracker,
                                             round_sink=self.archive_round if self.archive is not None else None,
-                                            journal=self.journal)
+                                            journal=self.journal, require_localization=require_localization)
         self.status_subscription = node.create_subscription(
             String, "/lightnav/preview/status" if preview else "/g1/controller/status", self.on_tracker_status, 10)
         if preview:
@@ -203,12 +203,12 @@ class LightNavRosBridge:
         if not isinstance(value, dict):
             return
         # The odometry buffer belongs to the tracker even before its first owned trajectory.
-        self.navigation.update_odom_history(value.get("odom_history_start_ns"))
+        self.navigation.update_localization(value)
         with self.publish_lock:
             if value.get("session_id") != self.session_id:
                 return
             curve = self.generations.get(value.get("generation"))
-        if curve is None:
+        if curve is None or value.get("localization_revision_ns") != curve.localization_revision_ns:
             return
         status = dict(value, request_id=curve.request_id, trajectory_sequence=curve.sequence)
         self.navigation.update_tracker_status(status)
@@ -277,6 +277,7 @@ class LightNavRosBridge:
             path.inference_sequence = curve.inference_sequence
             path.goal_id = curve.request_id
             path.observation_capture_stamp_ns = curve.observation_capture_stamp_ns
+            path.localization_revision_ns = curve.localization_revision_ns
             path.waypoints = [self.Pose2D(x=float(p.x), y=float(p.y), theta=float(p.yaw)) for p in curve.waypoints]
             path.waypoint_dt_s = curve.waypoint_dt_s
             self.last_command_stamp = stamp
@@ -286,7 +287,7 @@ class LightNavRosBridge:
                 self.generations.popitem(last=False)
             self.trajectory.publish(path)
 
-    def cancel_tracker(self):
+    def cancel_tracker(self, expected_localization_revision_ns=0, observation_capture_stamp_ns=0):
         with self.publish_lock:
             generation = self.last_generation
         if not self.cancel.service_is_ready():
@@ -297,6 +298,8 @@ class LightNavRosBridge:
         request = self.CancelLightNavTracking.Request()
         request.session_id = self.session_id
         request.through_generation = generation
+        request.expected_localization_revision_ns = expected_localization_revision_ns
+        request.observation_capture_stamp_ns = observation_capture_stamp_ns
         done = threading.Event()
         future = self.cancel.call_async(request)
         future.add_done_callback(lambda _: done.set())
@@ -313,7 +316,7 @@ class LightNavRosBridge:
         owner = payload.get("owner_id")
         if operation == "netnav_preview" and not self.preview:
             if self.shadow is None:
-                self.shadow = LightNavRosBridge(self.node, preview=True, archive=self.archive)
+                self.shadow = LightNavRosBridge(self.node, preview=True, archive=self.archive, require_localization=False)
             return self.shadow.request(dict(payload, op="lightnav_navigate"))
         if operation == "lightnav_status":
             target = self.shadow if self.shadow and self.shadow.motion_owner == owner else self

@@ -1,6 +1,10 @@
 # Cancel paths from this publisher through the given publication generation.
 string session_id
 uint64 through_generation
+# A model stop is conditional on the image still belonging to this segment.
+# Explicit stops and manual takeover leave both fields zero.
+uint64 expected_localization_revision_ns
+uint64 observation_capture_stamp_ns
 ---
 # The cancelled generations cannot run. A newer generation may still be active.
 bool stopped

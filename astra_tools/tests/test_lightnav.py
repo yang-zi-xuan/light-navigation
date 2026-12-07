@@ -98,6 +98,9 @@ class SchedulerTests(unittest.TestCase):
             waypoint_dt_s=.01
             def __init__(self, *, camera):
                 self.camera = camera
+                self.interrupted = threading.Event()
+            def interrupt(self):
+                self.interrupted.set()
             def __enter__(self):
                 owner.sessions.append(self)
                 return self
@@ -105,7 +108,12 @@ class SchedulerTests(unittest.TestCase):
                 pass
             def predict(self, instruction, seq, jpeg):
                 owner.calls.append((instruction,seq,jpeg))
-                if jpeg.endswith(b"hold"):
+                if jpeg.endswith(b"interruptible"):
+                    owner.entered.set()
+                    if not self.interrupted.wait(3):
+                        raise RuntimeError("the retired model connection was left blocked")
+                    raise ConnectionError("retired connection")
+                if b"hold" in jpeg:
                     owner.entered.set()
                     if not owner.release.wait(3):
                         raise RuntimeError("test gate timed out")
@@ -113,15 +121,24 @@ class SchedulerTests(unittest.TestCase):
                     raise ModelReplyError("invalid")
                 if jpeg.endswith(b"disconnect"):
                     raise ConnectionError("lost socket")
+                if jpeg.endswith(b"timeout"):
+                    raise TimeoutError("timed out waiting for the model")
                 return Prediction((Pose2D(.3,0.,0.),)*10,.01,jpeg.endswith(b"stop"),
-                                  {"step":seq,"pointing":None,"visible":None})
-        def cancel():
-            self.stop_calls.append(True)
-            return {"stopped":True}
+                                  {"seq":seq,"step":seq,"pointing":None,"visible":None})
+        self.cancel_reply = {"stopped":True}
+        def cancel(revision=0, capture=0):
+            self.stop_calls.append((revision, capture))
+            return self.cancel_reply
         self.nav=LightNavNavigation(self.curves.append,cancel,session_factory=Session,
                                     round_sink=lambda r,j:self.rounds.append((r,j)))
         self.addCleanup(self.nav.close)
         self.addCleanup(self.release.set)
+        self.heartbeat(1, True)
+
+    def heartbeat(self, revision, ready, begin=1, end=2**62):
+        self.nav.update_localization(dict(accepted=True, localization_revision_ns=revision,
+                                          localization_ready=ready, odom_history_start_ns=begin,
+                                          odom_history_end_ns=end, reason="localization_reset"))
 
     def frame(self,stamp,description,source="phone"):
         return self.nav.add_frame(source,stamp,b"\xff\xd8"+description,stamp)
@@ -195,7 +212,9 @@ class SchedulerTests(unittest.TestCase):
         ros.shadow = None
         def report(start):
             # The tracker has no owner until its first valid trajectory is accepted.
-            message = SimpleNamespace(data=json.dumps({"session_id": "", "odom_history_start_ns": start}))
+            message = SimpleNamespace(data=json.dumps({"accepted": True, "session_id": "", "odom_history_start_ns": start,
+                                  "odom_history_end_ns": 17_000_000_100 if start else 0,
+                                  "localization_revision_ns": 2, "localization_ready": bool(start)}))
             LightNavRosBridge.on_tracker_status(ros, message)
 
         camera = SimpleNamespace(_lock=threading.Lock(), _sensors={}, color_max_width=640,
@@ -218,17 +237,16 @@ class SchedulerTests(unittest.TestCase):
         report(0)
         timing(10)
         capture(10, b"\xff\xd8old")
-        wait_for(lambda: self.sessions)
         self.assertFalse(self.calls)
         report(17_000_000_020)
-        wait_for(lambda: self.nav.frame is None)
+        self.assertFalse(self.nav.frames)
         self.assertFalse(self.calls)
         source = b"\xff\xd8matched"
         capture(20, source)
         timing(20, "clock_unavailable")
         timing(20, capture_nsec=21)
         timing(19)
-        self.assertIsNone(self.nav.frame)
+        self.assertFalse(self.nav.frames)
         self.assertFalse(self.calls)
         timing(20)
         wait_for(lambda: self.rounds)
@@ -268,6 +286,103 @@ class SchedulerTests(unittest.TestCase):
         self.frame(3,b"valid");wait_for(lambda:len(self.curves)==2)
         self.frame(4,b"disconnect");wait_for(lambda:self.nav.query(req)["state"]=="interrupted")
         self.assertEqual(len(self.stop_calls),1)
+
+    def test_pose_reset_discards_delayed_stop_and_waits_for_bracketed_new_frame(self):
+        request = self.nav.navigate("through the door", camera_source="insta360")["request_id"]
+        self.frame(20, b"first", "insta360")
+        wait_for(lambda: self.curves)
+        self.frame(30, b"hold-stop", "insta360")
+        self.assertTrue(self.entered.wait(2))
+        self.heartbeat(2, False, 0, 0)
+        self.heartbeat(2, False, 0, 0)
+        self.assertIsNone(self.nav.curve)
+        self.assertFalse(self.nav.query(request).get("prediction"))
+        self.assertFalse(self.frame(40, b"while-unlocalized", "insta360"))
+        self.release.set()
+        wait_for(lambda: len(self.rounds) == 2)
+        self.assertEqual(self.rounds[-1][0]["outcome"], "discarded_localization")
+        self.assertEqual(self.nav.query(request)["state"], "waiting_localization")
+        self.assertFalse(self.stop_calls)
+        self.heartbeat(2, True, 50, 55)
+        self.assertFalse(self.frame(45, b"old", "insta360"))
+        self.frame(60, b"new", "insta360")
+        self.frame(70, b"future", "insta360")
+        self.heartbeat(2, True, 50, 65)
+        wait_for(lambda: len(self.curves) == 2)
+        self.assertEqual([(c.request_id, c.inference_sequence, c.localization_revision_ns, c.observation_capture_stamp_ns)
+                          for c in self.curves], [(request, 1, 1, 20), (request, 3, 2, 60)])
+        self.assertEqual([c[1] for c in self.calls], [1, 2, 1])
+        self.assertEqual([r[0]["seq"] for r in self.rounds], [1, 2, 3])
+        self.assertEqual([r[0]["outcome"] for r in self.rounds], ["published", "discarded_localization", "published"])
+        self.assertEqual(self.nav.query(request)["state"], "submitted")
+        self.nav.update_tracker_status(dict(request_id=request, trajectory_sequence=self.curves[-1].sequence,
+                                            localization_revision_ns=2, reason="trajectory_accepted"))
+        self.assertEqual(self.nav.query(request)["state"], "tracking")
+
+    def test_timed_out_episode_reuses_intent_monotone_rounds_and_fresh_model(self):
+        request = self.nav.navigate("full route")["request_id"]
+        self.frame(1, b"hold-timeout")
+        self.assertTrue(self.entered.wait(2))
+        self.heartbeat(2, False, 0, 0)
+        self.heartbeat(2, True, 10, 30)
+        self.frame(12, b"new")
+        self.release.set()
+        wait_for(lambda: self.curves)
+        self.frame(13, b"timeout")
+        wait_for(lambda: len(self.rounds) == 3)
+        self.frame(14, b"stop")
+        wait_for(lambda: self.nav.query(request)["state"] == "completed")
+        self.assertEqual(self.stop_calls, [(2, 14)])
+        self.assertEqual([c[1] for c in self.calls], [1, 1, 2, 1])
+        self.assertEqual([r[0]["seq"] for r in self.rounds], [1, 2, 3, 4])
+
+    def test_tracker_rejects_model_stop_before_reset_heartbeat_arrives(self):
+        request = self.nav.navigate("route")["request_id"]
+        self.cancel_reply = {"stopped": False, "reason": "localization_changed"}
+        self.frame(15, b"stop")
+        wait_for(lambda: self.rounds)
+        self.assertEqual(self.rounds[0][0]["outcome"], "discarded_localization")
+        self.assertEqual(self.nav.status()["active_request_id"], request)
+        self.heartbeat(2, True, 20, 40)
+        self.cancel_reply = {"stopped": True}
+        self.frame(22, b"new")
+        wait_for(lambda: self.curves)
+        self.frame(23, b"stop")
+        wait_for(lambda: self.nav.query(request)["state"] == "completed")
+        self.assertEqual(self.stop_calls, [(1, 15), (2, 23)])
+
+    def test_tracker_restart_wakes_blocked_model_and_old_heartbeat_cannot_rewind(self):
+        request = self.nav.navigate("route")["request_id"]
+        self.frame(10, b"interruptible")
+        self.assertTrue(self.entered.wait(2))
+        # The tracker process restarted; its first delivered heartbeat is already healthy.
+        self.heartbeat(2, True, 20, 40)
+        self.heartbeat(1, False, 0, 0)
+        self.heartbeat(2, False, 0, 0)
+        self.assertTrue(self.frame(28, b"new"))
+        wait_for(lambda: len(self.rounds) == 2)
+        self.assertEqual([r[0]["outcome"] for r in self.rounds], ["discarded_localization", "published"])
+        self.assertEqual([c.request_id for c in self.curves], [request])
+        self.assertEqual(self.nav.status()["localization_revision_ns"], 2)
+        self.assertFalse(self.stop_calls)
+
+    def test_cancel_and_replacement_during_pause(self):
+        old = self.nav.navigate("first")["request_id"]
+        self.frame(1, b"hold-stop")
+        self.assertTrue(self.entered.wait(2))
+        self.heartbeat(2, False, 0, 0)
+        middle = self.nav.navigate("second")["request_id"]
+        self.assertEqual(self.nav.query(old)["state"], "superseded")
+        self.assertEqual(self.nav.query(middle)["state"], "waiting_localization")
+        self.assertTrue(self.nav.manual_takeover()["stopped"])
+        self.release.set()
+        wait_for(lambda: self.rounds)
+        self.heartbeat(2, True, 20, 40)
+        self.assertFalse(self.frame(25, b"orphan"))
+        self.assertEqual(self.nav.query(middle)["state"], "stopped")
+        self.assertEqual(self.nav.query(middle)["reason"], "manual_takeover")
+        self.assertEqual(self.stop_calls, [(0, 0)])
+        self.assertIsNone(self.nav.status()["active_request_id"])
 
 
 if __name__ == "__main__":
