@@ -33,6 +33,8 @@ sudo /usr/bin/python3 operations/cpu_scheduler/install.py --user unitree
 | realtime-video | Pocket 3/4 采集及其子进程、豆包实时 JPEG 处理 | 1024 | 1024 |
 | background | 导航图片标注及归档、语音工具客户端、机体诊断、调度器 | 512 | 128 |
 
+旧工作区调用 `join radar` 或 `run radar` 时，进程进入同一个 `localization` 资源组。
+
 这些值表达同级组竞争时的相对权重。空闲 CPU 时间可以被其他组使用。父组 `/sys/fs/cgroup/cpu/astra-1000` 权重为 1024，与系统其他顶层资源组竞争。LightNav 在远端运行，G1 通过 WebSocket 发送手机图像并接收航点。桥内 OpenCV 使用一个线程，OpenMP 和 OpenBLAS 默认也使用一个线程，OpenMP 默认被动等待。
 
 启动入口在启动运控、获取相机或接替旧执行器前完成归组。加入时回读 `/proc/PID/cgroup`，后续线程、子进程及自动恢复进程继承分组。共享相机通过原位 `exec` 单独归入关键传感器组。

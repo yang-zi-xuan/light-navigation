@@ -495,6 +495,22 @@ class DaemonTests(FakeTree):
 
 
 class CommandTests(unittest.TestCase):
+    def test_join_radar_uses_localization_group(self):
+        parent = os.getppid()
+        with mock.patch.object(scheduler, 'load_config', return_value=None), \
+                mock.patch.object(scheduler, 'enroll') as enroll:
+            self.assertEqual(scheduler.main(['join', 'radar', '--pid', str(parent)]), 0)
+        enroll.assert_called_once_with(None, 'localization', parent, parent=True)
+
+    def test_run_radar_uses_localization_group_and_preserves_arguments(self):
+        command = ['harmless-command', '--flag']
+        with mock.patch.object(scheduler, 'load_config', return_value=None), \
+                mock.patch.object(scheduler, 'enroll') as enroll, \
+                mock.patch.object(scheduler.os, 'execvp') as execute:
+            self.assertEqual(scheduler.main(['run', 'radar', '--', *command]), 0)
+        enroll.assert_called_once_with(None, 'localization', os.getpid())
+        execute.assert_called_once_with(command[0], command)
+
     def test_status_with_no_admin_reports_fallback_and_optional_cpu_sample(self):
         output = io.StringIO()
         sample = {'sample_seconds': 0.4, 'cpu_fraction': 0.5, 'per_core_cpu_fraction': {'cpu0': 0.5}}

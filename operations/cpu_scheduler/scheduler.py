@@ -487,11 +487,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     commands = parser.add_subparsers(dest="action", required=True)
+    roles = (*NORMAL, "radar")
     join = commands.add_parser("join", help="将调用此命令的父进程加入角色")
-    join.add_argument("role", choices=NORMAL)
+    join.add_argument("role", choices=roles)
     join.add_argument("--pid", required=True, type=int)
     run = commands.add_parser("run", help="归组后原位 exec 命令")
-    run.add_argument("role", choices=NORMAL)
+    run.add_argument("role", choices=roles)
     run.add_argument("command", nargs=argparse.REMAINDER)
     commands.add_parser("prepare", help="管理员准备并委派 CPU v1 资源组")
     commands.add_parser("daemon", help="普通用户运行动态权重调节")
@@ -500,6 +501,8 @@ def main(argv=None):
     status_parser.add_argument("--sample-seconds", type=float, metavar="SECONDS",
                                help="采样总 CPU 和各核心忙碌比例（0.2 到 10 秒）")
     args = parser.parse_args(argv)
+    if args.action in ("join", "run") and args.role == "radar":
+        args.role = "localization"
     if args.action == "status" and args.sample_seconds is not None and not 0.2 <= args.sample_seconds <= 10:
         status_parser.error("--sample-seconds 必须在 0.2 到 10 秒之间")
     try:
