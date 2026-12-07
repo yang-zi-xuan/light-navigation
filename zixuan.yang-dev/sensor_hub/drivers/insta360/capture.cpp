@@ -8,6 +8,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
 #include "panorama_cuda.hpp"
+#include "startup_gravity.hpp"
 
 #include <algorithm>
 #include <array>
@@ -71,23 +72,7 @@ public:
     void OnGyroData(const std::vector<ins_camera::GyroData>& packet) override {
         if (orientation_ready_) return;
         std::lock_guard<std::mutex> lock(gyro_mutex_);
-        for (const auto& g : packet) {
-            const double norm = std::sqrt(g.ax*g.ax + g.ay*g.ay + g.az*g.az);
-            if (!(norm >= 0.8 && norm <= 1.2)) {
-                sum_ = {};
-                n_samples_ = 0;
-                continue;
-            }
-            const std::array<double, 3> v{{g.ax/norm, g.ay/norm, g.az/norm}};
-            if (n_samples_ && (sum_[0]*v[0] + sum_[1]*v[1] + sum_[2]*v[2]) < 0.98*n_samples_) {
-                sum_ = {};
-                n_samples_ = 0;
-            }
-            if (!n_samples_) sample_start_ = Steady::now();
-            for (size_t axis = 0; axis < 3; ++axis) sum_[axis] += v[axis];
-            ++n_samples_;
-        }
-        if (n_samples_ >= 32 && Steady::now() - sample_start_ >= std::chrono::milliseconds(160)) {
+        if (!orientation_ready_ && gravity_.observe(packet, Steady::now())) {
             orientation_ready_ = true;
             gyro_ready_.notify_one();
         }
@@ -98,8 +83,7 @@ public:
             std::unique_lock<std::mutex> lock(gyro_mutex_);
             if (!gyro_ready_.wait_for(lock, std::chrono::seconds(6), [this] { return orientation_ready_.load(); }))
                 throw std::runtime_error("no stable startup gravity sample from Insta360 IMU");
-            const double length = std::sqrt(sum_[0]*sum_[0] + sum_[1]*sum_[1] + sum_[2]*sum_[2]);
-            for (size_t i = 0; i < 3; ++i) imu[i] = sum_[i]/length;
+            imu = gravity_.direction();
         }
         calibration.camera_down = {{imu[0], imu[2], -imu[1]}};
         panorama_.reset(new PanoramaCuda(calibration));
@@ -169,9 +153,7 @@ private:
     std::unique_ptr<PanoramaCuda> panorama_;
     std::mutex gyro_mutex_;
     std::condition_variable gyro_ready_;
-    std::array<double, 3> sum_{};
-    size_t n_samples_ = 0;
-    Steady::time_point sample_start_;
+    StartupGravity gravity_;
     std::atomic<bool> orientation_ready_{false}, map_ready_{false};
     GstPtr<GstElement> pipe_, src_, sink_;
     GstPtr<GstBus> bus_;
