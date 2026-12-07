@@ -85,8 +85,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["accepted"])
         sent = request.call_args.args[0]
         self.assertEqual((sent["op"],sent["instruction"],sent["call_id"]),("lightnav_navigate","full route","tool1"))
+        self.assertEqual(sent["camera_source"], "insta360")
         await runtime.netnav_submit("full route", preview=True)
         self.assertEqual(request.call_args.args[0]["op"],"netnav_preview")
+        self.assertEqual(request.call_args.args[0]["camera_source"], "insta360")
         await runtime.close(cancel=False)
 
     async def test_submission_preserves_both_caller_and_selected_camera(self):
