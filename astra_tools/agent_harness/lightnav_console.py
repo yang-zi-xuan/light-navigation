@@ -15,10 +15,18 @@ from .codex_runtime import RobotRuntime
 HELP = (
     "输入导航指令后回车。/source [phone|insta360] 查看或选择下一条任务的相机，"
     "/status 查看状态，/query [请求ID] 查询回执，"
-    "/watch [请求ID] 跟踪进度，/stop 停止本会话，/exit 退出。"
+    "/watch [请求ID] 跟踪进度，/stop 停止本会话，/exit 退出。任务结束时自动提示。"
 )
 CAMERAS = {"phone": "胸前手机", "insta360": "Insta360 全景"}
-WATCH_END_STATES = {"completed", "prediction_failed", "stopped", "stop_unconfirmed", "superseded", "interrupted", "execution_failed"}
+END_MESSAGES = {
+    "completed": "任务已完成，LightNav 已请求停车，执行器已确认停止",
+    "stopped": "任务已停止",
+    "superseded": "任务已被新指令替换",
+    "interrupted": "任务已中断",
+    "execution_failed": "任务执行失败",
+    "prediction_failed": "任务推理失败",
+    "stop_unconfirmed": "任务停车未确认",
+}
 
 
 def show(output, label, receipt):
@@ -37,7 +45,47 @@ async def next_line(read_line, shutdown):
         await asyncio.gather(line, ending, return_exceptions=True)
 
 
-async def watch_request(runtime, request_id, output, shutdown):
+class TaskNotices:
+    def __init__(self, runtime, output):
+        self.runtime = runtime
+        self.output = output
+        self.pending = {}
+        self.worker = None
+
+    def track(self, request_id, instruction):
+        self.pending[request_id] = instruction
+        if self.worker is None or self.worker.done():
+            self.worker = asyncio.create_task(self.poll())
+
+    def observe(self, request_id, receipt):
+        if request_id not in self.pending:
+            return
+        if receipt.get("ok") and receipt.get("request_id") == request_id:
+            message = END_MESSAGES.get(receipt.get("state"))
+            if receipt.get("state") == "stopped" and receipt.get("reason") == "manual_takeover":
+                message = "任务已停止，手柄已接管"
+        elif receipt.get("error") == "request_id_unknown":
+            message = "已无法查询此任务的最终状态"
+        else:
+            return
+        if message:
+            instruction = self.pending.pop(request_id)
+            self.output(f"{message} · {instruction}（请求 {request_id}）")
+
+    async def poll(self):
+        while self.pending:
+            await asyncio.sleep(0.5)
+            for request_id in tuple(self.pending):
+                receipt = await self.runtime.query(request_id, quiet=True)
+                self.observe(request_id, receipt)
+
+    async def close(self):
+        if self.worker is not None:
+            self.worker.cancel()
+            await asyncio.gather(self.worker, return_exceptions=True)
+
+
+async def watch_request(runtime, request_id, output, shutdown, notices):
     output("跟踪回执期间可按 Ctrl+C 停止本会话并退出。")
     previous = None
     while not shutdown.is_set():
@@ -47,7 +95,8 @@ async def watch_request(runtime, request_id, output, shutdown):
         if change != previous:
             show(output, "导航回执", receipt)
             previous = change
-        if not receipt.get("ok") or state in WATCH_END_STATES:
+        notices.observe(request_id, receipt)
+        if not receipt.get("ok") or state in END_MESSAGES:
             return
         try:
             await asyncio.wait_for(shutdown.wait(), timeout=0.5)
@@ -80,6 +129,7 @@ async def run_console(runtime, read_line, output, shutdown, source="phone"):
     output(f"LightNav 0.5 连续导航 · {CAMERAS[source]} ({source})")
     output(HELP)
     latest_request = None
+    notices = TaskNotices(runtime, output)
     stopped = True
     try:
         while not shutdown.is_set():
@@ -91,7 +141,9 @@ async def run_console(runtime, read_line, output, shutdown, source="phone"):
                 continue
             if not instruction.startswith("/"):
                 accepted = await submit(runtime, instruction, source, output)
-                latest_request = accepted or latest_request
+                if accepted:
+                    latest_request = accepted
+                    notices.track(accepted, instruction)
                 continue
 
             command, _, value = instruction.partition(" ")
@@ -115,14 +167,16 @@ async def run_console(runtime, read_line, output, shutdown, source="phone"):
                 if not request_id:
                     output("当前会话还没有导航请求。")
                 elif command == "/watch":
-                    await watch_request(runtime, request_id, output, shutdown)
+                    await watch_request(runtime, request_id, output, shutdown, notices)
                 else:
                     receipt, _ = await runtime.call("navigation_query", {"request_id": request_id})
                     show(output, "导航回执", receipt)
+                    notices.observe(request_id, receipt)
             else:
                 output(HELP)
     finally:
         try:
+            await notices.close()
             if runtime.dispatched:
                 receipt, _ = await runtime.call("navigation_stop", {"reason": "lightnav_console_closed"})
                 show(output, "退出时的停止回执", receipt)
@@ -147,12 +201,14 @@ async def stdio_console(source="phone"):
         mode = os.fstat(fd).st_mode
         if stdin.isatty() and sys.stdout.isatty():
             from prompt_toolkit import PromptSession
+            from prompt_toolkit.patch_stdout import patch_stdout
 
             session = PromptSession()
 
             async def read_line():
                 try:
-                    return await session.prompt_async("lightnav> ", handle_sigint=False) + "\n"
+                    with patch_stdout():
+                        return await session.prompt_async("lightnav> ", handle_sigint=False) + "\n"
                 except EOFError:
                     return ""
                 except KeyboardInterrupt:

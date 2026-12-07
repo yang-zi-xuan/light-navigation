@@ -30,6 +30,10 @@ class LoggedBridge(FakeBridge):
     def __call__(self, request, timeout_ms):
         with requests.open('a', encoding='utf-8') as log:
             log.write(json.dumps(request, ensure_ascii=False) + '\\n')
+        if (request["op"] == "lightnav_query" and request["request_id"] == "fixture-request"
+                and requests.with_suffix(".done").exists()):
+            return {"ok": True, "request_id": request["request_id"], "state": "completed",
+                    "reason": "model_stop", "cancel_reply": {"stopped": True}}
         return super().__call__(request, timeout_ms)
 
 
@@ -59,14 +63,15 @@ class LightNavConsoleTTYTests(unittest.TestCase):
                 process.communicate(timeout=5)
 
     @contextmanager
-    def terminal(self):
+    def terminal(self, output=None):
         import pty
         import termios
 
         master, slave = pty.openpty()
         try:
             original_mode = termios.tcgetattr(slave)
-            output = bytearray()
+            if output is None:
+                output = bytearray()
 
             def expect(fragment, start=0):
                 fragment = fragment.encode()
@@ -97,10 +102,33 @@ class LightNavConsoleTTYTests(unittest.TestCase):
             expect("退出时的停止回执", prompt)
             self.assertEqual(process.wait(timeout=5), 0)
             commands = [json.loads(line) for line in requests.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual([command if isinstance(command, str) else command["op"] for command in commands],
-                             ["lightnav_navigate", "lightnav_stop"])
-            self.assertEqual(commands[0]["instruction"], "前方进。")
-            self.assertEqual(commands[1]["owner_id"], commands[0]["owner_id"])
+            actions = [c for c in commands if c["op"] != "lightnav_query"]
+            self.assertEqual([c["op"] for c in actions], ["lightnav_navigate", "lightnav_stop"])
+            self.assertEqual(actions[0]["instruction"], "前方进。")
+            self.assertEqual(actions[1]["owner_id"], actions[0]["owner_id"])
+
+    def test_completion_above_prompt_preserves_partial_input_and_cursor(self):
+        output = bytearray()
+        with self.terminal(output) as (process, requests, master, expect):
+            expect("lightnav>")
+            os.write(master, "第一条任务\r".encode())
+            receipt = expect("LightNav 已受理")
+            prompt = expect("lightnav>", receipt)
+            os.write(master, "请走\x1b[D往".encode())
+            draft = expect("请往走", prompt)
+            requests.with_suffix(".done").touch()
+            notice = expect("任务已完成", draft)
+            expect("请往走", notice)
+            os.write(master, "前\x1b[C。\r".encode())
+            receipt = expect("LightNav 已受理", notice)
+            expect("lightnav>", receipt)
+            os.write(master, b"/exit\r")
+            expect("退出时的停止回执", receipt)
+            self.assertEqual(process.wait(timeout=5), 0)
+            self.assertEqual(output.count("任务已完成".encode()), 1)
+            commands = [json.loads(line) for line in requests.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([c["instruction"] for c in commands if c["op"] == "lightnav_navigate"],
+                             ["第一条任务", "请往前走。"])
 
     def test_sigterm_releases_terminal_even_with_partial_input(self):
         with self.terminal() as (process, requests, master, expect):

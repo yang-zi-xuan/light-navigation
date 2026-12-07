@@ -77,6 +77,57 @@ def read_lines(*lines):
 
 
 class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_prompt_announces_only_confirmed_task_completion(self):
+        replies = iter(({"ok": True, "state": "waiting_trajectory", "reason": "trajectory_exhausted"},
+                        {"ok": False, "error": "timeout", "transport_unknown": True},
+                        {"ok": True, "state": "completed", "reason": "model_stop"}))
+
+        class FinishingBridge(FakeBridge):
+            def __call__(self, request, timeout_ms):
+                if request["op"] == "lightnav_query" and request.get("quiet"):
+                    self.requests.append(request)
+                    return dict(next(replies), request_id=request["request_id"])
+                return super().__call__(request, timeout_ms)
+
+        bridge = FinishingBridge(query_state="completed")
+        finished = asyncio.Event()
+        messages = []
+        lines = iter(("走到门口\n", "/query\n", "/exit\n"))
+
+        async def read_line():
+            line = next(lines)
+            if line.startswith("/query"):
+                await finished.wait()
+            return line
+
+        def output(line):
+            messages.append(line)
+            if line.startswith("任务已完成"):
+                finished.set()
+
+        await asyncio.wait_for(run_console(console_runtime(bridge), read_line, output, asyncio.Event()), 5)
+        notices = [line for line in messages if line.startswith("任务已完成")]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("走到门口", notices[0])
+        self.assertIn("fixture-request", notices[0])
+        self.assertEqual(sum(r.get("quiet") is True for r in bridge.requests), 3)
+
+    async def test_replacement_and_unconfirmed_stop_have_distinct_notices(self):
+        class ReplacedBridge(FakeBridge):
+            def __call__(self, request, timeout_ms):
+                if request["op"] == "lightnav_query":
+                    state = "superseded" if request["request_id"] == "fixture-request" else "stop_unconfirmed"
+                    return {"ok": True, "state": state, "request_id": request["request_id"]}
+                return super().__call__(request, timeout_ms)
+
+        messages = []
+        await run_console(console_runtime(ReplacedBridge()), read_lines(
+            "去门口\n", "向前走\n", "/query fixture-request\n", "/watch\n", "/exit\n",
+        ), messages.append, asyncio.Event())
+        self.assertTrue(any("任务已被新指令替换 · 去门口" in line for line in messages))
+        self.assertTrue(any("任务停车未确认 · 向前走" in line for line in messages))
+        self.assertFalse(any(line.startswith("任务已完成") for line in messages))
+
     async def test_source_only_changes_subsequent_submissions(self):
         bridge = FakeBridge()
         journal = CapturedJournal()
