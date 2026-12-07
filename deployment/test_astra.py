@@ -248,6 +248,37 @@ class AstraDeploymentTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-1], config.ROOT / "operations/cpu_scheduler/enroll.sh")
         ctl.assert_not_called()
 
+    def test_takeover_preview_is_read_only_and_reports_blockers(self):
+        setup = config.new_deployment("g1-15")
+        with patch.object(astra, "read_deployment", return_value=setup), patch.object(astra, "select_profile"), \
+             patch.object(astra, "prepare_takeover", return_value=False) as takeover, \
+             patch.object(astra, "check_runtime_environment") as runtime, patch.object(astra, "unit_ctl") as ctl:
+            self.assertEqual(astra.main(["start", "--takeover", "--dry-run"]), 1)
+        takeover.assert_called_once_with(config.ROOT, "g1-15", dry_run=True)
+        self.guard.assert_not_called()
+        runtime.assert_not_called()
+        ctl.assert_not_called()
+
+    def test_takeover_only_starts_after_valid_install_and_handoff(self):
+        setup = config.new_deployment("g1-15")
+        with tempfile.TemporaryDirectory() as temporary:
+            unit = Path(temporary) / config.BRIDGE
+            with patch.object(astra, "generated_files", return_value={unit: "expected"}), \
+                 patch.object(astra, "check_runtime_environment"), patch.object(astra, "check_legacy_units"), \
+                 patch.object(astra, "prepare_takeover") as release, patch.object(astra, "start_units") as start:
+                with self.assertRaisesRegex(ValueError, config.BRIDGE):
+                    astra.start(setup, False, takeover=True)
+                release.assert_not_called()
+                unit.write_text("expected", encoding="utf-8")
+                release.return_value = False
+                self.assertEqual(astra.start(setup, False, takeover=True), 1)
+                start.assert_not_called()
+                release.return_value = True
+                self.assertEqual(astra.start(setup, False, takeover=True), 0)
+                self.assertEqual(start.call_args_list, [
+                    call("restart", config.SENSORS, config.POCKET, config.BRIDGE),
+                    call("restart", config.BODY_ODOMETRY, config.LOCALIZATION)])
+
     def test_start_replaces_only_requested_units(self):
         setup = config.new_deployment("old-g1", voice=True)
         for voice in (False, True):

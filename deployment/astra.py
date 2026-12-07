@@ -15,6 +15,7 @@ from configuration import (BODY_ODOMETRY, BRIDGE, INSTA_CAPTURE, INSTA_OUTPUTS, 
                            PROFILES, ROOT, SENSORS, TOOLS, UNITS,
                            VOICE, config_home, generated_files, new_deployment,
                            parse_deployment, read_deployment, select_profile, state_path, write_atomic)
+from workspace_takeover import prepare_takeover
 
 
 FUSION = ROOT / "lightnav_navigation/scripts/fusion_control.sh"
@@ -140,13 +141,21 @@ def build(args):
         run(["cmake", "--build", build_dir, "-j2"], env=env)
 
 
-def check_capture_environment(setup):
+def check_runtime_environment(setup):
     for path in (setup.mcp_python, setup.ros_python, setup.robot_interfaces_setup, setup.sensor_setup,
                  setup.navigation_setup, setup.dds_setup, setup.dds_config):
         if not Path(path).is_file():
             raise ValueError(f"Astra runtime path missing: {path}; run astra build or check the installed paths")
     run(["/bin/bash", "-c", 'set -e; source "$1"; astra_cpu_enroll background',
          "astra", ROOT / "operations/cpu_scheduler/enroll.sh"], env=setup.environment())
+
+
+def check_capture_environment(setup):
+    check_runtime_environment(setup)
+    check_legacy_units()
+
+
+def check_legacy_units():
     for unit in ("astra-phone-sensors.service", "robot-navigation-bridge.service",
                  "astra-lightnav-old-g1-phone.service", "astra-lightnav-old-g1-bridge.service"):
         if active(unit):
@@ -160,16 +169,32 @@ def start_units(action, *units):
             raise ValueError(f"{unit} failed to stay active. Check ./astra logs.")
 
 
-def start(setup, voice):
+def start(setup, voice, *, takeover=False, dry_run=False):
+    if dry_run and not takeover:
+        raise ValueError("--dry-run requires --takeover")
+    if takeover and setup.profile != "g1-15":
+        raise ValueError("工作区接管只在 G1 #15 配置中提供")
+    if dry_run:
+        return 0 if prepare_takeover(ROOT, setup.profile, dry_run=True) else 1
     if voice and not setup.voice_enabled:
         raise ValueError("Astra voice is not installed; rerun install with --with-voice")
-    check_capture_environment(setup)
+    if takeover:
+        check_runtime_environment(setup)
+        for path, content in generated_files(setup).items():
+            if path.name in setup.units and (not path.is_file() or path.read_text(encoding="utf-8") != content):
+                raise ValueError(f"接管前请确认本工作区服务已安装：{path.name}")
+        if not prepare_takeover(ROOT, setup.profile):
+            return 1
+        check_legacy_units()
+    else:
+        check_capture_environment(setup)
     if setup.odometry_source == "body" and active(LOCALIZATION):
         unit_ctl("stop", LOCALIZATION)
     start_units("restart", SENSORS, *((POCKET,) if setup.pocket_camera else ()), BRIDGE)
     start_units("restart", BODY_ODOMETRY, *((LOCALIZATION,) if setup.odometry_source == "lidar" else ()))
     if voice:
         unit_ctl("restart", VOICE)
+    return 0
 
 
 def start_voice(setup):
@@ -470,6 +495,8 @@ def parser():
     installer.add_argument("--output-dir", type=Path)
     start_parser = commands.add_parser("start", help="start or replace camera capture and the Astra tool bridge")
     start_parser.add_argument("--voice", action="store_true")
+    start_parser.add_argument("--takeover", action="store_true", help="release G1 #15 legacy workspace resources before starting")
+    start_parser.add_argument("--dry-run", action="store_true", help="list takeover actions and blockers without changing services")
     for component, description in (("phone", "chest phone capture"), ("pocket", "configured Pocket camera"),
                                    ("voice", "local voice service"), ("insta360", "Insta360 camera capture")):
         command = commands.add_parser(component, help=description)
@@ -555,12 +582,13 @@ def main(argv=None):
         change = args.command == "odometry" and args.operation == "set"
         private_preview = (args.command == "lightnav" and args.preview) or (
             args.command == "realtime" and args.waypoints_only)
-        if change or private_preview or args.command == "start" or (args.command == "motion" and args.operation == "start"):
-            lock = odometry_lock(change)
+        starting = args.command == "start" and not args.dry_run
+        if change or private_preview or starting or (args.command == "motion" and args.operation == "start"):
+            lock = odometry_lock(change or (starting and args.takeover))
         setup = read_deployment(getattr(args, "state_file", None))
         select_profile(setup.profile)
         if args.command == "start":
-            start(setup, args.voice)
+            return start(setup, args.voice, takeover=args.takeover, dry_run=args.dry_run)
         elif args.command in ("phone", "pocket", "insta360"):
             if args.operation == "record":
                 if args.mode != "video":

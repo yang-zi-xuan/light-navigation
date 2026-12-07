@@ -1,0 +1,235 @@
+"""Transfer the old g1-15 collectors and passive navigation stack to LightNav."""
+from dataclasses import dataclass
+import errno
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import time
+
+from configuration import select_profile
+
+
+# These user units are a part of the other navigation checkout. The MID360
+# driver supplies raw measurements to both projects and must keep running.
+LEGACY_UNITS = {
+    "robot-navigation-bridge.service": ("vln_demo/run_codex.sh", "--backend", "lidar", "--bridge-only"),
+    **{"astra-spatial-" + component + ".service": ("spatial_memory/scripts/services.py", "run-" + component)
+       for component in ("query", "memory", "body")},
+}
+ACTIVE = {"active", "activating", "reloading", "deactivating"}
+OTHER_CAPTURE_UNITS = ("astra-phone-sensors.service", "astra-lightnav-old-g1-phone.service",
+                       "astra-lightnav-old-g1-bridge.service")
+ROS_CLI = "/opt/ros/foxy/bin/ros2"
+
+
+@dataclass(frozen=True)
+class Process:
+    pid: int
+    start: int
+    ppid: int
+    argv: tuple
+    cwd: str
+    user_unit: str
+
+
+def process(pid):
+    path = Path("/proc") / str(pid)
+    try:
+        if path.stat().st_uid != os.getuid():
+            return None
+        stat = (path / "stat").read_text().rpartition(")")[2].split()
+        if stat[0] in {"Z", "X"}:
+            return None
+        args = tuple(os.fsdecode(x) for x in (path / "cmdline").read_bytes().rstrip(b"\0").split(b"\0"))
+        groups = (path / "cgroup").read_text().splitlines()
+        service = next((part for line in groups for part in reversed(line.split("/"))
+                        if part.endswith(".service") and not part.startswith("user@")), "")
+        return Process(pid, int(stat[19]), int(stat[1]), args, os.readlink(path / "cwd"), service)
+    except (FileNotFoundError, ProcessLookupError, PermissionError, IndexError):
+        return None
+
+
+def role(p, legacy):
+    if not p.argv:
+        return ""
+    entry, *args = p.argv
+    if Path(entry).name in {"python", "python3", "python3.8", "bash", "sh"} and args:
+        entry, *args = args
+    def path(value):
+        return (Path(p.cwd) / value).resolve().as_posix()
+
+    root = legacy.as_posix()
+    nav = root + "/lidar_navigation"
+    sensors = legacy / "zixuan.yang-dev"
+    if entry == ROS_CLI and args[:3] == ["launch", "sensor_hub", "sensor_hub.launch.py"]:
+        config = next((arg[8:] for arg in args if arg.startswith("config:=")), "")
+        if config and Path(p.cwd).resolve() == sensors and legacy in (sensors / config).resolve().parents:
+            return "camera"
+    if not ("/" in entry or Path(entry).name in {"sonic_planner", "g1_four_policies", "navigation_bridge_sdk_node"}):
+        return ""
+    entry = path(entry)
+    if entry == nav + "/scripts/run_sonic_motion.py" or (
+            entry == root + "/sonic_g1/build/sonic_planner" and any(v in args for v in ("--run", "--release-motion"))):
+        return "motor"
+    if (entry.startswith(root + "/hiking_deploy_g1/") and Path(entry).name == "g1_four_policies"
+            and "--dryrun" not in args):
+        return "motor"
+    if (entry.startswith(nav + "/install/navigation_bridge/") and
+            (Path(entry).name == "navigation_bridge_sdk_node" or
+             (Path(entry).name == "navigation_bridge_node" and any(v in args for v in ("--actuate", "actuate:=true"))))):
+        return "motor"
+    if entry == nav + "/scripts/g1_process_lifecycle.py" and "--run-owned" in args:
+        at = args.index("--run-owned")
+        if (len(args) < at+7 or path(args[at+1]) != nav or
+                args[at+2:at+7] != ["--", "ros2", "launch", "g1_navigation_bringup", "fusion.launch.py"]):
+            return "unknown-owner"
+        settings = args[at+7:]
+        if (settings.count("actuate:=false") != 1 or any(v.startswith(("actuate:=", "sonic_takeover:="))
+                and v not in {"actuate:=false", "sonic_takeover:=false"} for v in settings)
+                or any(v.startswith("--companion") for v in args)):
+            return "motor"
+        return "fusion"
+    # Detect a surviving old worker even if its launcher has already exited.
+    if ((entry.startswith(nav + "/install/") or entry.startswith(sensors.as_posix() + "/install/sensor_hub/"))
+            and "/lib/" in entry):
+        return "worker"
+    return ""
+
+
+def unit_state(name):
+    cmd = ["systemctl", "--user", "show", name, "--property=Id,LoadState,ActiveState,ExecStart"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=dict(os.environ, LC_ALL="C"))
+    fields = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    if fields.get("LoadState") == "not-found":
+        return fields
+    if r.returncode or fields.get("Id") != name or not fields.get("ActiveState"):
+        raise ValueError("无法核实用户服务 " + name)
+    return fields
+
+
+def owns_unit(state, legacy, signature):
+    # systemctl show returns the configured command even if its shell has
+    # exec'd a Python module, or Restart=always is between generations.
+    command = state.get("ExecStart", "").partition("argv[]=")[2].partition(" ;")[0]
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return False
+    return (len(args) >= 2 and args[0] in {"/bin/bash", "/usr/bin/bash", "/usr/bin/python3"}
+            and Path(args[1]).is_absolute() and Path(args[1]).resolve() == legacy / signature[0]
+            and args[2:] == list(signature[1:]))
+
+
+def discover(legacy):
+    units, owners, blockers = [], [], []
+    for name in OTHER_CAPTURE_UNITS:
+        if unit_state(name).get("ActiveState") in ACTIVE:
+            blockers.append("其他采集或桥接服务仍在使用，请从原入口停止 " + name)
+    for name, signature in LEGACY_UNITS.items():
+        state = unit_state(name)
+        if state.get("ActiveState") in ACTIVE:
+            if owns_unit(state, legacy, signature):
+                units.append(name)
+            else:
+                blockers.append("同名服务归属不同，请核实 " + name)
+    table = {p.pid: p for d in Path("/proc").iterdir() if d.name.isdecimal()
+             for p in [process(int(d.name))] if p is not None}
+    roles = {p.pid: role(p, legacy) for p in table.values()}
+    for pid, value in roles.items():
+        p = table[pid]
+        if value == "motor":
+            blockers.append(f"旧运控 PID {pid}。请让机器人停稳，在原运控终端正常退出后重试")
+        elif value in {"fusion", "camera"} and not p.user_unit:
+            owners.append((value, p))
+        elif value == "unknown-owner" or (value in {"fusion", "camera"} and p.user_unit not in units):
+            blockers.append(f"启动器归属或参数不明确，检查 PID {pid}")
+        elif value == "worker":
+            parent = p
+            # A passive launch controls its children. An independent bridge
+            # under the motor owner is covered by the motor blocker above.
+            while parent.ppid in table and parent.ppid != parent.pid:
+                parent = table[parent.ppid]
+                if roles[parent.pid] in {"fusion", "camera", "motor", "unknown-owner"}:
+                    break
+            else:
+                if p.user_unit not in units and p.user_unit != "astra-mid360s.service":
+                    blockers.append(f"旧节点缺少已识别的启动器，检查 PID {pid}")
+    return units, owners, blockers
+
+
+def interrupt_owner(p, expected, legacy):
+    # Jetson Foxy's Python 3.8 predates os.pidfd_open; its Linux 5.10
+    # kernel supports both pidfd syscalls on aarch64.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    if hasattr(os, "pidfd_open"):
+        try:
+            fd = os.pidfd_open(p.pid)
+        except ProcessLookupError:
+            return
+    else:
+        if os.uname().machine != "aarch64":
+            raise ValueError("本机缺少 pidfd 接口")
+        fd = libc.syscall(ctypes.c_long(434), ctypes.c_int(p.pid), ctypes.c_uint(0))
+        if fd < 0:
+            err = ctypes.get_errno()
+            if err == errno.ESRCH:
+                return
+            raise OSError(err, os.strerror(err))
+    try:
+        current = process(p.pid)
+        if current is None or current.start != p.start:
+            return
+        if current.user_unit or role(current, legacy) != expected or current.argv != p.argv:
+            raise ValueError(f"PID {p.pid} 的归属已改变，请重新预览")
+        if hasattr(signal, "pidfd_send_signal"):
+            signal.pidfd_send_signal(fd, signal.SIGINT)
+        elif libc.syscall(ctypes.c_long(424), ctypes.c_int(fd), ctypes.c_int(signal.SIGINT),
+                          ctypes.c_void_p(None), ctypes.c_uint(0)) < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+    except ProcessLookupError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def prepare_takeover(root, profile, dry_run=False):
+    if profile != "g1-15" or select_profile(profile) != "g1-15":
+        raise ValueError("跨工作区接管仅用于新 G1 (g1-15)")
+    legacy = (Path.home() / "astra-navigation").resolve()
+    if Path(root).resolve() == legacy:
+        raise ValueError("请从独立的 LightNav 工作区执行接管")
+    units, owners, blockers = discover(legacy)
+    for name in units:
+        print("将停止用户服务", name)
+    for kind, p in owners:
+        print("将正常退出", "相机采集" if kind == "camera" else "融合导航", "PID", p.pid)
+    for message in blockers:
+        print("需先处理", message)
+    if not (units or owners or blockers):
+        print("旧工作区无导航或采集冲突")
+    if dry_run:
+        return not blockers
+    if blockers:
+        raise ValueError("接管尚未开始，请处理上述冲突后重试")
+    if units or owners:
+        current_units, current_owners, blocked = discover(legacy)
+        if blocked or current_units != units or current_owners != owners:
+            raise ValueError("运行状态在接管前已改变，请重新预览")
+    if units:
+        subprocess.run(["systemctl", "--user", "stop", *units], check=True, timeout=100)
+    for kind, p in owners:
+        interrupt_owner(p, kind, legacy)
+    deadline = time.monotonic() + 16
+    while True:
+        units, owners, blockers = discover(legacy)
+        if not (units or owners or blockers):
+            return True
+        if time.monotonic() >= deadline:
+            pending = units + [f"{kind} PID {p.pid}" for kind, p in owners] + blockers
+            raise ValueError("旧工作区仍占用资源，请检查 " + "；".join(pending))
+        time.sleep(.3)
