@@ -36,7 +36,7 @@ static void assertSlew(const Output &previous, const Output &command, double dt)
   assert(std::abs(command.yaw_rate-previous.yaw_rate) <= 2.4*dt + 1e-9);
 }
 
-static void checkClosedLoop(Pose relative_goal, Pose initial = {}) {
+static void checkClosedLoop(Pose relative_goal, Pose initial = {}, double rolling_horizon_s=0) {
   const double dt = 0.1;
   Tracker tracker;
   LaggedBody body{initial};
@@ -45,7 +45,7 @@ static void checkClosedLoop(Pose relative_goal, Pose initial = {}) {
   const auto path = line(relative_goal.x,relative_goal.y,relative_goal.yaw);
   for (int tick=0; tick<120; ++tick) {
     // Exercise delayed rolling replacements of the same geometric reference.
-    if (tick%7==0) assert(tracker.setPath(path,initial,dt));
+    if (tick%7==0) assert(tracker.setPath(path,initial,dt,rolling_horizon_s));
     const Output command = tracker.step(body.pose,dt,body.measured);
     assertSlew(previous,command,dt);
     if (command.finished) {
@@ -268,6 +268,41 @@ static void checkOffsetPivot(bool after_translation) {
   assert(false && "offset pivot did not settle");
 }
 
+static void checkRollingCadence() {
+  // A 1.5 m model plan takes 1.4 s from exposure to receipt. The next
+  // plan arrives 1.1 s later. Simulate the exposure pose and actuator lag,
+  // then drop the final reply to exercise the finite endpoint.
+  constexpr double dt=0.1;
+  Tracker tracker;
+  LaggedBody body;
+  Output previous;
+  std::vector<Pose> history;
+  Pose goal;
+  for (int tick=0; tick<230; ++tick) {
+    history.push_back(body.pose);
+    if (tick%11==0 && tick<=165) {
+      const Pose capture=history[std::max(0,tick-14)];
+      assert(tracker.setPath(line(1.5,0),capture,dt,2.5));
+      goal=toWorld(capture,{1.5,0,0});
+    }
+    const Output command=tracker.step(body.pose,dt,body.measured);
+    assertSlew(previous,command,dt);
+    assert(command.vx>=0 && std::abs(command.vy)<1e-9 && std::abs(command.yaw_rate)<1e-9);
+    if (tick>=30 && tick<=165) {
+      // Continue advancing between updates, including the very last tick
+      // before replacement, without consuming the full arc early.
+      assert(command.vx>0.25 && command.vx<=1.5/2.5+1e-9);
+    }
+    if (command.finished) {
+      assert(tick>165 && distance(body.pose,goal)<=0.035 && !tracker.hasPath());
+      return;
+    }
+    previous=command;
+    body.advance(command,dt);
+  }
+  assert(false && "lost model stream must settle at its last confirmed point");
+}
+
 int main() {
   OdomHistory h;
   h.push(1000000000,{1,4,179*kPi/180});
@@ -337,6 +372,10 @@ int main() {
   checkHorizonOverrun(false);
   checkOffsetPivot(false);
   checkOffsetPivot(true);
+  checkRollingCadence();
+  checkClosedLoop({0,.7,0},{},2.5);
+  checkClosedLoop({-.8,0,0},{},2.5);
+  checkClosedLoop({0,0,.9},{},2.5);
   std::cout<<"Capture interpolation, rolling handoff, pivot, lateral, reverse and lagged closed loops passed\n";
   return 0;
 }

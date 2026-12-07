@@ -249,14 +249,14 @@ class SchedulerTests(unittest.TestCase):
         capture(10, b"\xff\xd8old")
         self.assertFalse(self.calls)
         report(17_000_000_020)
-        self.assertFalse(self.nav.frames)
+        self.assertIsNone(self.nav.pending_frame)
         self.assertFalse(self.calls)
         source = b"\xff\xd8matched"
         capture(20, source)
         timing(20, "clock_unavailable")
         timing(20, capture_nsec=21)
         timing(19)
-        self.assertFalse(self.nav.frames)
+        self.assertIsNone(self.nav.pending_frame)
         self.assertFalse(self.calls)
         timing(20)
         wait_for(lambda: self.rounds)
@@ -297,7 +297,7 @@ class SchedulerTests(unittest.TestCase):
         self.frame(4,b"disconnect");wait_for(lambda:self.nav.query(req)["state"]=="interrupted")
         self.assertEqual(len(self.stop_calls),1)
 
-    def test_pose_reset_discards_delayed_stop_and_waits_for_bracketed_new_frame(self):
+    def test_pose_reset_discards_delayed_stop_and_replans_while_pose_catches_up(self):
         request = self.nav.navigate("through the door", camera_source="insta360")["request_id"]
         self.frame(20, b"first", "insta360")
         wait_for(lambda: self.curves)
@@ -315,12 +315,17 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(self.stop_calls)
         self.heartbeat(2, True, 50, 55)
         self.assertFalse(self.frame(45, b"old", "insta360"))
-        self.frame(60, b"new", "insta360")
-        self.frame(70, b"future", "insta360")
-        self.heartbeat(2, True, 50, 65)
+        with self.nav.ready:
+            self.frame(60, b"covered", "insta360")
+            self.frame(70, b"latest", "insta360")
+            self.heartbeat(2, True, 50, 65)
+        wait_for(lambda: self.nav.status()["inference_phase"] == "waiting_capture_pose")
+        self.assertEqual(self.calls[-1][2], b"\xff\xd8latest")
+        self.assertEqual(len(self.curves), 1)
+        self.heartbeat(2, True, 50, 70)
         wait_for(lambda: len(self.curves) == 2)
         self.assertEqual([(c.request_id, c.inference_sequence, c.localization_revision_ns, c.observation_capture_stamp_ns)
-                          for c in self.curves], [(request, 1, 1, 20), (request, 3, 2, 60)])
+                          for c in self.curves], [(request, 1, 1, 20), (request, 3, 2, 70)])
         self.assertEqual([c[1] for c in self.calls], [1, 2, 1])
         self.assertEqual([r[0]["seq"] for r in self.rounds], [1, 2, 3])
         self.assertEqual([r[0]["outcome"] for r in self.rounds], ["published", "discarded_localization", "published"])
@@ -328,6 +333,42 @@ class SchedulerTests(unittest.TestCase):
         self.nav.update_tracker_status(dict(request_id=request, trajectory_sequence=self.curves[-1].sequence,
                                             localization_revision_ns=2, reason="trajectory_accepted"))
         self.assertEqual(self.nav.query(request)["state"], "tracking")
+
+    def test_unbracketed_stop_expires_then_next_covered_frame_can_execute(self):
+        self.heartbeat(2, True, 10, 20)
+        self.nav.navigate("walk")
+        self.frame(25, b"stop")
+        wait_for(lambda: self.rounds)
+        self.assertEqual(self.rounds[0][0]["outcome"], "discarded_unbracketed_capture")
+        self.assertFalse(self.stop_calls)
+        self.heartbeat(2, True, 10, 30)
+        self.frame(29, b"valid")
+        wait_for(lambda: self.curves)
+        self.assertEqual(self.curves[0].observation_capture_stamp_ns, 29)
+
+    def test_stop_while_reply_waits_for_pose_cannot_publish(self):
+        self.heartbeat(2, True, 10, 20)
+        self.nav.navigate("walk")
+        self.frame(25, b"new")
+        wait_for(lambda: self.nav.status()["inference_phase"] == "waiting_capture_pose")
+        self.assertTrue(self.nav.stop("operator")["stopped"])
+        self.heartbeat(2, True, 10, 30)
+        wait_for(lambda: self.rounds)
+        self.assertEqual(self.rounds[0][0]["outcome"], "discarded")
+        self.assertFalse(self.curves)
+
+    def test_new_odometry_epoch_cannot_supply_pose_for_a_pending_reply(self):
+        self.heartbeat(2, True, 10, 20)
+        self.nav.navigate("walk")
+        self.frame(25, b"stop")
+        wait_for(lambda: self.nav.status()["inference_phase"] == "waiting_capture_pose")
+        self.heartbeat(3, True, 20, 30)
+        wait_for(lambda: self.rounds)
+        self.assertEqual(self.rounds[0][0]["outcome"], "discarded_localization")
+        self.assertFalse(self.stop_calls)
+        self.frame(28, b"new")
+        wait_for(lambda: self.curves)
+        self.assertEqual(self.curves[0].localization_revision_ns, 3)
 
     def test_timed_out_episode_reuses_intent_monotone_rounds_and_fresh_model(self):
         request = self.nav.navigate("full route")["request_id"]

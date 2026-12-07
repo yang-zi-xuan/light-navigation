@@ -33,7 +33,7 @@ def navigation_summary(data):
             'entry_progress_index', 'progress_index', 'cross_track_m', 'heading_error_rad',
             'steering_yaw_rad', 'lateral_intent',
             'measured_vx_m_s', 'measured_vy_m_s', 'measured_yaw_rad_s', 'command_vx_m_s', 'command_vy_m_s',
-            'command_yaw_rad_s', 'speed_limit_m_s')
+            'command_yaw_rad_s', 'course_speed_limit_m_s', 'speed_limit_m_s')
     return {key: data[key] for key in keys if key in data}
 
 

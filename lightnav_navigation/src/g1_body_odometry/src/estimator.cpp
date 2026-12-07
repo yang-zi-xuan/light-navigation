@@ -494,10 +494,22 @@ void Estimator::lock_static(const ContactFrame & frame) {
     state_.gyro_bias += correction;
 
     bool foot_candidate[2]{};
+    bool confirmed_foot[2]{};
     for (int i = 0; i < 8; ++i) {
       foot_candidate[i / 4] |= frame.corners[i].candidate;
+      confirmed_foot[i / 4] |= frame.corners[i].candidate && state_.anchors[i].active;
     }
     if (frame.support_geometry && foot_candidate[0] && foot_candidate[1] && !impact_latched_) {
+      if (confirmed_foot[0] && confirmed_foot[1] &&
+          static_measurement_s_ >= config_.contact_dwell_s) {
+        // The stationary constraint replaces velocity with an independent zero
+        // measurement. Replace its covariance and cross terms consistently;
+        // repeated overlapping support evidence must not drive variance to zero.
+        p.middleRows<3>(kVelocity).setZero();
+        p.middleCols<3>(kVelocity).setZero();
+        p.diagonal().segment<3>(kVelocity).setConstant(
+          config_.contact_velocity_sigma * config_.contact_velocity_sigma);
+      }
       const Vec3 expected = state_.rotation.conjugate() * (config_.gravity * Vec3::UnitZ());
       const Vec3 accel_observation = static_accel_sum_ / static_measurement_s_ - expected;
       state_.accel_bias = (0.8 * state_.accel_bias + 0.2 * accel_observation)

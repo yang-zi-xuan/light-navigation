@@ -370,6 +370,42 @@ void input_faults() {
   check(feed.estimator.estimate().translation_valid, "Device tick restart did not recover");
 }
 
+void stationary_velocity_aid_after_input_loss() {
+  Feed feed;
+  const Sample upright = stationary();
+  feed.hold(upright, 1.5);
+  feed.estimator.input_lost(3.0);
+  const auto lost = feed.estimator.estimate();
+  const auto aid = [](const Estimate& estimate) {
+    return compute_lio_imu_velocity(estimate, {}, {});
+  };
+  check(!aid(lost).valid && aid(lost).twist_covariance[0] > 0.5,
+    "Missing inputs were still usable as a velocity observation");
+
+  // A repeated IMU payload can enter static lock but carries no fresh
+  // velocity information. Keep the covariance from the outage until measured.
+  Sample repeated = feed.last_sent;
+  for (int i = 0; i < 1000; ++i) {
+    repeated.stamp_ns = (feed.time_ns += kStepNs);
+    repeated.tick = (feed.tick += 2);
+    feed.estimator.update(repeated);
+  }
+  check(aid(feed.estimator.estimate()).twist_covariance[0] > 0.5,
+    "Duplicated IMU samples restored velocity confidence");
+
+  feed.hold(upright, 1.2);
+  const auto recovered = feed.estimator.estimate();
+  const auto velocity = aid(recovered);
+  check(recovered.mode == Mode::STATIC_LOCK && velocity.valid,
+    "Two supported stationary feet did not restore the velocity observation");
+  for (const int axis : {0, 7, 14}) {
+    check(velocity.twist_covariance[axis] >= 0.99 * std::pow(kConfig.contact_velocity_sigma, 2) &&
+      velocity.twist_covariance[axis] < 0.5, "Stationary aid retained the outage variance");
+  }
+  check((recovered.position - lost.position).norm() < 0.002,
+    "Restoring velocity confidence moved the stationary pelvis");
+}
+
 void bridge_expiration() {
   Feed feed;
   feed.hold(stationary(), 0.9);
@@ -529,6 +565,7 @@ int main() {
     {"vertical pelvis and inverted initialization", unusual_initial_attitude},
     {"forward support, trip and rest", forward_support_and_fall},
     {"source time and input faults", input_faults},
+    {"stationary velocity aid after lost inputs", stationary_velocity_aid_after_input_loss},
     {"inertial bridge expiration", bridge_expiration},
     {"constant IMU payload with fresh timestamps", constant_imu_input},
     {"waist-compensated LIO IMU velocity kinematics", lio_imu_velocity_kinematics},

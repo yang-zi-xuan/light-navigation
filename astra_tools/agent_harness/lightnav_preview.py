@@ -65,7 +65,7 @@ class TrackerReceipts:
                 self.previous_tick = {k: report.get(k) for k in (
                     "session_id", "request_id", "generation", "sequence", "current_pose",
                     "target_pose", "progress_index", "steering_yaw_rad", "lateral_intent",
-                    "command_vx_m_s", "command_vy_m_s",
+                    "course_speed_limit_m_s", "command_vx_m_s", "command_vy_m_s",
                     "command_yaw_rad_s", "measured_vx_m_s", "measured_vy_m_s", "measured_yaw_rad_s")}
 
     def next_deadline(self, deadline, state):
@@ -129,7 +129,7 @@ class PreviewRounds:
 
     def resolve(self, record, controller):
         outcome = record["outcome"]
-        if outcome in ("discarded_localization", "inference_timeout"):
+        if outcome in ("discarded_localization", "discarded_unbracketed_capture", "inference_timeout"):
             return False
         if outcome == "published" and controller.get("reason") in (
                 "localization_reset", "localization_lost", "localization_unavailable", "localization_changed",

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from dataclasses import dataclass
 import ipaddress
 import json
@@ -19,6 +19,7 @@ from .decision_journal import safe_emit
 
 HORIZON = 10
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
+TRACKER_HEARTBEAT_S = 0.1
 NAVIGATION_CAMERAS = {"phone": "pinhole", "insta360": "panorama"}
 ODOMETRY_SOURCES = ("lidar", "body")
 
@@ -196,7 +197,7 @@ class LightNavNavigation:
         self.motion = threading.Lock()
         self.task = None
         # A newer camera sample may still be ahead of the tracker's latest odometry.
-        self.frames = deque(maxlen=12)
+        self.pending_frame = None
         self.curve = None
         self.last_status = {}
         self.receipts = OrderedDict()
@@ -228,7 +229,7 @@ class LightNavNavigation:
             if (self.task is None or source != self.task.camera_source or not self.localization_ready
                     or capture_stamp_ns < self.odom_history_start_ns):
                 return False
-            self.frames.append((capture_stamp_ns, jpeg, frame_timing))
+            self.pending_frame = (capture_stamp_ns, jpeg, frame_timing)
             self.ready.notify_all()
             return True
 
@@ -265,7 +266,7 @@ class LightNavNavigation:
             self.camera_source = camera_source
             self.task = _Task(request_id, instruction.strip(), camera_source, context)
             self.inference_phase = "waiting_frame" if self.localization_ready else "waiting_localization"
-            self.frames.clear()
+            self.pending_frame = None
             self.ready.notify_all()
             return self._record(self.task, self.inference_phase, accepted=True)
 
@@ -323,7 +324,7 @@ class LightNavNavigation:
                 if self.interrupt_episode:
                     self.interrupt_episode()
                 self.curve = None
-                self.frames.clear()
+                self.pending_frame = None
                 self.latest_prediction = {}
                 self.last_status = {}
                 if self.task:
@@ -343,7 +344,7 @@ class LightNavNavigation:
             task = self.task or self.unconfirmed_task
             if not guarded_stop:
                 self.task = None
-                self.frames.clear()
+                self.pending_frame = None
                 if self.interrupt_episode:
                     self.interrupt_episode()
                 self.ready.notify_all()
@@ -362,7 +363,7 @@ class LightNavNavigation:
                         or self.localization_revision_ns != expected_revision):
                     return {"ok": False, "reason": "localization_changed"}
             self.task = None
-            self.frames.clear()
+            self.pending_frame = None
             self.ready.notify_all()
             if stopped:
                 self.curve = None
@@ -418,19 +419,24 @@ class LightNavNavigation:
                    and self.localization_revision_ns == revision):
                 self.inference_phase = "waiting_frame"
                 wait = earliest - time.monotonic()
-                if wait <= 0:
-                    selected = None
-                    while self.frames and (not revision or self.frames[0][0] <= self.odom_history_end_ns):
-                        frame = self.frames.popleft()
-                        if frame[0] >= self.odom_history_start_ns:
-                            selected = frame
-                    if selected is not None:
+                if wait <= 0 and self.pending_frame is not None:
+                    selected, self.pending_frame = self.pending_frame, None
+                    if selected[0] >= self.odom_history_start_ns:
                         self.inference_phase = "predicting"
                         return selected
                 self.ready.wait(timeout=wait if wait > 0 else None)
         return None
 
     def _commit(self, task, revision, seq, capture, prediction):
+        # Infer from the newest image while its timestamp enters odometry history.
+        # A fast reply can wait for one tracker heartbeat without holding motion.
+        with self.ready:
+            if (revision and capture > self.odom_history_end_ns
+                    and self.task is task and self.localization_revision_ns == revision):
+                self.inference_phase = "waiting_capture_pose"
+                self.ready.wait_for(lambda: capture <= self.odom_history_end_ns or self.task is not task
+                                    or self.closed or self.blocked or not self.localization_ready
+                                    or self.localization_revision_ns != revision, timeout=TRACKER_HEARTBEAT_S)
         with self.motion:
             with self.ready:
                 if self.task is not task or self.blocked or self.closed:
@@ -438,6 +444,8 @@ class LightNavNavigation:
                 if (not self.localization_ready or revision != self.localization_revision_ns
                         or capture < self.odom_history_start_ns):
                     return "discarded_localization"
+                if revision and capture > self.odom_history_end_ns:
+                    return "discarded_unbracketed_capture"
                 if not prediction.stop:
                     self.generation += 1
                     curve = LightNavTrajectory(task.request_id, self.generation, seq, capture,

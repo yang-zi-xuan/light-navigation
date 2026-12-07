@@ -73,25 +73,26 @@ class RoundTest(TestCase):
         rounds = PreviewRounds(2)
         advanced = []
         def infer():
-            for seq, outcome in enumerate(("discarded_localization", "published", "published", "published"), 1):
+            for seq, outcome in enumerate(("discarded_localization", "published", "discarded_unbracketed_capture",
+                                           "published", "published"), 1):
                 rounds(dict(seq=seq, outcome=outcome, stop=seq == 1), self.jpg)
                 advanced.append(seq)
         producer = threading.Thread(target=infer, daemon=True)
         producer.start()
         try:
-            for seq, reason in enumerate(("discarded_localization", "trajectory_accepted", "localization_changed",
-                                          "trajectory_accepted"), 1):
+            for seq, reason in enumerate(("discarded_localization", "trajectory_accepted", "discarded_unbracketed_capture",
+                                          "localization_changed", "trajectory_accepted"), 1):
                 record, _ = rounds.items.get(timeout=1)
                 self.assertEqual(record["seq"], seq)
                 accepted = reason == "trajectory_accepted"
-                self.assertEqual(rounds.resolve(record, dict(accepted=accepted, reason=reason)), seq == 4)
+                self.assertEqual(rounds.resolve(record, dict(accepted=accepted, reason=reason)), seq == 5)
             self.assertEqual(rounds.accepted, 2)
             self.assertTrue(producer.is_alive())
-            self.assertNotIn(4, advanced)
+            self.assertNotIn(5, advanced)
         finally:
             rounds.close()
             producer.join(timeout=1)
-        self.assertEqual(advanced, [1,2,3,4])
+        self.assertEqual(advanced, [1,2,3,4,5])
 
     def test_preview_only_confirms_model_stop_after_controller_acknowledges(self):
         rounds = PreviewRounds(None)

@@ -74,7 +74,7 @@ private:
 struct Output {
   double vx{}, vy{}, yaw_rate{};
   Pose target{};
-  double steering_yaw{}, lateral_intent{};
+  double steering_yaw{}, lateral_intent{}, course_speed_limit{};
   double cross_track{}, heading_error{}, progress{};
   bool finished{};
   const char *phase{"idle"};
@@ -85,7 +85,8 @@ struct BodyTwist { double vx{}, vy{}, yaw_rate{}; };
 
 class Tracker {
 public:
-  bool setPath(const std::vector<Pose> &relative, Pose capture, double waypoint_dt) {
+  bool setPath(const std::vector<Pose> &relative, Pose capture, double waypoint_dt,
+               double rolling_horizon_s = 0) {
     if (relative.size() != 10 || !finite(capture) || !std::isfinite(waypoint_dt) || waypoint_dt <= 0)
       return false;
     std::vector<Pose> world{capture};
@@ -99,6 +100,18 @@ public:
     dt_ = waypoint_dt;
     progress_ = 0;
     prepareCurve();
+    // The confirmed arc must cover motion from exposure to receipt of the
+    // next plan. Reaching the nominal speed first and then braking at every
+    // short horizon produces a stop-and-go gait even on a straight corridor.
+    course_speed_ = kPlanarSpeed;
+    if (rolling_horizon_s > 0 && std::isfinite(rolling_horizon_s)) {
+      // Leave the same response and braking distance used at the finite end:
+      // length = v*(exposure-to-next-reply + response + one tick) + v²/(2*a).
+      const double duration = rolling_horizon_s + kResponseTime + kPreviewStep;
+      const double length = arc_.back();
+      course_speed_ = std::min(kPlanarSpeed, 2*length /
+          (duration + std::sqrt(duration*duration + 2*length/kLinearAcceleration)));
+    }
     passed_end_ = false;
     pivot_only_ = std::all_of(points_.begin(), points_.end(), [&](Pose p) {
       return distance(p, capture) <= kPositionTolerance;
@@ -151,6 +164,7 @@ public:
     }
     Output out;
     out.progress = progress_;
+    out.course_speed_limit = course_speed_;
     if (join_limit_ == points_.size() - 1 && reachedReference(body, join_limit_)) {
       out.phase = passed_end_ ? "braking_past_end" : "settling";
       out.target = points_.back();
@@ -200,6 +214,20 @@ public:
       out.target.x = body.x;
       out.target.y = body.y;
     } else {
+      // Pace a command only if it advances along the ordered curve. Scale
+      // both components together to preserve the selected gait direction.
+      const auto look = reference(travel.end);
+      const double dx = look.x - foot.x, dy = look.y - foot.y;
+      const double span = std::hypot(dx,dy);
+      if (span > kPositionTolerance && course_speed_ < kPlanarSpeed) {
+        const double tx = (c*dx + s*dy)/span, ty = (-s*dx + c*dy)/span;
+        const double along = command.vx*tx + command.vy*ty;
+        if (along > course_speed_) {
+          const double scale = course_speed_/along;
+          command.vx *= scale;
+          command.vy *= scale;
+        }
+      }
       limitTranslation(command, travel, end_plane, velocity, c, s);
     }
     out.heading_error = wrap(out.target.yaw - body.yaw);
@@ -531,7 +559,7 @@ private:
   std::array<double, 11> arc_{};
   std::vector<std::size_t> cusps_;
   std::size_t join_limit_{};
-  double progress_{}, dt_{};
+  double progress_{}, dt_{}, course_speed_{kPlanarSpeed};
   std::optional<Pose> last_match_pose_;
   std::optional<double> steering_yaw_;
   bool passed_end_{}, pivot_only_{};
