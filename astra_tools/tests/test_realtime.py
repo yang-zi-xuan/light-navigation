@@ -2,12 +2,13 @@ import asyncio
 import base64
 import functools
 import hashlib
+from http import HTTPStatus
 import json
 import time
 import unittest
 from unittest.mock import patch
 
-from agent_harness.realtime import Session, catalogue, main
+from agent_harness.realtime import Session, _run, catalogue, main
 from agent_harness.realtime_video import VideoFrame
 from agent_harness.codex_runtime import RobotRuntime
 
@@ -165,6 +166,25 @@ class Video:
     async def read(self, source):
         self.read_sources.append(source)
         return self.current.get(source)
+
+
+class RealtimeConnectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_connects_to_provider_without_consulting_shell_proxy(self):
+        from websockets.asyncio.server import serve
+
+        def reject(connection, request):
+            self.assertEqual(request.headers["X-Api-Key"], "test-key")
+            return connection.respond(HTTPStatus.FORBIDDEN, "test rejection")
+
+        async def unexpected_session(_):
+            self.fail("rejected connections cannot start a voice session")
+
+        async with serve(unexpected_session, "127.0.0.1", 0, process_request=reject) as server:
+            port = server.sockets[0].getsockname()[1]
+            with patch("agent_harness.realtime.ENDPOINT", f"ws://127.0.0.1:{port}/realtime"), \
+                 patch("agent_harness.realtime.RobotRuntime", return_value=RobotRuntime(journal_enabled=False)), \
+                 patch("websockets.asyncio.client.get_proxy", side_effect=AssertionError("shell proxy consulted")):
+                self.assertEqual(await asyncio.wait_for(_run(None, "test-key", ()), timeout=3), 1)
 
 
 class Insta360CliTests(unittest.TestCase):

@@ -711,8 +711,11 @@ async def _run(args, key, sources):
     while not shutdown.is_set():
         runtime = RobotRuntime(source="doubao_realtime", archive_observations=False)
         video = VideoWorker()
+        websocket_open = False
         try:
-            async with connect(ENDPOINT, additional_headers={"X-Api-Key": key}, open_timeout=8) as ws:
+            # The G1 reaches this WSS endpoint directly, even in a proxied login shell.
+            async with connect(ENDPOINT, additional_headers={"X-Api-Key": key}, open_timeout=8, proxy=None) as ws:
+                websocket_open = True
                 await video.start()
                 await Session(ws, runtime, RealtimeAudio(), video, sources=sources, source=args.source,
                               voice=args.voice,
@@ -728,7 +731,9 @@ async def _run(args, key, sources):
             if not exc.reconnect:
                 return 1
         except (ConnectionClosed, OSError, asyncio.TimeoutError) as exc:
-            print(f"实时通话中断，{type(exc).__name__}。", file=sys.stderr)
+            stage = "实时通话中断" if websocket_open else "未能建立豆包 WebSocket 连接"
+            runtime.emit("realtime.connection_error", websocket_open=websocket_open, error_type=type(exc).__name__)
+            print(f"{stage}，{type(exc).__name__}。", file=sys.stderr)
         finally:
             await video.close()
             await runtime.close(cancel=False)
