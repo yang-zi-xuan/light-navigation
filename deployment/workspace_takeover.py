@@ -1,5 +1,6 @@
 """Transfer the old g1-15 collectors and passive navigation stack to LightNav."""
 from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager
 import errno
 import os
 from pathlib import Path
@@ -22,6 +23,32 @@ ACTIVE = {"active", "activating", "reloading", "deactivating"}
 OTHER_CAPTURE_UNITS = ("astra-phone-sensors.service", "astra-lightnav-old-g1-phone.service",
                        "astra-lightnav-old-g1-bridge.service")
 ROS_CLI = "/opt/ros/foxy/bin/ros2"
+
+
+@contextmanager
+def takeover_lock():
+    """Hold the old launchers' own locks until the new units finish starting."""
+    import fcntl
+    import stat
+    lock_dir = Path.home() / ".cache/g1-debug-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        # Legacy fusion only holds takeover.lock while registering a generation.
+        # Standalone SONIC holds sonic-motion.lock exclusively through its exit;
+        # a passive combined launcher may already hold a compatible shared lock.
+        for name, mode, message in (
+                ("takeover.lock", fcntl.LOCK_EX, "其他导航工作区正在接管，请稍后重试"),
+                ("sonic-motion.lock", fcntl.LOCK_SH, "旧运控已占用运动出口。请让机器人停稳，在旧运控终端正常退出后重试")):
+            fd = os.open(lock_dir / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            stack.callback(os.close, fd)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                raise ValueError("接管锁归属异常 " + name)
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError(message) from exc
+        yield
 
 
 @dataclass(frozen=True)
@@ -70,13 +97,20 @@ def role(p, legacy):
     if not ("/" in entry or Path(entry).name in {"sonic_planner", "g1_four_policies", "navigation_bridge_sdk_node"}):
         return ""
     entry = path(entry)
+    # A colcon --symlink-install launch may present its executable from
+    # install/, build/ or the Python package's source scripts under src/.
+    nav_package = (entry.startswith(nav + "/install/") and "/lib/" in entry
+                   or entry.startswith(nav + "/build/") or entry.startswith(nav + "/src/"))
+    sensor_package = (entry.startswith(sensors.as_posix() + "/install/sensor_hub/")
+                      or entry.startswith(sensors.as_posix() + "/build/sensor_hub/")
+                      or entry.startswith(sensors.as_posix() + "/sensor_hub/"))
     if entry == nav + "/scripts/run_sonic_motion.py" or (
             entry == root + "/sonic_g1/build/sonic_planner" and any(v in args for v in ("--run", "--release-motion"))):
         return "motor"
     if (entry.startswith(root + "/hiking_deploy_g1/") and Path(entry).name == "g1_four_policies"
             and "--dryrun" not in args):
         return "motor"
-    if (entry.startswith(nav + "/install/navigation_bridge/") and
+    if (nav_package and "/navigation_bridge/" in entry and
             (Path(entry).name == "navigation_bridge_sdk_node" or
              (Path(entry).name == "navigation_bridge_node" and any(v in args for v in ("--actuate", "actuate:=true"))))):
         return "motor"
@@ -92,8 +126,12 @@ def role(p, legacy):
             return "motor"
         return "fusion"
     # Detect a surviving old worker even if its launcher has already exited.
-    if ((entry.startswith(nav + "/install/") or entry.startswith(sensors.as_posix() + "/install/sensor_hub/"))
-            and "/lib/" in entry):
+    nav_nodes = {"navigation_diagnostics_node", "body_odometry_node", "point_lio_enhance_node", "relative_goal_bridge",
+                 "waypoint_queue", "global_planning", "forward_path_tracking", "navigation_manager", "navigation_bridge_node"}
+    sensor_nodes = {"phone_camera_node", "phone_gps_node", "phone_navigation_node", "pocket3_node", "pocket4_node",
+                    "odometry_node", "g1_node", "realsense_node", "buffer_manager", "lifecycle_node", "supervisor_node"}
+    if ((nav_package and Path(entry).stem in nav_nodes) or
+            (sensor_package and Path(entry).stem in sensor_nodes)):
         return "worker"
     return ""
 

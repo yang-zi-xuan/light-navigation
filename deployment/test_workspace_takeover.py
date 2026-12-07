@@ -57,6 +57,20 @@ class WorkspaceTakeoverTests(unittest.TestCase):
         self.assertEqual(take.role(self.proc("python3", str(alias / "lidar_navigation/scripts/run_sonic_motion.py")),
                                    self.legacy), "motor")
 
+    @unittest.skipUnless(sys.platform == "linux", "requires symlink support")
+    def test_symlink_installed_nodes_are_classified_after_resolution(self):
+        nav = self.legacy / "lidar_navigation"
+        for pkg, name, args, label in (
+                ("point_lio_enhance", "point_lio_enhance_node", (), "worker"),
+                ("navigation_bridge", "navigation_bridge_node", ("--actuate",), "motor")):
+            real = nav / "build" / pkg / name
+            real.parent.mkdir(parents=True)
+            real.touch()
+            installed = nav / "install" / pkg / "lib" / pkg / name
+            installed.parent.mkdir(parents=True)
+            installed.symlink_to(real)
+            self.assertEqual(take.role(self.proc(str(installed), *args), self.legacy), label)
+
     def test_unrecognized_legacy_capture_unit_blocks_initial_preflight(self):
         def state(name):
             return {"ActiveState": "active" if name == "astra-phone-sensors.service" else "inactive"}
@@ -64,6 +78,34 @@ class WorkspaceTakeoverTests(unittest.TestCase):
             units, owners, blockers = take.discover(self.legacy)
         self.assertEqual((units, owners), ([], []))
         self.assertIn("astra-phone-sensors.service", blockers[0])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires flock")
+    def test_legacy_locks_cover_the_transaction_and_preserve_the_old_files(self):
+        import fcntl
+        directory = self.legacy / ".cache/g1-debug-locks"
+        directory.mkdir(parents=True)
+        names = [directory / name for name in ("takeover.lock", "sonic-motion.lock")]
+        for p in names:
+            p.write_text("existing")
+        with patch.object(Path, "home", return_value=self.legacy), names[0].open("rb") as fusion, names[1].open("rb") as sonic:
+            fcntl.flock(fusion, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(ValueError, "接管"), take.takeover_lock():
+                self.fail("entered a concurrent startup")
+            fcntl.flock(fusion, fcntl.LOCK_UN)
+            fcntl.flock(sonic, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(ValueError, "停稳"), take.takeover_lock():
+                self.fail("entered while another motor controller held the lease")
+            # The failed second acquisition has released the first.
+            fcntl.flock(fusion, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fusion, fcntl.LOCK_UN)
+            fcntl.flock(sonic, fcntl.LOCK_SH)
+            with take.takeover_lock():
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fusion, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(sonic, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(sonic, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual([p.read_text() for p in names], ["existing", "existing"])
 
     def test_known_ros_collector_requires_checkout_config_and_cwd(self):
         args = ("python3", take.ROS_CLI, "launch", "sensor_hub", "sensor_hub.launch.py")

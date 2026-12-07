@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Astra deployment and lifecycle entry point for G1."""
 import argparse
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 import json
 import os
@@ -15,7 +16,7 @@ from configuration import (BODY_ODOMETRY, BRIDGE, INSTA_CAPTURE, INSTA_OUTPUTS, 
                            PROFILES, ROOT, SENSORS, TOOLS, UNITS,
                            VOICE, config_home, generated_files, new_deployment,
                            parse_deployment, read_deployment, select_profile, state_path, write_atomic)
-from workspace_takeover import prepare_takeover
+from workspace_takeover import prepare_takeover, takeover_lock
 
 
 FUSION = ROOT / "lightnav_navigation/scripts/fusion_control.sh"
@@ -183,17 +184,19 @@ def start(setup, voice, *, takeover=False, dry_run=False):
         for path, content in generated_files(setup).items():
             if path.name in setup.units and (not path.is_file() or path.read_text(encoding="utf-8") != content):
                 raise ValueError(f"接管前请确认本工作区服务已安装：{path.name}")
-        if not prepare_takeover(ROOT, setup.profile):
-            return 1
-        check_legacy_units()
     else:
         check_capture_environment(setup)
-    if setup.odometry_source == "body" and active(LOCALIZATION):
-        unit_ctl("stop", LOCALIZATION)
-    start_units("restart", SENSORS, *((POCKET,) if setup.pocket_camera else ()), BRIDGE)
-    start_units("restart", BODY_ODOMETRY, *((LOCALIZATION,) if setup.odometry_source == "lidar" else ()))
-    if voice:
-        unit_ctl("restart", VOICE)
+    with takeover_lock() if takeover else nullcontext():
+        if takeover:
+            if not prepare_takeover(ROOT, setup.profile):
+                return 1
+            check_legacy_units()
+        if setup.odometry_source == "body" and active(LOCALIZATION):
+            unit_ctl("stop", LOCALIZATION)
+        start_units("restart", SENSORS, *((POCKET,) if setup.pocket_camera else ()), BRIDGE)
+        start_units("restart", BODY_ODOMETRY, *((LOCALIZATION,) if setup.odometry_source == "lidar" else ()))
+        if voice:
+            unit_ctl("restart", VOICE)
     return 0
 
 

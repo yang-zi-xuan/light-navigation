@@ -252,11 +252,13 @@ class AstraDeploymentTests(unittest.TestCase):
         setup = config.new_deployment("g1-15")
         with patch.object(astra, "read_deployment", return_value=setup), patch.object(astra, "select_profile"), \
              patch.object(astra, "prepare_takeover", return_value=False) as takeover, \
-             patch.object(astra, "check_runtime_environment") as runtime, patch.object(astra, "unit_ctl") as ctl:
+             patch.object(astra, "check_runtime_environment") as runtime, patch.object(astra, "unit_ctl") as ctl, \
+             patch.object(astra, "takeover_lock") as lock:
             self.assertEqual(astra.main(["start", "--takeover", "--dry-run"]), 1)
         takeover.assert_called_once_with(config.ROOT, "g1-15", dry_run=True)
         self.guard.assert_not_called()
         runtime.assert_not_called()
+        lock.assert_not_called()
         ctl.assert_not_called()
 
     def test_takeover_only_starts_after_valid_install_and_handoff(self):
@@ -265,16 +267,19 @@ class AstraDeploymentTests(unittest.TestCase):
             unit = Path(temporary) / config.BRIDGE
             with patch.object(astra, "generated_files", return_value={unit: "expected"}), \
                  patch.object(astra, "check_runtime_environment"), patch.object(astra, "check_legacy_units"), \
+                 patch.object(astra, "takeover_lock") as lock, \
                  patch.object(astra, "prepare_takeover") as release, patch.object(astra, "start_units") as start:
                 with self.assertRaisesRegex(ValueError, config.BRIDGE):
                     astra.start(setup, False, takeover=True)
                 release.assert_not_called()
+                lock.assert_not_called()
                 unit.write_text("expected", encoding="utf-8")
                 release.return_value = False
                 self.assertEqual(astra.start(setup, False, takeover=True), 1)
                 start.assert_not_called()
                 release.return_value = True
                 self.assertEqual(astra.start(setup, False, takeover=True), 0)
+                self.assertEqual(lock.return_value.__exit__.call_count, 2)
                 self.assertEqual(start.call_args_list, [
                     call("restart", config.SENSORS, config.POCKET, config.BRIDGE),
                     call("restart", config.BODY_ODOMETRY, config.LOCALIZATION)])
