@@ -199,6 +199,75 @@ static void checkTravelIntents(double sign) {
   assert(out.vx==0 && out.vy==0 && sign*out.yaw_rate>0 && std::abs(out.steering_yaw-sign*.6)<1e-8);
 }
 
+// Reproduce a forward rolling horizon overtaken during inference. The body
+// can already be past it when installed, or pass it before the following tick.
+static void checkHorizonOverrun(bool replace_after_crossing) {
+  const double dt = 0.1;
+  Tracker tracker;
+  const Pose body{1.72, -0.16, 0.02};
+  const auto old_path = line(2.8, 0.0);
+  const auto new_path = line(1.51, 0.0);
+  assert(tracker.setPath(old_path, {}, dt));
+  Output previous;
+  for (int i=0; i<4; ++i) previous = tracker.step({0.40 + i*0.10, 0, 0}, dt, BodyTwist{0.9,0,0});
+  assert(previous.vx > 0.5);
+  assert(tracker.setPath(new_path, {}, dt));
+  if (!replace_after_crossing) {
+    auto next = tracker.step({1.47,-0.05,0.01}, dt, BodyTwist{1.1,0,0});
+    assertSlew(previous, next, dt);
+    assert(next.vx >= 0);
+    previous = next;
+  }
+  const auto braking = tracker.step(body,dt,BodyTwist{1.1,0,0});
+  assertSlew(previous,braking,dt);
+  assert(braking.progress == 10 && braking.vx >= 0 && braking.vx < previous.vx);
+  assert(std::abs(braking.yaw_rate)<=std::abs(previous.yaw_rate)+1e-9);
+  assert(std::abs(braking.vy)<=std::abs(previous.vy)+1e-9);
+  if (replace_after_crossing) {
+    // A fresh horizon arrives while the previous one is braking.
+    assert(tracker.setPath(new_path, body, dt));
+    const auto resumed = tracker.step(body, dt, BodyTwist{0.5,0,0});
+    assertSlew(braking,resumed,dt);
+    assert(resumed.vx > braking.vx);
+  } else {
+    previous = braking;
+    for (int i=0; i<10 && !previous.finished; ++i) {
+      const auto next = tracker.step(body,dt,BodyTwist{});
+      assertSlew(previous,next,dt);
+      assert(next.vx >= 0 && std::abs(next.vy)<=std::abs(previous.vy)+1e-9);
+      assert(std::abs(next.yaw_rate)<=std::abs(previous.yaw_rate)+1e-9);
+      assert(next.vx < previous.vx || next.finished);
+      previous = next;
+    }
+    assert(previous.finished && !tracker.hasPath());
+  }
+}
+
+static void checkOffsetPivot(bool after_translation) {
+  Tracker tracker;
+  auto path = line(0,0,1.1);
+  if (after_translation) {
+    for (int i=0; i<10; ++i) {
+      const int moving = std::min(i+1,5);
+      path[i] = {moving*0.12,0,(i+1-moving)*0.22};
+    }
+  }
+  assert(tracker.setPath(path,{},0.1));
+  LaggedBody body{{after_translation ? 0.9 : 0.3, -0.12, 0}};
+  const auto start=body.pose;
+  for (int tick=0; tick<70; ++tick) {
+    auto out=tracker.step(body.pose,0.1,body.measured);
+    assert(out.vx==0 && out.vy==0);
+    if (tick==0) assert(out.yaw_rate>0);
+    if (out.finished) {
+      assert(distance(start,body.pose)==0 && std::abs(body.pose.yaw-1.1)<4*kPi/180);
+      return;
+    }
+    body.advance(out,0.1);
+  }
+  assert(false && "offset pivot did not settle");
+}
+
 int main() {
   OdomHistory h;
   h.push(1000000000,{1,4,179*kPi/180});
@@ -264,6 +333,10 @@ int main() {
   checkReplacementAfterTurn();
   checkOrderedReversal(false);
   checkOrderedReversal(true);
+  checkHorizonOverrun(true);
+  checkHorizonOverrun(false);
+  checkOffsetPivot(false);
+  checkOffsetPivot(true);
   std::cout<<"Capture interpolation, rolling handoff, pivot, lateral, reverse and lagged closed loops passed\n";
   return 0;
 }

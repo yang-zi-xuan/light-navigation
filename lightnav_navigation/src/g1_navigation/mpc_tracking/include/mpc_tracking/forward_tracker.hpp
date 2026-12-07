@@ -99,6 +99,10 @@ public:
     dt_ = waypoint_dt;
     progress_ = 0;
     prepareCurve();
+    passed_end_ = false;
+    pivot_only_ = std::all_of(points_.begin(), points_.end(), [&](Pose p) {
+      return distance(p, capture) <= kPositionTolerance;
+    });
     last_match_pose_.reset();
     // Keep the actuator command across replacements, including its slew limits.
     return true;
@@ -125,21 +129,35 @@ public:
                              s * velocity.vx + c * velocity.vy, velocity.yaw_rate};
 
     const bool entering = !last_match_pose_;
-    match(body, world_velocity);
+    Pose matching_pose = body;
+    if (pivot_only_) {
+      matching_pose.x = points_.front().x;
+      matching_pose.y = points_.front().y;
+    }
+    match(matching_pose, world_velocity);
     if (entering) {
       const auto cusp = std::lower_bound(cusps_.begin(), cusps_.end(), progress_);
       join_limit_ = cusp == cusps_.end() ? points_.size() - 1 : *cusp;
     }
+    auto end_plane = endPlane(body);
+    passed_end_ = passed_end_ || (end_plane && end_plane->remaining < -kPositionTolerance &&
+                                  remainingArc() <= kPositionTolerance);
     if (join_limit_ < points_.size() - 1 && reachedReference(body, join_limit_)) {
       progress_ = join_limit_;
       const auto next = std::upper_bound(cusps_.begin(), cusps_.end(), join_limit_);
       join_limit_ = next == cusps_.end() ? points_.size() - 1 : *next;
+      passed_end_ = false;
+      end_plane = endPlane(body);
     }
     Output out;
     out.progress = progress_;
     if (join_limit_ == points_.size() - 1 && reachedReference(body, join_limit_)) {
-      out.phase = "settling";
+      out.phase = passed_end_ ? "braking_past_end" : "settling";
       out.target = points_.back();
+      if (passed_end_ || pivot_only_) {
+        out.target.x = body.x;
+        out.target.y = body.y;
+      }
       out.steering_yaw = out.target.yaw;
       out = smooth(out, {}, elapsed);
       // Allow the last commanded velocity to ramp down. Odometry must also be
@@ -164,6 +182,11 @@ public:
       out.cross_track = ((body.y - foot.y) * dx - (body.x - foot.x) * dy) / length;
 
     auto travel = travelReference(body);
+    const bool orient_only = passed_end_ || pivot_only_ || travel.pivot;
+    if (orient_only) {
+      travel.heading = reference(travel.end).yaw;
+      travel.strength = 0;
+    }
     const double guidance = travel.strength * (1.0-travel.lateral);
     const double course_heading = travel.heading;
     if (steering_yaw_) {
@@ -171,9 +194,16 @@ public:
       travel.heading = wrap(travel.heading + memory*wrap(*steering_yaw_-travel.heading));
     }
     steering_yaw_ = travel.heading;
-    const auto command = previewCommand(body, world_velocity, c, s, travel, course_heading, out);
+    auto command = previewCommand(body, world_velocity, c, s, travel, course_heading, out);
+    if (orient_only) {
+      command.vx = command.vy = 0;
+      out.target.x = body.x;
+      out.target.y = body.y;
+    } else {
+      limitTranslation(command, travel, end_plane, velocity, c, s);
+    }
     out.heading_error = wrap(out.target.yaw - body.yaw);
-    out.phase = "tracking";
+    out.phase = orient_only ? "orienting" : "tracking";
     return smooth(out, command, elapsed);
   }
 
@@ -195,10 +225,12 @@ private:
     std::array<double, 3> prior{};
     double prior_length = 0;
     angles_[0] = 0;
+    arc_[0] = 0;
     for (std::size_t i = 0; i < join_limit_; ++i) {
       const Pose a = points_[i], b = points_[i+1];
       const double da = wrap(b.yaw - a.yaw);
       angles_[i+1] = angles_[i] + da;
+      arc_[i+1] = arc_[i] + distance(a,b);
       const std::array<double, 3> delta{b.x - a.x, b.y - a.y, kYawRadius * da};
       const double length = std::hypot(std::hypot(delta[0], delta[1]), delta[2]);
       if (length < 1e-8) continue;
@@ -278,12 +310,31 @@ private:
     progress_ = selected;
   }
 
+  struct EndPlane { double tx, ty, remaining; };
+  std::optional<EndPlane> endPlane(Pose body) const {
+    const auto end = points_[join_limit_];
+    for (std::size_t i = join_limit_; i > 0; --i) {
+      const auto a = points_[i-1];
+      const double span = distance(a,end);
+      if (span <= kPositionTolerance) continue;
+      const double tx = (end.x-a.x)/span, ty = (end.y-a.y)/span;
+      return EndPlane{tx,ty,(end.x-body.x)*tx+(end.y-body.y)*ty};
+    }
+    return {};
+  }
+
+  double remainingArc() const {
+    const auto i = static_cast<std::size_t>(progress_);
+    return arc_[join_limit_] - arc_[i] - distance(points_[i], reference(progress_));
+  }
+
   bool reachedReference(Pose body, std::size_t end) const {
     const Pose goal = points_[end];
     const auto close = [&](Pose p) {
       return distance(p, goal) <= kPositionTolerance && std::abs(wrap(p.yaw-goal.yaw)) <= kYawTolerance;
     };
-    if (!close(body) || !close(reference(progress_))) return false;
+    if ((!pivot_only_ && !passed_end_ && distance(body, goal) > kPositionTolerance) ||
+        std::abs(wrap(body.yaw-goal.yaw)) > kYawTolerance || !close(reference(progress_))) return false;
     // A loop or reversing turn can visit its goal pose before its ordered end.
     return std::all_of(points_.begin() + static_cast<std::size_t>(std::ceil(progress_)),
                        points_.begin() + end + 1, close);
@@ -291,6 +342,8 @@ private:
 
   struct Travel {
     double end{}, heading{}, lateral{}, strength{};
+    double intent_x{}, intent_y{};
+    bool pivot{};
   };
 
   Travel travelReference(Pose body) const {
@@ -311,8 +364,12 @@ private:
         pivot = i;
       }
       const double yaw = reference(pivot).yaw;
-      if (std::abs(wrap(yaw-foot.yaw)) > kYawTolerance && std::abs(wrap(yaw-body.yaw)) > 30*kPi/180)
-        return Travel{pivot,yaw};
+      if (std::abs(wrap(yaw-foot.yaw)) > kYawTolerance && std::abs(wrap(yaw-body.yaw)) > 30*kPi/180) {
+        travel.end = pivot;
+        travel.heading = yaw;
+        travel.pivot = true;
+        return travel;
+      }
     }
     const double start = std::max(0.0, end-horizon);
     double ahead = 0, side = 0, length = 0;
@@ -329,6 +386,8 @@ private:
     }
     const double span = std::hypot(ahead,side);
     if (span < kPositionTolerance || length < kPositionTolerance) return travel;
+    travel.intent_x = ahead / span;
+    travel.intent_y = side / span;
     // A stable near-transverse course gets the entire lateral degree of freedom.
     // The transition spans 65–80 degrees from the longitudinal axis.
     travel.lateral = blend(65*kPi/180,80*kPi/180,std::atan2(std::abs(side),std::abs(ahead)));
@@ -352,6 +411,36 @@ private:
     // only small corrections. A substantial diagonal asks for the full turn.
     travel.heading = wrap(look.yaw + steering*correction*blend(0,20*kPi/180,std::abs(correction)));
     return travel;
+  }
+
+  void limitTranslation(BodyTwist &command, const Travel &travel, const std::optional<EndPlane> &end_plane,
+                        BodyTwist velocity, double c, double s) const {
+    if (end_plane) {
+      // The along-route command must leave room for actuator lag and the
+      // subsequent slew-limited deceleration before the finite horizon ends.
+      const double tx = c*end_plane->tx + s*end_plane->ty;
+      const double ty = -s*end_plane->tx + c*end_plane->ty;
+      const bool terminal_window = travel.end == join_limit_;
+      double remaining = terminal_window ? end_plane->remaining : remainingArc();
+      const double closing = std::max(0.0,velocity.vx*tx+velocity.vy*ty);
+      remaining = std::max(0.0,remaining - 0.5*kPositionTolerance -
+                           (kResponseTime+kPreviewStep)*closing);
+      const double max_speed = 2*remaining /
+          (kPreviewStep + std::sqrt(kPreviewStep*kPreviewStep + 2*remaining/kLinearAcceleration));
+      const double requested = command.vx*tx + command.vy*ty;
+      const double excess = requested - (terminal_window ?
+              std::clamp(requested, 0.0, max_speed) : std::min(requested, max_speed));
+      command.vx -= excess*tx;
+      command.vy -= excess*ty;
+    }
+    // These are held VELOCITY commands. Braking at the end of a forward,
+    // lateral or reversing branch may reduce its along-course speed to zero;
+    // crossing zero would ask the gait to travel back along that branch.
+    const double along = command.vx * travel.intent_x + command.vy * travel.intent_y;
+    if (along < 0) {
+      command.vx -= along * travel.intent_x;
+      command.vy -= along * travel.intent_y;
+    }
   }
 
   BodyTwist previewCommand(Pose body, BodyTwist velocity, double c, double s, Travel travel,
@@ -439,11 +528,13 @@ private:
 
   std::vector<Pose> points_;
   std::array<double, 11> angles_{};
+  std::array<double, 11> arc_{};
   std::vector<std::size_t> cusps_;
   std::size_t join_limit_{};
   double progress_{}, dt_{};
   std::optional<Pose> last_match_pose_;
   std::optional<double> steering_yaw_;
+  bool passed_end_{}, pivot_only_{};
   BodyTwist last_command_{};
 };
 } // namespace g1_forward
