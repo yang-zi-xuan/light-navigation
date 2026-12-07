@@ -1,4 +1,4 @@
-#include "mpc_tracking/forward_tracker.hpp"
+#include "mpc_tracking/measured_motion.hpp"
 
 #include <nav_msgs/msg/odometry.hpp>
 #include <plan_interfaces/msg/cmd_vel_ori.hpp>
@@ -46,6 +46,7 @@ private:
   using Cancel=plan_interfaces::srv::CancelLightNavTracking;
   using Pose=g1_forward::Pose;
   using Clock=std::chrono::steady_clock;
+  struct OdomSample { std::int64_t stamp; Pose pose; g1_forward::BodyTwist twist; };
   struct Identity { std::string session,goal; std::uint64_t generation{}, seq{}; };
   static bool validId(const std::string &value) {
     if (value.empty() || value.size()>128) return false;
@@ -67,7 +68,7 @@ private:
     const auto parsed=std::from_chars(record.data()+epoch_pos,record.data()+record.size(),epoch);
     if(parsed.ec!=std::errc() || epoch<=0 || epoch<localization_epoch_) return;
     if(localization_epoch_ && epoch!=localization_epoch_) {
-      history_.clear(); unconfirmed_.clear(); confirmed_stamps_.clear();
+      clearOdometry();
       invalidate("localization_reset");
     }
     localization_epoch_=epoch;
@@ -80,6 +81,9 @@ private:
     if(confirmed_stamps_.size()>32) confirmed_stamps_.pop_front();
     matchOdometry();
   }
+  void clearOdometry() {
+    history_.clear(); motion_.clear(); unconfirmed_.clear(); confirmed_stamps_.clear();
+  }
   void matchOdometry() {
     // The LIO publishes pose and health separately on DDS. Pair using its
     // scan timestamp before admitting a pose to the current map epoch.
@@ -88,7 +92,13 @@ private:
         return std::abs(s-p->stamp)<=2000;  // double seconds to ROS nanoseconds rounding
       });
       if(match==confirmed_stamps_.end()) {++p;continue;}
+      const auto previous_stamp=history_.lastStamp();
+      const Pose previous=previous_stamp ? history_.latest()->pose : Pose{};
       const auto update=history_.push(p->stamp,p->pose);
+      if (update!=g1_forward::OdomHistory::Update::Discarded) {
+        const bool reset=update==g1_forward::OdomHistory::Update::Reset;
+        motion_.update(reset ? 0 : previous_stamp,previous,p->stamp,p->pose,p->twist);
+      }
       confirmed_stamps_.erase(match);
       p=unconfirmed_.erase(p);
       if(update==g1_forward::OdomHistory::Update::Reset) invalidate("localization_reset");
@@ -96,8 +106,8 @@ private:
   }
   void onOdom(const nav_msgs::msg::Odometry &msg) {
     if (msg.header.frame_id!="map" || msg.child_frame_id!="g1_base_link") {
+      clearOdometry();
       if (tracker_.hasPath() || pending_) invalidate("localization_reset");
-      history_.clear();
       return;
     }
     const auto &p=msg.pose.pose.position;
@@ -106,7 +116,9 @@ private:
     if (!std::isfinite(norm) || norm<1e-9) return;
     const auto ns=rclcpp::Time(msg.header.stamp).nanoseconds();
     const double yaw=std::atan2(2.0*(q.w*q.z+q.x*q.y), norm-2.0*(q.y*q.y+q.z*q.z));
-    unconfirmed_.push_back({ns,{p.x,p.y,yaw}});
+    // Point-LIO transforms the IMU twist to the base origin and child axes.
+    const auto &twist=msg.twist.twist;
+    unconfirmed_.push_back({ns,{p.x,p.y,yaw},{twist.linear.x,twist.linear.y,twist.angular.z}});
     if(unconfirmed_.size()>32) unconfirmed_.pop_front();
     matchOdometry();
   }
@@ -218,6 +230,7 @@ private:
     switch_pose_=history_.latest()->pose;
     capture_stamp_=msg.observation_capture_stamp_ns;
     switched_at_=now_ns;
+    entry_progress_.reset();
     reason_=replacing?"trajectory_replaced":"trajectory_accepted";
   }
   void tick() {
@@ -227,7 +240,8 @@ private:
     applyPending();
     if (tracker_.hasPath()) {
       if (!history_.fresh(now().nanoseconds())) {invalidate("localization_lost");return;}
-      output_=tracker_.step(history_.latest()->pose,dt);
+      output_=tracker_.step(history_.latest()->pose,dt,motion_.value());
+      if (!entry_progress_) entry_progress_=output_.progress;
       if (output_.finished) {
         if (id_.generation!=last_computed_generation_ || id_.session!=last_computed_session_) publishStatus();
         reason_="trajectory_exhausted";
@@ -273,6 +287,12 @@ private:
     const auto &path=trajectory_;
     for (std::size_t i=1;i<path.size();++i) {if(i>1)os<<",";jsonPose(os,path[i]);}
     os<<"],\"target_pose\":";jsonPose(os,output_.target);
+    os<<",\"entry_progress_index\":";
+    if (entry_progress_) os<<*entry_progress_; else os<<"null";
+    const auto &measured=motion_.value();
+    os<<",\"measured_vx_m_s\":"; if (measured) os<<measured->vx; else os<<"null";
+    os<<",\"measured_vy_m_s\":"; if (measured) os<<measured->vy; else os<<"null";
+    os<<",\"measured_yaw_rad_s\":"; if (measured) os<<measured->yaw_rate; else os<<"null";
     os<<",\"progress_index\":"<<output_.progress<<",\"cross_track_m\":"<<output_.cross_track
       <<",\"heading_error_rad\":"<<output_.heading_error<<",\"command_vx_m_s\":"<<output_.vx
       <<",\"command_vy_m_s\":"<<output_.vy<<",\"command_yaw_rad_s\":"<<output_.yaw_rate
@@ -283,8 +303,10 @@ private:
   bool preview_{};
   g1_forward::Tracker tracker_;
   g1_forward::OdomHistory history_;
+  g1_forward::MotionEstimate motion_;
+  std::optional<double> entry_progress_;
   std::int64_t localization_epoch_{};
-  std::deque<g1_forward::OdomHistory::Sample> unconfirmed_;
+  std::deque<OdomSample> unconfirmed_;
   std::deque<std::int64_t> confirmed_stamps_;
   g1_forward::Output output_;
   Pose capture_{},switch_pose_{};

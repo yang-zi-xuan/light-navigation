@@ -50,7 +50,7 @@ class RoundTest(TestCase):
         receipts = TrackerReceipts()
         base = dict(session_id="session", request_id="request", preview=True, accepted=True,
                     reason="trajectory_accepted", sequence=1, generation=2, capture_stamp_ns=100,
-                    command_vy_m_s=.65)
+                    command_vy_m_s=.65, measured_yaw_rad_s=-.34)
         receipts.observe(dict(base, preview=False))
         receipts.observe(dict(base, request_id="old-task"))
         receipts.observe(dict(base, sequence=2))
@@ -62,7 +62,9 @@ class RoundTest(TestCase):
         self.assertEqual(receipts.wait("session","request",2,1,101,0)["reason"], "capture_receipt_mismatch")
         receipts.observe(dict(base, reason="trajectory_replaced", sequence=2, generation=3,
                               replaced_request_id="request", replaced_generation=2, capture_stamp_ns=200))
-        self.assertEqual(receipts.wait("session","request",3,2,200,0)["prior_control_tick"]["command_vy_m_s"], .7)
+        prior = receipts.wait("session","request",3,2,200,0)["prior_control_tick"]
+        self.assertEqual(prior["command_vy_m_s"], .7)
+        self.assertEqual(prior["measured_yaw_rad_s"], -.34)
         receipts.observe(dict(base, accepted=False, reason="capture_pose_unavailable", sequence=3, generation=4))
         self.assertFalse(receipts.wait("session","request",4,3,300,0)["accepted"])
 

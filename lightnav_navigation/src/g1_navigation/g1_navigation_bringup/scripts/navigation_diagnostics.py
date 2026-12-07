@@ -30,7 +30,8 @@ def finite_json(value):
 def navigation_summary(data):
     # Preserve bounded controller evidence without paths or camera payloads.
     keys = ('session_id', 'generation', 'has_goal', 'has_path', 'mode', 'reason',
-            'progress_m', 'reference_yaw', 'command_vx_m_s', 'command_vy_m_s',
+            'entry_progress_index', 'progress_index', 'cross_track_m', 'heading_error_rad',
+            'measured_vx_m_s', 'measured_vy_m_s', 'measured_yaw_rad_s', 'command_vx_m_s', 'command_vy_m_s',
             'command_yaw_rad_s', 'speed_limit_m_s')
     return {key: data[key] for key in keys if key in data}
 

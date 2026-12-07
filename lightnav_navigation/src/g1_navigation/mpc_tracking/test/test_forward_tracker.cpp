@@ -9,6 +9,138 @@ static std::vector<Pose> line(double x,double y,double yaw=0) {
   for(int i=1;i<=10;++i) points.push_back({x*i/10,y*i/10,yaw*i/10});
   return points;
 }
+
+// A first-order actuator lets the measured body continue moving after a new
+// command is issued. It is intentionally slower than the controller's nominal
+// response and crosses +/-pi in the pivot cases.
+struct LaggedBody {
+  Pose pose{};
+  BodyTwist measured{};
+  void advance(const Output &command, double dt) {
+    const double blend = -std::expm1(-dt / 0.25);
+    measured.vx += blend * (command.vx - measured.vx);
+    measured.vy += blend * (command.vy - measured.vy);
+    measured.yaw_rate += blend * (command.yaw_rate - measured.yaw_rate);
+    const double yaw_step = measured.yaw_rate * dt;
+    const double middle = pose.yaw + 0.5 * yaw_step;
+    pose.x += dt * (std::cos(middle)*measured.vx - std::sin(middle)*measured.vy);
+    pose.y += dt * (std::sin(middle)*measured.vx + std::cos(middle)*measured.vy);
+    pose.yaw = wrap(pose.yaw + yaw_step);
+  }
+};
+
+static void assertSlew(const Output &previous, const Output &command, double dt) {
+  assert(std::hypot(command.vx,command.vy) <= kPlanarSpeed + 1e-9);
+  assert(std::abs(command.yaw_rate) <= 1.57 + 1e-9);
+  assert(std::hypot(command.vx-previous.vx,command.vy-previous.vy) <= 1.6*dt + 1e-9);
+  assert(std::abs(command.yaw_rate-previous.yaw_rate) <= 2.4*dt + 1e-9);
+}
+
+static void checkClosedLoop(Pose relative_goal, Pose initial = {}) {
+  const double dt = 0.1;
+  Tracker tracker;
+  LaggedBody body{initial};
+  Output previous;
+  const Pose world_goal = toWorld(initial,relative_goal);
+  const auto path = line(relative_goal.x,relative_goal.y,relative_goal.yaw);
+  for (int tick=0; tick<120; ++tick) {
+    // Exercise delayed rolling replacements of the same geometric reference.
+    if (tick%7==0) assert(tracker.setPath(path,initial,dt));
+    const Output command = tracker.step(body.pose,dt,body.measured);
+    assertSlew(previous,command,dt);
+    if (command.finished) {
+      assert(distance(body.pose,world_goal) <= 0.035 + 1e-9);
+      assert(std::abs(wrap(body.pose.yaw-world_goal.yaw)) <= 4*kPi/180 + 1e-9);
+      return;
+    }
+    if (relative_goal.x==0 && relative_goal.y==0) {
+      assert(std::hypot(command.vx,command.vy) < 1e-9);
+      assert(distance(body.pose,initial) < 1e-9);
+    }
+    if (relative_goal.yaw==0) assert(std::abs(command.yaw_rate) < 1e-9);
+    previous=command;
+    body.advance(command,dt);
+  }
+  assert(false && "fixed goal did not converge with delayed actuator response");
+}
+
+static void checkReplacementAfterTurn() {
+  const double dt=0.1;
+  Tracker tracker;
+  LaggedBody body;
+  assert(tracker.setPath(line(0,0,0.95),{},dt));
+  Output previous;
+  for (int i=0;i<5;++i) {
+    previous=tracker.step(body.pose,dt,body.measured);
+    body.advance(previous,dt);
+  }
+  assert(previous.yaw_rate>0 && body.measured.yaw_rate>0);
+  assert(tracker.setPath(line(0,0,-0.65),{},dt));
+  bool reversed=false;
+  for (int tick=0;tick<100;++tick) {
+    const auto command=tracker.step(body.pose,dt,body.measured);
+    assertSlew(previous,command,dt);
+    if(command.finished) {
+      assert(reversed && std::abs(wrap(body.pose.yaw+0.65))<4*kPi/180);
+      return;
+    }
+    assert(std::hypot(command.vx,command.vy)<1e-9);
+    if (command.yaw_rate < -0.05) reversed=true;
+    previous=command;
+    body.advance(command,dt);
+  }
+  assert(false && "replacement turn did not settle");
+}
+
+static void checkOrderedReversal(bool pivot) {
+  const double dt=0.1;
+  std::vector<Pose> path;
+  for (int i=1;i<=10;++i) {
+    const double fraction=std::min(i,10-i) / 5.0;
+    path.push_back(pivot ? Pose{0,0,2.5*fraction} : Pose{fraction,0,0});
+  }
+  Tracker tracker;
+  assert(tracker.setPath(path,{},dt));
+  LaggedBody body;
+  Output previous;
+  double furthest=0;
+  for (int tick=0;tick<150;++tick) {
+    const auto command=tracker.step(body.pose,dt,body.measured);
+    assertSlew(previous,command,dt);
+    furthest=std::max(furthest,pivot ? body.pose.yaw : body.pose.x);
+    if (command.finished) {
+      assert(furthest >= 0.9 * (pivot ? 2.5 : 1.0));
+      assert(distance(body.pose,{}) <= 0.035 + 1e-9);
+      assert(std::abs(body.pose.yaw) <= 4*kPi/180 + 1e-9);
+      return;
+    }
+    if (pivot) assert(std::hypot(command.vx,command.vy)<1e-9);
+    previous=command;
+    body.advance(command,dt);
+  }
+  assert(false && "ordered out-and-back reference did not finish");
+}
+
+static void checkSettledGoal(Tracker &tracker, Pose goal) {
+  for (int tick=0;tick<40;++tick) {
+    if (tracker.step(goal,0.1,BodyTwist{}).finished) return;
+  }
+  assert(false && "stationary measured goal never acknowledged");
+}
+
+static void checkMeasuredYawDamping(double sign) {
+  // Same pose and same remaining turn, but one body is already rotating fast
+  // enough to pass its goal and the other is rotating away from it.
+  Tracker toward, away;
+  const auto path=line(0,0,sign*0.4);
+  assert(toward.setPath(path,{},0.1) && away.setPath(path,{},0.1));
+  const Pose body{0,0,sign*0.30};
+  auto brake=toward.step(body,0.1,BodyTwist{0,0,sign*1.5});
+  auto recover=away.step(body,0.1,BodyTwist{0,0,-sign*1.5});
+  assert(std::abs(brake.progress-recover.progress)<1e-9);
+  assert(sign*brake.yaw_rate<0 && sign*recover.yaw_rate>0);
+}
+
 int main() {
   OdomHistory h;
   h.push(1000000000,{1,4,179*kPi/180});
@@ -32,7 +164,7 @@ int main() {
   assert(t.setPath(line(0.8,0),{3,2,kPi/2},0.1));
   out=t.step({3,2.2,kPi/2},0.1);
   assert(out.vx>=vx);
-  assert(t.step({3,2.8,kPi/2},0.1).finished);
+  checkSettledGoal(t,{3,2.8,kPi/2});
 
   for (double sign : {-1.0,1.0}) {
     t.clear();
@@ -40,7 +172,7 @@ int main() {
     out=t.step({0,0,sign*20*kPi/180},0.1);
     assert(out.vx==0 && out.vy==0 && sign*out.yaw_rate>0);
     assert(std::abs(out.heading_error-sign*10*kPi/180)<1e-9);
-    assert(t.step({0,0,sign*30*kPi/180},0.1).finished);
+    checkSettledGoal(t,{0,0,sign*30*kPi/180});
     t.clear();
     assert(t.setPath(line(0,sign*0.4),{},0.1));
     out=t.step({},0.1);
@@ -57,6 +189,21 @@ int main() {
     assert(out.vx>0 && out.yaw_rate>0);
   }
   t.clear();assert(t.setPath(line(-0.5,0),{},0.1));
-  out=t.step({},0.1);assert(out.vx==0 && out.vy==0 && out.yaw_rate!=0);
-  std::cout<<"capture interpolation, feedback, projection, rolling replace, arc, side-step and pivot passed\n";
+  out=t.step({},0.1);assert(out.vx<0 && out.vy==0 && out.yaw_rate==0);
+  t.clear();assert(t.setPath(line(1.0,0),{},0.1));
+  out=t.step({0.845,0,0},0.1,BodyTwist{0.5,0,0});
+  assert(std::abs(out.progress-8.45)<1e-8 && out.vx>0);
+
+  for (double sign : {-1.0,1.0}) {
+    checkMeasuredYawDamping(sign);
+    checkClosedLoop({0,0,sign*0.9},{0.4,-1,sign*2.9});
+    checkClosedLoop({0,sign*0.7,0});
+    checkClosedLoop({0.9,sign*0.4,0},{1,2,1.1});
+  }
+  checkClosedLoop({-0.8,0,0});
+  checkReplacementAfterTurn();
+  checkOrderedReversal(false);
+  checkOrderedReversal(true);
+  std::cout<<"Capture interpolation, rolling handoff, pivot, lateral, reverse and lagged closed loops passed\n";
+  return 0;
 }
