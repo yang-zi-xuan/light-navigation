@@ -7,9 +7,13 @@ astra_cpu_enroll() {
   scheduler_program="$scheduler_root/scheduler.py"
   if [[ -e /etc/astra-cpu-scheduler.json || -L /etc/astra-cpu-scheduler.json ]]; then
     scheduler_program=/usr/local/lib/astra-cpu-scheduler/scheduler.py
-    if [[ "$role" == navigation || "$role" == realtime-audio || "$role" == realtime-video ]]; then
+    if [[ "$role" == localization || "$role" == navigation || "$role" == realtime-audio || "$role" == realtime-video ]]; then
       role_help=$(/usr/bin/python3 "$scheduler_program" join --help) || return
-      if [[ "$role" != navigation && "$role_help" != *"$role"* ]]; then
+      if [[ "$role" == localization && "$role_help" != *localization* && "$role_help" == *radar* ]]; then
+        role=radar
+        echo '[CPU 调度] 系统调度器使用 radar 组运行定位。' >&2
+      fi
+      if [[ ( "$role" == realtime-audio || "$role" == realtime-video ) && "$role_help" != *"$role"* ]]; then
         case "$role" in
           realtime-audio) role=navigation ;;
           realtime-video) role=phone ;;
