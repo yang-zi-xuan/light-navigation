@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from .config import RGB_FRAME_SOURCES
+from .lightnav_ros import panorama_frame
 from .realsense_color import RgbZmqSubscriber
 from .schemas import age_ms
 from .phone_navigation import navigation_record_from_message, navigation_observation
@@ -396,22 +397,24 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
             lightnav_frame("phone", now, jpeg, record["stamp_ns"])
 
     def _insta360_cb(self, sensor, msg):
-        jpeg = bytes(msg.data)
         now = time.monotonic_ns()
         record = {"topic": self.insta360_topics[sensor], "receive_time_ns": now,
                   "stamp_ns": _stamp_ns(msg), "frame_id": str(msg.header.frame_id),
-                  "encoding": str(msg.format), "stamp_basis": "host_video_ingest"}
-        if record["frame_id"] != "insta360_panorama_optical":
-            record["error"] = "Expected a stitched Insta360 panorama"
-            jpeg = None
-        elif not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9"):
-            record["error"] = "Invalid Insta360 JPEG"
+                  "encoding": str(msg.format), "stamp_basis": "g1_sdk_ingress"}
+        try:
+            received, jpeg, capture, timing = panorama_frame(msg, now)
+        except ValueError as exc:
+            record["error"] = str(exc)
             jpeg = None
         else:
-            record.update(projection="equirectangular", bearing_frame="camera")
+            record.update(projection=timing["projection"], bearing_frame="camera",
+                          width=timing["width"], height=timing["height"])
         with self._lock:
             self._sensors[sensor] = record
             self._insta360_jpegs[sensor] = jpeg
+        lightnav_frame = getattr(self, "lightnav_frame", None)
+        if sensor == "insta360_video_frame" and jpeg is not None and lightnav_frame is not None:
+            lightnav_frame("insta360", received, jpeg, capture, timing)
 
     def _insta360_frame(self, sensor):
         with self._lock:

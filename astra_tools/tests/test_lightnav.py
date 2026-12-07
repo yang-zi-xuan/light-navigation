@@ -96,6 +96,8 @@ class SchedulerTests(unittest.TestCase):
         owner=self
         class Session:
             waypoint_dt_s=.01
+            def __init__(self, *, camera):
+                self.camera = camera
             def __enter__(self):
                 owner.sessions.append(self)
                 return self
@@ -153,6 +155,31 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.nav.query(previous)["state"],"superseded")
         self.assertEqual([(p.request_id,p.inference_sequence) for p in self.curves],[(current,1)])
         self.assertEqual(len(self.sessions),2)
+
+    def test_switch_camera_starts_new_model_episode_and_filters_frames(self):
+        old = self.nav.navigate("first")["request_id"]
+        self.frame(30, b"hold")
+        self.assertTrue(self.entered.wait(2))
+        self.assertFalse(self.nav.navigate("invalid", camera_source="insta360_video")["ok"])
+        new = self.nav.navigate("second", camera_source="insta360")["request_id"]
+        self.assertFalse(self.frame(31, b"phone"))
+        self.assertTrue(self.frame(20, b"panorama", "insta360"))
+        self.release.set()
+        wait_for(lambda: len(self.rounds) == 2)
+        self.assertEqual(self.nav.query(old)["state"], "superseded")
+        self.assertEqual([s.camera for s in self.sessions], ["pinhole", "panorama"])
+        self.assertEqual([c.request_id for c in self.curves], [new])
+        self.assertEqual(self.rounds[1][0]["camera_source"], "insta360")
+        self.assertEqual(self.nav.status()["latest_capture_stamp_ns"], 20)
+        self.assertTrue(self.frame(21, b"next", "insta360"))
+        wait_for(lambda: len(self.curves) == 2)
+        self.assertEqual([c.inference_sequence for c in self.curves], [1, 2])
+        self.nav.navigate("third")
+        self.assertFalse(self.frame(22, b"previous source", "insta360"))
+        self.assertTrue(self.frame(32, b"phone"))
+        wait_for(lambda: len(self.rounds) == 4)
+        self.assertEqual(self.sessions[-1].camera, "pinhole")
+        self.assertEqual(self.rounds[-1][0]["camera_source"], "phone")
 
     def test_tracker_history_and_camera_header_bind_first_round_and_archive(self):
         from agent_harness.lightnav_ros import LightNavRosBridge, PhoneFrameJoin

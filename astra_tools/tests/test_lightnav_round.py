@@ -2,12 +2,14 @@ import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
+import time
 from types import SimpleNamespace
 from unittest import TestCase
 
 from PIL import Image
 
-from agent_harness.lightnav_preview import panorama_jpeg
+from agent_harness.lightnav_preview import PreviewRounds, TrackerReceipts, motor_graph
 from agent_harness.lightnav_round import marked_jpeg, RoundArchive
 
 
@@ -28,17 +30,64 @@ class RoundTest(TestCase):
         self.assertGreater(green[1], green[0]+20)
 
     def test_model_uses_complete_panorama_without_reencoding(self):
+        from agent_harness.lightnav_ros import panorama_frame
+
         source = io.BytesIO()
         Image.new("RGB", (96, 48), "red").save(source, "JPEG")
-        message = SimpleNamespace(header=SimpleNamespace(frame_id="insta360_panorama_optical"), data=source.getvalue())
-        self.assertEqual(panorama_jpeg(message), source.getvalue())
+        sec, ns = divmod(time.time_ns(), 1000000000)
+        header = SimpleNamespace(frame_id="insta360_panorama_optical", stamp=SimpleNamespace(sec=sec, nanosec=ns))
+        message = SimpleNamespace(header=header, format="jpeg", data=source.getvalue())
+        self.assertEqual(panorama_frame(message)[1], source.getvalue())
         message.header.frame_id = "insta360_dual_fisheye"
         with self.assertRaises(ValueError):
-            panorama_jpeg(message)
+            panorama_frame(message)
         message.header.frame_id = "insta360_panorama_optical"
         message.data = self.jpg
         with self.assertRaises(ValueError):
-            panorama_jpeg(message)
+            panorama_frame(message)
+
+    def test_receipts_correlate_session_generation_capture_and_keep_first_switch(self):
+        receipts = TrackerReceipts()
+        base = dict(session_id="session", request_id="request", preview=True, accepted=True,
+                    reason="trajectory_accepted", sequence=1, generation=2, capture_stamp_ns=100,
+                    command_vy_m_s=.65)
+        receipts.observe(dict(base, preview=False))
+        receipts.observe(dict(base, request_id="old-task"))
+        receipts.observe(dict(base, sequence=2))
+        self.assertEqual(receipts.wait("session","request",2,1,100,0)["reason"], "missing_controller_receipt")
+        receipts.observe(dict(base, capture_stamp_ns=98, command_vy_m_s=-.1))
+        receipts.observe(base)
+        receipts.observe(dict(base, command_vy_m_s=.7))
+        self.assertEqual(receipts.wait("session","request",2,1,100,0)["command_vy_m_s"], .65)
+        self.assertEqual(receipts.wait("session","request",2,1,101,0)["reason"], "capture_receipt_mismatch")
+        receipts.observe(dict(base, reason="trajectory_replaced", sequence=2, generation=3,
+                              replaced_request_id="request", replaced_generation=2, capture_stamp_ns=200))
+        self.assertEqual(receipts.wait("session","request",3,2,200,0)["prior_control_tick"]["command_vy_m_s"], .7)
+        receipts.observe(dict(base, accepted=False, reason="capture_pose_unavailable", sequence=3, generation=4))
+        self.assertFalse(receipts.wait("session","request",4,3,300,0)["accepted"])
+
+    def test_preview_fences_last_inference_until_private_cancel(self):
+        rounds = PreviewRounds(2)
+        rounds(dict(seq=1), self.jpg)
+        self.assertEqual(rounds.items.get(timeout=1)[0]["seq"], 1)
+        final = threading.Thread(target=rounds, args=(dict(seq=2), self.jpg), daemon=True)
+        final.start()
+        try:
+            self.assertEqual(rounds.items.get(timeout=1)[0]["seq"], 2)
+            self.assertTrue(final.is_alive())
+        finally:
+            rounds.finished.set()
+            final.join(timeout=1)
+        self.assertFalse(final.is_alive())
+
+    def test_preview_requires_an_isolated_graph_before_navigation(self):
+        topics = {"tracker":[("/isolated/status", [])], "preview":[("/isolated/trajectory", [])]}
+        node = SimpleNamespace(get_name=lambda:"preview", count_publishers=lambda topic:1,
+                               get_publisher_names_and_types_by_node=lambda name, namespace:topics[name])
+        self.assertEqual(motor_graph(node, "tracker", "/isolated")["preview_motor_publishers"], 0)
+        topics["tracker"].append(("/g1/cmd_vel_ori", []))
+        with self.assertRaisesRegex(RuntimeError, "unexpected publisher"):
+            motor_graph(node, "tracker", "/isolated")
 
     def test_absent_or_wrong_geometry_leaves_scene_unmarked(self):
         for p in (None, dict(self.points, frame_size=[64,32]),

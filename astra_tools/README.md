@@ -1,6 +1,6 @@
 # 机器人任务接口
 
-Astra、豆包和直连终端向任务管理器提交完整的 instruction，并取得 request_id。模型使用连续胸前手机图生成累计航点，跟踪器按拍摄时间和雷达位姿闭环换轨。每个任务在同一 WebSocket 模型回合中运行到停车、取消或中断。平移合速度上限为 1.2 m/s。
+Astra、豆包和直连终端向任务管理器提交完整的 instruction，并取得 request_id。导航源默认为胸前手机。Astra 和直连终端也可选 Insta360 全景视频。同一任务固定使用所选相机的新帧，在同一 WebSocket 模型回合内持续推理。跟踪器按帧时间和雷达位姿闭环换轨。平移合速度上限为 1.2 m/s。
 
 Astra MCP 与 JSON CLI 的五个工具共享同一份[参数说明](agent_harness/navigation_instructions.md)。MCP 入口为 `./astra mcp navigation`，CLI 用 `./astra call --session <名称> navigation_status '{}'` 查询状态。同一 CLI 会话可继续查询或取消已受理的任务。观察请求可独立读取手机、RealSense、Pocket 和 Insta360 图像。Insta360 的单图来源为 `insta360`，视频采集的当前帧来源为 `insta360_video`，两者均为相机坐标系下的 2:1 等距柱状全景。豆包的 `insta360_video(enabled)` 工具控制本次通话上传哪一路画面。
 

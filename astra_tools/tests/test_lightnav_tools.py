@@ -89,6 +89,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.call_args.args[0]["op"],"netnav_preview")
         await runtime.close(cancel=False)
 
+    async def test_submission_preserves_both_caller_and_selected_camera(self):
+        request = Mock(return_value={"ok": True, "accepted": True, "request_id": "test"})
+        runtime = RobotRuntime(request=request, source="lightnav_console")
+        for args, expected in [({"instruction": "go"}, "phone"),
+                               ({"instruction": "go", "source": "insta360"}, "insta360")]:
+            reply, _ = await runtime.call("navigation_submit", args)
+            self.assertTrue(reply["accepted"])
+            payload = request.call_args.args[0]
+            self.assertEqual((payload["source"], payload["camera_source"]), ("lightnav_console", expected))
+        await runtime.close(cancel=False)
+
 
 class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_mcp_lists_five_tools_and_returns_phone_image(self):

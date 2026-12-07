@@ -4,7 +4,7 @@
 
 ## 设备与观测
 
-navigation_observe 按来源返回图片和采集时间。navigation_status 提供当前任务、胸前图采集状态和定位跟踪反馈。
+navigation_observe 按来源返回图片和采集时间。navigation_status 提供当前任务、导航相机状态和定位跟踪反馈。
 
 | 来源 | 返回内容 |
 | --- | --- |
@@ -18,7 +18,7 @@ navigation_observe 按来源返回图片和采集时间。navigation_status 提�
 
 ## 导航执行
 
-navigation_submit(instruction) 接收完整目标和路线说明，开始持续导航并立即返回 request_id。任务将同一指令与最新胸前手机图像发送给 LightNav，以拍照时的机身位姿换算后续十个航点。跟踪器以定位实测位姿行走或转身，新结果可在途中接替。平移合速度上限为 1.2 m/s。
+navigation_submit(instruction, source) 接收完整目标和路线说明。source 可省略，phone 表示胸前手机（默认），insta360 表示全景视频。受理后立即返回 request_id。任务将同一指令与所选相机的新帧发送给 LightNav，以帧时间对应的机身位姿换算十个航点。跟踪器以定位实测位姿行走或转身，新结果可在途中接替。平移合速度上限为 1.2 m/s。
 
 navigation_query(request_id) 读取当前会话的请求状态。轨迹耗尽时等待下一次推理，completed 表示模型决定停止且执行器已确认停下。navigation_stop(reason) 作废本会话的活动任务并返回停止回执。手柄接管会取消任务和剩余轨迹。
 
@@ -27,7 +27,7 @@ navigation_query(request_id) 读取当前会话的请求状态。轨迹耗尽时
 | 工具 | 能力 |
 | --- | --- |
 | `navigation_observe` | 读取指定来源的最新观测。include_state 可附上机器人状态。 |
-| `navigation_status` | 查看胸前图、模型任务和定位跟踪状态。 |
-| `navigation_submit` | 接收 instruction 完整指令字符串，使用胸前手机新图持续推理，返回异步请求 ID。 |
+| `navigation_status` | 查看导航相机、模型任务和定位跟踪状态。 |
+| `navigation_submit` | 按 instruction 和可选 source 开始连续导航，返回异步请求 ID。 |
 | `navigation_query` | 查询已有请求的执行进度或结果。 |
 | `navigation_stop` | 停止本次会话的导航，返回实际取消结果。 |

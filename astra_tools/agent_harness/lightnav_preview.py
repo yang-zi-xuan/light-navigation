@@ -1,281 +1,301 @@
-"""Motorless LightNav previews from the chest phone or an Insta360 panorama."""
+"""Run a camera-selected LightNav episode against a private, motorless Point-LIO tracker."""
 import argparse
+from collections import OrderedDict
 import hashlib
-import io
 import json
 from pathlib import Path
+import queue
 import signal
 import subprocess
 import threading
 import time
 import uuid
 
-from .lightnav import LightNavSession
+from .lightnav_ros import LightNavRosBridge
 from .lightnav_round import RoundArchive
 
 
-def panorama_jpeg(message):
-    from PIL import Image
+class TrackerReceipts:
+    """Keep the first switch decision, including rejections, for each submitted curve."""
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.history = (0, 0)
+        self.decisions = OrderedDict()
+        self.previous_tick = None
 
-    if message.header.frame_id != "insta360_panorama_optical":
-        raise ValueError("expected a stitched Insta360 panorama")
-    jpeg = bytes(message.data)
-    with Image.open(io.BytesIO(jpeg)) as frame:
-        width, height = frame.size
-        if frame.format != "JPEG" or width != height * 2:
-            raise ValueError("expected a 2:1 equirectangular JPEG")
-    return jpeg
+    def observe(self, report):
+        if not isinstance(report, dict) or report.get("preview") is not True:
+            return
+        with self.changed:
+            start, end = report.get("odom_history_start_ns"), report.get("odom_history_end_ns")
+            if type(start) is int and type(end) is int:
+                self.history = start, end
+                self.changed.notify_all()
+            key = tuple(report.get(k) for k in ("session_id", "request_id", "generation", "sequence"))
+            if (not all(isinstance(x, str) and x for x in key[:2]) or
+                    not all(type(x) is int and x > 0 for x in key[2:])):
+                return
+            accepted = report.get("accepted")
+            reason = report.get("reason")
+            switch = accepted is True and reason in ("trajectory_accepted", "trajectory_replaced")
+            if switch and (type(report.get("capture_stamp_ns")) is not int or report["capture_stamp_ns"] <= 0):
+                return
+            key += (report.get("capture_stamp_ns") if accepted is True else None,)
+            if (switch or accepted is False) and key not in self.decisions:
+                previous = self.previous_tick
+                if (not previous or not report.get("replaced_generation") or
+                        (previous["session_id"], previous["request_id"], previous["generation"]) !=
+                        (report.get("session_id"), report.get("replaced_request_id"), report.get("replaced_generation"))):
+                    previous = None
+                self.decisions[key] = dict(report, prior_control_tick=previous)
+                if len(self.decisions) > 128:
+                    self.decisions.popitem(last=False)
+                self.changed.notify_all()
+            if accepted is True:
+                self.previous_tick = {k: report.get(k) for k in (
+                    "session_id", "request_id", "generation", "sequence", "current_pose",
+                    "target_pose", "progress_index", "command_vx_m_s", "command_vy_m_s",
+                    "command_yaw_rad_s")}
+
+    def wait(self, session, request, generation, sequence, capture_ns, timeout):
+        key = (session, request, generation, sequence)
+        accepted, rejected = key + (capture_ns,), key + (None,)
+        with self.changed:
+            self.changed.wait_for(lambda: accepted in self.decisions or rejected in self.decisions, timeout=timeout)
+            for decision, report in self.decisions.items():
+                if decision in (accepted, rejected):
+                    return report
+            mismatch = next((report for decision, report in self.decisions.items() if decision[:4] == key), None)
+            if mismatch:
+                return dict(accepted=False, reason="capture_receipt_mismatch", received=mismatch)
+            return dict(accepted=False, reason="missing_controller_receipt",
+                        expected_generation=generation, expected_sequence=sequence)
 
 
-def panorama_preview(instruction, limit, root, source):
-    import rclpy
+class PreviewBridge(LightNavRosBridge):
+    def __init__(self, node, rounds, receipts):
+        self.receipts = receipts
+        super().__init__(node, preview=True, archive=rounds)
+
+    def on_tracker_status(self, message):
+        super().on_tracker_status(message)
+        try:
+            value = json.loads(message.data)
+        except (ValueError, TypeError):
+            return
+        self.receipts.observe(value)
+
+
+class PreviewRounds:
+    """Move archiving/receipt waits off the inference worker, fence the final round."""
+    def __init__(self, limit):
+        self.limit = limit
+        self.items = queue.Queue(maxsize=4)
+        self.finished = threading.Event()
+
+    def __call__(self, record, jpeg):
+        while not self.finished.is_set():
+            try:
+                self.items.put((record, jpeg), timeout=.25)
+            except queue.Full:
+                continue
+            if self.limit is not None and record["seq"] >= self.limit:
+                self.finished.wait()
+            return
+
+
+def motor_graph(node, tracker, namespace):
+    # Restrict the assertion to the two nodes created by this invocation. Unrelated
+    # production publishers may coexist on the same ROS domain.
+    publishers = {}
+    for name in (node.get_name(), tracker):
+        publishers[name] = sorted(topic for topic, _ in node.get_publisher_names_and_types_by_node(name, "/"))
+    forbidden = {"/g1/cmd_vel_ori", "/lightnav/trajectory", namespace + "/unexpected_motor_command"}
+    unsafe = [topic for topics in publishers.values() for topic in topics if topic in forbidden]
+    if unsafe:
+        raise RuntimeError("unexpected publisher in preview graph: " + ", ".join(unsafe))
+    if (namespace + "/status" not in publishers[tracker] or
+            namespace + "/trajectory" not in publishers[node.get_name()]):
+        raise RuntimeError("ROS graph has not discovered both private preview publishers")
+    return dict(preview_motor_publishers=len(unsafe), publishers=publishers,
+                domain_cmd_vel_ori_publishers=node.count_publishers("/g1/cmd_vel_ori"))
+
+
+def attach_camera(node, bridge, source):
     from rclpy.qos import QoSProfile, ReliabilityPolicy
-    from sensor_msgs.msg import CompressedImage
+    from sensor_msgs.msg import CompressedImage, Image
     from .config import Settings
+    from .ros_subscribers import jpeg_from_ros_image
+    from .lightnav_ros import panorama_frame
 
     cfg = Settings()
-    topic = cfg.insta360_image_topic if source == "insta360" else cfg.insta360_video_topic
-    request = uuid.uuid4().hex
-    started = time.time_ns()
-    archive = RoundArchive(root)
-    rclpy.init()
-    node = rclpy.create_node("lightnav_panorama_preview_" + request)
-    latest = None
-
-    def receive(message):
-        nonlocal latest
-        latest = message
-
     qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-    node.create_subscription(CompressedImage, topic, receive, qos)
-    try:
-        with LightNavSession(camera="panorama") as model:
-            previous = 0
-            seq = 0
-            while limit is None or seq < limit:
-                deadline = time.monotonic() + 8
-                while time.monotonic() < deadline:
-                    rclpy.spin_once(node, timeout_sec=0.25)
-                    if latest is not None:
-                        stamp = latest.header.stamp.sec * 1000000000 + latest.header.stamp.nanosec
-                        if stamp > previous and 0 <= (time.time_ns() - stamp) / 1e6 <= cfg.insta360_freshness_ms:
-                            break
-                else:
-                    raise RuntimeError("no fresh Insta360 JPEG on " + topic)
-                previous = stamp
-                jpeg = panorama_jpeg(latest)
-                seq += 1
-                sent = time.time_ns()
-                pred = model.predict(instruction, seq, jpeg)
-                returned = time.time_ns()
-                record = dict(request_id=request, task_started_at_ns=started, seq=seq,
-                              source=source, camera_model="panorama", bearing_frame="camera", preview=True,
-                              instruction=instruction, source_sha256=hashlib.sha256(jpeg).hexdigest(),
-                              capture_frame_id=latest.header.frame_id, capture_stamp_ns=stamp,
-                              clock_source="g1_preview_frame", sent_ns=sent, returned_ns=returned,
-                              latency_ms=(returned - sent)/1e6, model_step=pred.response_metadata.get("step"),
-                              stop=pred.stop, visible=pred.response_metadata.get("visible"),
-                              pointing=pred.response_metadata.get("pointing"), waypoint_dt_s=pred.waypoint_dt_s,
-                              waypoints=[[p.x, p.y, p.yaw] for p in pred.waypoints],
-                              controller={"reason": "inference_only", "preview": True})
-                archive(record, jpeg)
-                print(json.dumps(record, ensure_ascii=False), flush=True)
-                if pred.stop:
-                    break
-    finally:
-        node.destroy_node()
-        rclpy.shutdown()
-        archive.close(timeout=15)
+    if source == "insta360":
+        def accept(msg):
+            bridge.add_frame(source, *panorama_frame(msg))
+        topic, msg_type = cfg.insta360_video_topic, CompressedImage
+    else:
+        def accept(msg):
+            jpeg, _, _ = jpeg_from_ros_image(msg.width, msg.height, msg.encoding, msg.step, msg.data,
+                                             cfg.realsense_color_max_width, cfg.realsense_color_jpeg_quality)
+            stamp = msg.header.stamp.sec * 1000000000 + msg.header.stamp.nanosec
+            bridge.add_frame(source, time.monotonic_ns(), jpeg, stamp)
+        topic, msg_type = cfg.phone_image_topic, Image
+
+    stats = dict(topic=topic, received_frames=0, validated_frames=0, invalid_frames=0,
+                 last_header_ns=None, last_frame_error=None)
+
+    def receive(msg):
+        stats["received_frames"] += 1
+        stats["last_header_ns"] = msg.header.stamp.sec * 1000000000 + msg.header.stamp.nanosec
+        try:
+            accept(msg)
+        except Exception as exc:
+            error = str(exc)
+            stats["invalid_frames"] += 1
+            if stats["last_frame_error"] != error:
+                node.get_logger().warning("LightNav rejected %s frame: %s" % (source, error))
+            stats["last_frame_error"] = error
+        else:
+            stats["validated_frames"] += 1
+    node.create_subscription(msg_type, topic, receive, qos)
+    return stats
 
 
-def preview(instruction, limit, root):
-    import cv2
-    import numpy as np
+def preview(instruction, limit, root, source="phone"):
+    # Import the camera codec before rclpy on JetPack/Foxy (libgomp static TLS).
+    from . import ros_subscribers
     import rclpy
     from ament_index_python.packages import get_package_prefix
-    from geometry_msgs.msg import Pose2D
-    from nav_msgs.msg import Odometry
-    from plan_interfaces.msg import LightNavTrajectory
-    from rclpy.qos import qos_profile_sensor_data
-    from sensor_msgs.msg import Image
-    from std_msgs.msg import String
+    from rclpy.executors import SingleThreadedExecutor
 
-    cv2.setNumThreads(1)
-    request = uuid.uuid4().hex
-    namespace = "/lightnav/preview/p" + request
-    ros_args = ["--ros-args", "-p", "preview:=true", "-r", "__node:=preview_tracker_" + request]
+    token = uuid.uuid4().hex
+    namespace = "/lightnav/preview/p" + token
+    tracker_name = "preview_tracker_" + token
+    remaps = []
     for suffix in ("trajectory", "status", "cancel"):
-        ros_args.extend(["-r", "/lightnav/preview/{0}:={1}/{0}".format(suffix, namespace)])
+        remaps.extend(("-r", "/lightnav/preview/{0}:={1}/{0}".format(suffix, namespace)))
+    tracker_args = ["--ros-args", "-p", "preview:=true", "-r", "__node:=" + tracker_name,
+                    "-r", "/g1/cmd_vel_ori:=" + namespace + "/unexpected_motor_command", *remaps]
     exe = Path(get_package_prefix("mpc_tracking")) / "lib/mpc_tracking/forward_path_tracking"
-    rclpy.init()
-    node = rclpy.create_node("lightnav_preview_" + request)
-    condition = threading.Condition()
-    latest = {"frame": None, "stamp": 0, "odom": 0, "tracker_begin": 0}
-    receipts = {}
-    timing_by_stamp = {}
-    odom_ticks = []
-    region = time.time_ns()
+    rclpy.init(args=[])
+    node = rclpy.create_node("lightnav_preview_" + token, cli_args=["--ros-args", *remaps])
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
     archive = RoundArchive(root)
-    task = {"task_id": request, "request_id": request, "task_started_at_ns": region, "preview": True}
-
-    def frame(message):
-        stamp = message.header.stamp.sec * 1000000000 + message.header.stamp.nanosec
-        with condition:
-            if stamp > latest["stamp"]:
-                latest.update(frame=message, stamp=stamp)
-                condition.notify_all()
-
-    def odom(message):
-        with condition:
-            latest["odom"] = message.header.stamp.sec * 1000000000 + message.header.stamp.nanosec
-            odom_ticks.append(latest["odom"])
-            del odom_ticks[:-8]
-            condition.notify_all()
-
-    def timing(message):
-        try:
-            item = json.loads(message.data)
-            stamp = int(item["header_stamp_ns"])
-            if item.get("state") != "mapped" or stamp <= 0 or item.get("capture_unix_ns") != stamp:
-                return
-        except (KeyError, ValueError, TypeError):
-            return
-        with condition:
-            timing_by_stamp[stamp] = item
-            condition.notify_all()
-            if len(timing_by_stamp) > 64:
-                del timing_by_stamp[next(iter(timing_by_stamp))]
-
-    def status(message):
-        try:
-            rec = json.loads(message.data)
-            seq = int(rec.get("inference_sequence", rec.get("sequence", 0)))
-        except (ValueError, TypeError, AttributeError):
-            return
-        with condition:
-            latest["tracker_begin"] = int(rec.get("odom_history_start_ns", 0) or 0)
-            condition.notify_all()
-        if seq <= 0:
-            return
-        with condition:
-            first = seq not in receipts
-            if first or rec.get("reason") in ("trajectory_accepted", "trajectory_replaced"):
-                receipts[seq] = rec
-                condition.notify_all()
-        archive.emit("lightnav.preview.control", **task, controller=rec, inference_sequence=seq)
-
-    node.create_subscription(Image, "/sensors/phone/image_raw", frame, qos_profile_sensor_data)
-    node.create_subscription(String, "/sensors/phone/frame_timing", timing, qos_profile_sensor_data)
-    node.create_subscription(Odometry, "/Odometry_to_base_link", odom, qos_profile_sensor_data)
-    node.create_subscription(String, namespace + "/status", status, 30)
-    publisher = node.create_publisher(LightNavTrajectory, namespace + "/trajectory", 5)
-    worker = None
-    proc = None
-    previous = 0
+    rounds = PreviewRounds(limit)
+    receipts = TrackerReceipts()
+    bridge = proc = worker = request = None
+    failures = []
     try:
-        proc = subprocess.Popen([str(exe), *ros_args])
-        worker = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
+        bridge = PreviewBridge(node, rounds, receipts)
+        camera = attach_camera(node, bridge, source)
+        proc = subprocess.Popen([str(exe), *tracker_args])
+        worker = threading.Thread(target=executor.spin, daemon=True)
         worker.start()
         deadline = time.monotonic() + 25
-        while publisher.get_subscription_count() != 1:
-            if proc.poll() is not None or time.monotonic() >= deadline:
-                raise RuntimeError("isolated preview tracker unavailable")
-            time.sleep(.05)
-        with condition:
-            if not condition.wait_for(lambda: len(odom_ticks) >= 4 and latest["tracker_begin"] > 0, timeout=20):
-                raise RuntimeError("Point-LIO is not publishing /Odometry_to_base_link")
-        with LightNavSession() as model:
-            with condition:
-                previous = max(latest["stamp"], latest["tracker_begin"])
-            seq = 0
-            last_send = 0
-            while limit is None or seq < limit:
-                time.sleep(max(0, last_send + model.waypoint_dt_s - time.monotonic()))
-                with condition:
-                    if not condition.wait_for(lambda: (latest["stamp"] > max(previous, latest["tracker_begin"] - 1)
-                            and timing_by_stamp.get(latest["stamp"], {}).get("state") == "mapped"), timeout=8):
-                        raise RuntimeError("no fresh, clock-mapped chest phone frame")
-                    msg, previous = latest["frame"], latest["stamp"]
-                    timing_record = dict(timing_by_stamp[previous])
-                if msg.encoding not in ("rgb8", "bgr8"):
-                    raise ValueError("unsupported phone format: " + msg.encoding)
-                pixels = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)
-                pixels = pixels[:, :msg.width*3].reshape(msg.height, msg.width, 3)
-                if msg.encoding == "rgb8":
-                    pixels = cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
-                ok, encoded = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 90])
-                if not ok:
-                    raise RuntimeError("JPEG encoding failed")
-                jpeg = encoded.tobytes()
-                seq += 1
-                sent = time.time_ns()
-                last_send = time.monotonic()
-                pred = model.predict(instruction, seq, jpeg)
-                returned = time.time_ns()
-                points = [[p.x, p.y, p.yaw] for p in pred.waypoints]
-                if not pred.stop:
-                    result = LightNavTrajectory()
-                    result.header.frame_id = "g1_base_link"
-                    result.header.stamp = node.get_clock().now().to_msg()
-                    result.navigation_session = request
-                    result.navigation_generation = seq
-                    result.inference_sequence = seq
-                    result.goal_id = request
-                    result.observation_capture_stamp_ns = previous
-                    result.waypoint_dt_s = pred.waypoint_dt_s
-                    result.waypoints = [Pose2D(x=x, y=y, theta=a) for x,y,a in points]
-                    publisher.publish(result)
-                    with condition:
-                        condition.wait_for(lambda: seq in receipts, timeout=1.2)
-                    outcome = receipts.get(seq, {"reason": "missing_controller_receipt"})
-                else:
-                    outcome = {"reason": "model_stop"}
-                record = dict(task, seq=seq, instruction=instruction, capture_stamp_ns=previous,
-                              sent_ns=sent, returned_ns=returned, latency_ms=(returned-sent)/1e6,
-                              waypoint_dt_s=pred.waypoint_dt_s, waypoints=points, stop=pred.stop,
-                              source="phone", capture_frame_id=msg.header.frame_id,
-                              clock_source=timing_record.get("state") or "legacy_or_unverified_header",
-                              frame_timing=timing_record,
-                              model_step=pred.response_metadata.get("step"),
-                              visible=pred.response_metadata.get("visible"),
-                              pointing=pred.response_metadata.get("pointing"), controller=outcome)
-                archive(record, jpeg)
-                print(json.dumps({"request_id":request, "seq":seq, "stop":pred.stop,
-                                  "switch":outcome.get("reason"), "step":record["model_step"],
-                                  "latency_ms":round(record["latency_ms"],1),
-                                  "input_sha256":hashlib.sha256(jpeg).hexdigest()}), flush=True)
-                if pred.stop:
+        while True:
+            if proc.poll() is not None:
+                raise RuntimeError("preview tracker exited with code %d" % proc.returncode)
+            if time.monotonic() >= deadline:
+                raise RuntimeError("private tracker or timestamped Point-LIO history unavailable: " +
+                                   json.dumps(dict(history_ns=receipts.history, camera=camera.copy(),
+                                                   odometry_publishers=node.count_publishers("/Odometry_to_base_link"),
+                                                   health_publishers=node.count_publishers("/g1/localization/status"))))
+            with receipts.changed:
+                start, end = receipts.history
+                if start > 0 and end > start and bridge.cancel.service_is_ready() and bridge.trajectory.get_subscription_count() == 1:
                     break
+                receipts.changed.wait(.1)
+        graph = motor_graph(node, tracker_name, namespace)
+        submit = bridge.request(dict(op="lightnav_navigate", owner_id=token, instruction=instruction,
+                                     camera_source=source, source="lightnav_preview"))
+        if not submit.get("accepted"):
+            raise RuntimeError("preview submission failed: " + str(submit))
+        request = submit["request_id"]
+        while True:
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    record, jpeg = rounds.items.get(timeout=.25)
+                    break
+                except queue.Empty:
+                    state = bridge.request(dict(op="lightnav_query", owner_id=token, request_id=request))
+                    if (proc.poll() is not None or state.get("state") in (
+                            "interrupted", "execution_failed", "stop_unconfirmed") or time.monotonic() >= deadline):
+                        status = bridge.request(dict(op="lightnav_status", owner_id=token))
+                        details = dict(camera=camera.copy(), camera_publishers=node.count_publishers(camera["topic"]),
+                                       frame_sync=status.get("frame_sync"), history_ns=receipts.history,
+                                       inference_phase=status.get("inference_phase"),
+                                       tracker_exit_code=proc.poll(), request=state)
+                        raise RuntimeError("no next preview round: " + json.dumps(details, ensure_ascii=False))
+            seq = record["seq"]
+            if record.get("outcome") == "published":
+                with bridge.publish_lock:
+                    generation = next((g for g, curve in reversed(bridge.generations.items())
+                                       if curve.request_id == request and curve.inference_sequence == seq), None)
+                outcome = receipts.wait(bridge.session_id, request, generation, seq, record["capture_stamp_ns"], 3)
+                if outcome.get("accepted") is not True:
+                    failures.append((seq, outcome.get("reason")))
+            elif record.get("outcome") == "model_stop":
+                state = bridge.request(dict(op="lightnav_query", owner_id=token, request_id=request))
+                outcome = dict(reason="model_stop", cancel_reply=state.get("cancel_reply"))
+                if state.get("state") != "completed":
+                    failures.append((seq, state.get("state")))
+            else:
+                outcome = dict(reason=record.get("outcome"), error=record.get("error"))
+                failures.append((seq, outcome["reason"]))
+            record = dict(record, controller=outcome, preview=True, motor_graph=graph,
+                          roundtrip_ms=(record["received_ns"] - record["sent_ns"]) * 1e-6)
+            if not archive(record, jpeg):
+                raise RuntimeError("preview archive could not enqueue round %d" % seq)
+            print(json.dumps(dict(record, input_sha256=hashlib.sha256(jpeg).hexdigest()),
+                             ensure_ascii=False), flush=True)
+            if record.get("stop") is True or (limit is not None and seq >= limit):
+                break
+        if failures:
+            raise RuntimeError("preview round failures: " + str(failures))
     finally:
-        if proc and proc.poll() is None:
-            proc.send_signal(signal.SIGINT)
-            try:
-                proc.wait(timeout=4)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        rclpy.shutdown()
-        if worker:
-            worker.join(timeout=3)
-        node.destroy_node()
-        archive.close(timeout=15)
-        print(json.dumps({"request_id": request, "journal":archive.status()}), flush=True)
+        try:
+            if request and bridge.request(dict(op="lightnav_status", owner_id=token)).get("active_request_id") == request:
+                stopped = bridge.request(dict(op="lightnav_stop", owner_id=token, reason="preview_finished"))
+                print(json.dumps(dict(request_id=request, cancel_reply=stopped)), flush=True)
+                if not stopped.get("ok"):
+                    raise RuntimeError("private tracker cancellation unconfirmed")
+        finally:
+            rounds.finished.set()
+            if bridge:
+                bridge.close()
+            if proc and proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            executor.shutdown()
+            if worker:
+                worker.join(timeout=3)
+            node.destroy_node()
+            rclpy.shutdown()
+            drained = archive.close(timeout=15)
+            journal = archive.status()
+            print(json.dumps(dict(request_id=request, journal=journal)), flush=True)
+            if not drained or journal["dropped"] or journal["write_errors"]:
+                raise RuntimeError("incomplete preview journal: " + str(journal))
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--instruction")
-    p.add_argument("--rounds", type=int)
-    p.add_argument("--output", type=Path)
-    p.add_argument("--source", choices=("phone", "insta360", "insta360_video"), default="phone")
-    args = p.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--instruction")
+    parser.add_argument("--rounds", type=int)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--source", choices=("phone", "insta360"), default="phone")
+    args = parser.parse_args()
     instruction = (args.instruction or input("lightnav preview> ")).strip()
     if not instruction or (args.rounds is not None and args.rounds < 1):
-        p.error("a nonempty instruction and positive round count are required")
-    if args.source == "phone":
-        preview(instruction, args.rounds, args.output)
-    else:
-        panorama_preview(instruction, args.rounds, args.output, args.source)
+        parser.error("a nonempty instruction and positive round count are required")
+    preview(instruction, args.rounds, args.output, args.source)
 
 
 if __name__ == "__main__":

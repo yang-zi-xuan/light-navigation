@@ -77,6 +77,19 @@ def read_lines(*lines):
 
 
 class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_source_only_changes_subsequent_submissions(self):
+        bridge = FakeBridge()
+        journal = CapturedJournal()
+        messages = []
+        await run_console(console_runtime(bridge, journal), read_lines(
+            "/source\n", "first\n", "/source phone\n", "/source unknown\n", "second\n", "/exit\n",
+        ), messages.append, asyncio.Event(), source="insta360")
+        self.assertIn("(insta360)", messages[0])
+        self.assertEqual(bridge.operations(), ["lightnav_navigate", "lightnav_navigate", "lightnav_stop"])
+        self.assertEqual([r["camera_source"] for r in bridge.requests[:2]], ["insta360", "phone"])
+        self.assertEqual([e["camera_source"] for e in journal.events if e["event"] == "lightnav.console.input"],
+                         ["insta360", "phone"])
+
     async def test_instruction_submits_directly_and_replacement_is_queried(self):
         bridge = FakeBridge()
         runtime = console_runtime(bridge)

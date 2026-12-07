@@ -13,6 +13,12 @@ import configuration as config
 
 
 class AstraDeploymentTests(unittest.TestCase):
+    def test_localization_recovers_when_foxy_launch_exits_cleanly(self):
+        files = config.generated_files(config.new_deployment("old-g1"))
+        unit = config.config_home() / "systemd/user" / config.LOCALIZATION
+        self.assertIn("Restart=always", files[unit].splitlines())
+        self.assertIn("KillSignal=SIGINT", files[unit].splitlines())
+
     def test_real_profile_actions_require_matching_board(self):
         with patch.object(config, "board_serial", return_value=None):
             with self.assertRaisesRegex(ValueError, "serial unavailable"):
@@ -321,6 +327,20 @@ class AstraDeploymentTests(unittest.TestCase):
         self.assertIn(config.ROOT / "lightnav_navigation/install/setup.bash", argv)
         self.assertEqual(argv[-6:], ["-m", "agent_harness.lightnav_preview", "--rounds", "3", "--instruction", "走向门口"])
         self.assertEqual(env["CYCLONEDDS_URI"], "file://" + setup.dds_config)
+
+    def test_camera_selection_routes_to_requested_mode(self):
+        setup = config.new_deployment("old-g1")
+        for flags, module in (([], "lightnav_console"), (["--preview"], "lightnav_preview")):
+            for name in ("insta360", "insta360_video", "phone"):
+                with self.subTest(flags=flags, name=name), \
+                     patch.object(astra, "read_deployment", return_value=setup), \
+                     patch.object(astra, "select_profile"), patch.object(Path, "is_file", return_value=True), \
+                     patch.object(astra, "exec_enrolled") as execute:
+                    self.assertEqual(astra.main(["lightnav", *flags, "--source", name]), 0)
+                    execute.assert_called_once()
+                    self.assertEqual(execute.call_args.args[1][-3:], [
+                        "agent_harness." + module, "--source", "phone" if name == "phone" else "insta360",
+                    ])
 
     def test_local_line_editor_packages_are_only_visible_to_the_console(self):
         setup = config.new_deployment("old-g1")

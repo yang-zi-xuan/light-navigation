@@ -23,7 +23,7 @@ import uuid
 from jsonschema import Draft202012Validator, ValidationError
 
 from .codex_runtime import RobotRuntime
-from .codex_tools import TOOLS as NAVIGATION_TOOLS
+from .codex_tools import NAVIGATION_INSTRUCTION, TOOLS as NAVIGATION_TOOLS
 from .config import RGB_CAMERA_OPERATIONS
 from .g1_voice_protocol import TOOLS as VOICE_TOOLS
 from .pocket_camera import active_pocket_camera
@@ -110,7 +110,7 @@ def catalogue(sources, *, waypoints_only=False):
     tools["netnav_submit"] = {
         "description": ("使用胸前手机新图持续预览 LightNav 航点。" if waypoints_only
                         else "使用胸前手机新图持续执行完整导航任务，返回请求 ID。"),
-        "inputSchema": NAVIGATION_TOOLS["navigation_submit"]["inputSchema"],
+        "inputSchema": _schema({"instruction": NAVIGATION_INSTRUCTION}, ["instruction"]),
     }
     return tools
 

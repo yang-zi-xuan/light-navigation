@@ -275,7 +275,8 @@ def units(setup, deployment_file):
                 "TimeoutStartSec=30", "TimeoutStopSec=10",
             ]
         if name == LOCALIZATION:
-            lines += ["KillSignal=SIGINT", "Restart=on-failure", "RestartSec=2"]
+            # Foxy launch can exit successfully when the LIO child asks for a full restart.
+            lines += ["KillSignal=SIGINT", "Restart=always", "RestartSec=2"]
         if name == VOICE:
             lines += [f"EnvironmentFile={unit_path(config_home() / 'astra/voice.env', optional=True)}",
                       "Restart=on-failure", "RestartSec=2"]

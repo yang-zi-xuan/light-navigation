@@ -84,6 +84,8 @@ JSONL 日志由后台线程写入。用 `call_id` 关联工具调用和桥接回
 
 `./astra start` 启动相机、Point-LIO 与工具桥。通过 `./astra status` 查看服务，通过 `./astra lightnav --preview --rounds 4` 在专用话题上运行无电机输出预览。交互提示接收一条完整指令。指定 `--instruction` 可直接送入文本，`--output PATH` 可保存该次预览的任务目录树。
 
+正式终端和预览均接受 `--source phone` 或 `--source insta360`。全景使用 `./astra insta360 video start` 的连续拼接输出。终端内的 `/source` 显示下一条任务选用的相机，`/source insta360` 和 `/source phone` 改变下一次提交的来源。每个任务固定相机和模型投影方式。当前安装的全景中心已对准机身前方。全景按 G1 收到相机压缩帧的时间对齐雷达位姿，USB 传输引入的延迟会影响运动时的对齐精度。
+
 真机行走由现场操作员分别启用 `./astra control --actuate` 和 `./astra motion start --actuate`。
 执行器按拍照时间匹配雷达里程计，将累计航点投影到连续定位坐标系，新回包在控制周期整条接替。显式停止或手柄接管清空任务。用 `./astra motion shutdown` 退出执行器。
 

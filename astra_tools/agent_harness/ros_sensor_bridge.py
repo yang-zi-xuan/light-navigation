@@ -33,7 +33,7 @@ LOGGED_OPS = MOTION_WRITES | CAMERA_READS | {"archive_information"} | GIMBAL_WRI
 TASK_LOGGED_OPS = LOGGED_OPS | {"lightnav_status", "lightnav_query", "snapshot"}
 _TASK_FIELDS = ("task_id", "task_started_at_ns", "owner_id", "source", "call_id")
 _MOTION_ARGUMENTS = {
-    "lightnav_navigate": ("op", "owner_id", "instruction"),
+    "lightnav_navigate": ("op", "owner_id", "instruction", "camera_source"),
     "lightnav_stop": ("op", "owner_id", "reason", "close_session"),
     "lightnav_query": ("op", "owner_id", "request_id"),
     **{operation: ("op", *GIMBAL_AXES) for operation in GIMBAL_WRITES},
@@ -47,9 +47,9 @@ _CAMERA_FIELDS = _RESULT_FIELDS + ("sensor", "device", "topic", "snapshot_id", "
     "width", "height", "jpeg_width", "jpeg_height", "encoding", "mime_type", "freshness_limit_ms",
     "fresh", "available", "connected", "valid", "pan_deg",
     "tilt_deg", "zoom_ratio")
-_MOTION_FIELDS = _RESULT_FIELDS + ("accepted", "cancelled", "stopped", "state", "request_id",
+_MOTION_FIELDS = _RESULT_FIELDS + ("accepted", "cancelled", "stopped", "state", "request_id", "camera_source",
     "sequence", "reason", "command_outcome_unknown")
-_STATUS_FIELDS = _RESULT_FIELDS + ("camera_source", "latest_capture_stamp_ns", "execution_mode",
+_STATUS_FIELDS = _RESULT_FIELDS + ("camera_source", "latest_capture_stamp_ns", "execution_mode", "inference_phase",
                                   "active_request_id", "submitted_request_id")
 
 

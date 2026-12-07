@@ -13,9 +13,11 @@ from .codex_runtime import RobotRuntime
 
 
 HELP = (
-    "输入导航指令后回车。/status 查看状态，/query [请求ID] 查询回执，"
+    "输入导航指令后回车。/source [phone|insta360] 查看或选择下一条任务的相机，"
+    "/status 查看状态，/query [请求ID] 查询回执，"
     "/watch [请求ID] 跟踪进度，/stop 停止本会话，/exit 退出。"
 )
+CAMERAS = {"phone": "胸前手机", "insta360": "Insta360 全景"}
 WATCH_END_STATES = {"completed", "prediction_failed", "stopped", "stop_unconfirmed", "superseded", "interrupted", "execution_failed"}
 
 
@@ -53,12 +55,13 @@ async def watch_request(runtime, request_id, output, shutdown):
             continue
 
 
-async def submit(runtime, instruction, output):
+async def submit(runtime, instruction, source, output):
     input_id = uuid.uuid4().hex
-    runtime.emit("lightnav.console.input", input_id=input_id, instruction=instruction, camera_source="phone")
+    runtime.emit("lightnav.console.input", input_id=input_id, instruction=instruction, camera_source=source)
     result = {"outcome": "interrupted"}
     try:
-        receipt, _ = await runtime.call("navigation_submit", {"instruction": instruction}, input_id=input_id)
+        receipt, _ = await runtime.call("navigation_submit", {"instruction": instruction, "source": source},
+                                        input_id=input_id)
         if receipt.get("accepted"):
             request_id = receipt.get("request_id")
             result.update(outcome="accepted", request_id=request_id)
@@ -70,11 +73,11 @@ async def submit(runtime, instruction, output):
         show(output, "提交结果未确认" if unconfirmed else "提交失败", receipt)
         return None
     finally:
-        runtime.emit("lightnav.console.result", input_id=input_id, **result)
+        runtime.emit("lightnav.console.result", input_id=input_id, camera_source=source, **result)
 
 
-async def run_console(runtime, read_line, output, shutdown):
-    output("LightNav 0.5 连续导航 · 胸前手机")
+async def run_console(runtime, read_line, output, shutdown, source="phone"):
+    output(f"LightNav 0.5 连续导航 · {CAMERAS[source]} ({source})")
     output(HELP)
     latest_request = None
     stopped = True
@@ -87,7 +90,7 @@ async def run_console(runtime, read_line, output, shutdown):
             if not instruction:
                 continue
             if not instruction.startswith("/"):
-                accepted = await submit(runtime, instruction, output)
+                accepted = await submit(runtime, instruction, source, output)
                 latest_request = accepted or latest_request
                 continue
 
@@ -95,7 +98,13 @@ async def run_console(runtime, read_line, output, shutdown):
             value = value.strip()
             if command == "/exit" and not value:
                 break
-            if command == "/status" and not value:
+            if command == "/source":
+                if value and value not in CAMERAS:
+                    output("可选相机为 phone（胸前手机）或 insta360（全景）。")
+                    continue
+                source = value or source
+                output(f"下一条任务的相机 · {CAMERAS[source]} ({source})")
+            elif command == "/status" and not value:
                 receipt, _ = await runtime.call("navigation_status", {})
                 show(output, "导航状态", receipt)
             elif command == "/stop" and not value:
@@ -123,7 +132,7 @@ async def run_console(runtime, read_line, output, shutdown):
     return 0 if stopped else 1
 
 
-async def stdio_console():
+async def stdio_console(source="phone"):
     loop = asyncio.get_running_loop()
     shutdown = asyncio.Event()
     signals = (signal.SIGINT, signal.SIGTERM)
@@ -161,9 +170,9 @@ async def stdio_console():
                     return (await reader.readline()).decode(stdin.encoding or "utf-8", errors="replace")
 
                 return await run_console(RobotRuntime(**runtime_options), read_line,
-                                         lambda line: print(line, flush=True), shutdown)
+                                         lambda line: print(line, flush=True), shutdown, source)
         return await run_console(RobotRuntime(**runtime_options), read_line,
-                                 lambda line: print(line, flush=True), shutdown)
+                                 lambda line: print(line, flush=True), shutdown, source)
     finally:
         if transport is not None:
             transport.close()
@@ -173,8 +182,9 @@ async def stdio_console():
 
 def main():
     parser = argparse.ArgumentParser(description="LightNav 0.5 直接导航")
-    parser.parse_args()
-    sys.exit(asyncio.run(stdio_console()))
+    parser.add_argument("--source", choices=CAMERAS, default="phone")
+    args = parser.parse_args()
+    sys.exit(asyncio.run(stdio_console(args.source)))
 
 
 if __name__ == "__main__":

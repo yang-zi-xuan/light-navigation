@@ -19,6 +19,7 @@ from .decision_journal import safe_emit
 
 HORIZON = 10
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
+NAVIGATION_CAMERAS = {"phone": "pinhole", "insta360": "panorama"}
 
 
 @dataclass(frozen=True)
@@ -147,6 +148,7 @@ class LightNavTrajectory:
 class _Task:
     request_id: str
     instruction: str
+    camera_source: str
     context: dict
 
 
@@ -170,26 +172,30 @@ class LightNavNavigation:
         self.generation = 0
         self.closed = False
         self.blocked = False
-        self.last_frame_ns = 0
+        self.camera_source = "phone"
+        self.inference_phase = "idle"
+        self.last_frame_ns = dict.fromkeys(NAVIGATION_CAMERAS, 0)
         self.odom_history_start_ns = None
         self.worker = threading.Thread(target=self._run, name="lightnav-inference", daemon=True)
         self.worker.start()
 
     def add_frame(self, source, stamp_ns, jpeg, capture_stamp_ns=None, frame_timing=None):
-        if source != "phone" or not isinstance(jpeg, bytes) or not jpeg.startswith(b"\xff\xd8"):
+        if source not in NAVIGATION_CAMERAS or not isinstance(jpeg, bytes) or not jpeg.startswith(b"\xff\xd8"):
             return False
         if type(capture_stamp_ns) is not int or capture_stamp_ns <= 0:
             return False
         with self.ready:
-            if self.closed or capture_stamp_ns <= self.last_frame_ns:
+            if self.closed or capture_stamp_ns <= self.last_frame_ns[source]:
                 return False
-            self.last_frame_ns = capture_stamp_ns
+            self.last_frame_ns[source] = capture_stamp_ns
+            if self.task is None or source != self.task.camera_source:
+                return False
             self.frame = (capture_stamp_ns, jpeg, frame_timing)
             self.ready.notify_all()
             return True
 
     def _record(self, task, state, **details):
-        reply = {"ok": True, "request_id": task.request_id, "state": state, **details}
+        reply = {"ok": True, "request_id": task.request_id, "state": state, "camera_source": task.camera_source, **details}
         self.receipts[task.request_id] = reply
         self.receipts.move_to_end(task.request_id)
         if len(self.receipts) > 4096:
@@ -198,9 +204,11 @@ class LightNavNavigation:
                   **task.context, **{k: v for k, v in reply.items() if k != "ok"})
         return reply.copy()
 
-    def navigate(self, instruction, **context):
+    def navigate(self, instruction, *, camera_source="phone", **context):
         if not isinstance(instruction, str) or not 0 < len(instruction.strip()) <= 2000:
             return {"ok": False, "reason": "invalid_instruction"}
+        if not isinstance(camera_source, str) or camera_source not in NAVIGATION_CAMERAS:
+            return {"ok": False, "reason": "invalid_camera_source"}
         with self.motion, self.ready:
             if self.unconfirmed_task is not None:
                 return {"ok": False, "reason": "stop_unconfirmed"}
@@ -213,7 +221,9 @@ class LightNavNavigation:
             if "task_id" in context:
                 context["source_task_id"] = context["task_id"]
             context.update(task_started_at_ns=time.time_ns(), task_id=request_id)
-            self.task = _Task(request_id, instruction.strip(), context)
+            self.camera_source = camera_source
+            self.task = _Task(request_id, instruction.strip(), camera_source, context)
+            self.inference_phase = "connecting"
             self.frame = None
             self.ready.notify_all()
             return self._record(self.task, "waiting_frame", accepted=True)
@@ -227,10 +237,12 @@ class LightNavNavigation:
 
     def status(self):
         with self.ready:
-            return {"ok": True, "camera_source": "phone", "execution_mode": "lidar_closed_loop",
+            return {"ok": True, "camera_source": self.camera_source, "execution_mode": "lidar_closed_loop",
+                    "inference_phase": self.inference_phase if self.task else "idle",
                     "active_request_id": self.task.request_id if self.task else None,
                     "submitted_request_id": self.curve.request_id if self.curve else None,
-                    "latest_capture_stamp_ns": self.last_frame_ns, "latest_prediction": self.latest_prediction.copy(), "tracker": self.last_status.copy()}
+                    "latest_capture_stamp_ns": self.last_frame_ns[self.camera_source],
+                    "latest_prediction": self.latest_prediction.copy(), "tracker": self.last_status.copy()}
 
     def set_manual_blocked(self, blocked):
         with self.ready:
@@ -309,6 +321,8 @@ class LightNavNavigation:
 
     def _next_frame(self, task, earliest):
         with self.ready:
+            if self.task is task:
+                self.inference_phase = "waiting_frame"
             while not self.closed and self.task is task:
                 wait = earliest - time.monotonic()
                 lower_bound = self.odom_history_start_ns
@@ -318,6 +332,7 @@ class LightNavNavigation:
                 if eligible and wait <= 0:
                     selected = self.frame
                     self.frame = None
+                    self.inference_phase = "predicting"
                     return selected
                 self.ready.wait(timeout=wait if eligible else None)
         return None
@@ -340,7 +355,8 @@ class LightNavNavigation:
             return "model_stop"
 
     def _episode(self, task):
-        with self.session_factory() as session:
+        camera_model = NAVIGATION_CAMERAS[task.camera_source]
+        with self.session_factory(camera=camera_model) as session:
             seq = 0
             next_tick = 0.0
             while True:
@@ -352,6 +368,7 @@ class LightNavNavigation:
                 sent_ns = time.time_ns()
                 next_tick = time.monotonic() + session.waypoint_dt_s
                 record = dict(task.context, request_id=task.request_id, seq=seq, inference_sequence=seq,
+                              camera_source=task.camera_source, camera_model=camera_model,
                               instruction=task.instruction, capture_stamp_ns=capture, sent_ns=sent_ns,
                               pointing=None, visible=None, stop=None, waypoints=[], frame_timing=frame_timing)
                 try:
@@ -362,7 +379,7 @@ class LightNavNavigation:
                     record["outcome"] = self._commit(task, seq, capture, prediction)
                     with self.ready:
                         if record["outcome"] != "discarded":
-                            self.latest_prediction = {k: record[k] for k in ("request_id", "seq", "stop",
+                            self.latest_prediction = {k: record[k] for k in ("request_id", "seq", "stop", "camera_source",
                                                       "capture_stamp_ns", "waypoint_dt_s", "waypoints")}
                 except ModelReplyError as exc:
                     record.update(outcome="prediction_failed", error=str(exc))

@@ -138,8 +138,8 @@ class RobotRuntime:
             result["robot"] = results[-1]
         return result, images
 
-    async def navigate(self, instruction):
-        return await self._dispatch_motion("lightnav_navigate", instruction=instruction)
+    async def navigate(self, instruction, source="phone"):
+        return await self._dispatch_motion("lightnav_navigate", instruction=instruction, camera_source=source)
 
     async def netnav_submit(self, instruction, *, call_id=None, preview=False):
         return await self._dispatch_motion("netnav_preview" if preview else "lightnav_navigate",

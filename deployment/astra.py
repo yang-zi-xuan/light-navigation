@@ -397,7 +397,7 @@ def parser():
     lightnav = commands.add_parser("lightnav", help="open a terminal session for direct LightNav navigation")
     lightnav.add_argument("--preview", action="store_true", help="infer and track on private motorless topics")
     lightnav.add_argument("--source", choices=("phone", "insta360", "insta360_video"),
-                          help="preview camera; Insta360 returns model output in image view only")
+                          help="navigation camera (default: phone); insta360 uses stitched panoramic video")
     lightnav.add_argument("--rounds", type=int, help="number of preview inferences")
     lightnav.add_argument("--instruction", help="non-interactive preview instruction")
     lightnav.add_argument("--output", type=Path, help="preview archive root")
@@ -481,6 +481,7 @@ def main(argv=None):
         elif args.command == "mcp":
             launch_tool(setup, args.server)
         elif args.command == "lightnav":
+            source = "insta360" if args.source == "insta360_video" else args.source
             if args.preview:
                 env = tools_env(setup)
                 env["CYCLONEDDS_URI"] = "file://" + setup.dds_config
@@ -490,15 +491,16 @@ def main(argv=None):
                     raise ValueError("Build this release with ./astra build before preview")
                 argsv = []
                 for flag, value in (("--rounds", args.rounds), ("--instruction", args.instruction),
-                                    ("--output", args.output), ("--source", args.source)):
+                                    ("--output", args.output), ("--source", source)):
                     if value is not None:
                         argsv.extend([flag, str(value)])
                 exec_enrolled("navigation", ["/bin/bash", "-c",
                               'set -e; source /opt/ros/foxy/setup.bash; source "$2"; source "$1"; shift 2; exec "$@"', "astra",
                               setup.dds_setup, overlay, setup.ros_python, "-m", "agent_harness.lightnav_preview", *argsv], env)
-            if any(value is not None for value in (args.rounds, args.instruction, args.output, args.source)):
-                raise ValueError("--source, --rounds, --instruction and --output require --preview")
-            launch_tool(setup, "lightnav")
+            elif any(value is not None for value in (args.rounds, args.instruction, args.output)):
+                raise ValueError("--rounds, --instruction and --output require --preview")
+            else:
+                launch_tool(setup, "lightnav", ["--source", source] if source else [])
         elif args.command == "realtime":
             launch_realtime(setup, args)
         elif args.command == "_service":

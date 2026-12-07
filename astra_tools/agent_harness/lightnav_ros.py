@@ -1,7 +1,9 @@
 """ROS transport for chronological LightNav tracks, cancellation and acknowledgements."""
 from collections import OrderedDict
+import io
 import json
 import threading
+import time
 import uuid
 
 from .decision_journal import default_log_dir, safe_emit
@@ -14,6 +16,33 @@ def image_capture_stamp(frame):
     if frame.get("source") == "zmq":
         capture = frame.get("capture_time_ns") if frame.get("clock") == "unix_time" else None
     return capture if type(capture) is int and capture > 0 else None
+
+
+def panorama_frame(message, received_ns=None):
+    """Read the driver's body-forward stitched JPEG without decoding or resampling it."""
+    from PIL import Image, UnidentifiedImageError
+
+    received = time.monotonic_ns() if received_ns is None else received_ns
+    if message.header.frame_id != "insta360_panorama_optical":
+        raise ValueError("expected a stitched Insta360 panorama")
+    stamp = message.header.stamp
+    capture = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+    if capture <= 0:
+        raise ValueError("missing Insta360 G1 SDK ingress timestamp")
+    jpeg = bytes(message.data)
+    if not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9"):
+        raise ValueError("invalid Insta360 JPEG")
+    try:
+        with Image.open(io.BytesIO(jpeg)) as image:
+            width, height = image.size
+            if image.format != "JPEG" or width != 2 * height:
+                raise ValueError("expected a 2:1 equirectangular JPEG")
+    except (UnidentifiedImageError, OSError, SyntaxError) as exc:
+        raise ValueError("invalid Insta360 JPEG") from exc
+    timing = dict(state="g1_sdk_ingress", stamp_basis="g1_sdk_ingress", header_stamp_ns=capture,
+                  frame_id=message.header.frame_id, width=width, height=height,
+                  projection="equirectangular", center_bearing_body_rad=0.0)
+    return received, jpeg, capture, timing
 
 
 class PhoneFrameJoin:
@@ -142,26 +171,28 @@ class LightNavRosBridge:
         self._manual_thread.start()
 
 
-    def add_frame(self, source, stamp_ns, jpeg, capture_stamp_ns=None):
+    def add_frame(self, source, stamp_ns, jpeg, capture_stamp_ns=None, frame_timing=None):
         if source == "phone":
-            self._deliver_frame(self.frame_join.image(stamp_ns, capture_stamp_ns, jpeg))
+            self._deliver_frame(source, self.frame_join.image(stamp_ns, capture_stamp_ns, jpeg))
+        elif source == "insta360":
+            self._deliver_frame(source, (stamp_ns, jpeg, capture_stamp_ns, frame_timing))
 
-    def _deliver_frame(self, matched):
+    def _deliver_frame(self, source, matched):
         if matched is not None:
-            self.navigation.add_frame("phone", *matched)
+            self.navigation.add_frame(source, *matched)
             if self.shadow is not None:
-                self.shadow.navigation.add_frame("phone", *matched)
+                self.shadow.navigation.add_frame(source, *matched)
 
     def on_frame_timing(self, message):
         try:
             item = json.loads(message.data)
         except (ValueError, TypeError):
             return
-        self._deliver_frame(self.frame_join.timing(item))
+        self._deliver_frame("phone", self.frame_join.timing(item))
 
     def archive_round(self, record, jpeg):
         timing = record.get("frame_timing") or {}
-        self.archive(dict(record, camera_source="phone", frame_timing=timing,
+        self.archive(dict(record, frame_timing=timing,
                           clock_source=timing.get("state") or "unverified_ros_image_header"), jpeg)
 
     def on_tracker_status(self, message):
@@ -285,20 +316,27 @@ class LightNavRosBridge:
                 self.shadow = LightNavRosBridge(self.node, preview=True, archive=self.archive)
             return self.shadow.request(dict(payload, op="lightnav_navigate"))
         if operation == "lightnav_status":
-            if self.shadow and self.shadow.motion_owner == owner:
-                return dict(self.shadow.navigation.status(), preview=True, frame_sync=self.frame_join.status())
-            return dict(self.navigation.status(), frame_sync=self.frame_join.status())
+            target = self.shadow if self.shadow and self.shadow.motion_owner == owner else self
+            status = target.navigation.status()
+            if target.preview:
+                status["preview"] = True
+            if status["camera_source"] == "phone":
+                status["frame_sync"] = self.frame_join.status()
+            else:
+                status["frame_sync"] = {"stamp_basis": "g1_sdk_ingress",
+                                        "last_ingress_ns": status["latest_capture_stamp_ns"]}
+            return status
         if not isinstance(owner, str) or not owner:
             return {"ok": False, "error": "session_owner_missing"}
         if operation == "lightnav_navigate":
-            if payload.keys() - {"owner_id","op","task_id","source","call_id","task_started_at_ns","instruction"}:
+            if payload.keys() - {"owner_id","op","task_id","source","call_id","task_started_at_ns","instruction","camera_source"}:
                 return {"ok": False, "reason": "invalid_arguments"}
             if owner in self.closed_owners:
                 return {"ok": False, "reason": "session_closed"}
             if not self.preview and not self.cancel.service_is_ready():
                 return {"ok": False, "reason": "motion_executor_unavailable"}
             context = {key: payload[key] for key in ("task_id","task_started_at_ns","source","call_id") if key in payload}
-            result = self.navigation.navigate(payload.get("instruction"), **context)
+            result = self.navigation.navigate(payload.get("instruction"), camera_source=payload.get("camera_source", "phone"), **context)
             request_id = result.get("request_id")
             if result.get("accepted"):
                 self.motion_owner = owner
