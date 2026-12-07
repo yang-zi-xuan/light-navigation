@@ -175,6 +175,7 @@ class Insta360CliTests(unittest.TestCase):
             self.assertEqual(session.source, "insta360_video")
             return 0
         with patch("agent_harness.realtime._read_key", return_value="test"), patch("agent_harness.realtime._run", run):
+            self.assertEqual(main([]), 0)
             self.assertEqual(main(["--source", "insta360"]), 0)
 
 
@@ -183,7 +184,7 @@ class Insta360RealtimeTests(unittest.IsolatedAsyncioTestCase):
         socket, video = Socket(), Video()
         video.current["insta360_video"] = frame("insta360_video", 281, b"native live JPEG")
         shutdown = asyncio.Event()
-        session = Session(socket, Runtime(), Audio(socket), video, source="insta360",
+        session = Session(socket, Runtime(), Audio(socket), video,
                           sources=("phone", "insta360", "insta360_video"), video_interval=.015)
         task = asyncio.create_task(session.run(shutdown))
         try:
@@ -203,7 +204,7 @@ class Insta360RealtimeTests(unittest.IsolatedAsyncioTestCase):
         video.current["insta360"] = frame("insta360", 201, b"still",
                                          projection="equirectangular", bearing_frame="camera")
         shutdown = asyncio.Event()
-        session = Session(socket, runtime, Audio(socket), video,
+        session = Session(socket, runtime, Audio(socket), video, source="phone",
                           sources=("phone", "insta360", "insta360_video"), video_interval=.02)
         task = asyncio.create_task(session.run(shutdown))
         try:
@@ -238,7 +239,7 @@ class Pocket3RealtimeTests(unittest.IsolatedAsyncioTestCase):
         runtime = Runtime()
         video = Video()
         shutdown = asyncio.Event()
-        session = Session(socket, runtime, Audio(socket), video, sources=("phone", "pocket3", "pocket3_hd"),
+        session = Session(socket, runtime, Audio(socket), video, source="phone", sources=("phone", "pocket3", "pocket3_hd"),
                           video_interval=.015)
         task = asyncio.create_task(session.run(shutdown))
         try:
@@ -284,7 +285,7 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         self.shutdown = asyncio.Event()
         self.session = Session(
             self.socket, self.runtime, self.audio, self.video, sources=("phone", "pocket4"),
-            video_interval=.015,
+            source="phone", video_interval=.015,
         )
         task = asyncio.create_task(self.session.run(self.shutdown))
         self.addCleanup(self.shutdown.set)

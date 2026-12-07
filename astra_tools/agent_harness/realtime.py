@@ -33,6 +33,7 @@ from .realtime_video import VideoWorker
 ENDPOINT = "wss://openspeech.bytedance.com/api/v3/realtime"
 MODEL = "1.3.0.0"
 DEFAULT_VOICE = "zh_female_vv_jupiter_bigtts"
+DEFAULT_VIDEO_SOURCE = "insta360"
 VIDEO_INTERVAL = 0.5
 VIDEO_TRANSCRIPT_GRACE = 2.0
 INSTRUCTIONS = (
@@ -211,7 +212,7 @@ class Session:
     """Own frame IDs, tool invocation state and one audio/video WebSocket."""
 
     def __init__(self, websocket, runtime, audio, video, *, sources,
-                 source="phone", voice=DEFAULT_VOICE, video_interval=VIDEO_INTERVAL,
+                 source=DEFAULT_VIDEO_SOURCE, voice=DEFAULT_VOICE, video_interval=VIDEO_INTERVAL,
                  observe_only=False,
                  waypoints_only=False):
         self.websocket = websocket
@@ -740,7 +741,7 @@ def main(argv=None):
     sources = _available_sources()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api-key-file", type=Path, default=_default_key_file())
-    parser.add_argument("--source", choices=sources, default="phone",
+    parser.add_argument("--source", choices=sources, default=DEFAULT_VIDEO_SOURCE,
                         help="通话的初始持续视频源。insta360 使用 Insta360 视频采集。")
     parser.add_argument("--voice", default=DEFAULT_VOICE)
     mode = parser.add_mutually_exclusive_group()

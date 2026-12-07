@@ -457,6 +457,12 @@ class AstraDeploymentTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in execute.call_args_list], ["realtime-audio", "background"])
 
     def test_realtime_uses_voice_socket_and_configured_key_path(self):
+        setup = config.new_deployment("old-g1", voice=True)
+        for flags in ([], ["--source", "phone"]):
+            with self.subTest(flags=flags), patch.object(astra, "active", return_value=True), \
+                 patch.object(astra, "exec_enrolled") as execute:
+                astra.launch_realtime(setup, astra.parser().parse_args(["realtime", *flags]))
+                self.assertEqual(execute.call_args.args[1], [setup.mcp_python, "-m", "agent_harness.realtime", *flags])
         for camera, profile in (("pocket3", "sensors_codex.yaml"), ("pocket4", "sensors_phone_pocket4.yaml")):
             with self.subTest(camera=camera):
                 setup = config.new_deployment("old-g1", voice=True, doubao_api_key_file="private-key", **{camera: True})

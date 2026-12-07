@@ -430,7 +430,9 @@ def launch_realtime(setup, args):
     if packages.is_dir():
         env["PYTHONPATH"] = os.pathsep.join((str(packages), env["PYTHONPATH"]))
     env["ASTRA_CPU_ENROLL"] = str(ROOT / "operations/cpu_scheduler/enroll.sh")
-    arguments = [setup.mcp_python, "-m", "agent_harness.realtime", "--source", args.source]
+    arguments = [setup.mcp_python, "-m", "agent_harness.realtime"]
+    if args.source is not None:
+        arguments.extend(["--source", args.source])
     key_file = args.api_key_file or setup.doubao_api_key_file
     if key_file:
         arguments.extend(["--api-key-file", key_file])
@@ -513,7 +515,8 @@ def parser():
     lightnav.add_argument("--instruction", help="non-interactive preview instruction")
     lightnav.add_argument("--output", type=Path, help="preview archive root")
     realtime = commands.add_parser("realtime", help="open a Doubao audio, video and navigation session")
-    realtime.add_argument("--source", default="phone", choices=("phone", "pocket3", "pocket4", "insta360"))
+    realtime.add_argument("--source", choices=("phone", "pocket3", "pocket4", "insta360"),
+                          help="initial call camera (default: Insta360 panorama video)")
     realtime.add_argument("--api-key-file", type=Path)
     realtime.add_argument("--voice", help="Doubao voice ID")
     realtime_mode = realtime.add_mutually_exclusive_group()
