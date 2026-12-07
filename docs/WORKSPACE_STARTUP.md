@@ -80,9 +80,9 @@ JSONL 日志由后台线程写入。用 `call_id` 关联工具调用和桥接回
 | 语音预览 LightNav 航点 | `./astra realtime --waypoints-only` |
 | 开启普通通话和云台控制 | `./astra realtime` |
 
-启动实时通话后，对着 G1 麦克风说话。通话持续上传当前选中的一路，默认使用手机，也可以从 `--source pocket3`、`--source pocket4` 或 `--source insta360` 开始。说「切到影石」「切到 Pocket 3」或「切回手机」可以切换画面。两种 Pocket 共用 `pocket_video` 和 `pocket_set_view`。云台工具支持绝对角和相对角，回传设备已接收的目标及最新读数。
+启动实时通话后，对着 G1 麦克风说话。`./astra realtime` 默认上传 Insta360 的实时全景画面。也可以用 `--source phone`、`--source pocket3` 或 `--source pocket4` 指定起始画面。说「切到影石」「切到 Pocket 3」或「切回手机」可以切换画面。两种 Pocket 共用 `pocket_video` 和 `pocket_set_view`。云台工具支持绝对角和相对角，回传设备已接收的目标及最新读数。
 
-豆包通过 `netnav_submit(instruction)` 提交一次完整任务。行走使用更新的胸前手机图；通话观察可独立切换到 Pocket 或 Insta360。
+豆包通过 `netnav_submit(instruction)` 提交一次完整任务。语音行走和航点预览默认用 Insta360 的最新全景视频帧。先运行 `./astra insta360 video start` 开启全景采集。通话观看的手机、Pocket 或 Insta360 画面可独立切换。
 
 ## 闭环执行、预览和停止
 

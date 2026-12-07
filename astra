@@ -4,4 +4,8 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 if [[ -L "$root/.runtime/active-release" ]]; then
     root="$(cd -- "$root/.runtime/active-release" && pwd -P)"
 fi
-exec "${ASTRA_SYSTEM_PYTHON:-/usr/bin/python3}" "$root/deployment/astra.py" "$@"
+cli="$root/deployment/astra.py"
+if [[ "${1:-}" == realtime && -f "$root/.runtime/realtime-python/realtime-cli.py" ]]; then
+    cli="$root/.runtime/realtime-python/realtime-cli.py"
+fi
+exec "${ASTRA_SYSTEM_PYTHON:-/usr/bin/python3}" "$cli" "$@"

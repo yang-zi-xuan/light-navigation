@@ -10,6 +10,7 @@ import sys
 import uuid
 
 from .codex_runtime import RobotRuntime
+from .navigation_notices import END_MESSAGES, TaskNotices
 
 
 HELP = (
@@ -18,15 +19,6 @@ HELP = (
     "/watch [请求ID] 跟踪进度，/stop 停止本会话，/exit 退出。任务结束时自动提示。"
 )
 CAMERAS = {"phone": "胸前手机", "insta360": "Insta360 全景"}
-END_MESSAGES = {
-    "completed": "任务已完成，LightNav 已请求停车，执行器已确认停止",
-    "stopped": "任务已停止",
-    "superseded": "任务已被新指令替换",
-    "interrupted": "任务已中断",
-    "execution_failed": "任务执行失败",
-    "prediction_failed": "任务推理失败",
-    "stop_unconfirmed": "任务停车未确认",
-}
 
 
 def show(output, label, receipt):
@@ -43,56 +35,6 @@ async def next_line(read_line, shutdown):
         line.cancel()
         ending.cancel()
         await asyncio.gather(line, ending, return_exceptions=True)
-
-
-class TaskNotices:
-    def __init__(self, runtime, output):
-        self.runtime = runtime
-        self.output = output
-        self.pending = {}
-        self.waiting_localization = set()
-        self.worker = None
-
-    def track(self, request_id, instruction):
-        self.pending[request_id] = instruction
-        if self.worker is None or self.worker.done():
-            self.worker = asyncio.create_task(self.poll())
-
-    def observe(self, request_id, receipt):
-        if request_id not in self.pending:
-            return
-        if receipt.get("ok") and receipt.get("request_id") == request_id:
-            state = receipt.get("state")
-            if state == "waiting_localization" and request_id not in self.waiting_localization:
-                self.waiting_localization.add(request_id)
-                source = {"lidar": "雷达定位", "body": "机身里程计"}.get(receipt.get("odometry_source"), "定位")
-                self.output(f"等待{source}恢复，已保留任务 · {self.pending[request_id]}（请求 {request_id}）")
-            elif state == "tracking" and request_id in self.waiting_localization:
-                self.waiting_localization.remove(request_id)
-                self.output(f"定位已恢复，已接入新轨迹 · {self.pending[request_id]}（请求 {request_id}）")
-            message = END_MESSAGES.get(state)
-            if state == "stopped" and receipt.get("reason") == "manual_takeover":
-                message = "任务已停止，手柄已接管"
-        elif receipt.get("error") == "request_id_unknown":
-            message = "已无法查询此任务的最终状态"
-        else:
-            return
-        if message:
-            self.waiting_localization.discard(request_id)
-            instruction = self.pending.pop(request_id)
-            self.output(f"{message} · {instruction}（请求 {request_id}）")
-
-    async def poll(self):
-        while self.pending:
-            await asyncio.sleep(0.5)
-            for request_id in tuple(self.pending):
-                receipt = await self.runtime.query(request_id, quiet=True)
-                self.observe(request_id, receipt)
-
-    async def close(self):
-        if self.worker is not None:
-            self.worker.cancel()
-            await asyncio.gather(self.worker, return_exceptions=True)
 
 
 async def watch_request(runtime, request_id, output, shutdown, notices):

@@ -361,7 +361,7 @@ class LightNavRosBridge:
                 if self.shadow:
                     return self.shadow.request(payload)
                 return {"ok": False, "error": "request_id_unknown"}
-            return self.navigation.query(request_id)
+            return self.navigation.query(request_id, quiet=payload.get("quiet") is True)
         if operation == "lightnav_stop":
             if payload.get("close_session") is True:
                 self.closed_owners[owner] = None

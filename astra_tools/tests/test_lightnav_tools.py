@@ -85,8 +85,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["accepted"])
         sent = request.call_args.args[0]
         self.assertEqual((sent["op"],sent["instruction"],sent["call_id"]),("lightnav_navigate","full route","tool1"))
+        self.assertEqual(sent["camera_source"], "insta360")
         await runtime.netnav_submit("full route", preview=True)
         self.assertEqual(request.call_args.args[0]["op"],"netnav_preview")
+        self.assertEqual(request.call_args.args[0]["camera_source"], "insta360")
         await runtime.close(cancel=False)
 
     async def test_submission_preserves_both_caller_and_selected_camera(self):
@@ -152,6 +154,9 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(result["accepted"])
         result = self.bridge.request({"op": "lightnav_query", "owner_id": "owner1", "request_id": "second"})
         self.assertEqual(result["error"], "request_id_unknown")
+        self.bridge.navigation.query.assert_not_called()
+        self.bridge.request({"op": "lightnav_query", "owner_id": "owner1", "request_id": "first", "quiet": True})
+        self.bridge.navigation.query.assert_called_once_with("first", quiet=True)
         result = self.bridge.request({"op": "lightnav_stop", "owner_id": "owner1", "reason": "closed"})
         self.assertFalse(result["cancelled"])
         self.bridge.navigation.stop.assert_not_called()

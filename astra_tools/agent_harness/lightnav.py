@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import ipaddress
 import json
@@ -17,11 +17,13 @@ import uuid
 from urllib.parse import urlsplit
 
 from .decision_journal import safe_emit
+from .navigation_notices import notice_condition
 
 
 HORIZON = 10
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 TRACKER_HEARTBEAT_S = 0.1
+NOTICE_HISTORY_LIMIT = 32
 NAVIGATION_CAMERAS = {"phone": "pinhole", "insta360": "panorama"}
 ODOMETRY_SOURCES = ("lidar", "body")
 
@@ -242,6 +244,7 @@ class LightNavNavigation:
         self.curve = None
         self.last_status = {}
         self.receipts = OrderedDict()
+        self.notice_history = {}
         self.latest_prediction = {}
         self.unconfirmed_task = None
         self.generation = 0
@@ -274,13 +277,38 @@ class LightNavNavigation:
             self.ready.notify_all()
             return True
 
+    def _remember_notice(self, receipt):
+        condition = notice_condition(receipt)
+        if condition is None:
+            return
+        request_id = receipt["request_id"]
+        events = self.notice_history.get(request_id)
+        reason = receipt.get("reason")
+        if isinstance(reason, str):
+            reason = reason[:256]
+        if events is None:
+            if condition == "tracking":
+                return
+            events = self.notice_history[request_id] = deque(maxlen=NOTICE_HISTORY_LIMIT)
+        else:
+            previous = events[-1]
+            if notice_condition(previous) == condition and (condition == "tracking" or previous.get("reason") == reason):
+                return
+        event = {"id": events[-1]["id"] + 1 if events else 1,
+                 "state": receipt["state"], "odometry_source": receipt["odometry_source"]}
+        if reason:
+            event["reason"] = reason
+        events.append(event)
+
     def _record(self, task, state, **details):
         reply = {"ok": True, "request_id": task.request_id, "state": state, "camera_source": task.camera_source,
                  "odometry_source": self.active_odometry_source, **details}
         self.receipts[task.request_id] = reply
         self.receipts.move_to_end(task.request_id)
+        self._remember_notice(reply)
         if len(self.receipts) > 4096:
-            self.receipts.popitem(last=False)
+            expired, _ = self.receipts.popitem(last=False)
+            self.notice_history.pop(expired, None)
         safe_emit(self.journal, "lightnav.request.state", archive_model="lightnav",
                   **task.context, **{k: v for k, v in reply.items() if k != "ok"})
         return reply.copy()
@@ -311,9 +339,14 @@ class LightNavNavigation:
             self.ready.notify_all()
             return self._record(self.task, self.inference_phase, accepted=True)
 
-    def query(self, request_id):
+    def query(self, request_id, *, quiet=False):
         with self.ready:
-            reply = self.receipts.get(request_id, {"ok": False, "error": "request_id_unknown"}).copy()
+            latest = self.receipts.get(request_id)
+            if latest is None:
+                return {"ok": False, "error": "request_id_unknown"}
+            reply = latest.copy()
+            if quiet:
+                reply["notice_events"] = [event.copy() for event in self.notice_history.get(request_id, ())]
             if self.latest_prediction.get("request_id") == request_id:
                 reply["prediction"] = self.latest_prediction.copy()
             return reply
@@ -433,6 +466,9 @@ class LightNavNavigation:
             if (status.get("request_id") == task.request_id and self.curve is not None
                     and status.get("trajectory_sequence") == self.curve.sequence):
                 receipt = self.receipts[task.request_id]
+                # An old path can still send healthy heartbeats after a later round failed.
+                if receipt.get("sequence", 0) > self.curve.inference_sequence:
+                    return
                 if receipt.get("reason") == reason and receipt.get("sequence") == self.curve.inference_sequence:
                     return
                 if reason in {"trajectory_accepted", "trajectory_replaced", "trajectory_exhausted"}:
@@ -482,10 +518,13 @@ class LightNavNavigation:
             with self.ready:
                 if self.task is not task or self.blocked or self.closed:
                     return "discarded"
-                if (not self.localization_ready or revision != self.localization_revision_ns
-                        or capture < self.odom_history_start_ns):
+                if not self.localization_ready or revision != self.localization_revision_ns:
+                    return "discarded_localization"
+                if capture < self.odom_history_start_ns:
+                    self._record(task, "waiting_trajectory", sequence=seq, reason="capture_outside_history")
                     return "discarded_localization"
                 if revision and capture > self.odom_history_end_ns:
+                    self._record(task, "waiting_trajectory", sequence=seq, reason="capture_pose_unavailable")
                     return "discarded_unbracketed_capture"
                 if not prediction.stop:
                     self.generation += 1
@@ -587,7 +626,7 @@ class LightNavNavigation:
                 with self.ready:
                     if self.task is task and self.localization_ready and self.localization_revision_ns == revision:
                         self.inference_phase = "reconnecting"
-                        self._record(task, "waiting_frame", reason="inference_timeout")
+                        self._record(task, "waiting_frame", sequence=task.inference_sequence, reason="inference_timeout")
                         self.ready.wait_for(lambda: self.closed or self.task is not task
                                            or self.localization_revision_ns != revision, timeout=0.5)
             except Exception as exc:

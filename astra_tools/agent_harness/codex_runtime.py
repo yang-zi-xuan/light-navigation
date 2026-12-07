@@ -143,7 +143,7 @@ class RobotRuntime:
 
     async def netnav_submit(self, instruction, *, call_id=None, preview=False):
         return await self._dispatch_motion("netnav_preview" if preview else "lightnav_navigate",
-                                           instruction=instruction, call_id=call_id)
+                                           instruction=instruction, camera_source="insta360", call_id=call_id)
 
     async def _dispatch_motion(self, operation, *, call_id=None, **arguments):
         payload = {"op": operation, "owner_id": self.owner, **arguments}
