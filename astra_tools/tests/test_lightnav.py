@@ -73,9 +73,12 @@ class NativeTests(unittest.TestCase):
     def test_one_login_and_reset_then_distinct_next_with_exact_jpeg(self):
         connection = Mock()
         requests = []
+        sent_at_receive = []
         connection.send.side_effect = lambda text: requests.append(json.loads(text))
         def recv(**_kwargs):
-            action, data = requests[-1]["action"], requests[-1]["data"]
+            request = requests[len(sent_at_receive)]
+            sent_at_receive.append(len(requests))
+            action, data = request["action"], request["data"]
             result = {"rc": 0}
             if action == "login":
                 result.update(horizon=10, waypoint_dt_s=.1, task="vlnce")
@@ -93,14 +96,61 @@ class NativeTests(unittest.TestCase):
                     self.assertEqual(result.response_metadata["pointing"], {"opos_px":[3,4]})
                     self.assertEqual(result.waypoints[0],Pose2D(.1,.2,.3))
         self.assertEqual([r["action"] for r in requests],["login","reset","next","next","next"])
+        self.assertEqual(sent_at_receive, [2, 2, 3, 4, 5])
         self.assertEqual(requests[1]["data"], {"camera":"pinhole"})
         self.assertEqual([base64.b64decode(r["data"]["image"]) for r in requests[2:]], [b"\1",b"\2",b"\3"])
         self.assertTrue(all(r["data"]["instruction"] == "full route" for r in requests[2:]))
         connection.close.assert_called_once()
 
+    def test_setup_rejects_bad_login_or_reset_and_closes_the_connection(self):
+        login = {"action": "login", "data": {"rc": 0, "task": "vlnce", "horizon": 10, "waypoint_dt_s": .1}}
+        reset = {"action": "reset", "data": {"rc": 0}}
+        cases = (
+            ([reset, login], RuntimeError, "envelope"),
+            ([dict(login, data=dict(login["data"], horizon=8)), reset], ValueError, "episode parameters"),
+            ([dict(login, data={"rc": 3}), reset], RuntimeError, "login returned rc=3"),
+            ([login, login], RuntimeError, "envelope"),
+            ([login, dict(reset, data={"rc": 2})], RuntimeError, "reset returned rc=2"),
+            ([login, TimeoutError("reset timed out")], TimeoutError, "reset timed out"),
+        )
+        for replies, error, message in cases:
+            with self.subTest(message=message), patch("socket.create_connection") as open_socket:
+                open_socket.return_value.getpeername.return_value = ("127.0.0.1", 18050)
+                ws = Mock()
+                ws.recv.side_effect = [json.dumps(r) if isinstance(r, dict) else r for r in replies]
+                session = LightNavSession(url="ws://127.0.0.1:18050", connector=Mock(return_value=ws))
+                with self.assertRaisesRegex(error, message):
+                    with session:
+                        self.fail("an invalid episode became ready")
+                self.assertEqual([json.loads(c.args[0])["action"] for c in ws.send.call_args_list], ["login", "reset"])
+                ws.close.assert_called_once()
+                self.assertIsNone(session.connection)
+
+    def test_cancellation_during_reset_rejects_its_buffered_ack(self):
+        with patch("socket.create_connection") as open_socket:
+            open_socket.return_value.getpeername.return_value = ("127.0.0.1", 18050)
+            ws = Mock()
+            session = LightNavSession(url="ws://127.0.0.1:18050", connector=Mock(return_value=ws))
+
+            def reply(**kwargs):
+                if ws.recv.call_count == 1:
+                    return json.dumps({"action": "login", "data": {"rc": 0, "task": "vlnce", "horizon": 10,
+                                                                   "waypoint_dt_s": .1}})
+                session.interrupt()
+                return json.dumps({"action": "reset", "data": {"rc": 0}})
+
+            ws.recv.side_effect = reply
+            with self.assertRaises(InterruptedError):
+                with session:
+                    self.fail("a cancelled episode became ready")
+            self.assertEqual(ws.send.call_count, 2)
+            open_socket.return_value.shutdown.assert_called_once()
+            ws.close.assert_called_once()
+
     def test_mismatched_sequence_is_a_session_failure(self):
         session=LightNavSession()
-        session._exchange=Mock(return_value={"seq":99})
+        session.connection=Mock()
+        session.connection.recv.return_value=json.dumps({"action":"next","data":{"rc":0,"seq":99}})
         with self.assertRaisesRegex(RuntimeError,"sequence"):
             session.predict("route",1,b"x")
 

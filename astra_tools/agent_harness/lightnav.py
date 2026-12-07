@@ -117,13 +117,17 @@ class LightNavSession:
             self.connection = connect(self.url, sock=sock, open_timeout=self.timeout,
                                       close_timeout=1, compression=None, max_size=MAX_REQUEST_BYTES,
                                       **self._tls_options())
-            login = self._exchange("login", {"clientId": "astra-navigation"})
+            # The server processes messages in order. Both setup requests can
+            # travel together while their acknowledgments are checked separately.
+            self._send("login", {"clientId": "astra-navigation"})
+            self._send("reset", {"camera": self.camera})
+            login = self._receive("login")
             self.horizon = login.get("horizon")
             self.waypoint_dt_s = login.get("waypoint_dt_s")
             if (login.get("task") != "vlnce" or self.horizon != HORIZON or
                     not _finite(self.waypoint_dt_s) or self.waypoint_dt_s <= 0):
                 raise ValueError("unsupported LightNav episode parameters")
-            self._exchange("reset", {"camera": self.camera})
+            self._receive("reset")
             return self
         except BaseException:
             try:
@@ -132,9 +136,15 @@ class LightNavSession:
                 sock.close()
             raise
 
-    def _exchange(self, action, data):
+    def _send(self, action, data):
+        if self.interrupted.is_set():
+            raise InterruptedError("LightNav episode invalidated")
         self.connection.send(json.dumps({"action": action, "data": data}, ensure_ascii=False, separators=(",", ":")))
+
+    def _receive(self, action, seq=None):
         raw = self.connection.recv(timeout=self.timeout)
+        if self.interrupted.is_set():
+            raise InterruptedError("LightNav episode invalidated")
         if not isinstance(raw, str):
             raise RuntimeError("LightNav returned a non-text reply")
         message = json.loads(raw)
@@ -144,7 +154,7 @@ class LightNavSession:
         if type(response.get("rc")) is not int:
             raise RuntimeError("missing LightNav reply code")
         if response["rc"] != 0:
-            if action == "next" and response.get("seq") == data.get("seq"):
+            if action == "next" and response.get("seq") == seq:
                 raise ModelReplyError("LightNav next returned rc={}".format(response["rc"]))
             raise RuntimeError("LightNav {} returned rc={}".format(action, response["rc"]))
         return response
@@ -152,8 +162,9 @@ class LightNavSession:
     def predict(self, instruction, seq, jpeg):
         if len(jpeg) * 4 // 3 + 8192 > MAX_REQUEST_BYTES:
             raise ModelReplyError("LightNav image too large")
-        response = self._exchange("next", {"seq": seq, "instruction": instruction,
-                                           "image": base64.b64encode(jpeg).decode("ascii")})
+        self._send("next", {"seq": seq, "instruction": instruction,
+                            "image": base64.b64encode(jpeg).decode("ascii")})
+        response = self._receive("next", seq)
         if type(response.get("seq")) is not int or response["seq"] != seq:
             raise RuntimeError("LightNav reply sequence mismatch")
         actions = response.get("actions")
