@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from agent_harness.lightnav import (LightNavNavigation, LightNavSession, ModelReplyError,
+from agent_harness.lightnav import (NOTICE_HISTORY_LIMIT, LightNavNavigation, LightNavSession, ModelReplyError,
                                     Pose2D, Prediction)
 
 
@@ -388,11 +388,63 @@ class SchedulerTests(unittest.TestCase):
         req=self.nav.navigate("go")["request_id"]
         self.frame(1,b"first");wait_for(lambda:self.curves)
         self.frame(2,b"invalid");wait_for(lambda:self.nav.query(req)["state"]=="waiting_trajectory")
+        self.nav.update_tracker_status(dict(request_id=req, trajectory_sequence=self.curves[0].sequence,
+                                            localization_revision_ns=1, reason="trajectory_accepted"))
+        self.assertEqual(self.nav.query(req)["reason"], "invalid")
         self.assertEqual(len(self.curves),1)
         self.assertFalse(self.stop_calls)
         self.frame(3,b"valid");wait_for(lambda:len(self.curves)==2)
         self.frame(4,b"disconnect");wait_for(lambda:self.nav.query(req)["state"]=="interrupted")
         self.assertEqual(len(self.stop_calls),1)
+
+    def test_quiet_query_replays_recovered_localization_even_after_replacement(self):
+        self.nav.journal = Mock()
+        request = self.nav.navigate("go")["request_id"]
+        self.frame(1, b"first")
+        wait_for(lambda: self.nav.query(request).get("prediction"))
+        self.heartbeat(2, False, 0, 0)
+        self.heartbeat(2, False, 0, 0)
+        self.heartbeat(2, True, 2, 20)
+        self.frame(5, b"new")
+        wait_for(lambda: self.nav.query(request).get("prediction"))
+        curve = self.curves[-1]
+        for reason in ("trajectory_accepted", "trajectory_replaced"):
+            self.nav.update_tracker_status(dict(request_id=request, trajectory_sequence=curve.sequence,
+                                                localization_revision_ns=2, reason=reason))
+
+        status = self.nav.query(request)
+        self.assertEqual(status["state"], "tracking")
+        self.assertIn("prediction", status)
+        self.assertNotIn("notice_events", status)
+        self.assertEqual(self.nav.query(request, quiet=True)["prediction"], status["prediction"])
+        new_request = self.nav.navigate("another")["request_id"]
+        old = self.nav.query(request, quiet=True)
+        self.assertEqual(old["state"], "superseded")
+        self.assertEqual(old["notice_events"], [
+            {"id": 1, "state": "waiting_localization", "reason": "localization_reset", "odometry_source": "lidar"},
+            {"id": 2, "state": "tracking", "reason": "trajectory_accepted", "odometry_source": "lidar"},
+        ])
+        self.assertEqual(self.nav.query(new_request, quiet=True)["notice_events"], [])
+        self.assertNotIn("notice_events", self.nav.query("unknown", quiet=True))
+        self.assertTrue(self.nav.journal.emit.called)
+        for call in self.nav.journal.emit.call_args_list:
+            self.assertNotIn("notice_events", call.kwargs)
+
+    def test_quiet_query_history_is_bounded_and_ids_survive_rollover(self):
+        request = self.nav.navigate("go")["request_id"]
+        self.frame(1, b"first")
+        wait_for(lambda: self.nav.query(request).get("prediction"))
+        status = dict(request_id=request, trajectory_sequence=self.curves[0].sequence, localization_revision_ns=1)
+        self.nav.update_tracker_status(dict(status, reason="trajectory_accepted"))
+        self.assertEqual(self.nav.query(request, quiet=True)["notice_events"], [])
+        for _ in range(NOTICE_HISTORY_LIMIT):
+            self.nav.update_tracker_status(dict(status, reason="capture_outside_history"))
+            self.nav.update_tracker_status(dict(status, reason="trajectory_replaced"))
+        events = self.nav.query(request, quiet=True)["notice_events"]
+        self.assertEqual([event["id"] for event in events],
+                         list(range(NOTICE_HISTORY_LIMIT + 1, NOTICE_HISTORY_LIMIT * 2 + 1)))
+        self.assertEqual(events[-2]["reason"], "capture_outside_history")
+        self.assertEqual(events[-1]["state"], "tracking")
 
     def test_pose_reset_discards_delayed_stop_and_replans_while_pose_catches_up(self):
         request = self.nav.navigate("through the door", camera_source="insta360")["request_id"]
@@ -433,10 +485,11 @@ class SchedulerTests(unittest.TestCase):
 
     def test_unbracketed_stop_expires_then_next_covered_frame_can_execute(self):
         self.heartbeat(2, True, 10, 20)
-        self.nav.navigate("walk")
+        request = self.nav.navigate("walk")["request_id"]
         self.frame(25, b"stop")
         wait_for(lambda: self.rounds)
         self.assertEqual(self.rounds[0][0]["outcome"], "discarded_unbracketed_capture")
+        self.assertEqual(self.nav.query(request, quiet=True)["notice_events"][0]["reason"], "capture_pose_unavailable")
         self.assertFalse(self.stop_calls)
         self.heartbeat(2, True, 10, 30)
         self.frame(29, b"valid")

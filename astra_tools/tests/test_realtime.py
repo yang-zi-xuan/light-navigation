@@ -1,8 +1,10 @@
 import asyncio
 import base64
+from contextlib import redirect_stderr
 import functools
 import hashlib
 from http import HTTPStatus
+import io
 import json
 import time
 import unittest
@@ -95,7 +97,7 @@ class Runtime:
 
     async def netnav_submit(self, instruction, **selected):
         self.submitted.append((instruction, selected))
-        return {"accepted": True, "request_id": str(len(self.submitted))}
+        return {"ok": True, "accepted": True, "request_id": str(len(self.submitted)), "state": "waiting_frame"}
 
     async def netnav_preview(self, instruction, **selected):
         self.previews.append((instruction, selected))
@@ -104,7 +106,7 @@ class Runtime:
         ]}
 
     async def query(self, request_id, quiet=False):
-        return self.finished.get(request_id, {"state": "tracking"})
+        return {"ok": True, "request_id": request_id, **self.finished.get(request_id, {"state": "tracking"})}
 
     async def stop(self, reason, *, close_session=False):
         self.stops.append(reason)
@@ -328,6 +330,76 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         self.socket.call("walk", "netnav_submit", instruction="walk to the door and stop")
         self.assertTrue((await self.socket.result("walk"))["accepted"])
         self.assertEqual(self.runtime.submitted,[("walk to the door and stop",{"call_id":"walk","preview":False})])
+
+    async def test_navigation_displays_wait_recovery_and_failure_while_voice_stays_live(self):
+        request_id = "voice-nav-1"
+        accepted = dict(ok=True, accepted=True, request_id=request_id, state="waiting_localization",
+                        odometry_source="lidar")
+        history = [dict(id=1, state="waiting_localization", odometry_source="lidar"),
+                   dict(id=2, state="tracking", odometry_source="lidar")]
+        query_started = asyncio.Event()
+        allow_receipts = asyncio.Event()
+        queries = []
+        receipts = iter((
+            {"state": "submitted"},
+            {"state": "interrupted", "reason": "episode_interrupted:ConnectionResetError"},
+        ))
+
+        async def query(task_id, *, quiet=False):
+            queries.append((task_id, quiet))
+            query_started.set()
+            await allow_receipts.wait()
+            return dict(next(receipts), ok=True, request_id=task_id, notice_events=history)
+
+        terminal = io.StringIO()
+
+        async def await_terminal_reason():
+            while "ConnectionResetError" not in terminal.getvalue():
+                await asyncio.sleep(.01)
+
+        with redirect_stderr(terminal), patch.object(self.runtime, "netnav_submit", return_value=accepted), \
+                patch.object(self.runtime, "query", side_effect=query):
+            self.socket.push("input_audio_buffer.committed")
+            self.socket.call("walk", "netnav_submit", instruction="走到门口")
+            self.assertEqual(await self.socket.result("walk"), accepted)
+            self.assertIn("等待雷达", terminal.getvalue())
+            await asyncio.wait_for(query_started.wait(), timeout=2)
+            self.socket.push("response.created", response={"id": "speech"})
+            self.socket.push("response.output_audio.delta", response_id="speech", delta="AAE=")
+            self.socket.call("status", "navigation_status")
+            self.assertTrue((await self.socket.result("status"))["ok"])
+            self.assertIn(("play", "speech", b"\x00\x01"), self.audio.playback)
+            allow_receipts.set()
+            await asyncio.wait_for(await_terminal_reason(), timeout=4)
+
+        lines = [line for line in terminal.getvalue().splitlines() if request_id in line]
+        self.assertEqual(sum("等待雷达" in line for line in lines), 1)
+        self.assertEqual(sum("已接入新轨迹" in line for line in lines), 1)
+        self.assertEqual(sum("中断" in line and "ConnectionResetError" in line for line in lines), 1)
+        self.assertEqual(queries, [(request_id, True)] * 2)
+        delivered = [item["call_id"] for _, event in self.socket.sent
+                     if event["type"] == "conversation.item.create" for item in event["items"]]
+        self.assertEqual(delivered, ["walk", "status"])
+
+    async def test_session_close_cancels_inflight_navigation_query(self):
+        started = asyncio.Event()
+        ended = asyncio.Event()
+
+        async def pending_query(request_id, *, quiet=False):
+            self.assertEqual((request_id, quiet), ("1", True))
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                ended.set()
+
+        with patch.object(self.runtime, "query", side_effect=pending_query):
+            self.socket.push("input_audio_buffer.committed")
+            self.socket.call("walk", "netnav_submit", instruction="到门口")
+            self.assertTrue((await self.socket.result("walk"))["accepted"])
+            await asyncio.wait_for(started.wait(), timeout=2)
+            self.shutdown.set()
+            await asyncio.wait_for(ended.wait(), timeout=2)
 
     async def test_switch_rate_and_view_only_pocket(self):
         await self.socket.wait_for(lambda event: event["type"] == "input_image_buffer.append")

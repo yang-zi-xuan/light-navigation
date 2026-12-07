@@ -26,6 +26,7 @@ from .codex_runtime import RobotRuntime
 from .codex_tools import NAVIGATION_INSTRUCTION, TOOLS as NAVIGATION_TOOLS
 from .config import RGB_CAMERA_OPERATIONS
 from .g1_voice_protocol import TOOLS as VOICE_TOOLS
+from .navigation_notices import TaskNotices, with_reason
 from .pocket_camera import active_pocket_camera
 from .realtime_video import VideoWorker
 
@@ -217,6 +218,7 @@ class Session:
                  waypoints_only=False):
         self.websocket = websocket
         self.runtime = runtime
+        self.notices = TaskNotices(runtime, self.announce)
         self.audio = audio
         self.video = video
         self.source = "insta360_video" if source == "insta360" else source
@@ -465,9 +467,16 @@ class Session:
         if event_type == "committed" and "completed" not in self.utterance_events:
             self._mark_speech_end(time.monotonic_ns())
 
+    @staticmethod
+    def announce(message):
+        print(message, file=sys.stderr, flush=True)
+
     async def stop(self, reason):
         self._block_motion()
-        return await self.runtime.stop(reason)
+        reply = await self.runtime.stop(reason)
+        if not reply.get("ok"):
+            self.announce(with_reason("导航停车未确认", reply.get("reason") or reply.get("error")))
+        return reply
 
     async def submit(self, instruction, *, call_id, epoch):
         if self.closing or not self.motion_enabled or epoch != self.motion_epoch:
@@ -475,6 +484,15 @@ class Session:
         reply = await self.runtime.netnav_submit(instruction, call_id=call_id, preview=self.waypoints_only)
         if reply.get("reason") in {"manual_control_active", "manual_takeover"}:
             self._block_motion()
+        request_id = reply.get("request_id")
+        if reply.get("accepted") and request_id and not self.closing:
+            label = "航点预览已受理" if self.waypoints_only else "导航任务已受理"
+            self.announce(f"{label} · {instruction}（请求 {request_id}）")
+            self.notices.track(request_id, instruction, preview=self.waypoints_only)
+            self.notices.observe(request_id, reply)
+        elif not reply.get("accepted"):
+            label = "导航提交结果未确认" if reply.get("command_outcome_unknown") else "导航提交失败"
+            self.announce(f"{with_reason(label, reply.get('reason') or reply.get('error'))} · {instruction}")
         return reply
 
     async def _execute(self, name, arguments, call_id, epoch):
@@ -664,6 +682,8 @@ class Session:
                         await self.audio.cancel_response(self.last_audio_response)
                 result = await self.runtime.stop("doubao_session_closed", close_session=True)
                 self.runtime.emit("realtime.session_stop", result=result)
+                if not result.get("ok"):
+                    self.announce(with_reason("通话结束时导航停车未确认", result.get("reason") or result.get("error")))
                 if not (receiver.done() or writer.done()):
                     with suppress(Exception):
                         await asyncio.wait_for(self.send({"type": "session.close"}), timeout=1)
@@ -673,6 +693,7 @@ class Session:
                 for task in pending:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
+                await self.notices.close()
                 self.runtime.emit("realtime.media", video=dict(self.metrics), audio=dict(self.audio.metrics))
 
 
