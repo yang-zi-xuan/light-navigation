@@ -138,7 +138,48 @@ class InstallTests(unittest.TestCase):
                 touched.append(command[-1])
                 self.assertIn(command[-1], {installer.SERVICE, installer.PREPARE})
             self.assertEqual(set(touched), {installer.SERVICE, installer.PREPARE})
-            self.assertIn(['systemctl', 'enable', installer.SERVICE], commands)
+            enable = ['systemctl', 'enable', '--no-reload', installer.SERVICE]
+            reload = ['systemctl', 'daemon-reload']
+            self.assertLess(commands.index(enable), commands.index(reload))
+            self.assertLess(commands.index(reload), commands.index(['systemctl', 'restart', installer.PREPARE]))
+
+    def test_reinstall_only_writes_changed_units_and_reloads_when_needed(self):
+        _, units = installer.render(account())
+        cases = ((None, 'no\n\nno\n'), (None, 'no\n\nyes\n'), (installer.SERVICE, 'no\n\nno\n'))
+        for modified, need_reload in cases:
+            with self.subTest(modified=modified, need_reload=need_reload), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for name, content in units.items():
+                    path = root / name
+                    path.write_bytes(b'old' if name == modified else content.encode())
+                    path.chmod(0o644)
+
+                def root_file(path):
+                    return SimpleNamespace(st_uid=0, st_mode=os.lstat(path).st_mode)
+
+                with mock.patch.object(installer, 'UNITS', root), mock.patch.object(Path, 'lstat', root_file), \
+                        mock.patch.object(installer, 'atomic_write', wraps=installer.atomic_write) as write, \
+                        mock.patch.object(installer.subprocess, 'run', return_value=SimpleNamespace(stdout=need_reload)) as run:
+                    installer.install_units(units)
+                commands = [call.args[0] for call in run.call_args_list]
+                self.assertEqual(commands[0], ['systemctl', 'enable', '--no-reload', installer.SERVICE])
+                self.assertEqual(commands.count(['systemctl', 'daemon-reload']), int(bool(modified) or 'yes' in need_reload))
+                if modified:
+                    write.assert_called_once_with(root / modified, units[modified].encode())
+                else:
+                    write.assert_not_called()
+                    self.assertIn(['systemctl', 'show', '--property=NeedDaemonReload', '--value', *units], commands)
+
+    def test_equal_unit_via_symlink_is_rejected_before_enable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / 'original'
+            original.write_bytes(b'valid')
+            (root / installer.SERVICE).symlink_to(original)
+            with mock.patch.object(installer, 'UNITS', root), mock.patch.object(installer.subprocess, 'run') as run:
+                with self.assertRaisesRegex(RuntimeError, '符号链接'):
+                    installer.install_units({installer.SERVICE: 'valid'})
+                run.assert_not_called()
 
     def test_readiness_waits_for_all_three_facts_and_active_service(self):
         ready = {'installed': True, 'enrollment_ready': True, 'daemon_fresh': True}

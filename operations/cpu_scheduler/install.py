@@ -125,6 +125,33 @@ def wait_ready(timeout=5.0):
         time.sleep(0.25)
 
 
+def install_units(units):
+    reload_needed = False
+    for name, body in units.items():
+        path = UNITS / name
+        content = body.encode()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(info.st_mode):
+                raise RuntimeError('拒绝替换符号链接: {}'.format(path))
+            if (stat.S_ISREG(info.st_mode) and info.st_uid == 0
+                    and stat.S_IMODE(info.st_mode) == 0o644 and path.read_bytes() == content):
+                continue
+        atomic_write(path, content)
+        reload_needed = True
+
+    subprocess.run(['systemctl', 'enable', '--no-reload', SERVICE], check=True)
+    if not reload_needed:
+        status = subprocess.run(['systemctl', 'show', '--property=NeedDaemonReload', '--value', *units],
+                                check=True, stdout=subprocess.PIPE, text=True)
+        reload_needed = 'yes' in status.stdout.split()
+    if reload_needed:
+        subprocess.run(['systemctl', 'daemon-reload'], check=True)
+
+
 def existing_config(requested):
     """Preserve operator tuning on reinstall, never switch ownership implicitly."""
     try:
@@ -158,10 +185,7 @@ def install(source, config, units):
         subprocess.run(['systemctl', 'stop', SERVICE], check=True)
     atomic_write(LIB / 'scheduler.py', source.read_bytes())
     atomic_write(CONFIG, (json.dumps(config, indent=2) + '\n').encode())
-    for name, body in units.items():
-        atomic_write(UNITS / name, body.encode())
-    subprocess.run(['systemctl', 'daemon-reload'], check=True)
-    subprocess.run(['systemctl', 'enable', SERVICE], check=True)
+    install_units(units)
     subprocess.run(['systemctl', 'restart', PREPARE], check=True)
     subprocess.run(['systemctl', 'restart', SERVICE], check=True)
     wait_ready()
