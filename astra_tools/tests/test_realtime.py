@@ -536,6 +536,50 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
             ("begin", "old"), ("play", "old", b"\x00\x01"), ("end", "old"), ("cancel", "old")
         ])
 
+    async def test_new_spoken_goal_can_replace_an_accepted_goal_without_stopping(self):
+        self.socket.transcribe("first-goal", "走到门口")
+        self.socket.call("first-submit", "netnav_submit", instruction="走到门口")
+        first = await self.socket.result("first-submit")
+        self.socket.transcribe("second-goal", "改去窗前")
+        self.socket.call("second-submit", "netnav_submit", instruction="走到窗前")
+        second = await self.socket.result("second-submit")
+
+        self.assertTrue(first["accepted"])
+        self.assertTrue(second["accepted"])
+        self.assertNotEqual(first["request_id"], second["request_id"])
+        self.assertEqual([instruction for instruction, _ in self.runtime.submitted], ["走到门口", "走到窗前"])
+        self.assertEqual(self.runtime.stops, [])
+
+    async def test_stop_wins_over_submit_in_either_order_in_one_batch(self):
+        for order in ("stop-first", "submit-first"):
+            with self.subTest(order=order):
+                self.socket.transcribe(order, "请停下")
+                stop = {"call_id": order + "-stop", "name": "navigation_stop", "arguments": '{"reason":"请停下"}'}
+                submit = {"call_id": order + "-submit", "name": "netnav_submit", "arguments": '{"instruction":"走到门口"}'}
+                items = [stop, submit] if order == "stop-first" else [submit, stop]
+                previous_stops = len(self.runtime.stops)
+                terminal = io.StringIO()
+                with redirect_stderr(terminal):
+                    self.socket.push("response.function_call_arguments.done", items=items)
+                    self.assertTrue((await self.socket.result(stop["call_id"]))["ok"])
+                    rejected = await self.socket.result(submit["call_id"])
+                self.assertFalse(rejected["ok"])
+                self.assertTrue(rejected.get("error"))
+                self.assertIn("导航提交失败", terminal.getvalue())
+                self.assertEqual(self.runtime.submitted, [])
+                self.assertEqual(self.runtime.stops[previous_stops:], ["请停下"])
+
+    async def test_invalid_stop_in_batch_does_not_block_valid_submit(self):
+        self.socket.transcribe("new-goal", "走到门口")
+        self.socket.push("response.function_call_arguments.done", items=[
+            {"call_id": "bad-stop", "name": "navigation_stop", "arguments": '{"reason":"   "}'},
+            {"call_id": "valid-submit", "name": "netnav_submit", "arguments": '{"instruction":"走到门口"}'},
+        ])
+        self.assertEqual((await self.socket.result("bad-stop"))["error"], "invalid_arguments")
+        self.assertTrue((await self.socket.result("valid-submit"))["accepted"])
+        self.assertEqual([instruction for instruction, _ in self.runtime.submitted], ["走到门口"])
+        self.assertEqual(self.runtime.stops, [])
+
     async def test_stop_blocks_follow_up_until_next_utterance(self):
         self.socket.push("input_audio_buffer.committed")
         self.socket.call("stop", "navigation_stop", reason="user stop")
