@@ -54,7 +54,8 @@ class TrackerReceipts:
             if accepted is True:
                 self.previous_tick = {k: report.get(k) for k in (
                     "session_id", "request_id", "generation", "sequence", "current_pose",
-                    "target_pose", "progress_index", "command_vx_m_s", "command_vy_m_s",
+                    "target_pose", "progress_index", "steering_yaw_rad", "lateral_intent",
+                    "command_vx_m_s", "command_vy_m_s",
                     "command_yaw_rad_s", "measured_vx_m_s", "measured_vy_m_s", "measured_yaw_rad_s")}
 
     def wait(self, session, request, generation, sequence, capture_ns, timeout):

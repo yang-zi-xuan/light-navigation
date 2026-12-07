@@ -31,6 +31,7 @@ def navigation_summary(data):
     # Preserve bounded controller evidence without paths or camera payloads.
     keys = ('session_id', 'generation', 'has_goal', 'has_path', 'mode', 'reason',
             'entry_progress_index', 'progress_index', 'cross_track_m', 'heading_error_rad',
+            'steering_yaw_rad', 'lateral_intent',
             'measured_vx_m_s', 'measured_vy_m_s', 'measured_yaw_rad_s', 'command_vx_m_s', 'command_vy_m_s',
             'command_yaw_rad_s', 'speed_limit_m_s')
     return {key: data[key] for key in keys if key in data}

@@ -257,7 +257,7 @@ private:
     plan_interfaces::msg::CmdVelOri cmd;
     cmd.header.stamp=now();cmd.header.frame_id="g1_base_link";
     cmd.v_x=output_.vx;cmd.v_y=output_.vy;cmd.v_yaw=output_.yaw_rate;
-    cmd.ori_yaw=output_.target.yaw;cmd.map_session_id=id_.session;
+    cmd.ori_yaw=output_.steering_yaw;cmd.map_session_id=id_.session;
     cmd.goal_id=id_.goal;cmd.generation=id_.generation;
     commands_->publish(cmd);
   }
@@ -294,7 +294,8 @@ private:
     os<<",\"measured_vy_m_s\":"; if (measured) os<<measured->vy; else os<<"null";
     os<<",\"measured_yaw_rad_s\":"; if (measured) os<<measured->yaw_rate; else os<<"null";
     os<<",\"progress_index\":"<<output_.progress<<",\"cross_track_m\":"<<output_.cross_track
-      <<",\"heading_error_rad\":"<<output_.heading_error<<",\"command_vx_m_s\":"<<output_.vx
+      <<",\"heading_error_rad\":"<<output_.heading_error<<",\"steering_yaw_rad\":"<<output_.steering_yaw
+      <<",\"lateral_intent\":"<<output_.lateral_intent<<",\"command_vx_m_s\":"<<output_.vx
       <<",\"command_vy_m_s\":"<<output_.vy<<",\"command_yaw_rad_s\":"<<output_.yaw_rate
       <<",\"speed_limit_m_s\":"<<g1_forward::kPlanarSpeed<<"}";
     std_msgs::msg::String status;status.data=os.str();status_->publish(status);

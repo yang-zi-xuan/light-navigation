@@ -57,7 +57,8 @@ static void checkClosedLoop(Pose relative_goal, Pose initial = {}) {
       assert(std::hypot(command.vx,command.vy) < 1e-9);
       assert(distance(body.pose,initial) < 1e-9);
     }
-    if (relative_goal.yaw==0) assert(std::abs(command.yaw_rate) < 1e-9);
+    if (relative_goal.yaw==0 && (relative_goal.x==0 || relative_goal.y==0))
+      assert(std::abs(command.yaw_rate) < 1e-9);
     previous=command;
     body.advance(command,dt);
   }
@@ -141,6 +142,63 @@ static void checkMeasuredYawDamping(double sign) {
   assert(sign*brake.yaw_rate<0 && sign*recover.yaw_rate>0);
 }
 
+static void checkTravelDirection(double sign) {
+  const double dt=0.1;
+  Tracker t;
+  // A forward reference, captured when the body faced sideways relative to
+  // its current pose. It should turn toward that route instead of sidestepping.
+  const Pose capture{0,0,sign*kPi/2};
+  const auto path=line(1,0);
+  LaggedBody body;
+  Output previous;
+  double peak_forward=0;
+  for (int tick=0;tick<110;++tick) {
+    if (tick%9==0) assert(t.setPath(path,capture,dt));
+    const auto command=t.step(body.pose,dt,body.measured);
+    assertSlew(previous,command,dt);
+    if (tick==0) {
+      assert(command.lateral_intent < 1e-6 && std::abs(command.steering_yaw-capture.yaw)<1e-6);
+      assert(sign*command.yaw_rate>0 && std::hypot(command.vx,command.vy)<1e-6);
+    }
+    if (distance(body.pose,toWorld(capture,path.back()))>.4) assert(std::abs(command.vy)<0.18);
+    peak_forward=std::max(peak_forward,command.vx);
+    if (command.finished) {
+      assert(peak_forward>.4);
+      assert(distance(body.pose,toWorld(capture,path.back()))<.035);
+      return;
+    }
+    previous=command;
+    body.advance(command,dt);
+  }
+  assert(false && "forward goal behind a large initial heading error did not converge");
+}
+
+static void checkTravelIntents(double sign) {
+  Tracker t;
+  const double dt=0.1;
+  // Ordinary oblique travel points the body into the route. A fixed-heading
+  // lateral route keeps the same body yaw and receives full sideways velocity.
+  assert(t.setPath(line(1,sign*0.65),{},dt));
+  auto out=t.step({},dt,BodyTwist{});
+  assert(out.lateral_intent<1e-6 && sign*out.steering_yaw>.45 && sign*out.yaw_rate>.1);
+  assert(out.vx>0 && std::abs(out.vy)<0.12*out.vx);
+  t.clear();
+  assert(t.setPath(line(.025,sign*.9),{},dt));
+  for (int i=0;i<6;++i) out=t.step({},dt,BodyTwist{});
+  assert(out.lateral_intent>.99 && std::abs(out.steering_yaw)<1e-6);
+  assert(sign*out.vy>.6 && std::abs(out.vx)<.04);
+
+  // An explicit pivot preceding an opposite oblique translation must not
+  // vanish when that later translation first enters the preview window.
+  std::vector<Pose> pivot;
+  for (int i=1;i<=3;++i) pivot.push_back({0,0,sign*.2*i});
+  for (int i=1;i<=7;++i) pivot.push_back({.12*i,-sign*.14*i,sign*(.6-.15*i)});
+  t.clear();
+  assert(t.setPath(pivot,{},dt));
+  out=t.step({},dt,BodyTwist{});
+  assert(out.vx==0 && out.vy==0 && sign*out.yaw_rate>0 && std::abs(out.steering_yaw-sign*.6)<1e-8);
+}
+
 int main() {
   OdomHistory h;
   h.push(1000000000,{1,4,179*kPi/180});
@@ -167,6 +225,8 @@ int main() {
   checkSettledGoal(t,{3,2.8,kPi/2});
 
   for (double sign : {-1.0,1.0}) {
+    checkTravelDirection(sign);
+    checkTravelIntents(sign);
     t.clear();
     assert(t.setPath(line(0,0,sign*30*kPi/180),{},0.1));
     out=t.step({0,0,sign*20*kPi/180},0.1);

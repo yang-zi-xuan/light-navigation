@@ -74,6 +74,7 @@ private:
 struct Output {
   double vx{}, vy{}, yaw_rate{};
   Pose target{};
+  double steering_yaw{}, lateral_intent{};
   double cross_track{}, heading_error{}, progress{};
   bool finished{};
   const char *phase{"idle"};
@@ -112,6 +113,7 @@ public:
     last_command_ = {};
     last_match_pose_.reset();
     progress_ = 0;
+    steering_yaw_.reset();
   }
 
   Output step(Pose body, double elapsed, std::optional<BodyTwist> measured = std::nullopt) {
@@ -138,6 +140,7 @@ public:
     if (join_limit_ == points_.size() - 1 && reachedReference(body, join_limit_)) {
       out.phase = "settling";
       out.target = points_.back();
+      out.steering_yaw = out.target.yaw;
       out = smooth(out, {}, elapsed);
       // Allow the last commanded velocity to ramp down. Odometry must also be
       // slow enough that its predicted run-out fits inside the goal tolerances.
@@ -160,10 +163,15 @@ public:
     if (length > 0)
       out.cross_track = ((body.y - foot.y) * dx - (body.x - foot.x) * dy) / length;
 
-    // Fit one constant velocity to the next ordered SE(2) references and solve again
-    // next tick. Translation is holonomic. Yaw follows the reference orientation,
-    // including for a lateral translation or a turn with coincident positions.
-    const auto command = previewCommand(body, world_velocity, c, s, out.target);
+    auto travel = travelReference(body);
+    const double guidance = travel.strength * (1.0-travel.lateral);
+    const double course_heading = travel.heading;
+    if (steering_yaw_) {
+      const double memory = std::exp(-elapsed/(kPreviewSamples*kPreviewStep))*guidance;
+      travel.heading = wrap(travel.heading + memory*wrap(*steering_yaw_-travel.heading));
+    }
+    steering_yaw_ = travel.heading;
+    const auto command = previewCommand(body, world_velocity, c, s, travel, course_heading, out);
     out.heading_error = wrap(out.target.yaw - body.yaw);
     out.phase = "tracking";
     return smooth(out, command, elapsed);
@@ -175,6 +183,11 @@ private:
   static constexpr double kMaxYawRate = 1.57, kLinearAcceleration = 1.6, kAngularAcceleration = 2.4;
   static constexpr int kPreviewSamples = 5;
   static constexpr double kPreviewStep = 0.1, kResponseTime = 0.15; // seconds
+
+  static double blend(double low, double high, double value) {
+    const double t = std::clamp((value-low)/(high-low), 0.0, 1.0);
+    return t*t*(3.0-2.0*t);
+  }
 
   void prepareCurve() {
     cusps_.clear();
@@ -276,22 +289,96 @@ private:
                        points_.begin() + end + 1, close);
   }
 
-  BodyTwist previewCommand(Pose body, BodyTwist velocity, double c, double s, Pose &target) const {
+  struct Travel {
+    double end{}, heading{}, lateral{}, strength{};
+  };
+
+  Travel travelReference(Pose body) const {
+    // Measure the intended travel in the MODEL poses' body axes. A delayed robot
+    // facing sideways to a forward path must not turn that path into a sidestep.
+    const Pose foot = reference(progress_);
+    const double horizon = kPreviewSamples*kPreviewStep/dt_;
+    const double end = std::min<double>(join_limit_, progress_+horizon);
+    const Pose look = reference(end);
+    Travel travel{end,look.yaw};
+    if (distance(body,foot) <= kPositionTolerance) {
+      // An explicit same-position turn can precede a translation in the window.
+      // Look up to its last stationary pose until its heading has been attained.
+      double pivot = progress_;
+      for (double i = progress_; i < end;) {
+        i = std::min(end,std::floor(i)+1);
+        if (distance(foot,reference(i)) > kPositionTolerance) break;
+        pivot = i;
+      }
+      const double yaw = reference(pivot).yaw;
+      if (std::abs(wrap(yaw-foot.yaw)) > kYawTolerance && std::abs(wrap(yaw-body.yaw)) > 30*kPi/180)
+        return Travel{pivot,yaw};
+    }
+    const double start = std::max(0.0, end-horizon);
+    double ahead = 0, side = 0, length = 0;
+    Pose a = reference(start);
+    for (double i = start; i < end;) {
+      i = std::min(end, std::floor(i)+1);
+      const Pose b = reference(i);
+      const double dx = b.x-a.x, dy = b.y-a.y;
+      const double yaw = a.yaw + 0.5*wrap(b.yaw-a.yaw);
+      ahead += std::cos(yaw)*dx + std::sin(yaw)*dy;
+      side += -std::sin(yaw)*dx + std::cos(yaw)*dy;
+      length += std::hypot(dx,dy);
+      a=b;
+    }
+    const double span = std::hypot(ahead,side);
+    if (span < kPositionTolerance || length < kPositionTolerance) return travel;
+    // A stable near-transverse course gets the entire lateral degree of freedom.
+    // The transition spans 65–80 degrees from the longitudinal axis.
+    travel.lateral = blend(65*kPi/180,80*kPi/180,std::atan2(std::abs(side),std::abs(ahead)));
+    const Pose first = reference(start);
+    const double tx = look.x-first.x, ty = look.y-first.y;
+    const double chord = std::hypot(tx,ty);
+    if (chord < kPositionTolerance) return travel;
+    // LOS steering corrects lateral error against the projected foot, with a
+    // spatial lookahead floor so a short or already passed segment cannot flip
+    // the robot's heading. Close to the endpoint, blend back to its exact pose.
+    const double cross = ((foot.y-body.y)*tx - (foot.x-body.x)*ty)/chord;
+    const double sign = ahead < 0 ? -1.0 : 1.0;
+    const double lookahead = 0.45 + 0.25*std::hypot(last_command_.vx,last_command_.vy);
+    const double forward_heading = std::atan2(sign*ty,sign*tx) +
+                                   std::atan2(cross,std::max(lookahead,distance(foot,look)));
+    const double remaining = distance(body,look);
+    travel.strength = blend(2*kPositionTolerance,0.30,remaining) * std::min(1.0,span/length);
+    const double steering = travel.strength * (1.0-travel.lateral);
+    const double correction = wrap(forward_heading-look.yaw);
+    // Minor differences between the model yaw and the geometric tangent need
+    // only small corrections. A substantial diagonal asks for the full turn.
+    travel.heading = wrap(look.yaw + steering*correction*blend(0,20*kPi/180,std::abs(correction)));
+    return travel;
+  }
+
+  BodyTwist previewCommand(Pose body, BodyTwist velocity, double c, double s, Travel travel,
+                           double course_heading, Output &out) const {
     // First-order velocity response. For a held velocity u and measured initial v,
     // displacement(t) = carry*v + gain*u. The least-squares objective penalizes
     // errors at all preview samples plus departure from the previous command.
     const double prior = kResponseTime * kResponseTime;
     double denominator = prior;
     double terminal_weight = 0;
-    const double stopping_time = kResponseTime + std::hypot(velocity.vx, velocity.vy) /
-                                                (2.0 * kLinearAcceleration);
+    const Pose end = points_[join_limit_];
+    const double range = distance(body,end);
+    // Only velocity closing on the endpoint contributes to its braking distance.
+    // A sideways recovery should not brake the forward axis early.
+    const double closing_speed = range > 1e-6
+        ? std::max(0.0, (velocity.vx*(end.x-body.x) + velocity.vy*(end.y-body.y))/range) : 0;
+    const double stopping_time = kResponseTime + closing_speed/(2.0*kLinearAcceleration);
     BodyTwist sum{prior * (c*last_command_.vx - s*last_command_.vy),
                   prior * (s*last_command_.vx + c*last_command_.vy), prior * last_command_.yaw_rate};
-    const double anchor = wrap(reference(progress_).yaw - body.yaw) - angleAlong(progress_);
+    out.steering_yaw = travel.heading;
+    out.lateral_intent = travel.lateral;
+    const double heading_shift = wrap(travel.heading-reference(travel.end).yaw);
+    const double anchor = wrap(reference(progress_).yaw + heading_shift - body.yaw) - angleAlong(progress_);
     for (int k = 1; k <= kPreviewSamples; ++k) {
       const double t = k * kPreviewStep;
-      const double index = std::min<double>(join_limit_, progress_ + t / dt_);
-      target = reference(index);
+      const double index = std::min(travel.end, progress_ + t / dt_);
+      out.target = reference(index);
       const double yaw_offset = anchor + angleAlong(index);
       const double carry = -kResponseTime * std::expm1(-t / kResponseTime);
       const double gain = t - carry;
@@ -305,8 +392,8 @@ private:
         sum.vy -= weight * (1.0 - velocity_gain) * velocity.vy;
       }
       denominator += gain * gain;
-      sum.vx += gain * (target.x - body.x - carry * velocity.vx);
-      sum.vy += gain * (target.y - body.y - carry * velocity.vy);
+      sum.vx += gain * (out.target.x - body.x - carry * velocity.vx);
+      sum.vy += gain * (out.target.y - body.y - carry * velocity.vy);
       sum.yaw_rate += gain * (yaw_offset - carry * velocity.yaw_rate);
     }
     // Penalize yaw effort by its stopping time at the existing slew limit.
@@ -315,8 +402,20 @@ private:
     constexpr double yaw_braking_time = kMaxYawRate / kAngularAcceleration;
     const double yaw_denominator = denominator + yaw_braking_time*yaw_braking_time;
     const double linear_denominator = denominator + terminal_weight;
-    return {(c*sum.vx + s*sum.vy) / linear_denominator, (-s*sum.vx + c*sum.vy) / linear_denominator,
-            std::clamp(sum.yaw_rate / yaw_denominator, -kMaxYawRate, kMaxYawRate)};
+    BodyTwist desired{(c*sum.vx + s*sum.vy)/linear_denominator, (-s*sum.vx + c*sum.vy)/linear_denominator,
+                      std::clamp(sum.yaw_rate/yaw_denominator,-kMaxYawRate,kMaxYawRate)};
+    const double speed = std::hypot(desired.vx,desired.vy);
+    const double scale = speed > kPlanarSpeed ? kPlanarSpeed/speed : 1.0;
+    const double forward = travel.strength*(1.0-travel.lateral);
+    // The steering reference is filtered across replacements. Gate translation
+    // against the actual new course so the smoothing cannot launch a misaligned step.
+    const double error = wrap(course_heading-body.yaw);
+    const double alignment = blend(12*kPi/180,65*kPi/180,std::abs(error));
+    const double along = std::cos(error)*desired.vx + std::sin(error)*desired.vy;
+    desired.vx += forward * (along-desired.vx);
+    desired.vx *= scale * (1.0 - 0.90*travel.strength*travel.lateral) * (1.0-forward*alignment);
+    desired.vy *= scale * (1.0 - 0.92*forward) * (1.0-forward*alignment);
+    return desired;
   }
 
   Output smooth(Output out, BodyTwist desired, double elapsed) {
@@ -344,6 +443,7 @@ private:
   std::size_t join_limit_{};
   double progress_{}, dt_{};
   std::optional<Pose> last_match_pose_;
+  std::optional<double> steering_yaw_;
   BodyTwist last_command_{};
 };
 } // namespace g1_forward

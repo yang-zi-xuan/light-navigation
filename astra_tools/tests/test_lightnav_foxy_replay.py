@@ -1,5 +1,6 @@
 """Exercise the released tracker over isolated, preview-only ROS topics."""
 import json
+import math
 import os
 import subprocess
 import time
@@ -67,9 +68,14 @@ class LightNavFoxyReplay(unittest.TestCase):
                 msg.goal_id = "synthetic-route"
                 msg.observation_capture_stamp_ns = current.nanoseconds - 60_000_000
                 msg.waypoint_dt_s = .1
-                msg.waypoints = [Pose2D(x=.1*i, y=.01*seq, theta=0.) for i in range(1,11)]
+                # The second curve requests a sidestep with unchanged body heading.
+                msg.waypoints = [Pose2D(x=.1*i if seq == 1 else 0., y=.1*i if seq == 2 else 0., theta=0.)
+                                 for i in range(1, 11)]
                 paths.publish(msg)
                 wait(lambda: any(v.get("reason") == expected and v.get("generation")==seq for v in feedback))
+                receipt = next(v for v in feedback if v.get("reason") == expected and v.get("generation") == seq)
+                self.assertLessEqual(abs(receipt["steering_yaw_rad"]), math.pi)
+                self.assertAlmostEqual(receipt["lateral_intent"], 0. if seq == 1 else 1.)
             epoch += 1
             wait(lambda: any(v.get("reason") == "localization_reset" for v in feedback))
             self.assertEqual(node.count_publishers("/g1/cmd_vel_ori"),0)
