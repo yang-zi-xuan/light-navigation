@@ -21,4 +21,6 @@ Astra MCP 与 JSON CLI 的五个工具共享同一份[参数说明](agent_harnes
 
 ## 模型连接
 
-模型服务通过已配置的 SSH 转发提供官方 WebSocket 协议。环境文件中的 `LIGHTNAV_WS_URL` 默认指向 `ws://127.0.0.1:18050`。ROS Foxy Python 环境的依赖在 [requirements-lightnav.txt](requirements-lightnav.txt) 中。连接回执报告轨迹长度和航点间隔，每次提交在独立回合内持续返回航点。
+导航桥和独立预览共用部署环境文件的 `LIGHTNAV_WS_URL`。本机 SSH 转发的默认地址是 `ws://127.0.0.1:18050`。直接连接 WSS 网关时，填入完整的 `wss://` 地址；通过 `LIGHTNAV_WS_TOKEN_FILE` 指定 Bearer 令牌文件，通过 `LIGHTNAV_WS_CA_FILE` 指定该网关专用的 CA 或服务器证书。证书须匹配地址中的主机名或 IP。文件路径支持绝对路径、`~` 和 `$HOME`，带空格的路径用引号括起。两个文件设置均可按网关要求省略。
+
+每次提交在独立模型回合内持续返回航点。连接回执包含轨迹长度和航点间隔。ROS Foxy Python 环境的依赖见 [requirements-lightnav.txt](requirements-lightnav.txt)。

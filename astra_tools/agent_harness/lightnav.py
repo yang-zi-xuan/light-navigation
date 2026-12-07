@@ -8,7 +8,9 @@ import ipaddress
 import json
 import math
 import os
+from pathlib import Path
 import socket
+import ssl
 import threading
 import time
 import uuid
@@ -59,7 +61,8 @@ class LightNavSession:
     """One WebSocket and one model episode, shared by the bridge and previews."""
     def __init__(self, url=None, timeout=8.0, *, connector=None, camera="pinhole"):
         self.camera = camera
-        self.url = url or os.environ.get("LIGHTNAV_WS_URL", "ws://127.0.0.1:18050")
+        self.configured_url = os.environ.get("LIGHTNAV_WS_URL", "ws://127.0.0.1:18050")
+        self.url = url or self.configured_url
         self.timeout = timeout
         self.connector = connector
         self.connection = None
@@ -67,6 +70,28 @@ class LightNavSession:
         self.interrupted = threading.Event()
         self.horizon = None
         self.waypoint_dt_s = None
+
+    def _tls_options(self):
+        # Only use the site's credentials for the exact WSS URL they accompany.
+        if self.url != self.configured_url or urlsplit(self.url).scheme != "wss":
+            return {}
+        options = {}
+        ca_file = os.environ.get("LIGHTNAV_WS_CA_FILE")
+        if ca_file:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(cafile=str(Path(os.path.expandvars(os.path.expanduser(ca_file)))))
+            # OpenSSL 1.1.1 supports trusting this private endpoint certificate
+            # directly; Python 3.8 doesn't expose a name for the flag yet.
+            context.verify_flags |= getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0x80000)
+            options["ssl_context"] = context
+        token_file = os.environ.get("LIGHTNAV_WS_TOKEN_FILE")
+        if token_file:
+            path = Path(os.path.expandvars(os.path.expanduser(token_file)))
+            token = path.read_text(encoding="ascii").strip()
+            if not token or any(ord(char) < 33 or ord(char) > 126 for char in token):
+                raise ValueError("invalid LightNav WebSocket token file")
+            options["additional_headers"] = {"Authorization": "Bearer " + token}
+        return options
 
     def __enter__(self):
         if self.interrupted.is_set():
@@ -77,8 +102,10 @@ class LightNavSession:
             raise ValueError("invalid LightNav WebSocket endpoint")
         sock = socket.create_connection((endpoint.hostname, endpoint.port or (443 if endpoint.scheme == "wss" else 80)),
                                         timeout=self.timeout)
-        self._socket = sock
         try:
+            # SSL takes ownership of the original fd during the handshake.
+            # Keep a handle to the same TCP connection for immediate cancellation.
+            self._socket = sock.dup() if endpoint.scheme == "wss" else sock
             if self.interrupted.is_set():
                 raise InterruptedError("LightNav episode invalidated")
             if endpoint.scheme == "ws" and not ipaddress.ip_address(sock.getpeername()[0]).is_loopback:
@@ -88,7 +115,8 @@ class LightNavSession:
             else:
                 connect = self.connector
             self.connection = connect(self.url, sock=sock, open_timeout=self.timeout,
-                                      close_timeout=1, compression=None, max_size=MAX_REQUEST_BYTES)
+                                      close_timeout=1, compression=None, max_size=MAX_REQUEST_BYTES,
+                                      **self._tls_options())
             login = self._exchange("login", {"clientId": "astra-navigation"})
             self.horizon = login.get("horizon")
             self.waypoint_dt_s = login.get("waypoint_dt_s")
@@ -140,12 +168,14 @@ class LightNavSession:
         return Prediction(tuple(Pose2D(*row) for row in rows), dt, response["stop"], metadata)
 
     def close(self):
-        if self.connection is not None:
-            try:
+        try:
+            if self.connection is not None:
                 self.connection.close()
-            finally:
-                self.connection = None
-        self._socket = None
+        finally:
+            self.connection = None
+            if self._socket is not None:
+                self._socket.close()
+                self._socket = None
 
     def interrupt(self):
         """Wake a blocked send or receive; the inference thread owns WebSocket teardown."""

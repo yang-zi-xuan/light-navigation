@@ -277,6 +277,37 @@ def tools_env(setup):
     return env
 
 
+def lightnav_preview_env(setup):
+    env = tools_env(setup)
+    keys = ("LIGHTNAV_WS_URL", "LIGHTNAV_WS_TOKEN_FILE", "LIGHTNAV_WS_CA_FILE")
+    try:
+        lines = Path(setup.lightnav_env).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return env  # The bridge also uses an optional systemd EnvironmentFile.
+    settings = {}
+    for line in lines:
+        key, separator, value = line.strip().partition("=")
+        if not separator or key not in keys:
+            continue
+        value = value.strip()
+        if value.startswith(('"', "'")):
+            fields = shlex.split(value)
+            if len(fields) != 1:
+                raise ValueError("invalid LightNav site setting: " + key)
+            value = fields[0]
+        if value and key.endswith("_FILE"):
+            # systemd runs the bridge in the release root. Resolve relative
+            # credential paths there even when the operator starts elsewhere.
+            value = str(Path(setup.root) / os.path.expandvars(os.path.expanduser(value)))
+        settings[key] = value
+    if settings:
+        # Keep the URL and its credentials together when choosing a site.
+        for key in keys:
+            env.pop(key, None)
+        env.update(settings)
+    return env
+
+
 def exec_process(argv, env):
     os.execvpe(str(argv[0]), [str(arg) for arg in argv], env)
 
@@ -575,7 +606,7 @@ def main(argv=None):
         elif args.command == "lightnav":
             source = "insta360" if args.source == "insta360_video" else args.source
             if args.preview:
-                env = tools_env(setup)
+                env = lightnav_preview_env(setup)
                 env["CYCLONEDDS_URI"] = "file://" + setup.dds_config
                 # The active site may point at an earlier release. Always load the local tracker overlay.
                 overlay = ROOT / "lightnav_navigation/install/setup.bash"

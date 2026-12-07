@@ -418,6 +418,24 @@ class AstraDeploymentTests(unittest.TestCase):
                         "--source", "phone" if name == "phone" else "insta360"]
                     self.assertEqual(execute.call_args.args[1][-len(options)-1:], ["agent_harness." + module, *options])
 
+    def test_only_preview_imports_the_site_websocket_settings_together(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lightnav.env"
+            path.write_text('LIGHTNAV_WS_URL="wss://nav.test:9000/route"\n'
+                            'LIGHTNAV_WS_TOKEN_FILE="secrets/two words"\n'
+                            'UNRELATED=$(exit 3)\n', encoding="utf-8")
+            setup = config.new_deployment("old-g1", lightnav_env=str(path))
+            with patch.dict(os.environ, {"LIGHTNAV_WS_CA_FILE":"wrong-site-cert"}), \
+                    patch.object(astra, "read_deployment", return_value=setup), \
+                    patch.object(astra, "select_profile"), patch.object(Path, "is_file", return_value=True), \
+                    patch.object(astra, "exec_enrolled") as execute:
+                self.assertEqual(astra.main(["lightnav", "--preview"]), 0)
+                env = execute.call_args.args[2]
+                self.assertEqual(env["LIGHTNAV_WS_URL"], "wss://nav.test:9000/route")
+                self.assertEqual(Path(env["LIGHTNAV_WS_TOKEN_FILE"]), Path(setup.root) / "secrets/two words")
+                self.assertNotIn("UNRELATED", env)
+                self.assertNotIn("LIGHTNAV_WS_CA_FILE", env)
+
     def test_local_line_editor_packages_are_only_visible_to_the_console(self):
         setup = config.new_deployment("old-g1")
         with tempfile.TemporaryDirectory() as temporary:

@@ -1,7 +1,10 @@
 """Exercise the native episode, frame coalescing and cancellation races without ROS."""
 import base64
 import json
+from pathlib import Path
+import ssl
 import sys
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -23,6 +26,50 @@ def wait_for(predicate):
 
 
 class NativeTests(unittest.TestCase):
+    def test_site_wss_presents_bearer_and_verifies_private_certificate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gateway token"
+            path.write_text("test-token\n")
+            url = "wss://example.test:19000/navigation"
+            env = dict(LIGHTNAV_WS_URL=url, LIGHTNAV_WS_TOKEN_FILE="$AUTH_DIR/gateway token",
+                       LIGHTNAV_WS_CA_FILE="$AUTH_DIR/gateway.pem", AUTH_DIR=tmp)
+            with patch.dict("os.environ", env), \
+                    patch.object(ssl.SSLContext, "load_verify_locations") as load_ca, \
+                    patch("socket.create_connection") as open_socket:
+                connector = Mock()
+                connector.return_value.recv.side_effect = [
+                    json.dumps({"action":"login","data":{"rc":0,"horizon":10,"waypoint_dt_s":.1,"task":"vlnce"}}),
+                    json.dumps({"action":"reset","data":{"rc":0}})]
+                with LightNavSession(connector=connector) as session:
+                    session.interrupt()
+                cancellation_socket = open_socket.return_value.dup.return_value
+                cancellation_socket.shutdown.assert_called_once()
+                cancellation_socket.close.assert_called_once()
+                options = connector.call_args.kwargs
+                self.assertEqual(options["additional_headers"], {"Authorization": "Bearer test-token"})
+                context = options["ssl_context"]
+                self.assertTrue(context.check_hostname)
+                self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+                self.assertTrue(context.verify_flags & 0x80000)
+                self.assertEqual(context.cert_store_stats()["x509"], 0)  # No system CAs in this context.
+                load_ca.assert_called_once_with(cafile=str(Path(tmp) / "gateway.pem"))
+                self.assertEqual(LightNavSession(url="wss://other.test/navigation")._tls_options(), {})
+                self.assertEqual(LightNavSession(url="wss://example.test:19000/another")._tls_options(), {})
+
+    def test_loopback_does_not_load_wss_credentials(self):
+        with patch.dict("os.environ", {"LIGHTNAV_WS_URL":"ws://127.0.0.1:18050",
+                                       "LIGHTNAV_WS_CA_FILE":"missing", "LIGHTNAV_WS_TOKEN_FILE":"missing"}):
+            self.assertEqual(LightNavSession()._tls_options(), {})
+
+    def test_multiline_bearer_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "token"
+            path.write_text("a\nb")
+            with patch.dict("os.environ", {"LIGHTNAV_WS_URL":"wss://example.test",
+                                           "LIGHTNAV_WS_TOKEN_FILE":str(path)}, clear=True):
+                with self.assertRaisesRegex(ValueError, "token file"):
+                    LightNavSession()._tls_options()
+
     def test_one_login_and_reset_then_distinct_next_with_exact_jpeg(self):
         connection = Mock()
         requests = []
