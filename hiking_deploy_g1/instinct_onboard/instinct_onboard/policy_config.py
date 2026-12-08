@@ -28,11 +28,11 @@ def navigation_speed_limits(path=None):
         path = os.environ.get("ASTRA_LOCO_CONFIG")
     if not path:
         from ament_index_python.packages import get_package_share_directory
+
         path = Path(get_package_share_directory("navigation_bridge")) / "config/g1_four_policies.yaml"
     config = load_policy_config(path)
     common = config["command"]
-    encoder = dict.fromkeys(("forward_speed_mps", "backward_speed_mps", "lateral_speed_mps",
-                             "yaw_speed_rad_s"), 0.0)
+    encoder = dict.fromkeys(("forward_speed_mps", "backward_speed_mps", "lateral_speed_mps", "yaw_speed_rad_s"), 0.0)
     planar_limit = yaw_limit = 0.0
     for policy in config["policies"].values():
         command = policy.get("command", {})
