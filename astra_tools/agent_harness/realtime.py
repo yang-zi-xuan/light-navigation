@@ -28,6 +28,7 @@ from .config import RGB_CAMERA_OPERATIONS
 from .g1_voice_protocol import TOOLS as VOICE_TOOLS
 from .navigation_notices import TaskNotices, with_reason
 from .pocket_camera import active_pocket_camera
+from .realtime_diagnostics import AudioUploadWindow, ResponseTiming, SpeechTurn
 from .realtime_video import VideoWorker
 
 
@@ -229,6 +230,8 @@ class Session:
         self.waypoints_only = waypoints_only
         self.voice = voice
         self.video_interval = video_interval
+        self.last_video_mic_drops = 0
+        self.deferred_live_frame = False
         self.tools = catalogue(sources, waypoints_only=waypoints_only)
         if observe_only:
             self.tools.pop("netnav_submit")
@@ -260,22 +263,22 @@ class Session:
         self.last_audio_response = None
         self.playback_timings = OrderedDict()
         self.response_epochs = OrderedDict()
-        self.utterance_id = None
-        self.utterance_events = set()
+        self.utterance = SpeechTurn(0)
         self.utterance_finished = asyncio.Event()
-        self.last_utterance_ns = None
-        self.first_reply_audio = False
+        self.upload_window = None
+        self.last_video_write_end_ns = 0
         self.motion_enabled = False
         self.motion_epoch = 0
 
     async def send(self, payload, priority=1, *, live_source=None):
         future = asyncio.get_running_loop().create_future()
-        self.outgoing.put_nowait((priority, next(self.counter), payload, live_source, future))
+        queued_ns = time.monotonic_ns() if payload.get("type") == "input_audio_buffer.append" else None
+        self.outgoing.put_nowait((priority, next(self.counter), payload, live_source, future, queued_ns))
         return await future
 
     async def write(self):
         while True:
-            _, _, payload, live_source, future = await self.outgoing.get()
+            _, _, payload, live_source, future, queued_ns = await self.outgoing.get()
             if future.cancelled():
                 continue
             if live_source is not None and live_source != self.source:
@@ -283,11 +286,20 @@ class Session:
                 future.set_result(False)
                 continue
             try:
+                if queued_ns is not None:
+                    write_ns = time.monotonic_ns()
                 await self.websocket.send(_dumps(payload))
             except Exception as exc:
                 if not future.done():
                     future.set_exception(exc)
                 raise
+            if queued_ns is not None:
+                end_ns = time.monotonic_ns()
+                self.upload_window.record(queued_ns, write_ns, end_ns, self.last_video_write_end_ns)
+                if end_ns - self.upload_window.start_ns >= AudioUploadWindow.WINDOW_NS:
+                    self._flush_upload_window(end_ns)
+            elif payload.get("type") == "input_image_buffer.append":
+                self.last_video_write_end_ns = time.monotonic_ns()
             if not future.done():
                 future.set_result(True)
             # A socket write can complete without yielding on an uncongested link.
@@ -298,17 +310,18 @@ class Session:
             await self.send({"type": "input_audio_buffer.append",
                              "audio": base64.b64encode(pcm).decode("ascii")}, priority=0)
             self.metrics["audio_packets_sent"] += 1
-            self._record_playback_latency()
         raise OSError("realtime_microphone_closed")
 
-    def _record_playback_latency(self):
-        response_id = self.audio.metrics.get("playback_response_id")
-        playback_ns = self.audio.metrics.get("playback_first_accepted_monotonic_ns")
-        utterance_ns = self.playback_timings.get(response_id)
-        if type(playback_ns) is int and type(utterance_ns) is int:
-            self.playback_timings.pop(response_id)
+    def _flush_upload_window(self, end_ns):
+        self.runtime.emit("realtime.audio_upload_window", **self.upload_window.fields(end_ns, self.audio.metrics))
+        self.upload_window = AudioUploadWindow(end_ns, self.audio.metrics)
+
+    def _record_playback_latency(self, response_id, playback_ns):
+        timing = self.playback_timings.get(response_id)
+        if timing is not None and not timing.speaker_reported:
+            timing.speaker_reported = True
             self.runtime.emit("realtime.first_speaker_accept", response_id=response_id,
-                              elapsed_ms=round(max(0, playback_ns - utterance_ns) / 1_000_000, 2))
+                              **timing.fields(playback_ns))
 
     def _frame_details(self, frame_id, frame):
         details = {
@@ -337,11 +350,21 @@ class Session:
         self.metrics["video_age_ms_sum"] += max(0, (time.time_ns() - frame.capture_stamp_ns) // 1_000_000)
         return uploaded
 
+    def _defer_live_preview(self):
+        drops = self.audio.metrics.get("client_mic_dropped", 0)
+        # Four queued 20 ms packets already represent a noticeable uplink stall.
+        congested = self.audio.pending_mic_frames >= 4 or drops > self.last_video_mic_drops
+        self.last_video_mic_drops = drops
+        self.deferred_live_frame = congested and not self.deferred_live_frame
+        if self.deferred_live_frame:
+            self.metrics["video_slots_deferred_for_audio"] += 1
+        return self.deferred_live_frame
+
     async def send_video(self):
         while True:
             # On-demand stills take slots from the same limiter as the live feed.
             frame = None
-            if self.stills.empty() and self.source is not None:
+            if self.stills.empty() and self.source is not None and not self._defer_live_preview():
                 source = self.source
                 frame = await self.video.read(source)
                 if self.source != source:
@@ -431,41 +454,36 @@ class Session:
         self.motion_enabled = False
         self.motion_epoch += 1
 
-    def _mark_speech_end(self, when):
-        self.last_utterance_ns = when
-        for response_id in self.playback_timings:
-            if self.response_epochs.get(response_id) == self.motion_epoch:
-                self.playback_timings[response_id] = when
-
     def _utterance_event(self, event_type, event):
         utterance_id = _utterance_id(event)
-        matches = (utterance_id is None or self.utterance_id is None or utterance_id == self.utterance_id)
+        turn = self.utterance
+        now_ns = time.monotonic_ns()
+        matches = (utterance_id is None or turn.item_id is None or utterance_id == turn.item_id)
         if event_type == "completed":
-            if matches and self.utterance_events and event_type not in self.utterance_events:
-                self.utterance_events.add(event_type)
-                self._mark_speech_end(time.monotonic_ns())
-                return True
+            if not matches or not turn.events:
+                self.runtime.emit("realtime.input_speech", stage=event_type, monotonic_ns=now_ns,
+                                  utterance_id=utterance_id, turn_seq=None)
+                return False
+        else:
+            # Manual commit and ASR start may identify the same user utterance.
+            same_utterance = matches and turn.events and (
+                event_type not in turn.events or utterance_id is not None and utterance_id == turn.item_id
+            )
+            if not same_utterance:
+                self.utterance = turn = SpeechTurn(turn.sequence + 1, utterance_id)
+                self.utterance_finished.set()
+                self.utterance_finished = asyncio.Event()
+                self.motion_enabled = not self.closing
+                self.motion_epoch += 1
+        if event_type in turn.events:
             return False
-        # A manual commit and an ASR start can describe the same utterance. In
-        # auto VAD the first observable event can be ASR start, before tools.
-        same_utterance = matches and self.utterance_events and (
-            event_type not in self.utterance_events or
-            utterance_id is not None and utterance_id == self.utterance_id
-        )
-        if not same_utterance:
-            self.utterance_id = utterance_id
-            self.utterance_events = set()
-            self.utterance_finished.set()
-            self.utterance_finished = asyncio.Event()
-            self.last_utterance_ns = None
-            self.motion_enabled = not self.closing
-            self.motion_epoch += 1
-        elif event_type in self.utterance_events:
-            return
-        self.utterance_id = self.utterance_id or utterance_id
-        self.utterance_events.add(event_type)
-        if event_type == "committed" and "completed" not in self.utterance_events:
-            self._mark_speech_end(time.monotonic_ns())
+        if event_type != "completed":
+            turn.item_id = turn.item_id or utterance_id
+        turn.events[event_type] = now_ns
+        fields = turn.fields(now_ns)
+        fields["utterance_id"] = utterance_id or turn.item_id
+        self.runtime.emit("realtime.input_speech", stage=event_type, **fields)
+        return True
 
     @staticmethod
     def announce(message):
@@ -524,7 +542,7 @@ class Session:
                     await asyncio.gather(*(asyncio.shield(task) for task in batch_stops))
                 result = await self.submit(**args, call_id=call_id, epoch=epoch)
             elif name in _VIDEO_TOOLS:
-                if epoch == self.motion_epoch and "started" in self.utterance_events:
+                if epoch == self.motion_epoch and "started" in self.utterance.events:
                     # Voice-specific selection wins over function calls sent before the final text.
                     with suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(self.utterance_finished.wait(), VIDEO_TRANSCRIPT_GRACE)
@@ -598,6 +616,9 @@ class Session:
                 continue
             if event_type == "input_audio_buffer.committed":
                 self._utterance_event("committed", event)
+            elif event_type in ("input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped"):
+                self.runtime.emit("realtime.input_speech", stage=event_type.rsplit(".", 1)[-1],
+                                  monotonic_ns=time.monotonic_ns(), utterance_id=_utterance_id(event))
             elif event_type == "conversation.item.input_audio_transcription.started":
                 self._utterance_event("started", event)
             elif event_type == "conversation.item.input_audio_transcription.completed":
@@ -607,19 +628,25 @@ class Session:
                     finally:
                         self.utterance_finished.set()
             elif event_type == "response.created":
-                self.audio_response = _provider_response_id(event) or uuid.uuid4().hex
+                provider_id = _provider_response_id(event)
+                self.audio_response = provider_id or uuid.uuid4().hex
                 self.last_audio_response = self.audio_response
                 self.response_epochs[self.audio_response] = self.motion_epoch
                 if len(self.response_epochs) > 32:
                     self.response_epochs.popitem(last=False)
-                self.first_reply_audio = False
-                self.playback_timings[self.audio_response] = self.last_utterance_ns
+                now_ns = time.monotonic_ns()
+                self.playback_timings[self.audio_response] = ResponseTiming(self.utterance, now_ns)
+                self.runtime.emit("realtime.response_created", response_id=self.audio_response,
+                                  response_id_origin="provider" if provider_id else "client",
+                                  turn_binding="latest_input_at_response_creation" if self.utterance.sequence else None,
+                                  **self.utterance.fields(now_ns))
                 if len(self.playback_timings) > 32:
                     self.playback_timings.popitem(last=False)
                 self.audio.begin_response(self.audio_response)
             elif event_type == "response.canceled":
                 response = _provider_response_id(event) or self.last_audio_response
                 if response:
+                    self.runtime.emit("realtime.response_canceled", response_id=response, monotonic_ns=time.monotonic_ns())
                     if response == self.audio_response:
                         self.audio_response = None
                     if response == self.last_audio_response:
@@ -627,18 +654,22 @@ class Session:
                     await self.audio.cancel_response(response)
             elif event_type == "response.done":
                 response = _provider_response_id(event) or self.audio_response
+                if response in self.playback_timings:
+                    self.runtime.emit("realtime.response_done", response_id=response, monotonic_ns=time.monotonic_ns(),
+                                      had_audio=self.playback_timings[response].first_audio_ns is not None)
                 if response and response == self.audio_response:
                     self.audio_response = None
                     await self.audio.end_response(response)
             elif event_type == "response.output_audio.delta":
                 response = _provider_response_id(event) or self.audio_response
                 if response and response == self.audio_response:
-                    await self.audio.play(response, base64.b64decode(event["delta"], validate=True))
-                    if not self.first_reply_audio and self.last_utterance_ns is not None:
-                        self.first_reply_audio = True
-                        self.runtime.emit("realtime.first_audio", elapsed_ms=round(
-                            (time.monotonic_ns() - self.last_utterance_ns) / 1_000_000, 2
-                        ))
+                    pcm = base64.b64decode(event["delta"], validate=True)
+                    timing = self.playback_timings[response]
+                    if pcm and timing.first_audio_ns is None:
+                        timing.first_audio_ns = time.monotonic_ns()
+                        self.runtime.emit("realtime.first_audio", response_id=response,
+                                          **timing.fields(timing.first_audio_ns))
+                    await self.audio.play(response, pcm)
             elif event_type == "response.function_call_arguments.done":
                 self.accept_calls(event)
 
@@ -656,12 +687,14 @@ class Session:
         # Audio subscription begins after the server accepts the session. This
         # keeps the local mic queue from accumulating during the cloud handshake.
         streaming = False
+        self.audio.on_speaker_accept = self._record_playback_latency
         try:
             async with self.audio:
                 streaming = True
                 print(f"豆包实时通话已连接，当前画面 {self.source or '关闭'}。", file=sys.stderr, flush=True)
                 await self._stream(shutdown)
         finally:
+            self.audio.on_speaker_accept = None
             if not streaming:
                 with suppress(Exception):
                     await asyncio.wait_for(self._close_before_stream(), timeout=1)
@@ -672,6 +705,7 @@ class Session:
             pass
 
     async def _stream(self, shutdown):
+        self.upload_window = AudioUploadWindow(time.monotonic_ns(), self.audio.metrics)
         writer = asyncio.create_task(self.write())
         receiver = asyncio.create_task(self.receive())
         media = [asyncio.create_task(self.send_audio()), asyncio.create_task(self.send_video())]
@@ -706,6 +740,7 @@ class Session:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
                 await self.notices.close()
+                self._flush_upload_window(time.monotonic_ns())
                 self.runtime.emit("realtime.media", video=dict(self.metrics), audio=dict(self.audio.metrics))
 
 

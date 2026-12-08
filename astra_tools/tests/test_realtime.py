@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_harness.realtime import Session, _run, catalogue, main
+from agent_harness.realtime_diagnostics import AudioUploadWindow
 from agent_harness.realtime_video import VideoFrame
 from agent_harness.codex_runtime import RobotRuntime
 
@@ -122,6 +123,8 @@ class Runtime:
 
 
 class Audio:
+    pending_mic_frames = 0
+
     def __init__(self, socket=None):
         self.metrics = {}
         self.playback = []
@@ -171,6 +174,21 @@ class Video:
 
 
 class RealtimeConnectionTests(unittest.IsolatedAsyncioTestCase):
+    def test_upload_window_distinguishes_shared_writer_wait_from_socket_send(self):
+        initial = {"mic_packets": 100, "mic_dropped": 5, "client_mic_dropped": 2}
+        window = AudioUploadWindow(40_000_000, initial)
+        window.record(50_000_000, 82_000_000, 83_000_000, 81_000_000)
+        window.record(90_000_000, 91_000_000, 135_000_000, 81_000_000)
+        fields = window.fields(140_000_000, {**initial, "mic_packets": 105, "client_mic_dropped": 5})
+        self.assertEqual(fields["max_writer_queue_wait_ms"], 32)
+        self.assertEqual(fields["max_socket_send_ms"], 44)
+        self.assertEqual(fields["send_over_20ms"], 2)
+        self.assertEqual(fields["queue_over_20ms_with_video_write"], 1)
+        self.assertEqual(fields["sent_packets"], 2)
+        self.assertEqual(fields["mic_packets"], 5)
+        self.assertEqual(fields["mic_dropped"], 0)
+        self.assertEqual(fields["client_mic_dropped"], 3)
+
     async def test_connects_to_provider_without_consulting_shell_proxy(self):
         from websockets.asyncio.server import serve
 
@@ -323,6 +341,20 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, timeout=1)
         self.assertEqual(self.runtime.stops[-1], "doubao_session_closed")
         self.assertEqual(self.socket.sent[-1][1]["type"], "session.close")
+
+    async def test_only_live_preview_yields_to_microphone_pressure(self):
+        self.audio.pending_mic_frames = 4
+        self.assertTrue(self.session._defer_live_preview())
+        self.assertFalse(self.session._defer_live_preview())
+        self.audio.pending_mic_frames = 0
+        self.audio.metrics["client_mic_dropped"] = 2
+        self.assertTrue(self.session._defer_live_preview())
+        self.assertFalse(self.session._defer_live_preview())
+        self.assertFalse(self.session._defer_live_preview())
+        self.audio.pending_mic_frames = 6
+        observed = await asyncio.wait_for(self.session.observe("pocket4"), 1)
+        self.assertTrue(observed["ok"])
+        await self.socket.video_frame(self.video.current["pocket4"])
 
     async def test_full_route_submitted_once_without_user_choosing_an_image(self):
         self.socket.push("input_audio_buffer.committed")
@@ -621,13 +653,44 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
             "arguments": json.dumps({"instruction": "go"}),
         }])
         self.assertTrue((await self.socket.result("navigation"))["accepted"])
-        self.assertIsNone(self.session.last_utterance_ns)
+        self.assertNotIn("completed", self.session.utterance.events)
         self.socket.push("conversation.item.input_audio_transcription.completed", item_id="speech1")
         self.socket.push("response.output_audio.delta", response_id="response1", delta="AAAAAA==")
         self.socket.call("status", "navigation_status")
         await self.socket.result("status")
-        self.assertIsNotNone(self.session.last_utterance_ns)
+        self.assertIn("completed", self.session.utterance.events)
         self.assertTrue(any(name == "realtime.first_audio" for name, _ in self.runtime.events))
+
+    async def test_reply_timing_preserves_turn_during_barge_in_and_late_speaker_report(self):
+        self.socket.transcribe("speech-a", "private user transcript")
+        self.socket.push("response.created", response={"id": "reply-a"})
+        self.socket.push("conversation.item.input_audio_transcription.started", item_id="speech-b")
+        self.socket.push("response.output_audio.delta", response_id="reply-a", delta="")
+        self.socket.push("response.output_audio.delta", response_id="reply-a", delta="AAAAAA==")
+        self.socket.push("response.output_audio.delta", response_id="reply-a", delta="AAAAAA==")
+        self.socket.push("response.done", response_id="reply-a")
+        self.socket.push("response.created", response={"id": "reply-b"})
+        self.socket.push("response.output_audio.delta", response_id="reply-b", delta="AAAAAA==")
+        self.socket.call("heard", "navigation_status")
+        await self.socket.result("heard")
+
+        first = [fields for name, fields in self.runtime.events if name == "realtime.first_audio"]
+        self.assertEqual([(f["utterance_id"], f["response_id"]) for f in first],
+                         [("speech-a", "reply-a"), ("speech-b", "reply-b")])
+        self.assertEqual(first[0]["elapsed_anchor"], "asr_completed")
+        self.assertNotIn("elapsed_ms", first[1])
+        self.assertNotIn("since_asr_completed_ms", first[1])
+        for _ in range(2):
+            self.audio.on_speaker_accept("reply-a", first[0]["monotonic_ns"] + 74_000_000)
+        accepted = [fields for name, fields in self.runtime.events if name == "realtime.first_speaker_accept"]
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0]["since_first_audio_ms"], 74)
+        self.assertEqual(accepted[0]["turn_seq"], first[0]["turn_seq"])
+        self.assertEqual(accepted[0]["response_id"], "reply-a")
+        events = [fields for name, fields in self.runtime.events if name == "realtime.input_speech"]
+        self.assertEqual([(e["utterance_id"], e["stage"]) for e in events],
+                         [("speech-a", "started"), ("speech-a", "completed"), ("speech-b", "started")])
+        self.assertNotIn("private user transcript", repr(self.runtime.events))
 
     async def test_late_commit_from_same_utterance_does_not_rearm_after_stop(self):
         self.socket.push("conversation.item.input_audio_transcription.started", item_id="speech1")

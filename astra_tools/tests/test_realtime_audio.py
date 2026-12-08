@@ -1,11 +1,12 @@
 import asyncio
+import base64
 from contextlib import aclosing, asynccontextmanager
 import struct
 import unittest
 from unittest.mock import patch
 
 from agent_harness import g1_voice_capture as capture
-from agent_harness.g1_voice_protocol import load_json_line
+from agent_harness.g1_voice_protocol import dump_json_line, load_json_line
 from agent_harness.realtime_audio import Downsample24k, RealtimeAudio, RealtimePlayback, serve_realtime
 
 
@@ -38,6 +39,31 @@ class FakeSpeaker:
 
 
 class AudioTests(unittest.IsolatedAsyncioTestCase):
+    async def test_upload_bursts_keep_recent_ordered_speech(self):
+        audio = RealtimeAudio("fixture")
+        reader = asyncio.StreamReader()
+        receiver = asyncio.create_task(audio._receive(reader))
+        frames = [bytes([i]) * len(PACKET) for i in range(21)]
+
+        async def feed(items):
+            for pcm in items:
+                reader.feed_data(dump_json_line({"op": "microphone",
+                                                  "pcm": base64.b64encode(pcm).decode("ascii")}))
+            await asyncio.sleep(0)
+
+        try:
+            async with aclosing(audio.microphone()) as microphone:
+                await feed(frames[:9])
+                self.assertEqual(audio.metrics["client_mic_dropped"], 0)
+                self.assertEqual([await anext(microphone) for _ in range(9)], frames[:9])
+                await feed(frames[9:])
+                self.assertEqual(audio.metrics["client_mic_dropped"], 2)
+                self.assertEqual(audio.pending_mic_frames, 10)
+                self.assertEqual([await anext(microphone) for _ in range(10)], frames[11:])
+        finally:
+            reader.feed_eof()
+            await receiver
+
     async def next_call(self, speaker):
         return await asyncio.wait_for(speaker.calls.get(), 1)
 
@@ -131,11 +157,16 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
 
             with patch.object(asyncio, "open_unix_connection", open_audio, create=True):
                 async with RealtimeAudio("fixture") as audio:
+                    accepted = asyncio.Queue()
+                    audio.on_speaker_accept = lambda rid, stamp: accepted.put_nowait((rid, stamp))
                     self.assertEqual(await asyncio.wait_for(anext(audio.microphone()), 1), PACKET)
                     audio.begin_response("reply")
                     await audio.play("reply", DOWNLINK * 2)
                     _, pcm = await self.next_call(speaker)
                     self.assertEqual(len(pcm), 2_560)
+                    rid, stamp = await asyncio.wait_for(accepted.get(), 1)
+                    self.assertEqual(rid, "reply")
+                    self.assertGreater(stamp, 0)
                     await audio.cancel_response("reply")
                     self.assertEqual(await self.next_call(speaker), ("stop", None))
                     self.assertEqual(audio.metrics["mic_packets"], 1)

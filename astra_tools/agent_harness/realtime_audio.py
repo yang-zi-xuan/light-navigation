@@ -16,7 +16,7 @@ from .g1_voice_protocol import (
 
 
 _TIMEOUT_S = 1.0
-_LOCAL_MIC_QUEUE = 4
+_LOCAL_MIC_QUEUE = 10  # 200 ms of capture. microphone() drains immediately while the uplink is free.
 _MAX_INPUT_CHUNK = 4_800
 _PLAYBACK_BYTES_PER_SECOND = 32_000
 _PLAYBACK_CHUNK_BYTES = 2_560  # 80 ms, small enough to stop on an interruption.
@@ -41,6 +41,7 @@ class RealtimeAudio:
     def __init__(self, socket_path=None):
         self.socket_path = socket_path or default_socket_path()
         self.metrics = {"mic_packets": 0, "mic_underruns": 0, "mic_dropped": 0, "client_mic_dropped": 0}
+        self.on_speaker_accept = None
         self._writer = None
         self._receiver = None
         self._pcm = asyncio.Queue(maxsize=_LOCAL_MIC_QUEUE)
@@ -91,6 +92,9 @@ class RealtimeAudio:
                 if message["op"] == "playback":
                     self.metrics.update(message["metrics"])
                     self.metrics["playback_response_id"] = message.get("response_id")
+                    accepted_ns = message["metrics"].get("playback_first_accepted_monotonic_ns")
+                    if self.on_speaker_accept and type(accepted_ns) is int:
+                        self.on_speaker_accept(self.metrics["playback_response_id"], accepted_ns)
                     continue
                 frame = _decode(message["pcm"])
                 if message["op"] != "microphone" or len(frame) != REALTIME_FRAME_BYTES:
@@ -111,6 +115,10 @@ class RealtimeAudio:
             while not self._pcm.empty():
                 self._pcm.get_nowait()
             self._pcm.put_nowait(None)
+
+    @property
+    def pending_mic_frames(self):
+        return self._pcm.qsize()
 
     async def microphone(self):
         while (frame := await self._pcm.get()) is not None:
