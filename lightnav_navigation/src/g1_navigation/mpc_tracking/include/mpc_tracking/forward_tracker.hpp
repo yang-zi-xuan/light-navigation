@@ -7,11 +7,12 @@
 #include <deque>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 namespace g1_forward {
 
-constexpr double kPlanarSpeed = 1.2;
+constexpr double kDefaultPlanarSpeed = 1.2, kDefaultYawRate = 1.57;
 constexpr double kPi = 3.14159265358979323846;
 constexpr std::int64_t kOdomTimeoutNs = 500000000;
 struct Pose { double x{}, y{}, yaw{}; };
@@ -74,7 +75,7 @@ private:
 struct Output {
   double vx{}, vy{}, yaw_rate{};
   Pose target{};
-  double steering_yaw{}, lateral_intent{}, course_speed_limit{};
+  double steering_yaw{}, lateral_intent{};
   double cross_track{}, heading_error{}, progress{};
   bool finished{};
   const char *phase{"idle"};
@@ -85,8 +86,16 @@ struct BodyTwist { double vx{}, vy{}, yaw_rate{}; };
 
 class Tracker {
 public:
-  bool setPath(const std::vector<Pose> &relative, Pose capture, double waypoint_dt,
-               double rolling_horizon_s = 0) {
+  explicit Tracker(double planar_speed_limit = kDefaultPlanarSpeed, double yaw_rate_limit = kDefaultYawRate)
+      : planar_speed_limit_(planar_speed_limit), yaw_rate_limit_(yaw_rate_limit) {
+    if (!std::isfinite(planar_speed_limit_) || planar_speed_limit_ <= 0 ||
+        !std::isfinite(yaw_rate_limit_) || yaw_rate_limit_ <= 0)
+      throw std::invalid_argument("tracker speed limits must be finite and positive");
+  }
+  double planarSpeedLimit() const { return planar_speed_limit_; }
+  double yawRateLimit() const { return yaw_rate_limit_; }
+
+  bool setPath(const std::vector<Pose> &relative, Pose capture, double waypoint_dt) {
     if (relative.size() != 10 || !finite(capture) || !std::isfinite(waypoint_dt) || waypoint_dt <= 0)
       return false;
     std::vector<Pose> world{capture};
@@ -100,18 +109,6 @@ public:
     dt_ = waypoint_dt;
     progress_ = 0;
     prepareCurve();
-    // The confirmed arc must cover motion from exposure to receipt of the
-    // next plan. Reaching the nominal speed first and then braking at every
-    // short horizon produces a stop-and-go gait even on a straight corridor.
-    course_speed_ = kPlanarSpeed;
-    if (rolling_horizon_s > 0 && std::isfinite(rolling_horizon_s)) {
-      // Leave the same response and braking distance used at the finite end:
-      // length = v*(exposure-to-next-reply + response + one tick) + v²/(2*a).
-      const double duration = rolling_horizon_s + kResponseTime + kPreviewStep;
-      const double length = arc_.back();
-      course_speed_ = std::min(kPlanarSpeed, 2*length /
-          (duration + std::sqrt(duration*duration + 2*length/kLinearAcceleration)));
-    }
     passed_end_ = false;
     pivot_only_ = std::all_of(points_.begin(), points_.end(), [&](Pose p) {
       return distance(p, capture) <= kPositionTolerance;
@@ -164,7 +161,6 @@ public:
     }
     Output out;
     out.progress = progress_;
-    out.course_speed_limit = course_speed_;
     if (join_limit_ == points_.size() - 1 && reachedReference(body, join_limit_)) {
       out.phase = passed_end_ ? "braking_past_end" : "settling";
       out.target = points_.back();
@@ -214,20 +210,6 @@ public:
       out.target.x = body.x;
       out.target.y = body.y;
     } else {
-      // Pace a command only if it advances along the ordered curve. Scale
-      // both components together to preserve the selected gait direction.
-      const auto look = reference(travel.end);
-      const double dx = look.x - foot.x, dy = look.y - foot.y;
-      const double span = std::hypot(dx,dy);
-      if (span > kPositionTolerance && course_speed_ < kPlanarSpeed) {
-        const double tx = (c*dx + s*dy)/span, ty = (-s*dx + c*dy)/span;
-        const double along = command.vx*tx + command.vy*ty;
-        if (along > course_speed_) {
-          const double scale = course_speed_/along;
-          command.vx *= scale;
-          command.vy *= scale;
-        }
-      }
       limitTranslation(command, travel, end_plane, velocity, c, s);
     }
     out.heading_error = wrap(out.target.yaw - body.yaw);
@@ -238,7 +220,7 @@ public:
 private:
   static constexpr double kPositionTolerance = 0.035, kYawTolerance = 4.0 * kPi / 180.0;
   static constexpr double kYawRadius = 0.25; // SE(2) metric: metres per radian at this radius.
-  static constexpr double kMaxYawRate = 1.57, kLinearAcceleration = 1.6, kAngularAcceleration = 2.4;
+  static constexpr double kLinearAcceleration = 1.6, kAngularAcceleration = 2.4;
   static constexpr int kPreviewSamples = 5;
   static constexpr double kPreviewStep = 0.1, kResponseTime = 0.15; // seconds
 
@@ -296,7 +278,7 @@ private:
     last_match_pose_ = body;
     const double angular_velocity = kYawRadius * velocity.yaw_rate;
     const double speed = std::hypot(std::hypot(velocity.vx, velocity.vy), angular_velocity);
-    const double travel = kPreviewStep * std::min(speed, kPlanarSpeed + kYawRadius * kMaxYawRate);
+    const double travel = kPreviewStep * std::min(speed, planar_speed_limit_ + kYawRadius * yaw_rate_limit_);
     double best = std::numeric_limits<double>::infinity();
     double selected = progress_;
     for (std::size_t i = static_cast<std::size_t>(progress_); i < join_limit_; ++i) {
@@ -516,13 +498,13 @@ private:
     // Penalize yaw effort by its stopping time at the existing slew limit.
     // A large lateral offset can then be corrected without a rushed change
     // of heading. This weight is in seconds squared, like the position fit.
-    constexpr double yaw_braking_time = kMaxYawRate / kAngularAcceleration;
+    const double yaw_braking_time = yaw_rate_limit_ / kAngularAcceleration;
     const double yaw_denominator = denominator + yaw_braking_time*yaw_braking_time;
     const double linear_denominator = denominator + terminal_weight;
     BodyTwist desired{(c*sum.vx + s*sum.vy)/linear_denominator, (-s*sum.vx + c*sum.vy)/linear_denominator,
-                      std::clamp(sum.yaw_rate/yaw_denominator,-kMaxYawRate,kMaxYawRate)};
+                      std::clamp(sum.yaw_rate/yaw_denominator,-yaw_rate_limit_,yaw_rate_limit_)};
     const double speed = std::hypot(desired.vx,desired.vy);
-    const double scale = speed > kPlanarSpeed ? kPlanarSpeed/speed : 1.0;
+    const double scale = speed > planar_speed_limit_ ? planar_speed_limit_/speed : 1.0;
     const double forward = travel.strength*(1.0-travel.lateral);
     // The steering reference is filtered across replacements. Gate translation
     // against the actual new course so the smoothing cannot launch a misaligned step.
@@ -538,9 +520,9 @@ private:
   Output smooth(Output out, BodyTwist desired, double elapsed) {
     const double dt = std::min(elapsed, 0.2);
     const double speed = std::hypot(desired.vx, desired.vy);
-    if (speed > kPlanarSpeed) {
-      desired.vx *= kPlanarSpeed / speed;
-      desired.vy *= kPlanarSpeed / speed;
+    if (speed > planar_speed_limit_) {
+      desired.vx *= planar_speed_limit_ / speed;
+      desired.vy *= planar_speed_limit_ / speed;
     }
     const double dx = desired.vx - last_command_.vx, dy = desired.vy - last_command_.vy;
     const double delta = std::hypot(dx, dy);
@@ -554,12 +536,13 @@ private:
     return out;
   }
 
+  const double planar_speed_limit_, yaw_rate_limit_;
   std::vector<Pose> points_;
   std::array<double, 11> angles_{};
   std::array<double, 11> arc_{};
   std::vector<std::size_t> cusps_;
   std::size_t join_limit_{};
-  double progress_{}, dt_{}, course_speed_{kPlanarSpeed};
+  double progress_{}, dt_{};
   std::optional<Pose> last_match_pose_;
   std::optional<double> steering_yaw_;
   bool passed_end_{}, pivot_only_{};

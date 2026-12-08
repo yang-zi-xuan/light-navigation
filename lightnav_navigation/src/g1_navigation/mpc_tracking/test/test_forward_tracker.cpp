@@ -30,13 +30,13 @@ struct LaggedBody {
 };
 
 static void assertSlew(const Output &previous, const Output &command, double dt) {
-  assert(std::hypot(command.vx,command.vy) <= kPlanarSpeed + 1e-9);
-  assert(std::abs(command.yaw_rate) <= 1.57 + 1e-9);
+  assert(std::hypot(command.vx,command.vy) <= kDefaultPlanarSpeed + 1e-9);
+  assert(std::abs(command.yaw_rate) <= kDefaultYawRate + 1e-9);
   assert(std::hypot(command.vx-previous.vx,command.vy-previous.vy) <= 1.6*dt + 1e-9);
   assert(std::abs(command.yaw_rate-previous.yaw_rate) <= 2.4*dt + 1e-9);
 }
 
-static void checkClosedLoop(Pose relative_goal, Pose initial = {}, double rolling_horizon_s=0) {
+static void checkClosedLoop(Pose relative_goal, Pose initial = {}) {
   const double dt = 0.1;
   Tracker tracker;
   LaggedBody body{initial};
@@ -45,7 +45,7 @@ static void checkClosedLoop(Pose relative_goal, Pose initial = {}, double rollin
   const auto path = line(relative_goal.x,relative_goal.y,relative_goal.yaw);
   for (int tick=0; tick<120; ++tick) {
     // Exercise delayed rolling replacements of the same geometric reference.
-    if (tick%7==0) assert(tracker.setPath(path,initial,dt,rolling_horizon_s));
+    if (tick%7==0) assert(tracker.setPath(path,initial,dt));
     const Output command = tracker.step(body.pose,dt,body.measured);
     assertSlew(previous,command,dt);
     if (command.finished) {
@@ -268,42 +268,55 @@ static void checkOffsetPivot(bool after_translation) {
   assert(false && "offset pivot did not settle");
 }
 
-static void checkRollingCadence() {
-  // A 1.5 m model plan takes 1.4 s from exposure to receipt. The next
-  // plan arrives 1.1 s later. Simulate the exposure pose and actuator lag,
-  // then drop the final reply to exercise the finite endpoint.
+// Feed a series of ten-waypoint plans from actual exposure poses and then
+// stop feeding them. Record the steady-state peak command before the final
+// plan expires. The simulated plant tracks commands with a first-order lag.
+static double rollingCruisePeak(double length, int frame_delay, int update_interval) {
   constexpr double dt=0.1;
+  constexpr int last_update=160;
   Tracker tracker;
   LaggedBody body;
   Output previous;
   std::vector<Pose> history;
   Pose goal;
+  double peak=0;
   for (int tick=0; tick<230; ++tick) {
     history.push_back(body.pose);
-    if (tick%11==0 && tick<=165) {
-      const Pose capture=history[std::max(0,tick-14)];
-      assert(tracker.setPath(line(1.5,0),capture,dt,2.5));
-      goal=toWorld(capture,{1.5,0,0});
+    if (tick%update_interval==0 && tick<=last_update) {
+      const Pose capture=history[std::max(0,tick-frame_delay)];
+      assert(tracker.setPath(line(length,0),capture,dt));
+      goal=toWorld(capture,{length,0,0});
     }
     const Output command=tracker.step(body.pose,dt,body.measured);
     assertSlew(previous,command,dt);
     assert(command.vx>=0 && std::abs(command.vy)<1e-9 && std::abs(command.yaw_rate)<1e-9);
-    if (tick>=30 && tick<=165) {
-      // Continue advancing between updates, including the very last tick
-      // before replacement, without consuming the full arc early.
-      assert(command.vx>0.25 && command.vx<=1.5/2.5+1e-9);
-    }
-    if (command.finished) {
-      assert(tick>165 && distance(body.pose,goal)<=0.035 && !tracker.hasPath());
-      return;
+    if (tick>=30 && tick<=last_update) peak=std::max(peak,command.vx);
+    if (tick>last_update && command.finished) {
+      assert(distance(body.pose,goal)<=0.035 && !tracker.hasPath());
+      return peak;
     }
     previous=command;
     body.advance(command,dt);
   }
   assert(false && "lost model stream must settle at its last confirmed point");
+  return 0;
+}
+
+static void checkConfiguredLimits(double linear_limit, double angular_limit) {
+  Tracker tracker(linear_limit,angular_limit);
+  assert(tracker.setPath(line(10,0),{},0.1));
+  Output command;
+  for (int tick=0; tick<30; ++tick) command=tracker.step({},0.1);
+  assert(std::abs(command.vx-linear_limit)<1e-8 && std::abs(command.vy)<1e-8);
+  tracker.clear();
+  assert(tracker.setPath(line(0,0,3.1),{},0.01));
+  for (int tick=0; tick<30; ++tick) command=tracker.step({},0.1);
+  assert(std::abs(command.yaw_rate-angular_limit)<1e-8);
 }
 
 int main() {
+  checkConfiguredLimits(0.45,0.55);
+  checkConfiguredLimits(1.4,2.0);
   OdomHistory h;
   h.push(1000000000,{1,4,179*kPi/180});
   h.push(1100000000,{1.1,4,-179*kPi/180});
@@ -349,7 +362,7 @@ int main() {
   t.clear();assert(t.setPath(line(2,0.35,0.30),{},0.1));
   for(int i=0;i<12;++i) {
     out=t.step({},0.1);
-    assert(std::hypot(out.vx,out.vy)<=kPlanarSpeed+1e-10);
+    assert(std::hypot(out.vx,out.vy)<=kDefaultPlanarSpeed+1e-10);
     assert(out.vx>0 && out.yaw_rate>0);
   }
   t.clear();assert(t.setPath(line(-0.5,0),{},0.1));
@@ -372,10 +385,13 @@ int main() {
   checkHorizonOverrun(false);
   checkOffsetPivot(false);
   checkOffsetPivot(true);
-  checkRollingCadence();
-  checkClosedLoop({0,.7,0},{},2.5);
-  checkClosedLoop({-.8,0,0},{},2.5);
-  checkClosedLoop({0,0,.9},{},2.5);
+  // With 0.6 s old images and a reply every 0.8 s, a sustained straight
+  // reference can reach the handset's 1 m/s forward command. Closely spaced
+  // waypoints at the same frame rate still select a slower gait.
+  assert(rollingCruisePeak(1.5,6,8)>=1.0-1e-8);
+  assert(rollingCruisePeak(0.35,6,8)<0.60);
+  // Late model replies preserve finite-end braking and never request reverse.
+  rollingCruisePeak(1.5,14,11);
   std::cout<<"Capture interpolation, rolling handoff, pivot, lateral, reverse and lagged closed loops passed\n";
   return 0;
 }

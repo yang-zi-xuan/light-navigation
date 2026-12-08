@@ -22,7 +22,9 @@
 class ForwardPathNode : public rclcpp::Node {
 public:
   explicit ForwardPathNode(const rclcpp::NodeOptions &options = rclcpp::NodeOptions())
-      : Node("forward_path_tracking", options) {
+      : Node("forward_path_tracking", options),
+        tracker_(declare_parameter<double>("planar_speed_limit_mps", g1_forward::kDefaultPlanarSpeed),
+                 declare_parameter<double>("yaw_rate_limit_rad_s", g1_forward::kDefaultYawRate)) {
     localization_revision_ns_=revisionTime();
     preview_ = declare_parameter<bool>("preview", false);
     if (!preview_)
@@ -288,11 +290,7 @@ private:
     relative.reserve(msg.waypoints.size());
     for (const auto &wp:msg.waypoints) relative.push_back({wp.x,wp.y,wp.theta});
     const bool replacing=tracker_.hasPath();
-    const double frame_age_s=std::max(0.0,(now_ns-static_cast<std::int64_t>(msg.observation_capture_stamp_ns))*1e-9);
-    const bool consecutive=id_.session==msg.navigation_session && id_.goal==msg.goal_id &&
-        id_.seq+1==msg.inference_sequence && switched_at_>0 && now_ns>switched_at_;
-    const double interval_s=consecutive ? (now_ns-switched_at_)*1e-9 : frame_age_s;
-    if (!tracker_.setPath(relative,*pose,msg.waypoint_dt_s,frame_age_s+interval_s)) {
+    if (!tracker_.setPath(relative,*pose,msg.waypoint_dt_s)) {
       rejected(msg,"invalid_waypoints");return;
     }
     trajectory_=tracker_.path();
@@ -378,8 +376,8 @@ private:
       <<",\"heading_error_rad\":"<<output_.heading_error<<",\"steering_yaw_rad\":"<<output_.steering_yaw
       <<",\"lateral_intent\":"<<output_.lateral_intent<<",\"command_vx_m_s\":"<<output_.vx
       <<",\"command_vy_m_s\":"<<output_.vy<<",\"command_yaw_rad_s\":"<<output_.yaw_rate
-      <<",\"course_speed_limit_m_s\":"<<output_.course_speed_limit
-      <<",\"speed_limit_m_s\":"<<g1_forward::kPlanarSpeed<<"}";
+      <<",\"speed_limit_m_s\":"<<tracker_.planarSpeedLimit()
+      <<",\"yaw_rate_limit_rad_s\":"<<tracker_.yawRateLimit()<<"}";
     std_msgs::msg::String status;status.data=os.str();status_->publish(status);
   }
 

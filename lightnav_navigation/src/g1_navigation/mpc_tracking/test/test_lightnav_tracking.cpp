@@ -7,6 +7,7 @@ static void check(bool value) {
 }
 struct ForwardNodeTestPeer {
   static void runBody(ForwardPathNode& node) {
+    check(node.tracker_.planarSpeedLimit()==0.65 && node.tracker_.yawRateLimit()==1.7);
     check(node.body_odometry_ && !node.odometry_ && !node.localization_);
     const auto now = node.now().nanoseconds();
     ForwardPathNode::BodySample sample;
@@ -209,6 +210,8 @@ int main(int argc,char **argv) {
   auto n=std::make_shared<ForwardPathNode>(opts);
   ForwardNodeTestPeer::run(*n);
   n.reset();
+  opts.append_parameter_override("planar_speed_limit_mps", 0.65);
+  opts.append_parameter_override("yaw_rate_limit_rad_s", 1.7);
   opts.append_parameter_override("odometry_source", std::string("body"));
   n=std::make_shared<ForwardPathNode>(opts);
   ForwardNodeTestPeer::runBody(*n);
