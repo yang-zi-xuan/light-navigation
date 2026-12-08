@@ -131,7 +131,7 @@ class Reports {
                 <<robot_.names[i]<<','<<i<<','<<m<<','<<s.q[i]<<','<<s.dq[i]<<','<<before<<','<<after<<','
                 <<kp<<','<<kd<<','<<velocity<<','<<effort<<','<<tau_before<<','<<tau_after<<','
                 <<tau_before+kd*velocity+effort<<','<<tau_after+kd*velocity+effort<<','<<s.tau_est[i]<<','
-                <<robot_.torque[i]<<','<<low<<','<<high<<','<<(before<low||before>high)<<','<<(after<low||after>high)<<'\n';
+                <<s.requested.torque_limit[i]<<','<<low<<','<<high<<','<<(before<low||before>high)<<','<<(after<low||after>high)<<'\n';
         }
     }
     void loop() {
@@ -194,8 +194,13 @@ struct Runtime {
     DepthProcessor processor;
     std::array<std::unique_ptr<FSQRecover>,2> fsq;
     static YAML::Node bundle(const fs::path& root,const YAML::Node& c) {return YAML::LoadFile((root/c["policies"]["d435_student"]["path"].as<std::string>()/"deploy.yaml").string());}
+    static fs::path hardwarePath(const fs::path& root,const YAML::Node& c) {
+        auto path=c["robot"]["hardware_deploy"];
+        if(path)return root/path.as<std::string>();
+        return root/c["policies"]["d435_student"]["path"].as<std::string>()/"deploy.yaml";
+    }
     static YAML::Node depthConfig(const fs::path& root,const YAML::Node& c) {auto d=bundle(root,c)["camera"];for(auto kv:c["policies"]["d435_student"]["depth"])d[kv.first.as<std::string>()]=kv.second;return d;}
-    Runtime(fs::path r,YAML::Node c):config(c),root(r),robot(c["robot"],bundle(r,c)),processor(depthConfig(r,c)) {
+    Runtime(fs::path r,YAML::Node c):config(c),root(r),robot(c["robot"],YAML::LoadFile(hardwarePath(r,c).string())),processor(depthConfig(r,c)) {
         for(const auto& name:{"hiking_stand","lsio","d435_student","crouch","lsio_unitree","d435_unitree"}) {
             policies.push_back(std::make_unique<Policy>(name,c["policies"][name],c["camera"],root,robot));
             std::cout<<"Loaded TensorRT policy: "<<name<<std::endl;
@@ -221,6 +226,8 @@ static void recordingMetadata(const Runtime& rt,const fs::path& directory,const 
     YAML::Node meta;meta["format_version"]=2;meta["byte_order"]="little";
     meta["torque_order"]="node_order";
     meta["torque_units"]="Nm";
+    fs::copy_file(Runtime::hardwarePath(rt.root,rt.config),directory/"hardware_deploy.yaml");
+    meta["hardware_config_snapshot"]="hardware_deploy.yaml";
     meta["requested_tau"]="sent kp * (requested q - state q) + sent kd * (requested dq - state dq) + requested tau";
     meta["command_tau"]="sent kp * (sent q - state q) + sent kd * (sent dq - state dq) + sent tau; in node coordinates";
     meta["tau_est"]="LowState motor_state.tau_est sampled at control-cycle start; in node coordinates";
@@ -332,7 +339,7 @@ static void replay(Runtime& rt,const std::string& file,const std::string& output
         p.observe(s,cmd,&nominal,&nominal,exclusive,ds);
         auto t=p.infer(s,ds);if(exclusive)p.last_raw=p.raw;
         auto m=rt.robot.motorTarget(s,t);
-        YAML::Node row;row["obs"]=yamlArray(p.obs);row["depth"]=yamlArray(p.depth_obs);row["raw"]=yamlArray(p.raw);row["target"]=yamlArray(t.q);row["kp"]=yamlArray(t.kp);row["kd"]=yamlArray(t.kd);row["motor"]=yamlArray(m.q);results.push_back(row);
+        YAML::Node row;row["obs"]=yamlArray(p.obs);row["depth"]=yamlArray(p.depth_obs);row["raw"]=yamlArray(p.raw);row["target"]=yamlArray(t.q);row["kp"]=yamlArray(t.kp);row["kd"]=yamlArray(t.kd);row["torque_limit"]=yamlArray(t.torque_limit);row["motor"]=yamlArray(m.q);results.push_back(row);
     }
     YAML::Emitter out;out.SetFloatPrecision(9);out<<results;std::ofstream(output)<<out.c_str();
     std::cout<<"Replay complete: "<<results.size()<<" steps"<<std::endl;

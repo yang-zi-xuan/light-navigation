@@ -64,13 +64,14 @@ struct State {
     uint16_t keys=0;
     uint8_t mode_machine=0;
 };
-struct Target { Joints q{}, dq{}, tau{}, kp{}, kd{}; };
+struct Target { Joints q{}, dq{}, tau{}, kp{}, kd{}, torque_limit{}; };
 inline Target blend(const Target& a, const Target& b, float w) {
     Target r;
     auto f=[w](const Joints& x, const Joints& y, Joints& z) {
         for (size_t i=0;i<29;++i) z[i]=(1-w)*x[i]+w*y[i];
     };
     f(a.q,b.q,r.q); f(a.dq,b.dq,r.dq); f(a.tau,b.tau,r.tau); f(a.kp,b.kp,r.kp); f(a.kd,b.kd,r.kd);
+    f(a.torque_limit,b.torque_limit,r.torque_limit);
     return r;
 }
 struct Robot {
@@ -96,6 +97,18 @@ struct Robot {
         }
         clip=value(cfg,"computer_clip_torque",true);
     }
+    int nodeIndex(const std::string& name) const {
+        auto it=std::find(names.begin(),names.end(),name);
+        require(it!=names.end(),"Unknown joint: "+name);
+        return int(it-names.begin());
+    }
+    Joints policyTorqueLimits(const YAML::Node& joints) const {
+        const auto order=joints["node_order"].as<std::array<std::string,29>>();
+        const auto limits=floats<29>(joints["hardware_torque_limits_node_order"]);
+        Joints result{};
+        for(int i=0;i<29;++i) result[nodeIndex(order[i])]=limits[i];
+        return result;
+    }
     void check(const State& s) const {
         for(size_t i=0;i<29;++i)
             if(!(std::isfinite(s.q[i]) && std::isfinite(s.dq[i]) && s.q[i]>=low[i] && s.q[i]<=high[i])) throw std::runtime_error("Joint position protection: " + names[i]);
@@ -105,9 +118,10 @@ struct Robot {
         for(size_t i=0;i<29;++i) {
             require(std::isfinite(t.q[i]) && std::isfinite(t.dq[i]) && std::isfinite(t.tau[i]) && std::isfinite(t.kp[i]) && std::isfinite(t.kd[i]), "Non-finite command");
             float kp=std::clamp(t.kp[i],0.f,500.f), kd=std::clamp(t.kd[i],0.f,20.f), q=t.q[i];
-            if(clip) q=g1::servoPosition(s.q[i],s.dq[i],q,kp,kd,torque[i]);
+            if(clip) q=g1::servoPosition(s.q[i],s.dq[i],q,kp,kd,t.torque_limit[i]);
             int m=motor[i];
             r.q[m]=q*sign[i]; r.dq[m]=t.dq[i]*sign[i]; r.tau[m]=t.tau[i]*sign[i]; r.kp[m]=kp; r.kd[m]=kd;
+            r.torque_limit[m]=t.torque_limit[i];
         }
         return r;
     }
@@ -170,7 +184,7 @@ struct Policy {
     bool hiking=false,stand=false,depth=false,crouch=false;
     std::array<float,2> posture_command{};
     std::unique_ptr<Engine> actor,encoder;
-    Joints defaults{},velocities{},kp{},kd{},scale{},last_raw{},raw{};
+    Joints defaults{},velocities{},kp{},kd{},scale{},last_raw{},raw{},torque_limit{};
     std::array<int,29> node_index{};
     Joints signs{};
     float action_clip=100;
@@ -182,7 +196,7 @@ struct Policy {
     std::vector<float> obs,depth_obs;
     bool observed=false;
     YAML::Node config;
-    Policy(const std::string& n,const YAML::Node& p,const YAML::Node& camera,const fs::path& root,const Robot& robot):name(n),config(p) {
+    Policy(const std::string& n,const YAML::Node& p,const YAML::Node& camera,const fs::path& root,const Robot& robot):name(n),torque_limit(robot.torque),config(p) {
         auto type=p["type"].as<std::string>();
         hiking=type.find("hiking_")==0;stand=type=="hiking_stand";
         fs::path path=root/p["path"].as<std::string>();
@@ -233,7 +247,8 @@ struct Policy {
             auto d=YAML::LoadFile((path/"deploy.yaml").string());auto j=d["joints"];
             require(p["imu_source"].as<std::string>()=="pelvis" && d["proprio"]["imu_source"].as<std::string>()=="pelvis","LeggedLab requires pelvis IMU");
             auto names=j["policy_order"].as<std::vector<std::string>>();require(names.size()==29,"Expected 29 policy joints");
-            for(int i=0;i<29;++i) {auto it=std::find(robot.names.begin(),robot.names.end(),names[i]);require(it!=robot.names.end(),"Unknown joint");node_index[i]=it-robot.names.begin();signs[i]=robot.sign[node_index[i]];}
+            for(int i=0;i<29;++i) {node_index[i]=robot.nodeIndex(names[i]);signs[i]=robot.sign[node_index[i]];}
+            torque_limit=robot.policyTorqueLimits(j);
             defaults=floats<29>(j["default_pos"]);velocities=floats<29>(j["default_vel"]);kp=floats<29>(j["stiffness"]);kd=floats<29>(j["damping"]);
             auto a=d["action"]["scale"];if(a.IsSequence())scale=floats<29>(a);else scale.fill(a.as<float>());
             action_clip=value(d["action"],"clip",100.f);
@@ -263,6 +278,7 @@ struct Policy {
     }
     Target target(const Joints& action) const {
         Target t;
+        t.torque_limit=torque_limit;
         for(int i=0;i<29;++i) {int n=node_index[i];t.q[n]=(defaults[i]+scale[i]*std::clamp(action[i],-action_clip,action_clip))*signs[i];t.dq[n]=velocities[i]*signs[i];t.kp[n]=kp[i];t.kd[n]=kd[i];}
         return t;
     }

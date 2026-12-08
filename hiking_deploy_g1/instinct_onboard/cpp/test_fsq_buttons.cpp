@@ -1,8 +1,41 @@
 #include "control.hpp"
 #include <iostream>
 
-int main() {
+static void testPolicyTorque(const fs::path& root) {
+    const auto cfg=resolvePolicyConfig(YAML::LoadFile((root/"instinct_onboard/configs/g1_four_policies.yaml").string()));
+    const auto hardware=root/cfg["robot"]["hardware_deploy"].as<std::string>();
+    Robot robot(cfg["robot"],YAML::LoadFile(hardware.string()));
+    Target previous;
+    previous.torque_limit=robot.torque;
+    previous.kp.fill(100);
+    previous.q.fill(2);
+    for(const auto* key:{"X","Y"}) {
+        auto slot=cfg["buttons"][key].as<std::string>();
+        auto path=root/cfg["policies"][slot]["path"].as<std::string>()/"deploy.yaml";
+        Target next=previous;
+        next.torque_limit=robot.policyTorqueLimits(YAML::LoadFile(path.string())["joints"]);
+        for(float weight:{0.f,0.5f,1.f}) {
+            auto target=blend(previous,next,weight);
+            auto motor=robot.motorTarget(State{},target);
+            for(int i=0;i<29;++i) {
+                bool ankle=robot.names[i].find("_ankle_")!=std::string::npos;
+                if(ankle)require(robot.torque[i]==35,"Ankle hardware baseline changed");
+                float expected=ankle ? 35.f+15.f*weight : robot.torque[i];
+                require(target.torque_limit[i]==expected,"Incorrect blended policy torque");
+                require(std::abs(100.f*motor.q[robot.motor[i]]*robot.sign[i]-expected)<1e-3,
+                        "Motor command uses the wrong torque limit");
+            }
+        }
+    }
+}
+
+int main(int argc,char** argv) {
     try {
+        if(argc==3&&std::string(argv[1])=="--policy-torque") {
+            testPolicyTorque(argv[2]);
+            std::cout<<"PASS: X/Y policy torque and blended motor targets\n";
+            return 0;
+        }
         const int r1=1,l1=2,r2=16,l2=32,b=512,x=1024,y=2048,up=4096;
         const std::vector<std::pair<int,int>> ordinary{{r1,0},{x,1},{y,2},{b,3}};
         const std::vector<std::pair<int,int>> fsq{{l1|x,0},{l1|up,1}};

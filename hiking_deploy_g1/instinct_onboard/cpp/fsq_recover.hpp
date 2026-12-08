@@ -17,7 +17,7 @@ class FSQRecover {
     struct Frame { std::array<float,63> data; };
     std::vector<Frame> motion_;
     std::array<int,29> node_{};
-    Joints signs_{},defaults_{},scale_{},kp_{},kd_{};
+    Joints signs_{},defaults_{},scale_{},kp_{},kd_{},torque_limit_{};
     std::array<History,5> history_{{History(10,3),History(10,3),History(10,29),History(10,29),History(10,29)}};
     cv::Matx33d alignment_=cv::Matx33d::eye();
     std::unique_ptr<Engine> engine_;
@@ -33,7 +33,7 @@ public:
     std::array<float,930> obs{};
     std::array<float,650> reference{};
     Joints action{};
-    FSQRecover(const fs::path& path,const Robot& robot,double frequency) {
+    FSQRecover(const fs::path& path,const Robot& robot,double frequency):torque_limit_(robot.torque) {
         auto c=YAML::LoadFile((path/"deploy.yaml").string());
         require(c["schema_version"].as<int>()==1,"Unsupported FSQ bundle");
         require(std::abs(frequency-50)<1e-6 && std::abs(c["fps"].as<double>()-50)<1e-6,"FSQ requires 50 Hz control and motion");
@@ -69,6 +69,7 @@ public:
     }
     void reset(const Target& previous) {
         step=0;action.fill(0);obs.fill(0);reference.fill(0);alignment_=cv::Matx33d::eye();held_=previous;
+        held_.torque_limit=torque_limit_;
         for(auto& h:history_) {std::fill(h.data.begin(),h.data.end(),0.f);h.head=0;h.filled=true;}
     }
     const Engine& engine() const {return *engine_;}
@@ -100,6 +101,7 @@ public:
         std::copy(reference.begin(),reference.end(),engine_->input(reference_name_).data);
         engine_->run();std::copy_n(engine_->output().data,29,action.begin());
         Target t;
+        t.torque_limit=torque_limit_;
         for(int i=0;i<29;++i) {
             require(std::isfinite(action[i]),"Non-finite FSQ action");int n=node_[i];
             t.q[n]=(action[i]*scale_[i]+defaults_[i])*signs_[i];t.kp[n]=kp_[i];t.kd[n]=kd_[i];

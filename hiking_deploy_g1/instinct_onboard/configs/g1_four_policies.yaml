@@ -14,6 +14,7 @@ onnxruntime:
   inter_op_num_threads: 1
 robot:
   class_name: G1_29Dof_TorsoBaseRev1
+  hardware_deploy: policies/g1_d435_5800/deploy.yaml
   low_state_topic: /lowstate
   low_cmd_topic: /lowcmd
   torso_imu_topic: /secondary_imu
@@ -37,16 +38,10 @@ policies:
     imu_source: torso
   lsio:
     type: leggedlab
-    path: policies/g1_lsio_32400
-    # model_path: policies/g1_lsio_32400/policy.onnx
-    # model_path: policies/g1_lsio_32400/2026-09-27_21-31-05_resume49999_dual_amp_mirror_rewards/exported/59700/policy_59700.onnx
-    # model_path: policies/g1_lsio_32400/teacher_resume78300/exported/72000/policy_72000.engine
-    # model_path: policies/g1_lsio_32400/2026-09-29_18-11-51Z_lsio_response_resume73000_response_softlanding_force5_task07_amp03_08c6aea4/exported/80500/policy_80500.engine
-    # model_path: policies/g1_lsio_32400/2026-09-30_10-59-51Z_lsio_response_resume81000_split151570_air1_smooth02_force5_508c84e9/exported/90000/policy_90000.engine
-    # model_path: policies/g1_lsio_32400/2026-10-01_07-00-07Z_lsio_response_resume90000_split151570_air1_smooth02_force10_b8c17d98/exported/105500/policy_105500.engine
-    # model_path: policies/g1_lsio_32400/2026-10-02_09-11-39Z_lsio_direction_resume107500_amp40202020_stand29_force10_befd1ffb/exported/111000/policy_111000.engine
-    # model_path: policies/g1_lsio_32400/2026-10-03_08-00-37Z_lsio_transition_resume111500_settle_split252550_torso02_ampdevfix_9038e512/exported/130000/policy_130000.engine
-    model_path: policies/g1_lsio_32400/2026-10-04_18-21-59Z_lsio_robust_resume113000_settle_kickpull_recovery_fullamp_d1087eda/exported/118500/policy_118500.engine
+    backend: tensorrt
+    path: policies/g1_lsio_unitree_bdslow_1000
+    model_path: policies/g1_lsio_unitree_bdslow_1000/exported/1000/policy_1000.onnx
+    engine_path: policies/g1_lsio_unitree_bdslow_1000/exported/1000/policy_1000.engine
     imu_source: pelvis
     providers: [CUDAExecutionProvider, CPUExecutionProvider]
     command:
@@ -57,10 +52,13 @@ policies:
   d435_student:
     type: leggedlab
     backend: tensorrt
-    path: policies/g1_d435_5800
+    path: policies/g1_d435_unitree_v22_136500
+    model_path: policies/g1_d435_unitree_v22_136500/exported/136500/policy_debug_136500.onnx
+    engine_path: policies/g1_d435_unitree_v22_136500/exported/136500/policy_debug_136500.engine
     variant: temporal  # legacy or temporal; restart the launcher after changing.
     variants:
       legacy:
+        path: policies/g1_d435_5800
         model_path: policies/g1_d435_5800/2026-09-22_15-09-45_resume13200_teacher69300_torque_dr_mse5/exported/14600/policy_debug_14600.onnx
         engine_path: policies/g1_d435_5800/2026-09-22_15-09-45_resume13200_teacher69300_torque_dr_mse5/exported/14600/policy_debug_14600.engine
         stream_fps: 30
@@ -72,22 +70,6 @@ policies:
           max_depth_m: 3.0
           norm_divisor: 3.0
       temporal:
-        # model_path: policies/g1_d435_5800/2026-09-28_19-26-44Z_student_combo_student30000_teacher80500_temporal_cross1_rsm_anneal5k_freshrecon_amp_753e3140/exported/4500/policy_debug_4500.onnx
-        # engine_path: policies/g1_d435_5800/2026-09-28_19-26-44Z_student_combo_student30000_teacher80500_temporal_cross1_rsm_anneal5k_freshrecon_amp_753e3140/exported/4500/policy_debug_4500.engine
-        # model_path: policies/g1_d435_5800/2026-09-30_12-23-41Z_student_combo_resume_resume10000_teacher91000_temporal_rsm_mse1_fullamp_8d575d99/exported/14500/policy_debug_14500.onnx
-        # engine_path: policies/g1_d435_5800/2026-09-30_12-23-41Z_student_combo_resume_resume10000_teacher91000_temporal_rsm_mse1_fullamp_8d575d99/exported/14500/policy_debug_14500.engine
-        # model_path: policies/g1_d435_5800/2026-10-01_18-19-08Z_student_combo_rl_resume17000_rl_fov640_depth06_air1_singleamp502525_style_afdcb76c/exported/21000/policy_21000.onnx
-        # engine_path: policies/g1_d435_5800/2026-10-01_18-19-08Z_student_combo_rl_resume17000_rl_fov640_depth06_air1_singleamp502525_style_afdcb76c/exported/21000/policy_debug_21000.engine
-        # model_path: policies/g1_d435_5800/2026-10-02_10-15-03Z_student_combo_rl_distill_resume22500_teacher102500_mse5_singleamp_0890abee/exported/24000/policy_debug_24000.onnx
-        # engine_path: policies/g1_d435_5800/2026-10-02_10-15-03Z_student_combo_rl_distill_resume22500_teacher102500_mse5_singleamp_0890abee/exported/24000/policy_debug_24000.engine
-        # model_path: policies/g1_d435_5800/2026-10-02_10-15-03Z_student_combo_rl_distill_resume22500_teacher102500_mse5_singleamp_0890abee/exported/30000/policy_debug_30000.onnx
-        # engine_path: policies/g1_d435_5800/2026-10-02_10-15-03Z_student_combo_rl_distill_resume22500_teacher102500_mse5_singleamp_0890abee/exported/30000/policy_debug_30000.engine
-        # model_path: policies/g1_d435_5800/2026-10-04_07-58-37Z_student_gap_stride_resume30000_teacher120000_mse5_singleamp9010_teacherterrain_c9afad4b/exported/32000/policy_debug_32000.onnx
-        # engine_path: policies/g1_d435_5800/2026-10-04_07-58-37Z_student_gap_stride_resume30000_teacher120000_mse5_singleamp9010_teacherterrain_c9afad4b/exported/32000/policy_debug_32000.engine
-        # model_path: /home/unitree/pihai/hiking_deploy_g1/policies/g1_d435_5800/2026-10-05_14-24-54Z_student_platform_gap_resume39500_teacher124000_platformgap_teacherreward_mse5_singleamp9010_f501cb4f/exported/43000/policy_debug_43000.onnx
-        # engine_path: /home/unitree/pihai/hiking_deploy_g1/policies/g1_d435_5800/2026-10-05_14-24-54Z_student_platform_gap_resume39500_teacher124000_platformgap_teacherreward_mse5_singleamp9010_f501cb4f/exported/43000/policy_debug_43000.engine
-        model_path: policies/g1_d435_5800/2026-10-15_16-29-47Z_student_gap_forward_handfix_resume64999_teacher154500_aligned_gapcurriculum_mse5_revisedamp_ee8a1f5a/exported/83000/policy_debug_83000.onnx
-        engine_path: policies/g1_d435_5800/2026-10-15_16-29-47Z_student_gap_forward_handfix_resume64999_teacher154500_aligned_gapcurriculum_mse5_revisedamp_ee8a1f5a/exported/83000/policy_debug_83000.engine
         stream_fps: 60
         proprio_history_length: 50
         depth:
