@@ -542,8 +542,12 @@ static void run(Runtime& rt,bool real,const std::string& interface,double second
                 bool remote_stick=std::abs(s.lx)>db||std::abs(s.ly)>db||std::abs(s.rx)>db;
                 bool vln_live=s.vln_received>0&&began-s.vln_received<=vln_timeout;
                 if(!remote_stick&&s.keys==0&&vln_live) {
-                    // The navigation bridge uses these full-stick scales for its autonomous lane.
+                    // Bridge encodes physical m/s with its own 1.2/1.2/1.57 full scale; decode with the
+                    // same constants, then bound every axis by this slot's manual limit.
                     command={axis(s.vln_ly,1.2f),axis(-s.vln_lx,1.2f),axis(-s.vln_rx,1.57f)};
+                    command[0]=std::clamp(command[0],-range.backward,range.forward);
+                    command[1]=std::clamp(command[1],-range.lateral,range.lateral);
+                    command[2]=std::clamp(command[2],-range.yaw,range.yaw);
                 } else {
                     command={axis(s.ly,s.ly>=0?range.forward:range.backward),
                              axis(-s.lx,range.lateral),axis(-s.rx,range.yaw)};

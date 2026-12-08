@@ -109,40 +109,44 @@ policies:
   lsio_unitree:
     type: leggedlab
     backend: tensorrt
-    path: policies/g1_lsio_unitree_134500
-    model_path: policies/g1_lsio_unitree_134500/exported/160000/policy_160000.onnx
-    engine_path: policies/g1_lsio_unitree_134500/exported/160000/policy_160000.engine
+    # X: unitree blind, bdslow 1000 (forward 0.9 m/s, planar cap 0.9)
+    path: policies/g1_lsio_unitree_bdslow_1000
+    model_path: policies/g1_lsio_unitree_bdslow_1000/exported/1000/policy_1000.onnx
+    engine_path: policies/g1_lsio_unitree_bdslow_1000/exported/1000/policy_1000.engine
     imu_source: pelvis
     command:
-      forward_scale: 1.1
+      forward_scale: 0.9
       backward_scale: 0.8
       lateral_scale: 0.45
       yaw_scale: 2.0
+      linear_speed_limit: 0.9
   d435_unitree:
     type: leggedlab
     backend: tensorrt
-    path: policies/g1_d435_unitree_98500
-    model_path: policies/g1_d435_unitree_98500/policy_debug_98500.onnx
-    engine_path: policies/g1_d435_unitree_98500/policy_debug_98500.engine
+    # Y: unitree perception, v22 136500 (forward 0.9 m/s, planar cap 0.9)
+    path: policies/g1_d435_unitree_v22_136500
+    model_path: policies/g1_d435_unitree_v22_136500/exported/136500/policy_debug_136500.onnx
+    engine_path: policies/g1_d435_unitree_v22_136500/exported/136500/policy_debug_136500.engine
     imu_source: pelvis
     command:
-      forward_scale: 1.0
+      forward_scale: 0.9
       backward_scale: 0.6
       lateral_scale: 0.5
       yaw_scale: 1.57
+      linear_speed_limit: 0.9
 buttons:
   R1: hiking_stand
-  X: lsio
-  Y: d435_student
   B: crouch
-  A: lsio_unitree
-  down: d435_unitree
+  X: lsio_unitree     # unitree blind      (bdslow 1000)
+  Y: d435_unitree     # unitree perception (v22 136500)
+  A: lsio             # same bdslow, legacy hiking gains (A/B reference)
+  down: d435_student  # same v22, legacy gap gains + 0.8 limits (A/B reference)
 emergency_stop_buttons: [L2, R2]
 command:
   linear_scale: 0.5
   lateral_scale: 0.0
   yaw_scale: 1.0
   deadband: 0.15
-  forward_accel_limit: 1.5
+  forward_accel_limit: 1.0
   lateral_accel_limit: 1.0
   yaw_accel_limit: 2.0
