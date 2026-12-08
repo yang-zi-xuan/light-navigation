@@ -18,7 +18,7 @@ navigation_observe 按来源返回图片和采集时间。navigation_status 提�
 
 ## 导航执行
 
-navigation_submit(instruction, source) 接收完整目标和路线说明。source 可省略，phone 表示胸前手机（默认），insta360 表示全景视频。受理后立即返回 request_id。任务将同一指令与所选相机的新帧发送给 LightNav，以帧时间对应的机身位姿换算十个航点。跟踪器以定位实测位姿行走或转身，新结果可在途中接替。平移合速度上限为 1.2 m/s。
+navigation_submit(instruction, source) 接收完整目标和路线说明。source 可省略，phone 表示胸前手机（默认），insta360 表示全景视频。受理后立即返回 request_id。任务将同一指令与所选相机的新帧发送给 LightNav，以帧时间对应的机身位姿换算十个航点。跟踪器以定位实测位姿行走或转身，新结果可在途中接替。导航与手柄共用当前步态的速度上限。实际发令取决于航点间距、航向和剩余距离。
 
 navigation_query(request_id) 读取当前会话的请求状态。轨迹耗尽时等待下一次推理，completed 表示模型决定停止且执行器已确认停下。navigation_stop(reason) 作废本会话的活动任务并返回停止回执。手柄接管会取消任务和剩余轨迹。
 
