@@ -6,6 +6,7 @@ import stat
 from pathlib import Path
 
 import yaml
+from astra_locomotion.policy_config import navigation_speed_limits
 from ament_index_python.packages import get_package_share_directory, get_package_prefix
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, EmitEvent, ExecuteProcess, OpaqueFunction, RegisterEventHandler
@@ -86,6 +87,7 @@ def _start_processes(context):
         get_package_share_directory("navigation_bridge"), "config", "navigation_bridge.yaml")).resolve()
     with parameters.open(encoding="utf-8") as stream:
         values = yaml.safe_load(stream)["/**"]["ros__parameters"]
+    encoder, _ = navigation_speed_limits()
     ipc = values["ipc"]
     fusion = LaunchConfiguration("fusion_mode").perform(context).lower() == "true"
     sdk_executable = os.path.join(
@@ -98,7 +100,7 @@ def _start_processes(context):
         executable="navigation_bridge_node",
         name="navigation_bridge_ros",
         output="screen",
-        parameters=[str(parameters), {"fusion_mode": fusion}],
+        parameters=[str(parameters), {"fusion_mode": fusion, "encoder": encoder}],
     )
     def release_leases(event, context):
         lease.close()

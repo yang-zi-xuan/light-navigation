@@ -1,4 +1,5 @@
 #include "navigation_bridge/command_converter.hpp"
+#include "command_range.hpp"
 
 #include <cmath>
 #include <limits>
@@ -50,6 +51,52 @@ TEST(CommandConverter, RejectsNonFiniteInput)
   CmdVelOri message;
   message.v_x = std::numeric_limits<double>::quiet_NaN();
   EXPECT_FALSE(convert(message, config).has_value());
+}
+
+TEST(CommandConverter, PhysicalVelocitiesMatchHandheldAcrossPolicyChanges)
+{
+  const CommandRange blind{0.9F, 0.8F, 0.45F, 2.0F}, perception{0.9F, 0.6F, 0.5F, 1.57F};
+  const CommandRange other{1.0F, 0.5F, 0.8F, 1.5F};
+  CommandRange wire;
+  for (const auto &policy : {blind, perception, other}) wire.include(policy);
+  const EncoderConfig encoder{0.15, wire.forward, wire.backward, wire.lateral, wire.yaw};
+  CmdVelOri message;
+  for (const auto &policy : {blind, perception, other}) {
+    for (float axis : {-1.f, -0.6f, 0.f, 0.77f, 1.f}) {
+      const auto manual = stickVelocity(axis, -axis, axis, policy, encoder.deadband);
+      message.v_x = manual[0];
+      message.v_y = manual[1];
+      message.v_yaw = manual[2];
+      const auto axes = convert(message, encoder);
+      ASSERT_TRUE(axes);
+      const auto automatic = navigationStickVelocity(axes->ly, axes->lx, axes->rx, wire, policy, encoder.deadband);
+      for (size_t i = 0; i < manual.size(); ++i) EXPECT_NEAR(automatic[i], manual[i], 1e-6);
+    }
+    // Simulate a command produced just before an operator selects a slower policy.
+    message.v_x = -wire.backward;
+    message.v_y = wire.lateral;
+    message.v_yaw = wire.yaw;
+    const auto axes = convert(message, encoder);
+    ASSERT_TRUE(axes);
+    const auto automatic = navigationStickVelocity(axes->ly, axes->lx, axes->rx, wire, policy, encoder.deadband);
+    EXPECT_NEAR(automatic[0], -policy.backward, 1e-6);
+    EXPECT_NEAR(automatic[1], policy.lateral, 1e-6);
+    EXPECT_NEAR(automatic[2], policy.yaw, 1e-6);
+  }
+}
+
+TEST(CommandConverter, DisablingLateralTravelPreservesForwardAndYaw)
+{
+  const EncoderConfig encoder{0.15, 1.0, 0.7, 0.0, 2.0};
+  CmdVelOri message;
+  message.v_x = -0.7;
+  message.v_y = 0.4;
+  message.v_yaw = 2.0;
+  const auto axes = convert(message, encoder);
+  ASSERT_TRUE(axes);
+  EXPECT_NEAR(axes->ly, -1.0, 1e-6);
+  EXPECT_EQ(axes->lx, 0.0F);
+  EXPECT_NEAR(axes->rx, -1.0, 1e-6);
 }
 
 TEST(CommandConverter, RetainsFullPlanarSpeedAtEveryAngle)

@@ -110,11 +110,11 @@ public:
     fusion_mode_ = declare_parameter<bool>("fusion_mode", false);
     input_header_max_age_s_ = declare_parameter<double>("input_header_max_age_s", 0.25);
     header_future_tolerance_s_ = declare_parameter<double>("header_future_tolerance_s", 0.05);
-    config_.deadband = declare_parameter<double>("encoder.deadband", 0.15);
-    config_.forward_speed_mps = declare_parameter<double>("encoder.forward_speed_mps", config_.forward_speed_mps);
-    config_.backward_speed_mps = declare_parameter<double>("encoder.backward_speed_mps", config_.backward_speed_mps);
-    config_.lateral_speed_mps = declare_parameter<double>("encoder.lateral_speed_mps", config_.lateral_speed_mps);
-    config_.yaw_speed_rad_s = declare_parameter<double>("encoder.yaw_speed_rad_s", config_.yaw_speed_rad_s);
+    config_.deadband = declare_parameter<double>("encoder.deadband", -1.0);
+    config_.forward_speed_mps = declare_parameter<double>("encoder.forward_speed_mps", -1.0);
+    config_.backward_speed_mps = declare_parameter<double>("encoder.backward_speed_mps", -1.0);
+    config_.lateral_speed_mps = declare_parameter<double>("encoder.lateral_speed_mps", -1.0);
+    config_.yaw_speed_rad_s = declare_parameter<double>("encoder.yaw_speed_rad_s", -1.0);
     if (!validConfig(config_) || !finite(input_header_max_age_s_) || input_header_max_age_s_ < 0.0 ||
         !finite(header_future_tolerance_s_) || header_future_tolerance_s_ < 0.0) {
       throw std::invalid_argument("Invalid navigation_bridge timing or encoder parameter");

@@ -6,6 +6,7 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 find_package(ament_cmake REQUIRED)
+find_package(ament_cmake_python REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(plan_interfaces REQUIRED)
 find_package(rclcpp REQUIRED)
@@ -61,9 +62,16 @@ install(TARGETS navigation_bridge_node
 install(DIRECTORY include launch config
   DESTINATION share/${PROJECT_NAME})
 
+# Standalone ROS launches read the same locomotion configuration as ./astra control.
+set(LOCOMOTION_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../hiking_deploy_g1/instinct_onboard")
+ament_python_install_module("${LOCOMOTION_ROOT}/instinct_onboard/policy_config.py"
+  DESTINATION_SUFFIX astra_locomotion)
+install(FILES "${LOCOMOTION_ROOT}/configs/g1_four_policies.yaml" DESTINATION share/${PROJECT_NAME}/config)
+
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_command_converter test/test_command_converter.cpp)
+  target_include_directories(test_command_converter PRIVATE "${LOCOMOTION_ROOT}/cpp")
   target_link_libraries(test_command_converter navigation_bridge_core)
   ament_target_dependencies(test_command_converter plan_interfaces)
   add_executable(test_manual_gate test/test_manual_gate.cpp)

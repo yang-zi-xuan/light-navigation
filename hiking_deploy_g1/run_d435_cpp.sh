@@ -5,7 +5,7 @@ if [[ "${1:-}" != --astra-controller-owner ]]; then
   exec bash "$ROOT/run_d435_cpp.sh" --astra-controller-owner "$@"
 fi
 shift
-CONFIG="$ROOT/instinct_onboard/configs/g1_four_policies.yaml"
+CONFIG="${ASTRA_LOCO_CONFIG:-$ROOT/instinct_onboard/configs/g1_four_policies.yaml}"
 CONTROL_ARGS=()
 CONTROL_MODE=dry-run
 while [[ $# -gt 0 ]]; do

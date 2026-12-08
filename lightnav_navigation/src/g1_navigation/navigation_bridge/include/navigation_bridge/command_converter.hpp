@@ -52,10 +52,10 @@ inline float encodeAxis(double value, double positive_scale, double negative_sca
 inline bool validConfig(const EncoderConfig &config)
 {
   return finite(config.deadband) && config.deadband >= 0.0 && config.deadband < 1.0 &&
-         finite(config.forward_speed_mps) && config.forward_speed_mps > 0.0 &&
-         finite(config.backward_speed_mps) && config.backward_speed_mps > 0.0 &&
-         finite(config.lateral_speed_mps) && config.lateral_speed_mps > 0.0 &&
-         finite(config.yaw_speed_rad_s) && config.yaw_speed_rad_s > 0.0;
+         finite(config.forward_speed_mps) && config.forward_speed_mps >= 0.0 &&
+         finite(config.backward_speed_mps) && config.backward_speed_mps >= 0.0 &&
+         finite(config.lateral_speed_mps) && config.lateral_speed_mps >= 0.0 &&
+         finite(config.yaw_speed_rad_s) && config.yaw_speed_rad_s >= 0.0;
 }
 
 inline std::optional<EncodedCommand> convert(const plan_interfaces::msg::CmdVelOri &input,

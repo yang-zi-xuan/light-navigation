@@ -22,6 +22,30 @@ def load_launch(name, path):
     return module
 
 
+class LocomotionConfigTests(unittest.TestCase):
+    def test_wire_range_and_tracker_envelope_follow_the_same_policy_file(self):
+        import math
+        import yaml
+        root = Path(__file__).resolve().parents[2] / 'hiking_deploy_g1/instinct_onboard'
+        module = load_launch('policy_config', root / 'instinct_onboard/policy_config.py')
+        config = module.load_policy_config(root / 'configs/g1_four_policies.yaml')
+        config['policies'] = {
+            'hiking_stand': {},
+            'd435_student': {'command': {'forward_scale': 1.3, 'backward_scale': .75, 'lateral_scale': .8,
+                                         'yaw_scale': 2.2, 'linear_speed_limit': .9, 'yaw_speed_limit': 1.0}},
+            'blind': {'command': {'forward_scale': .3, 'backward_scale': 1.1, 'lateral_scale': .6,
+                                  'yaw_scale': 1.8}}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'policy.yaml'
+            path.write_text(yaml.safe_dump(config), encoding='utf-8')
+            with patch.dict(os.environ, {'ASTRA_LOCO_CONFIG': str(path)}):
+                encoder, tracker = module.navigation_speed_limits()
+        self.assertEqual(encoder, dict(forward_speed_mps=1.3, backward_speed_mps=1.1, lateral_speed_mps=.8,
+                                       yaw_speed_rad_s=2.2, deadband=config['command']['deadband']))
+        self.assertAlmostEqual(tracker['planar_speed_limit_mps'], math.hypot(1.1, .6))
+        self.assertEqual(tracker['yaw_rate_limit_rad_s'], 1.8)
+
+
 @unittest.skipIf(LaunchContext is None, 'requires sourced ROS launch libraries')
 class NavigationLaunchConfigTests(unittest.TestCase):
     @classmethod
@@ -32,10 +56,11 @@ class NavigationLaunchConfigTests(unittest.TestCase):
 
     def test_lightnav_starts_one_tracker_only_in_the_explicit_motion_mode(self):
         context = LaunchContext()
-        context.launch_configurations.update(actuate='false')
+        context.launch_configurations.update(actuate='false', odometry_source='lidar')
         self.assertEqual(self.fusion._tracker_nodes(context), [])
         context.launch_configurations['actuate'] = 'true'
-        with patch.dict(os.environ, {'G1_CONTROLLER': 'custom'}), \
+        config = Path(__file__).resolve().parents[2] / 'hiking_deploy_g1/instinct_onboard/configs/g1_four_policies.yaml'
+        with patch.dict(os.environ, {'G1_CONTROLLER': 'custom', 'ASTRA_LOCO_CONFIG': str(config)}), \
                 patch.object(self.fusion.os.path, 'lexists', return_value=True), \
                 patch.object(self.fusion, 'get_package_share_directory', side_effect=lambda name: '/unused/' + name), \
                 patch.object(self.fusion, 'Node', side_effect=lambda **kwargs: SimpleNamespace(**kwargs)), \
@@ -43,6 +68,9 @@ class NavigationLaunchConfigTests(unittest.TestCase):
                 patch.object(self.fusion, 'OnProcessExit', return_value=None):
             _, tracker, diagnostics = self.fusion._tracker_nodes(context)
         self.assertEqual(tracker.executable, 'forward_path_tracking')
+        _, limits = self.fusion.navigation_speed_limits(config)
+        for key, value in limits.items():
+            self.assertEqual(tracker.parameters[0][key], value)
         self.assertFalse(hasattr(tracker, 'prefix'))
         self.assertEqual(diagnostics.executable, 'navigation_diagnostics.py')
         self.assertEqual(shlex.split(diagnostics.prefix), [
@@ -72,7 +100,7 @@ class NavigationLaunchConfigTests(unittest.TestCase):
         self.assertTrue(all(x.package == 'sensor_hub' and x.respawn for x in nodes))
         for node in nodes:
             self.assertEqual(shlex.split(node.prefix), [
-                '/usr/bin/python3', '/usr/local/lib/astra-cpu-scheduler/scheduler.py', 'run', 'phone', '--'])
+                '/usr/bin/python3', '/usr/local/lib/astra-cpu-scheduler/scheduler.py', 'run', 'realtime-video', '--'])
 
     def test_no_prefix_when_scheduler_is_not_installed(self):
         with patch.dict(os.environ, {'G1_FUSION_CPU_SCHEDULER': ''}), \

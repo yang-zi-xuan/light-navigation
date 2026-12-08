@@ -1,6 +1,7 @@
 """Start the optional camera nodes and the closed-loop LightNav tracker."""
 import os
 import shlex
+from astra_locomotion.policy_config import navigation_speed_limits
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -39,9 +40,11 @@ def _tracker_nodes(context):
     if (os.environ.get("G1_CONTROLLER") or "custom") != "custom":
         raise ValueError("LightNav requires the custom motion controller")
     share = get_package_share_directory("g1_navigation_bringup")
+    _, speed_limits = navigation_speed_limits()
     tracker = Node(package="mpc_tracking", executable="forward_path_tracking",
                    name="forward_path_tracking", output="both",
-                   parameters=[{"odometry_source": LaunchConfiguration("odometry_source").perform(context)}])
+                   parameters=[{"odometry_source": LaunchConfiguration("odometry_source").perform(context),
+                                **speed_limits}])
     diagnostics = Node(package="g1_navigation_bringup", executable="navigation_diagnostics.py",
                        name="navigation_diagnostics", parameters=[os.path.join(
                            share, "config", "diagnostic_logging.yaml")], output="both",

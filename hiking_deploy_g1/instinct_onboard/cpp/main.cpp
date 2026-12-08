@@ -1,4 +1,5 @@
 #include "control.hpp"
+#include "command_range.hpp"
 #include "recording.hpp"
 #include "fsq_recover.hpp"
 #include <unitree/robot/channel/channel_publisher.hpp>
@@ -237,7 +238,7 @@ static void recordingMetadata(const Runtime& rt,const fs::path& directory,const 
     const std::vector<fs::path> sources={
         "run_d435_cpp.sh", "setup_g1_foxy.sh",
         "instinct_onboard/cpp/CMakeLists.txt",
-        "instinct_onboard/cpp/main.cpp", "instinct_onboard/cpp/control.hpp",
+        "instinct_onboard/cpp/main.cpp", "instinct_onboard/cpp/control.hpp", "instinct_onboard/cpp/command_range.hpp",
         "instinct_onboard/cpp/engine.hpp", "instinct_onboard/cpp/recording.hpp",
         "instinct_onboard/cpp/crouch.hpp", "instinct_onboard/cpp/fsq_recover.hpp",
         "instinct_onboard/scripts/stream_depth_history.py",
@@ -436,7 +437,6 @@ static void run(Runtime& rt,bool real,const std::string& interface,double second
         fsq_buttons.emplace_back(mask,int(i));
     }
     require(fsq_buttons[0].first!=fsq_buttons[1].first,"FSQ buttons conflict");
-    struct CommandRange {float forward,backward,lateral,yaw,linear_limit,yaw_limit;};
     std::vector<CommandRange> ranges(rt.policies.size());
     auto common_command=rt.config["command"];
     float deadband=common_command["deadband"].as<float>();
@@ -445,7 +445,17 @@ static void run(Runtime& rt,bool real,const std::string& interface,double second
         common_command["lateral_accel_limit"].as<float>(),
         common_command["yaw_accel_limit"].as<float>()};
     for(float limit:acceleration_limits)require(std::isfinite(limit)&&limit>0,"Command acceleration limits must be finite and positive");
-    for(size_t i=0;i<rt.policies.size();++i){auto p=rt.policies[i]->config["command"];float linear=common_command["linear_scale"].as<float>();ranges[i]={value(p,"forward_scale",linear),value(p,"backward_scale",linear),value(p,"lateral_scale",common_command["lateral_scale"].as<float>()),value(p,"yaw_scale",common_command["yaw_scale"].as<float>()),value(p,"linear_speed_limit",0.f),value(p,"yaw_speed_limit",0.f)};}
+    const auto rangeFor = [&](const YAML::Node& policy) -> CommandRange {
+        const auto p = policy["command"];
+        const float linear = common_command["linear_scale"].as<float>();
+        return {value(p, "forward_scale", linear), value(p, "backward_scale", linear),
+                value(p, "lateral_scale", common_command["lateral_scale"].as<float>()),
+                value(p, "yaw_scale", common_command["yaw_scale"].as<float>()),
+                value(p, "linear_speed_limit", 0.f), value(p, "yaw_speed_limit", 0.f)};
+    };
+    for (size_t i = 0; i < rt.policies.size(); ++i) ranges[i] = rangeFor(rt.policies[i]->config);
+    CommandRange wire;
+    for (const auto& entry : rt.config["policies"]) wire.include(rangeFor(entry.second));
     double start=monotime(),next=start;int sequence_stage=-1;
     Vec3 last_command{};
     double last_command_time=start;
@@ -538,19 +548,12 @@ static void run(Runtime& rt,bool real,const std::string& interface,double second
             previous=s.keys;Vec3 command{};
             if(fsq_active<0 && !cold && target<0 && crouch_exit<0 && !sequence){
                 const auto& range=ranges[active];float db=deadband;
-                auto axis=[db](float v,float scale){return std::abs(v)<=db?0.f:std::copysign((std::abs(v)-db)/(1-db)*scale,v);};
                 bool remote_stick=std::abs(s.lx)>db||std::abs(s.ly)>db||std::abs(s.rx)>db;
                 bool vln_live=s.vln_received>0&&began-s.vln_received<=vln_timeout;
                 if(!remote_stick&&s.keys==0&&vln_live) {
-                    // Bridge encodes physical m/s with its own 1.2/1.2/1.57 full scale; decode with the
-                    // same constants, then bound every axis by this slot's manual limit.
-                    command={axis(s.vln_ly,1.2f),axis(-s.vln_lx,1.2f),axis(-s.vln_rx,1.57f)};
-                    command[0]=std::clamp(command[0],-range.backward,range.forward);
-                    command[1]=std::clamp(command[1],-range.lateral,range.lateral);
-                    command[2]=std::clamp(command[2],-range.yaw,range.yaw);
+                    command=navigationStickVelocity(s.vln_ly,s.vln_lx,s.vln_rx,wire,range,db);
                 } else {
-                    command={axis(s.ly,s.ly>=0?range.forward:range.backward),
-                             axis(-s.lx,range.lateral),axis(-s.rx,range.yaw)};
+                    command=stickVelocity(s.ly,s.lx,s.rx,range,db);
                 }
                 float planar=std::hypot(command[0],command[1]);
                 if(range.linear_limit>0&&planar>range.linear_limit){float scale=range.linear_limit/planar;command[0]*=scale;command[1]*=scale;}

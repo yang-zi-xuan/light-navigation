@@ -18,11 +18,4 @@
     # Header validation uses ROS time. Zero timestamps are accepted for offline unit tests.
     input_header_max_age_s: 0.25
     header_future_tolerance_s: 0.05
-    encoder:
-      # The G1 VLN input reverses the same deadband before using these scales.
-      deadband: 0.15
-      # The dedicated VLN lane uses symmetric planar scales in main.cpp.
-      forward_speed_mps: 1.2
-      backward_speed_mps: 1.2
-      lateral_speed_mps: 1.2
-      yaw_speed_rad_s: 1.57
+    # The launch reads encoder scales and deadband from the active locomotion configuration.

@@ -90,10 +90,14 @@ class BridgeSimulation(unittest.TestCase):
                                                      fields[5], 16 | 32, 0, 0, 1, 1, 5, 0, 0, 0), peer)
 
     def start_adapter(self):
+        from astra_locomotion.policy_config import navigation_speed_limits
+        self.encoder, _ = navigation_speed_limits()
+        encoder_args = [arg for key, value in self.encoder.items()
+                        for arg in ('-p', f'encoder.{key}:={value}')]
         binary = Path(get_package_prefix('navigation_bridge')) / 'lib/navigation_bridge/navigation_bridge_node'
         config = Path(get_package_share_directory('navigation_bridge')) / 'config/navigation_bridge.yaml'
         self.child = subprocess.Popen([str(binary), '--ros-args', '--params-file', str(config), '-p', 'fusion_mode:=true',
-                                       '-p', 'ipc.socket_path:=' + self.path],
+                                       '-p', 'ipc.socket_path:=' + self.path, *encoder_args],
                                       stdout=self.log, stderr=subprocess.STDOUT)
 
     def stop_adapter(self):
@@ -160,7 +164,9 @@ class BridgeSimulation(unittest.TestCase):
         self.until(lambda: len(self.commands()) == 1)
         first = self.commands()[0]
         self.assertEqual((first['version'], first['size']), (IPC_VERSION, 48))
-        self.assertAlmostEqual(first['ly'], .15 + .85 * .5 / 1.2, places=5)
+        deadband = self.encoder['deadband']
+        self.assertAlmostEqual(first['ly'], deadband + (1 - deadband) * .5 / self.encoder['forward_speed_mps'],
+                               places=5)
         # The fake SDK never answers queries, and no manager control has been sent.
         self.spin(.65)
         self.send_command()

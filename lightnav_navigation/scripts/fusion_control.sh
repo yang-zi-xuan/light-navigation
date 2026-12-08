@@ -160,6 +160,7 @@ lock_fusion_pockets
 
 companion=()
 if [[ "$actuate" == true ]]; then
+  export ASTRA_LOCO_CONFIG="${ASTRA_LOCO_CONFIG:-$ROOT/../hiking_deploy_g1/instinct_onboard/configs/g1_four_policies.yaml}"
   check_motion_conflicts "$owned_pids"
   exec 18>"$shared_locks/sonic-motion.lock"
   flock -sn 18 || { echo "另一个运控实例仍在运行。" >&2; exit 73; }
