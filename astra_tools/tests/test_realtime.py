@@ -124,6 +124,7 @@ class Runtime:
 
 class Audio:
     pending_mic_frames = 0
+    mic_packet_received_ns = None
 
     def __init__(self, socket=None):
         self.metrics = {}
@@ -177,11 +178,12 @@ class RealtimeConnectionTests(unittest.IsolatedAsyncioTestCase):
     def test_upload_window_distinguishes_shared_writer_wait_from_socket_send(self):
         initial = {"mic_packets": 100, "mic_dropped": 5, "client_mic_dropped": 2}
         window = AudioUploadWindow(40_000_000, initial)
-        window.record(50_000_000, 82_000_000, 83_000_000, 81_000_000)
+        window.record(50_000_000, 82_000_000, 83_000_000, 81_000_000, mic_received_ns=3_000_000)
         window.record(90_000_000, 91_000_000, 135_000_000, 81_000_000)
         fields = window.fields(140_000_000, {**initial, "mic_packets": 105, "client_mic_dropped": 5})
         self.assertEqual(fields["max_writer_queue_wait_ms"], 32)
         self.assertEqual(fields["max_socket_send_ms"], 44)
+        self.assertEqual(fields["max_mic_receive_to_socket_send_ms"], 80)
         self.assertEqual(fields["send_over_20ms"], 2)
         self.assertEqual(fields["queue_over_20ms_with_video_write"], 1)
         self.assertEqual(fields["sent_packets"], 2)
@@ -345,7 +347,7 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_live_preview_yields_to_microphone_pressure(self):
         self.audio.pending_mic_frames = 4
         self.assertTrue(self.session._defer_live_preview())
-        self.assertFalse(self.session._defer_live_preview())
+        self.assertTrue(self.session._defer_live_preview())
         self.audio.pending_mic_frames = 0
         self.audio.metrics["client_mic_dropped"] = 2
         self.assertTrue(self.session._defer_live_preview())
@@ -355,6 +357,15 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         observed = await asyncio.wait_for(self.session.observe("pocket4"), 1)
         self.assertTrue(observed["ok"])
         await self.socket.video_frame(self.video.current["pocket4"])
+
+    async def test_writer_checks_audio_after_a_live_image_has_been_read(self):
+        image = frame("phone", 500, b"late live preview")
+        self.audio.pending_mic_frames = 8
+        self.assertIsNone(await self.session._upload(image, live=True))
+        self.assertFalse(any(message.get("image") == image.jpeg_base64 for _, message in self.socket.sent))
+        self.audio.pending_mic_frames = 0
+        self.assertIsNotNone(await self.session._upload(image, live=True))
+        await self.socket.video_frame(image)
 
     async def test_full_route_submitted_once_without_user_choosing_an_image(self):
         self.socket.push("input_audio_buffer.committed")

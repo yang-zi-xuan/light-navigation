@@ -7,6 +7,7 @@ from array import array
 import base64
 from contextlib import aclosing, suppress
 import sys
+import time
 from uuid import uuid4
 
 from .g1_voice_capture import AudioUnavailable, REALTIME_FRAME_BYTES
@@ -16,7 +17,7 @@ from .g1_voice_protocol import (
 
 
 _TIMEOUT_S = 1.0
-_LOCAL_MIC_QUEUE = 10  # 200 ms of capture. microphone() drains immediately while the uplink is free.
+_LOCAL_MIC_QUEUE = 250  # Five seconds at 20 ms per frame; the first frame is immediately readable.
 _MAX_INPUT_CHUNK = 4_800
 _PLAYBACK_BYTES_PER_SECOND = 32_000
 _PLAYBACK_CHUNK_BYTES = 2_560  # 80 ms, small enough to stop on an interruption.
@@ -45,6 +46,7 @@ class RealtimeAudio:
         self._writer = None
         self._receiver = None
         self._pcm = asyncio.Queue(maxsize=_LOCAL_MIC_QUEUE)
+        self.mic_packet_received_ns = None
         self._closed = asyncio.Event()
         self._error = None
 
@@ -105,7 +107,7 @@ class RealtimeAudio:
                 if self._pcm.full():
                     self._pcm.get_nowait()
                     self.metrics["client_mic_dropped"] += 1
-                self._pcm.put_nowait(frame)
+                self._pcm.put_nowait((time.monotonic_ns(), frame))
             self._error = AudioUnavailable("voice_service_interrupted")
         except (OSError, ValueError, KeyError) as exc:
             self._error = exc if isinstance(exc, AudioUnavailable) else AudioUnavailable("invalid_voice_stream")
@@ -121,7 +123,8 @@ class RealtimeAudio:
         return self._pcm.qsize()
 
     async def microphone(self):
-        while (frame := await self._pcm.get()) is not None:
+        while (packet := await self._pcm.get()) is not None:
+            self.mic_packet_received_ns, frame = packet
             yield frame
         raise self._error or AudioUnavailable("voice_service_interrupted")
 

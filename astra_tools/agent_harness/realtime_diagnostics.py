@@ -59,12 +59,15 @@ class AudioUploadWindow:
         self.mic_baseline = {key: mic.get(key, 0) for key in self.MIC_COUNTERS}
         self.packets = self.over_packet_time = self.waited_on_video = 0
         self.queue_max_ns = self.write_max_ns = 0
+        self.mic_to_send_max_ns = None
 
-    def record(self, queued_ns, write_ns, end_ns, last_video_end_ns):
+    def record(self, queued_ns, write_ns, end_ns, last_video_end_ns, *, mic_received_ns=None):
         self.packets += 1
         queue_ns = write_ns - queued_ns
         self.queue_max_ns = max(self.queue_max_ns, queue_ns)
         self.write_max_ns = max(self.write_max_ns, end_ns - write_ns)
+        if mic_received_ns is not None:
+            self.mic_to_send_max_ns = max(self.mic_to_send_max_ns or 0, end_ns - mic_received_ns)
         if end_ns - queued_ns >= self.PACKET_NS:
             self.over_packet_time += 1
         if queue_ns >= self.PACKET_NS and last_video_end_ns > queued_ns:
@@ -75,6 +78,8 @@ class AudioUploadWindow:
             "start_monotonic_ns": self.start_ns, "end_monotonic_ns": end_ns,
             "sent_packets": self.packets, "max_writer_queue_wait_ms": _ms(self.queue_max_ns),
             "max_socket_send_ms": _ms(self.write_max_ns), "send_over_20ms": self.over_packet_time,
+            "max_mic_receive_to_socket_send_ms": (_ms(self.mic_to_send_max_ns)
+                                                  if self.mic_to_send_max_ns is not None else None),
             "queue_over_20ms_with_video_write": self.waited_on_video,
             **{key: mic.get(key, 0) - self.mic_baseline[key] for key in self.MIC_COUNTERS},
         }

@@ -43,7 +43,7 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
         audio = RealtimeAudio("fixture")
         reader = asyncio.StreamReader()
         receiver = asyncio.create_task(audio._receive(reader))
-        frames = [bytes([i]) * len(PACKET) for i in range(21)]
+        frames = [struct.pack("<H", i) * (len(PACKET) // 2) for i in range(502)]
 
         async def feed(items):
             for pcm in items:
@@ -53,13 +53,13 @@ class AudioTests(unittest.IsolatedAsyncioTestCase):
 
         try:
             async with aclosing(audio.microphone()) as microphone:
-                await feed(frames[:9])
+                await feed(frames[:250])
                 self.assertEqual(audio.metrics["client_mic_dropped"], 0)
-                self.assertEqual([await anext(microphone) for _ in range(9)], frames[:9])
-                await feed(frames[9:])
+                self.assertEqual([await anext(microphone) for _ in range(250)], frames[:250])
+                await feed(frames[250:])
                 self.assertEqual(audio.metrics["client_mic_dropped"], 2)
-                self.assertEqual(audio.pending_mic_frames, 10)
-                self.assertEqual([await anext(microphone) for _ in range(10)], frames[11:])
+                self.assertEqual(audio.pending_mic_frames, 250)
+                self.assertEqual([await anext(microphone) for _ in range(250)], frames[252:])
         finally:
             reader.feed_eof()
             await receiver

@@ -231,7 +231,6 @@ class Session:
         self.voice = voice
         self.video_interval = video_interval
         self.last_video_mic_drops = 0
-        self.deferred_live_frame = False
         self.tools = catalogue(sources, waypoints_only=waypoints_only)
         if observe_only:
             self.tools.pop("netnav_submit")
@@ -270,19 +269,23 @@ class Session:
         self.motion_enabled = False
         self.motion_epoch = 0
 
-    async def send(self, payload, priority=1, *, live_source=None):
+    async def send(self, payload, priority=1, *, live_source=None, mic_received_ns=None):
         future = asyncio.get_running_loop().create_future()
         queued_ns = time.monotonic_ns() if payload.get("type") == "input_audio_buffer.append" else None
-        self.outgoing.put_nowait((priority, next(self.counter), payload, live_source, future, queued_ns))
+        self.outgoing.put_nowait((priority, next(self.counter), payload, live_source, future, queued_ns, mic_received_ns))
         return await future
 
     async def write(self):
         while True:
-            _, _, payload, live_source, future, queued_ns = await self.outgoing.get()
+            _, _, payload, live_source, future, queued_ns, mic_received_ns = await self.outgoing.get()
             if future.cancelled():
                 continue
             if live_source is not None and live_source != self.source:
                 self.metrics["video_frames_dropped_on_switch"] += 1
+                future.set_result(False)
+                continue
+            if live_source is not None and self._defer_live_preview():
+                # Audio can accumulate while reading the camera or waiting for this writer.
                 future.set_result(False)
                 continue
             try:
@@ -295,7 +298,8 @@ class Session:
                 raise
             if queued_ns is not None:
                 end_ns = time.monotonic_ns()
-                self.upload_window.record(queued_ns, write_ns, end_ns, self.last_video_write_end_ns)
+                self.upload_window.record(queued_ns, write_ns, end_ns, self.last_video_write_end_ns,
+                                          mic_received_ns=mic_received_ns)
                 if end_ns - self.upload_window.start_ns >= AudioUploadWindow.WINDOW_NS:
                     self._flush_upload_window(end_ns)
             elif payload.get("type") == "input_image_buffer.append":
@@ -308,7 +312,8 @@ class Session:
     async def send_audio(self):
         async for pcm in self.audio.microphone():
             await self.send({"type": "input_audio_buffer.append",
-                             "audio": base64.b64encode(pcm).decode("ascii")}, priority=0)
+                             "audio": base64.b64encode(pcm).decode("ascii")}, priority=0,
+                            mic_received_ns=self.audio.mic_packet_received_ns)
             self.metrics["audio_packets_sent"] += 1
         raise OSError("realtime_microphone_closed")
 
@@ -355,10 +360,9 @@ class Session:
         # Four queued 20 ms packets already represent a noticeable uplink stall.
         congested = self.audio.pending_mic_frames >= 4 or drops > self.last_video_mic_drops
         self.last_video_mic_drops = drops
-        self.deferred_live_frame = congested and not self.deferred_live_frame
-        if self.deferred_live_frame:
+        if congested:
             self.metrics["video_slots_deferred_for_audio"] += 1
-        return self.deferred_live_frame
+        return congested
 
     async def send_video(self):
         while True:
