@@ -118,8 +118,9 @@ def catalogue(sources, *, waypoints_only=False):
                          "accepted 表示 LightNav 是否受理任务。",
         "inputSchema": _schema({
             "instruction": NAVIGATION_INSTRUCTION,
-            "destination": {"type": "string", "minLength": 1, "maxLength": 200,
-                            "description": "可选。用户指定的地图地名或地址，包含分店、校区、出入口等细节。纯视觉任务省略。"},
+            "destination": {"type": "string", "minLength": 1, "maxLength": 1300,
+                            "description": "可选。用户指定的地名（最多200字），保留校区、分店和出入口。"
+                                           "用户选定同名地点后，原样填入相应的 candidates 条目。纯视觉任务省略。"},
         }, ["instruction"]),
     }
     return tools

@@ -1,6 +1,8 @@
 """Resolve a named AMap destination on the attached phone and verify its receipt."""
 
 import argparse
+from collections import Counter
+from hashlib import sha256
 import importlib.util
 import json
 import math
@@ -25,6 +27,18 @@ def _phone_reader():
 
 def _normalized(text):
     return "".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def _point_id(point):
+    key = "{name}|{longitude:.6f}|{latitude:.6f}".format(**point)
+    return sha256(key.encode("utf-8")).hexdigest()[:12]
+
+
+def _candidates(points):
+    counts = Counter(_normalized(point["name"]) for point in points)
+    return [point["name"] if counts[_normalized(point["name"])] == 1 else
+            "{}｜{}｜{}".format(point["name"], point["address"] or "未列地址", _point_id(point))
+            for point in points]
 
 
 def _choices(xml, package):
@@ -55,10 +69,14 @@ def _choices(xml, package):
             continue
         if not (math.isfinite(lon) and math.isfinite(lat) and -180 <= lon <= 180 and -90 <= lat <= 90):
             continue
-        point = {"name": lines[0].strip(), "longitude": lon, "latitude": lat, "coordinate_system": "gcj02"}
+        point = {"name": lines[0].strip(), "address": " ".join(lines[1:-1]).strip(),
+                 "longitude": lon, "latitude": lat, "coordinate_system": "gcj02"}
         if point not in points:
             points.append(point)
-    return points
+    scroll = next((n for n in nodes if n.get("resource-id") == "android:id/select_dialog_listview"
+                   and n.get("scrollable") == "true"), None)
+    bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", scroll.get("bounds", "")) if scroll is not None else None
+    return points, tuple(map(int, bounds.groups())) if bounds else None
 
 
 def _dialog(reader, serial):
@@ -68,10 +86,41 @@ def _dialog(reader, serial):
     return _choices(raw.stdout, reader.PACKAGE)
 
 
+def _screen_unavailable(reader, serial):
+    power = reader._shell(serial, ["dumpsys", "power"])
+    if re.search(r"mWakefulness=(?:Asleep|Dozing)", power.stdout):
+        return "phone_screen_off"
+    policy = reader._shell(serial, ["dumpsys", "window", "policy"])
+    if re.search(r"^\s*showing=true\s*$", policy.stdout, re.MULTILINE):
+        return "phone_locked"
+    return None
+
+
+def _all_choices(reader, serial, page):
+    collected = {}
+    while page is not None:
+        points, bounds = page
+        previous = len(collected)
+        for point in points:
+            collected[_point_id(point)] = point
+        # The phone's AMap PlaceSearch requests the first 10 results.
+        if not bounds or not points or len(collected) == previous or len(collected) >= 10:
+            return list(collected.values())
+        left, top, right, bottom = bounds
+        x = str((left + right) // 2)
+        inset = max(1, (bottom - top) // 6)
+        reader._shell(serial, ["input", "swipe", x, str(bottom - inset), x, str(top + inset), "360"])
+        page = _dialog(reader, serial)
+    return None
+
+
 def _search(reader, serial, name, request_id):
     # The installed app performs the search using its private JSAPI key. Its
     # name-only start Intent opens a chooser; the target command below records
     # the actual selection using the app's request-id/receipt protocol.
+    screen = _screen_unavailable(reader, serial)
+    if screen:
+        return None, screen
     if _dialog(reader, serial) is not None:
         reader._shell(serial, ["input", "keyevent", "KEYCODE_BACK"])
         if _dialog(reader, serial) is not None:
@@ -83,34 +132,53 @@ def _search(reader, serial, name, request_id):
         return None, "phone_search_unavailable"
     deadline = time.monotonic() + 18
     while time.monotonic() < deadline:
-        points = _dialog(reader, serial)
-        if points is not None:
+        page = _dialog(reader, serial)
+        if page is not None:
+            points = _all_choices(reader, serial, page)
+            if points is None:
+                return None, "phone_chooser_changed"
             reader._shell(serial, ["input", "keyevent", "KEYCODE_BACK"])
             return points, None
         snap = reader.read_navigation(serial)
         if snap.get("state") in {"error", "api_key_missing"}:
             return None, snap.get("error_code") or snap["state"]
         time.sleep(0.15)
-    return None, "phone_search_timeout"
+    return None, _screen_unavailable(reader, serial) or "phone_search_timeout"
 
 
-def _set_locked(reader, serial, name, request_id):
+def _set_locked(reader, serial, destination, request_id):
+    selection = destination.rsplit("｜", 2)
+    name = selection[0] if len(selection) == 3 else destination
+    marker = selection[-1] if len(selection) == 3 else None
+    if not name or len(name) > 200 or marker is not None and not re.fullmatch(r"[a-f0-9]{12}", marker):
+        return {"ok": False, "reason": "invalid_destination"}
     # Repeat deliveries must not even reopen the place chooser: searching
     # inside this app pauses its current route.
     kind, receipt = reader._target_receipt(serial, request_id, time.monotonic() + 3.0)
     if kind == "present":
         point = receipt.get("destination") or {}
-        if not receipt.get("start_requested") or _normalized(point.get("name", "")) != _normalized(name):
+        if (not receipt.get("start_requested") or _normalized(point.get("name", "")) != _normalized(name)
+                or marker is not None and marker != _point_id(point)):
             return {"ok": False, "reason": "request_id_reused"}
     elif kind == "missing":
+        old_route = reader.read_navigation(serial)
+        active = bool(old_route.get("destination")) and old_route.get("state") in {
+            "waiting_location", "planning", "navigating", "off_route"}
         matches, issue = _search(reader, serial, name, request_id)
         if issue:
-            return {"ok": False, "reason": issue}
-        exact = [point for point in matches if _normalized(point["name"]) == _normalized(name)]
+            result = {"ok": False, "reason": issue}
+            if active and issue not in {"phone_screen_off", "phone_locked", "phone_chooser_busy"}:
+                result["previous_phone_route_may_be_paused"] = True
+            return result
+        exact = [point for point in matches if _normalized(point["name"]) == _normalized(name)
+                 and (marker is None or _point_id(point) == marker)]
         if len(exact) != 1:
-            return {"ok": False, "reason": "ambiguous_destination" if matches else "no_poi",
-                    "candidates": list(dict.fromkeys(point["name"] for point in matches))}
-        point = exact[0]
+            result = {"ok": False, "reason": "ambiguous_destination" if matches else "no_poi",
+                      "candidates": _candidates(matches)}
+            if active:
+                result["previous_phone_route_may_be_paused"] = True
+            return result
+        point = {key: value for key, value in exact[0].items() if key != "address"}
     else:
         return {"ok": False, "reason": "receipt_unavailable"}
     response = reader.set_navigation_target(serial, point, start_navigation=True, request_id=request_id)
@@ -123,7 +191,8 @@ def _set_locked(reader, serial, name, request_id):
 
 def set_amap_destination(destination, *, request_id=None):
     """Start the phone's walking route. A successful readback can still be waiting for GPS."""
-    if (not isinstance(destination, str) or not destination.strip() or len(destination) > 200
+    if (not isinstance(destination, str) or not destination.strip() or len(destination) > 1300
+            or len(destination.rsplit("｜", 2)[0]) > 200
             or any(unicodedata.category(ch).startswith("C") for ch in destination)):
         return {"ok": False, "reason": "invalid_destination"}
     request_id = uuid.uuid4().hex if request_id is None else request_id
