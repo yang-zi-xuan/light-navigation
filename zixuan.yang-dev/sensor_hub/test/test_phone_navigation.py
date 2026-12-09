@@ -352,6 +352,8 @@ def test_ros_publish_expiry_without_starting_ros_or_adb():
     data, status = [json.loads(message["data"]) for message in sent]
     assert data["status"] == status["status"] == "stale"
     assert data["navigation"] is None and not data["navigable"]
+
+
 def test_lightnav_phone_app_selection(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     apps = reader.navigation_app

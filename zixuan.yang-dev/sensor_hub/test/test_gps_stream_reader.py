@@ -17,6 +17,17 @@ def response(stdout="", returncode=0, stderr=""):
     return SimpleNamespace(stdout=stdout, returncode=returncode, stderr=stderr)
 
 
+def test_gps_reader_uses_same_app_as_walking_route(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    path = tmp_path / "astra" / "lightnav-phone-app"
+    path.parent.mkdir()
+    path.write_text(reader.navigation_app.LIGHTNAV, encoding="ascii")
+    selected = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(selected)
+    assert selected.HELPER_ACTIVITY == reader.navigation_app.activity(reader.navigation_app.LIGHTNAV)
+    assert selected.HELPER_APK.parent.name == reader.navigation_app.LIGHTNAV
+
+
 def test_start_binds_navigation_stream_without_install_or_target_change(monkeypatch):
     calls = []
     monkeypatch.setattr(reader, "prepare_helper", lambda *_: pytest.fail("implicit APK deployment"))
@@ -24,7 +35,7 @@ def test_start_binds_navigation_stream_without_install_or_target_change(monkeypa
     request_id = reader.start_location_stream("phone", provider_mode="gps")
     assert len(calls) == 1
     args = calls[0]
-    assert "org.robotworkspace.phonegps/.NavigationActivity" in args
+    assert reader.HELPER_ACTIVITY in args
     assert "gps_stream" in args and request_id in args
     assert ".LocationActivity" not in " ".join(args)
     assert not any("destination" in arg or "waypoint" in arg or "viewport" in arg for arg in args)

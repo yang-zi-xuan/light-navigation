@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -20,9 +21,18 @@ LOCATION_RE = re.compile(
     r"\s*(?P<lon>-?\d+(?:\.\d+)?)(?P<lonmask>\**)(?P<tail>[^\]]*)\]"
 )
 ROOT = Path(__file__).resolve().parent
-HELPER_PACKAGE = "org.robotworkspace.phonegps"
-HELPER_ACTIVITY = HELPER_PACKAGE + "/.NavigationActivity"
-HELPER_APK = ROOT / "android-helper" / "build" / "phone-gps-helper.apk"
+try:
+    from phone_gps import navigation_app
+except ImportError:
+    sys.path.insert(0, str(ROOT))
+    import navigation_app
+
+HELPER_PACKAGE = navigation_app.selected()
+HELPER_ACTIVITY = navigation_app.activity(HELPER_PACKAGE)
+HELPER_BUILD_DIR = ROOT / "android-helper" / "build"
+if HELPER_PACKAGE != navigation_app.ORIGINAL:
+    HELPER_BUILD_DIR = HELPER_BUILD_DIR / HELPER_PACKAGE
+HELPER_APK = HELPER_BUILD_DIR / "phone-gps-helper.apk"
 HELPER_BUILD_SCRIPT = ROOT / "android-helper" / "build.sh"
 
 
@@ -130,7 +140,8 @@ def prepare_helper(serial: str) -> None:
     source_files.extend((ROOT / "android-helper" / "src").rglob("*.java"))
     source_files.extend(p for p in (ROOT / "android-helper" / "assets").rglob("*") if p.is_file())
     if not HELPER_APK.exists() or any(path.stat().st_mtime > HELPER_APK.stat().st_mtime for path in source_files):
-        result = subprocess.run([str(HELPER_BUILD_SCRIPT)], text=True, capture_output=True)
+        result = subprocess.run([str(HELPER_BUILD_SCRIPT)], text=True, capture_output=True,
+                                env={**os.environ, "PHONE_GPS_APPLICATION_ID": HELPER_PACKAGE})
         if result.returncode:
             raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "无法构建 Android GPS 助手")
 
