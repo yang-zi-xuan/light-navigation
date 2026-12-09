@@ -21,3 +21,16 @@ def test_gps_fix_validity_boundaries_and_provider_failures(tmp_path):
         "java", "-cp", str(tmp_path), "org.robotworkspace.phonegps.GpsStreamPolicyTest",
     ], check=True, capture_output=True, text=True, timeout=10)
     assert result.stdout.strip() == "19 GPS/location validity cases passed"
+
+
+def test_walking_route_fix_quality_and_source_selection(tmp_path):
+    if not shutil.which("javac") or not shutil.which("java"):
+        pytest.skip("JDK required for the Android walking-route policy")
+    subprocess.run([
+        "javac", "-d", str(tmp_path),
+        str(ROOT / "src/org/robotworkspace/phonegps/RouteFixPolicy.java"),
+        str(ROOT / "src/org/robotworkspace/phonegps/GpsStreamPolicy.java"),
+        str(ROOT / "tests/RouteFixPolicyTest.java"),
+    ], check=True, capture_output=True, text=True, timeout=30)
+    subprocess.run(["java", "-cp", str(tmp_path), "org.robotworkspace.phonegps.RouteFixPolicyTest"],
+                   check=True, timeout=10)

@@ -48,8 +48,7 @@ import java.util.concurrent.Executors;
 public final class NavigationActivity extends Activity {
     private static final int PERMISSION = 51;
     private static final int COARSE_PERMISSION = 52;
-    private static final long MAX_FIX_AGE_MS = 15000;
-    private static final float MAX_ACCURACY_M = 50;
+    private static final long MAX_FIX_AGE_MS = RouteFixPolicy.MAX_AGE_MS;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     private final ExecutorService writer = Executors.newSingleThreadExecutor();
@@ -79,6 +78,7 @@ public final class NavigationActivity extends Activity {
     private AmapClient.Point destination, mapPoint;
     private String destinationLabel = "";
     private volatile Location lastFix;
+    private RouteLocationSource routeLocation;
     // Raw GPS belongs to the map activity, independently of a navigation target.
     private Location gpsFix;
     private String gpsRequestId = "navigation_gps", gpsProviderMode = "gps";
@@ -108,14 +108,11 @@ public final class NavigationActivity extends Activity {
                 try { new AmapClient.Point(value.getLongitude(), value.getLatitude()); }
                 catch (IllegalArgumentException invalid) { return; }
                 gpsFix = new Location(value);
-                if (active) lastFix = new Location(value);
             }
         }
         @Override public void onStatusChanged(String provider, int status, Bundle extras) { }
         @Override public void onProviderEnabled(String provider) { }
-        @Override public void onProviderDisabled(String provider) {
-            if (active) setState("waiting_location", "GPS 已关闭，请在手机开启定位", "provider_disabled");
-        }
+        @Override public void onProviderDisabled(String provider) { }
     };
 
     private final Runnable tick = new Runnable() {
@@ -125,6 +122,8 @@ public final class NavigationActivity extends Activity {
                     && checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED)
                 ensureGpsSubscription();
             if (active) {
+                lastFix = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                        ? routeLocation.current(gpsFix) : null;
                 if (configIdentity.isEmpty()) setState("api_key_missing", "请配置高德 Web 端 Key 和安全密钥", "api_key_missing");
                 else {
                     String issue = fixIssue();
@@ -148,6 +147,7 @@ public final class NavigationActivity extends Activity {
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         manager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+        routeLocation = new RouteLocationSource(manager);
         try { routeStore = new RouteStore(getFilesDir()); }
         catch (Exception ignored) { routeStore = null; }
         createUi();
@@ -185,7 +185,7 @@ public final class NavigationActivity extends Activity {
         settingsSection.setFocusableInTouchMode(true);
         final LinearLayout column = settingsSection;
         TextView note = new TextView(this);
-        note.setText("一组高德 Web 端 Key + 安全密钥，用于道路地图、搜索、坐标转换和步行规划。\n目的地 / 途经点使用 GCJ02；先确认地点，再开始 GPS 导航。");
+        note.setText("一组高德 Web 端 Key + 安全密钥，用于道路地图、搜索、坐标转换和步行规划。\n目的地 / 途经点使用 GCJ02；先确认地点，再开始步行导航。");
         column.addView(note);
         coarseEnabled = new CheckBox(this); coarseEnabled.setText("启用粗定位参考（独立开关，不作为导航指令）");
         coarseEnabled.setChecked(true); column.addView(coarseEnabled);
@@ -468,8 +468,7 @@ public final class NavigationActivity extends Activity {
 
     private void beginLocation() {
         ensureGpsSubscription();
-        if (active) setState("waiting_location", listening ? "等待新鲜 GPS 定位；建议在室外使用"
-                : "无法订阅 GPS，请检查定位开关和权限", listening ? "" : "location_unavailable");
+        if (active) setState("waiting_location", "等待符合精度要求的手机定位", "");
     }
 
     private void ensureGpsSubscription() {
@@ -495,7 +494,7 @@ public final class NavigationActivity extends Activity {
         if (code == COARSE_PERMISSION) { publish(); return; }
         if (code != PERMISSION) return;
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) ensureGpsSubscription();
-        else if (active) setState("waiting_location", "精确位置权限未获授予，不能开始 GPS 导航", "permission_denied");
+        else if (active) setState("waiting_location", "精确位置权限未获授予，不能开始步行导航", "permission_denied");
         publish();
     }
 
@@ -514,16 +513,8 @@ public final class NavigationActivity extends Activity {
     }
     private String fixIssue() {
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return "缺少精确位置权限";
-        try { if (!manager.isProviderEnabled(LocationManager.GPS_PROVIDER)) return "GPS 已关闭，请开启手机定位"; }
-        catch (Exception e) { return "无法读取 GPS 状态"; }
-        if (lastFix == null) return "等待新的 GPS 定位";
-        if (lastFix.getElapsedRealtimeNanos() <= 0 || lastFix.getElapsedRealtimeNanos() > SystemClock.elapsedRealtimeNanos() + 1000000000L)
-            return "GPS 定位时钟无效，等待新的定位";
-        if (lastFix.isFromMockProvider()) return "检测到模拟定位，暂不提供导航指引";
-        if (age(lastFix) > MAX_FIX_AGE_MS) return "GPS 位置已过期，等待新定位";
-        if (!lastFix.hasAccuracy() || !RouteModel.finite(lastFix.getAccuracy()) || lastFix.getAccuracy() <= 0
-                || lastFix.getAccuracy() > MAX_ACCURACY_M) return "GPS 精度不足（需要 50 米以内），等待改善";
-        return null;
+        return RouteLocationSource.usable(lastFix, SystemClock.elapsedRealtimeNanos())
+                ? null : "等待 15 秒内、精度 50 米以内的手机定位";
     }
 
     private void requestUpdate(final boolean plan) {
@@ -539,7 +530,7 @@ public final class NavigationActivity extends Activity {
         if (plan) {
             planningWaypointCount = requestWaypoints.size();
             nextPlanAllowed = SystemClock.elapsedRealtime() + 15000;
-            setState("planning", needReplan ? "已偏离路线，正在重新规划" : "正在转换 GPS 坐标并规划步行路线", "");
+            setState("planning", needReplan ? "已偏离路线，正在重新规划" : "正在转换手机定位坐标并规划步行路线", "");
         }
         network.execute(new Runnable() {
             @Override public void run() {
@@ -558,10 +549,7 @@ public final class NavigationActivity extends Activity {
                     AmapClient.Point position = converted;
                     Location newer = lastFix;
                     if (planned != null && newer != null && newer.getElapsedRealtimeNanos() > fix.getElapsedRealtimeNanos()
-                            && age(newer) <= MAX_FIX_AGE_MS && !newer.isFromMockProvider()
-                            && newer.getElapsedRealtimeNanos() <= SystemClock.elapsedRealtimeNanos() + 1000000000L
-                            && newer.hasAccuracy() && RouteModel.finite(newer.getAccuracy())
-                            && newer.getAccuracy() > 0 && newer.getAccuracy() <= MAX_ACCURACY_M) {
+                            && RouteLocationSource.usable(newer, SystemClock.elapsedRealtimeNanos())) {
                         positionFix = new Location(newer);
                         position = api.convert(requestConfigIdentity, new AmapClient.Point(newer.getLongitude(), newer.getLatitude()));
                     }
@@ -573,7 +561,7 @@ public final class NavigationActivity extends Activity {
                             if (destroyed || requestGeneration != generation || !active) return;
                             busy = false;
                             if (fixIssue() != null || age(convertedSample) > MAX_FIX_AGE_MS) {
-                                setState("waiting_location", "转换结果对应的 GPS 位置已过期，等待新定位", "stale_position");
+                                setState("waiting_location", "转换结果对应的手机位置已过期，等待新定位", "stale_position");
                                 publish(); return;
                             }
                             if (planned != null) {
@@ -641,7 +629,8 @@ public final class NavigationActivity extends Activity {
         else arrivalFixes = 0;
         if (arrivalFixes >= 2) {
             active = false;
-            setState("arrived", "已到达目的地附近（GPS 估计，请核对现场）", "");
+            routeLocation.stop();
+            setState("arrived", "已到达目的地附近（手机定位估计，请核对现场）", "");
         } else setState("navigating", storageNotice.isEmpty() ? "导航更新中" : storageNotice, "");
     }
 
@@ -730,7 +719,7 @@ public final class NavigationActivity extends Activity {
         List<AmapClient.Point> loadedWaypoints = RouteStore.parseWaypoints(record.getJSONArray("waypoints"));
         String loadedName = record.getString("name");
         record.getString("route_id"); record.getString("route_version");
-        stopNavigation("idle", "已加载历史路线预览；点开始后从新鲜 GPS 重新规划");
+        stopNavigation("idle", "已加载历史路线预览；点开始后从当前有效定位重新规划");
         destination = loadedDestination; destinationLabel = loadedName;
         waypoints = loadedWaypoints; waypointCursor = routeWaypointBase = 0;
         adoptLegacyTarget(waypoints);
@@ -886,6 +875,7 @@ public final class NavigationActivity extends Activity {
     }
     private void stopNavigation(String nextState, String text) {
         generation++; active = false; busy = false; needReplan = false; apiFailed = false;
+        routeLocation.stop();
         requiresPlan = false; previewOnly = route != null;
         progress = null; setState(nextState, text, ""); publish();
     }
@@ -913,10 +903,12 @@ public final class NavigationActivity extends Activity {
         if (!routeVersion.isEmpty()) value.put("route_version", routeVersion);
         if (!routeName.isEmpty()) value.put("route_name", routeName);
         JSONObject raw = null;
-        if (lastFix != null) {
-            raw = new AmapClient.Point(lastFix.getLongitude(), lastFix.getLatitude()).json("wgs84")
-                    .put("accuracy_m", lastFix.hasAccuracy() && RouteModel.finite(lastFix.getAccuracy()) ? lastFix.getAccuracy() : JSONObject.NULL)
-                    .put("provider", lastFix.getProvider()).put("age_ms", age(lastFix)).put("is_mock", lastFix.isFromMockProvider());
+        // Pair guidance and its GCJ02 position with the exact WGS84 fix that was converted.
+        Location sample = mapFix != null && ("navigating".equals(state) || "arrived".equals(state)) ? mapFix : lastFix;
+        if (sample != null) {
+            raw = new AmapClient.Point(sample.getLongitude(), sample.getLatitude()).json("wgs84")
+                    .put("accuracy_m", sample.hasAccuracy() && RouteModel.finite(sample.getAccuracy()) ? sample.getAccuracy() : JSONObject.NULL)
+                    .put("provider", sample.getProvider()).put("age_ms", age(sample)).put("is_mock", sample.isFromMockProvider());
         }
         value.put("location", raw == null ? JSONObject.NULL : raw);
         value.put("map_location", mapPoint == null || mapFix == null ? JSONObject.NULL : mapPoint.json("gcj02").put("age_ms", age(mapFix)));
@@ -939,7 +931,7 @@ public final class NavigationActivity extends Activity {
     private void updateCoarseUi() {
         if (coarseStatusView == null) return;
         if (coarseSnapshot == null) {
-            coarseStatusView.setText("粗定位模块暂不可用；不影响严格 GPS 导航"); return;
+            coarseStatusView.setText("粗定位模块暂不可用；不影响步行导航"); return;
         }
         boolean enabled = Boolean.TRUE.equals(coarseSnapshot.opt("enabled"));
         updatingCoarseUi = true;
@@ -992,7 +984,7 @@ public final class NavigationActivity extends Activity {
         if (showGuidance) guidanceView.setText(String.format(Locale.CHINA, "%s\n距下一步约 %.0f m · 剩余 %.0f m · 预计 %.1f 分钟",
                 route.steps.get(progress.step).instruction, progress.nextTurn, progress.remaining, progress.duration / 60));
         else if (previewOnly && route != null) guidanceView.setText(String.format(Locale.CHINA,
-                "历史 / 已停止路线预览\n约 %.0f m · 预计 %.1f 分钟\n点“开始导航”后，从当前 GPS 重新规划。", route.distance, route.duration / 60));
+                "历史 / 已停止路线预览\n约 %.0f m · 预计 %.1f 分钟\n点“开始导航”后，从当前手机定位重新规划。", route.distance, route.duration / 60));
         else guidanceView.setText("arrived".equals(state) ? "已到达目的地附近" : "当前无有效导航指引");
         RouteModel displayedRoute = requiresPlan ? null : route;
         AmapClient.Point displayedCurrent = previewOnly || mapFix == null || age(mapFix) > MAX_FIX_AGE_MS ? null : mapPoint;
@@ -1002,21 +994,21 @@ public final class NavigationActivity extends Activity {
         if (phoneMapView != null) phoneMapView.updateCoarse(coarseSnapshot);
         if (mapNavigationStatus != null) {
             String description;
-            if (configIdentity.isEmpty()) description = "请先配置 Web 端 Key 和安全密钥；尚无有效 GPS 导航。";
+            if (configIdentity.isEmpty()) description = "请先配置 Web 端 Key 和安全密钥；尚无有效步行导航。";
             else if (showGuidance && displayedCurrent != null) {
-                String prefix = "有效 GPS 导航 · ";
+                String prefix = "步行导航（" + mapFix.getProvider() + "）· ";
                 int available = mapNavigationStatus.getWidth() - mapNavigationStatus.getPaddingLeft() - mapNavigationStatus.getPaddingRight();
                 CharSequence instruction = TextUtils.ellipsize(route.steps.get(progress.step).instruction,
                         mapNavigationStatus.getPaint(), Math.max(1, available - mapNavigationStatus.getPaint().measureText(prefix)),
                         TextUtils.TruncateAt.END);
-                description = String.format(Locale.CHINA, "有效 GPS 导航 · %s\n距下一步约 %.0f m · 剩余 %.0f m · 预计 %.1f 分钟",
+                description = String.format(Locale.CHINA, prefix + "%s\n距下一步约 %.0f m · 剩余 %.0f m · 预计 %.1f 分钟",
                         instruction, progress.nextTurn, progress.remaining, progress.duration / 60);
             }
             else if (previewOnly && displayedRoute != null)
                 description = "路线仅供预览，未开始导航；地图中心不是当前位置。";
-            else if ("arrived".equals(state)) description = "已到达目的地附近（GPS 估计，请核对现场）；地图浏览不会再次启动导航。";
-            else if (active) description = "暂无有效 GPS 路线：" + message;
-            else description = "仅浏览道路地图：尚无有效 GPS 导航，默认中心不是当前位置。";
+            else if ("arrived".equals(state)) description = "已到达目的地附近（手机定位估计，请核对现场）；地图浏览不会再次启动导航。";
+            else if (active) description = "暂无有效步行路线：" + message;
+            else description = "仅浏览道路地图：尚无有效步行导航，默认中心不是当前位置。";
             if (!roadMapMode) description = "路线示意（没有道路底图）。\n" + description;
             mapNavigationStatus.setText(description + "\n" + gpsStatusText());
         }

@@ -2,7 +2,7 @@ package org.robotworkspace.phonegps;
 
 /** Raw GPS validity is independent of map visibility and route guidance. */
 final class GpsStreamPolicy {
-    private static final long GPS_MAX_AGE_NANOS = 5_000_000_000L;
+    static final long GPS_MAX_AGE_NANOS = 5_000_000_000L;
     private static final long NETWORK_MAX_AGE_NANOS = 30_000_000_000L;
 
     static String status(boolean permitted, boolean enabled, boolean listening,

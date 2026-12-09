@@ -35,6 +35,20 @@ KEYTOOL="$(resolve_tool keytool)"
 DEX="${DALVIK_EXCHANGE:-$(command -v dalvik-exchange || true)}"
 [[ -n "$DEX" ]] || DEX="$(resolve_tool dx)"
 OUT="$HERE/build"
+APP_ID="${PHONE_GPS_APPLICATION_ID:-org.robotworkspace.phonegps}"
+MANIFEST="$HERE/AndroidManifest.xml"
+if [[ "$APP_ID" != org.robotworkspace.phonegps ]]; then
+    if [[ ! "$APP_ID" =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]]; then
+        echo "Invalid PHONE_GPS_APPLICATION_ID" >&2; exit 1
+    fi
+    OUT="$OUT/$APP_ID"
+    mkdir -p "$OUT"
+    MANIFEST="$OUT/AndroidManifest.xml"
+    sed -e "s/package=\"org.robotworkspace.phonegps\"/package=\"$APP_ID\"/" \
+        -e "s/android:taskAffinity=\"org.robotworkspace.phonegps.navigation\"/android:taskAffinity=\"$APP_ID.navigation\"/g" \
+        -e 's/android:label="手机导航与定位"/android:label="LightNav 步行导航"/' \
+        "$HERE/AndroidManifest.xml" > "$MANIFEST"
+fi
 CLASSES="$OUT/classes"
 mkdir -p "$CLASSES"
 find "$CLASSES" -type f -name '*.class' -delete
@@ -44,20 +58,26 @@ find "$HERE/src" -type f -name '*.java' > "$OUT/sources.list"
 "$DEX" --dex --min-sdk-version=23 --output="$OUT/classes.dex" "$CLASSES"
 ASSET_ARGS=()
 [[ ! -d "$HERE/assets" ]] || ASSET_ARGS=(-A "$HERE/assets")
-"$AAPT" package -f -M "$HERE/AndroidManifest.xml" -I "$ANDROID_JAR" "${ASSET_ARGS[@]}" -F "$OUT/unsigned.apk"
+"$AAPT" package -f -M "$MANIFEST" -I "$ANDROID_JAR" "${ASSET_ARGS[@]}" -F "$OUT/unsigned.apk"
 "$ZIP" -q -j "$OUT/unsigned.apk" "$OUT/classes.dex"
 "$ZIPALIGN" -f 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 KEYSTORE="${PHONE_GPS_KEYSTORE:-${AMAP_SIGNING_KEYSTORE:-$OUT/debug.keystore}}"
+SIGNER_PASS=pass:android
+KEYTOOL_PASS=(-storepass android -keypass android)
+if [[ -n "${PHONE_GPS_KEYSTORE_PASSWORD_FILE:-}" ]]; then
+    SIGNER_PASS="file:$PHONE_GPS_KEYSTORE_PASSWORD_FILE"
+    KEYTOOL_PASS=(-storepass:file "$PHONE_GPS_KEYSTORE_PASSWORD_FILE" -keypass:file "$PHONE_GPS_KEYSTORE_PASSWORD_FILE")
+fi
 if [[ ! -f "$KEYSTORE" ]]; then
     if [[ -n "${PHONE_GPS_KEYSTORE:-${AMAP_SIGNING_KEYSTORE:-}}" ]]; then
         echo "Configured signing keystore does not exist; refusing to replace the app identity." >&2
         exit 1
     fi
-    "$KEYTOOL" -genkeypair -keystore "$KEYSTORE" -storepass android -keypass android \
+    "$KEYTOOL" -genkeypair -keystore "$KEYSTORE" "${KEYTOOL_PASS[@]}" \
         -alias androiddebugkey -dname "CN=Android Debug,O=Android,C=US" \
         -keyalg RSA -keysize 2048 -validity 10000 >/dev/null 2>&1
 fi
 "$APKSIGNER" sign --ks "$KEYSTORE" --ks-key-alias androiddebugkey \
-    --ks-pass pass:android --key-pass pass:android --out "$OUT/phone-gps-helper.apk" "$OUT/aligned.apk"
+    --ks-pass "$SIGNER_PASS" --out "$OUT/phone-gps-helper.apk" "$OUT/aligned.apk"
 "$APKSIGNER" verify "$OUT/phone-gps-helper.apk"
 printf '%s\n' "$OUT/phone-gps-helper.apk"

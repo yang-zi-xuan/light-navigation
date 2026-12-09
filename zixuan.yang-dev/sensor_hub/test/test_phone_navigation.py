@@ -352,3 +352,16 @@ def test_ros_publish_expiry_without_starting_ros_or_adb():
     data, status = [json.loads(message["data"]) for message in sent]
     assert data["status"] == status["status"] == "stale"
     assert data["navigation"] is None and not data["navigable"]
+def test_lightnav_phone_app_selection(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    apps = reader.navigation_app
+    assert apps.selected() == apps.ORIGINAL
+    assert apps.activity(apps.ORIGINAL) == "org.robotworkspace.phonegps/.NavigationActivity"
+    path = tmp_path / "astra" / "lightnav-phone-app"
+    path.parent.mkdir()
+    path.write_text(apps.LIGHTNAV, encoding="ascii")
+    assert apps.selected() == apps.LIGHTNAV
+    assert apps.activity(apps.selected()) == apps.LIGHTNAV + "/org.robotworkspace.phonegps.NavigationActivity"
+    path.write_text("unknown.package", encoding="ascii")
+    with pytest.raises(ValueError):
+        apps.selected()

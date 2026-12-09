@@ -40,9 +40,13 @@ try:
 except ImportError:
     import navigation_viewport as viewport_module
 
+try:
+    from phone_gps import navigation_app
+except ImportError:
+    import navigation_app
 
-PACKAGE = "org.robotworkspace.phonegps"
-ACTIVITY = PACKAGE + "/.NavigationActivity"
+PACKAGE = navigation_app.selected()
+ACTIVITY = navigation_app.activity(PACKAGE)
 MAX_ROUTE_BYTES = 8 * 1024 * 1024
 MAX_MAP_BYTES = 6 * 1024 * 1024
 STATES = {"idle", "api_key_missing", "waiting_location", "planning", "navigating",

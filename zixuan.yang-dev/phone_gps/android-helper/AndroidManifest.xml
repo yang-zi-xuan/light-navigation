@@ -13,14 +13,14 @@
         android:label="手机导航与定位"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity
-            android:name=".LocationActivity"
+            android:name="org.robotworkspace.phonegps.LocationActivity"
             android:screenOrientation="portrait"
             android:launchMode="singleTask"
             android:taskAffinity="org.robotworkspace.phonegps.navigation"
             android:configChanges="keyboardHidden|orientation|screenSize"
             android:exported="true" />
         <activity
-            android:name=".NavigationActivity"
+            android:name="org.robotworkspace.phonegps.NavigationActivity"
             android:screenOrientation="portrait"
             android:launchMode="singleTask"
             android:taskAffinity="org.robotworkspace.phonegps.navigation"
