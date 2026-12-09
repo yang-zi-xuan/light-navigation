@@ -2,8 +2,11 @@
 
 import asyncio
 import json
+import os
+import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from agent_harness.codex_runtime import RobotRuntime
 from agent_harness.lightnav_console import TaskNotices, run_console
@@ -77,6 +80,20 @@ def read_lines(*lines):
 
 
 class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_amap_preference_is_shared_across_console_sessions(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}):
+            bridge = FakeBridge()
+            for commands, states in (
+                (("/amap", "/amap on"), ["已关闭", "已开启"]),
+                (("/amap status", "/amap off", "/amap off"), ["已开启", "已关闭", "已关闭"]),
+            ):
+                messages = []
+                await run_console(console_runtime(bridge), read_lines(*commands, "/exit"),
+                                  messages.append, asyncio.Event())
+                self.assertEqual([line.split(" · ")[1] for line in messages if line.startswith("高德导航文字接入")],
+                                 states)
+            self.assertEqual(bridge.submissions, 0)
+
     async def test_localization_wait_announces_resume_only_after_tracking(self):
         messages = []
         notices = TaskNotices(None, messages.append)

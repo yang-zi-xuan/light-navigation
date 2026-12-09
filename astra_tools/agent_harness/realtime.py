@@ -22,6 +22,7 @@ import uuid
 
 from jsonschema import Draft202012Validator, ValidationError
 
+from .amap_destination import set_amap_destination
 from .codex_runtime import RobotRuntime
 from .codex_tools import NAVIGATION_INSTRUCTION, TOOLS as NAVIGATION_TOOLS
 from .config import RGB_CAMERA_OPERATIONS
@@ -112,8 +113,14 @@ def catalogue(sources, *, waypoints_only=False):
         tools["pocket_set_view"] = _pocket_view_tool()
     tools["netnav_submit"] = {
         "description": ("使用 Insta360 全景视频帧持续预览 LightNav 航点。" if waypoints_only
-                        else "使用 Insta360 全景视频帧持续执行完整导航任务，返回请求 ID。"),
-        "inputSchema": _schema({"instruction": NAVIGATION_INSTRUCTION}, ["instruction"]),
+                        else "使用 Insta360 全景视频帧持续执行完整导航任务，返回请求 ID。")
+                       + "可同时向手机高德下发步行目的地。回执中的 phone_navigation 表示手机处理结果，"
+                         "accepted 表示 LightNav 是否受理任务。",
+        "inputSchema": _schema({
+            "instruction": NAVIGATION_INSTRUCTION,
+            "destination": {"type": "string", "minLength": 1, "maxLength": 200,
+                            "description": "可选。用户指定的地图地名或地址，包含分店、校区、出入口等细节。纯视觉任务省略。"},
+        }, ["instruction"]),
     }
     return tools
 
@@ -140,6 +147,14 @@ def create_session(tools, voice, *, waypoints_only=False, video_source=None):
     instructions = PREVIEW_INSTRUCTIONS if waypoints_only else INSTRUCTIONS
     if "netnav_submit" not in tools:
         instructions = "你通过 G1 的麦克风、扬声器和摄像头与用户通话。这是无电机输出的音视频测试会话。"
+    else:
+        instructions += (
+            "用户要去有名称的地点或地址时，一次调用 netnav_submit。instruction 保留用户的完整导航任务，"
+            "destination 填用户指定的地图目的地，保留校区、分店、入口等限定，不推测坐标。"
+            "室内视觉目标、相对移动或用户要求只用视觉时，只填 instruction。"
+            "根据 phone_navigation 和 LightNav 的各自回执说明进度。目的地有歧义时请用户补充地点，"
+            "手机状态 waiting_location 表示等待定位，planning 表示正在规划，navigating 表示步行引导已启动。"
+        )
     instructions += ("客户端会按用户明确的语音命令切换持续视频来源。"
                      "可用 navigation_status 核对当前来源。navigation_observe 只取单张图片。")
     if "insta360_video" in tools:
@@ -268,6 +283,8 @@ class Session:
         self.last_video_write_end_ns = 0
         self.motion_enabled = False
         self.motion_epoch = 0
+        self.phone_target_lock = asyncio.Lock()
+        self.phone_request_namespace = uuid.uuid4()
 
     async def send(self, payload, priority=1, *, live_source=None, mic_received_ns=None):
         future = asyncio.get_running_loop().create_future()
@@ -500,12 +517,39 @@ class Session:
             self.announce(with_reason("导航停车未确认", reply.get("reason") or reply.get("error")))
         return reply
 
-    async def submit(self, instruction, *, call_id, epoch):
-        if self.closing or not self.motion_enabled or epoch != self.motion_epoch:
+    def _can_submit(self, epoch):
+        return not self.closing and self.motion_enabled and epoch == self.motion_epoch
+
+    async def submit(self, instruction, destination=None, *, call_id, epoch):
+        selected = {}
+        phone_result = {}
+        if destination is not None:
+            # Keep asynchronous phone lookups from overwriting a newer spoken destination.
+            async with self.phone_target_lock:
+                if self._can_submit(epoch):
+                    target_id = uuid.uuid5(self.phone_request_namespace, call_id).hex
+                    try:
+                        phone = await asyncio.to_thread(set_amap_destination, destination, request_id=target_id)
+                    except Exception:
+                        phone = {"ok": False, "reason": "phone_navigation_unavailable"}
+                    if phone.get("ok") and phone.get("target_request_id") != target_id:
+                        phone = {"ok": False, "reason": "phone_target_unconfirmed"}
+                    phone_result = {"phone_navigation": phone}
+                    if not phone.get("ok"):
+                        reason = phone.get("reason") or "phone_target_unconfirmed"
+                        self.announce(f"高德目的地未确认 · {destination}（{reason}）")
+                        return _error(reason, accepted=False, **phone_result)
+                    selected["amap_target_request_id"] = target_id
+                    self.announce(f"手机已接收高德目的地 · {phone.get('destination') or destination}"
+                                  f"（{phone.get('state') or '状态待确认'}）")
+        if not self._can_submit(epoch):
             message = "这次提交已失效，请等待用户给出新的导航指令。"
             self.announce(f"导航提交失败 · {message} · {instruction}")
-            return _error("awaiting_user_instruction", accepted=False, message=message)
-        reply = await self.runtime.netnav_submit(instruction, call_id=call_id, preview=self.waypoints_only)
+            return _error("awaiting_user_instruction", accepted=False, message=message, **phone_result)
+        try:
+            reply = await self.runtime.netnav_submit(instruction, call_id=call_id, preview=self.waypoints_only, **selected)
+        except Exception:
+            reply = _error("lightnav_submit_unconfirmed", accepted=False, command_outcome_unknown=True)
         if reply.get("reason") in {"manual_control_active", "manual_takeover"}:
             self._block_motion()
         request_id = reply.get("request_id")
@@ -517,7 +561,7 @@ class Session:
         elif not reply.get("accepted"):
             label = "导航提交结果未确认" if reply.get("command_outcome_unknown") else "导航提交失败"
             self.announce(f"{with_reason(label, reply.get('reason') or reply.get('error'))} · {instruction}")
-        return reply
+        return {**reply, **phone_result}
 
     async def _execute(self, name, arguments, call_id, epoch, batch_stops=()):
         started = time.monotonic()

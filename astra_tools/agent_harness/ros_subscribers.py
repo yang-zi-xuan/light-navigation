@@ -329,10 +329,10 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
             self._subscriptions.append(self.create_subscription(
                 CompressedImage, topic,
                 functools.partial(self._insta360_cb, sensor), phone_image_qos))
+        self._subscriptions.append(self.create_subscription(String, phone_navigation_topic, self._phone_navigation_cb, 10))
         if not navigation_observation_only:
             self._subscriptions.append(self.create_subscription(WirelessController, joystick_topic, self._joy_cb, 10))
             self._subscriptions.append(self.create_subscription(NavSatFix, phone_gps_topic, self._gps_cb, qos_profile_sensor_data))
-            self._subscriptions.append(self.create_subscription(String, phone_navigation_topic, self._phone_navigation_cb, 10))
         self._rgb = RgbZmqSubscriber(color_zmq_addr)
 
     def _joy_cb(self, msg):

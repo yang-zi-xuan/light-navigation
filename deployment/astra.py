@@ -476,7 +476,7 @@ def launch_realtime(setup, args):
 def parser():
     top = argparse.ArgumentParser(description=__doc__)
     commands = top.add_subparsers(dest="command", required=True,
-                                 metavar="{build,install,start,phone,pocket,insta360,voice,status,stop,logs,control,motion,odometry,mcp,call,lightnav,realtime,cpu}")
+                                 metavar="{build,install,start,phone,pocket,insta360,voice,status,stop,logs,control,motion,odometry,amap,mcp,call,lightnav,realtime,cpu}")
     build_parser = commands.add_parser("build", help="build the Astra ROS packages")
     build_parser.add_argument("--profile", choices=PROFILES)
     build_parser.add_argument("--voice", action="store_true", help="also build the voice speaker helper")
@@ -534,6 +534,11 @@ def parser():
     odometry_actions = odometry.add_subparsers(dest="operation")
     odometry_actions.add_parser("status")
     odometry_actions.add_parser("set").add_argument("source", choices=ODOMETRY_SOURCES)
+    amap = commands.add_parser("amap", help="enable or disable live phone walking directions in LightNav")
+    amap_actions = amap.add_subparsers(dest="operation")
+    for operation in ("on", "off", "status"):
+        amap_actions.add_parser(operation)
+    amap_actions.add_parser("destination", help="start phone walking directions to a named place").add_argument("place")
     mcp = commands.add_parser("mcp")
     mcp.add_argument("server", choices=(*MCP_NAMES, "archive"))
     commands.add_parser("call", help="run one JSON navigation tool call using a durable session")
@@ -575,6 +580,12 @@ def main(argv=None):
             launch_tool(setup, "call", argv[1:])
             return 0
         args = parser().parse_args(argv)
+        if args.command == "amap":
+            if args.operation == "destination":
+                command = ["-m", "agent_harness.amap_destination", args.place]
+            else:
+                command = ["-m", "agent_harness.amap_switch", args.operation or "status"]
+            return run([sys.executable, *command], cwd=TOOLS, check=False).returncode
         if args.command == "install":
             install(args)
             return 0

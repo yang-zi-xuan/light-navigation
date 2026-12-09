@@ -6,6 +6,7 @@ import hashlib
 from http import HTTPStatus
 import io
 import json
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -317,6 +318,27 @@ class WaypointsOnlyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.submitted,[("full route",{"call_id":"x","preview":True})])
         self.assertNotIn("pocket_set_view",session.tools)
 
+    async def test_phone_destination_in_preview_uses_only_the_waypoints_executor(self):
+        session = Session(Socket(), Runtime(), Audio(), Video(), sources=("phone",), waypoints_only=True)
+        session.motion_enabled = True
+        instruction = "请带我去中国科学技术大学高新区图书馆北门"
+        destination = "中国科学技术大学高新区图书馆北门"
+
+        def phone(place, *, request_id):
+            return {"ok": True, "destination": place, "target_request_id": request_id, "state": "planning"}
+
+        try:
+            with patch("agent_harness.realtime.set_amap_destination", side_effect=phone) as set_target:
+                result = await session.submit(instruction, destination, call_id="preview", epoch=session.motion_epoch)
+            target_id = set_target.call_args.kwargs["request_id"]
+            self.assertEqual(set_target.call_args.args, (destination,))
+            self.assertEqual(result["phone_navigation"]["state"], "planning")
+            self.assertTrue(result["accepted"])
+            self.assertEqual(session.runtime.submitted, [(instruction, {
+                "preview": True, "call_id": "preview", "amap_target_request_id": target_id})])
+        finally:
+            await session.notices.close()
+
 
 class RealtimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -336,7 +358,8 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(handshake["session"]["model"], "1.3.0.0")
         self.assertEqual(handshake["extension"]["video"]["frame_rate"], 2)
         navigation_tool = next(tool for tool in handshake["session"]["tools"] if tool["name"] == "netnav_submit")
-        self.assertEqual(set(navigation_tool["parameters"]["properties"]), {"instruction"})
+        self.assertEqual(set(navigation_tool["parameters"]["properties"]), {"instruction", "destination"})
+        self.assertEqual(navigation_tool["parameters"]["required"], ["instruction"])
 
     async def close_session(self, task):
         self.shutdown.set()
@@ -373,6 +396,77 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         self.socket.call("walk", "netnav_submit", instruction="walk to the door and stop")
         self.assertTrue((await self.socket.result("walk"))["accepted"])
         self.assertEqual(self.runtime.submitted,[("walk to the door and stop",{"call_id":"walk","preview":False})])
+
+    async def test_spoken_place_submits_same_task_once_and_reports_waiting_for_gps(self):
+        place = "中国科学技术大学高新区图书馆北门"
+        task = f"请带我走到{place}"
+        self.socket.transcribe("turn", task)
+
+        def phone(destination, *, request_id):
+            return {"ok": True, "destination": destination, "state": "waiting_location", "target_request_id": request_id}
+
+        with patch("agent_harness.realtime.set_amap_destination", side_effect=phone) as set_target:
+            for _ in range(2):
+                self.socket.call("both", "netnav_submit", instruction=task, destination=place)
+            result = await self.socket.result("both")
+        target_id = result["phone_navigation"]["target_request_id"]
+        set_target.assert_called_once_with(place, request_id=target_id)
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["phone_navigation"]["state"], "waiting_location")
+        self.assertEqual(self.runtime.submitted, [(task, {
+            "preview": False, "call_id": "both", "amap_target_request_id": target_id})])
+
+    async def test_ambiguous_phone_destination_or_wrong_receipt_never_launches_lightnav(self):
+        self.socket.transcribe("turn", "请带我去图书馆")
+        ambiguous = {"ok": False, "reason": "ambiguous_destination", "candidates": ["东区图书馆", "西区图书馆"]}
+        wrong_target = {"ok": True, "target_request_id": "previous", "state": "navigating"}
+        with patch("agent_harness.realtime.set_amap_destination", side_effect=[ambiguous, wrong_target]):
+            self.socket.call("ambiguous", "netnav_submit", instruction="请带我去图书馆", destination="图书馆")
+            result = await self.socket.result("ambiguous")
+            self.assertFalse(result["accepted"])
+            self.assertEqual(result["phone_navigation"], ambiguous)
+            self.socket.call("wrong", "netnav_submit", instruction="请带我去东区图书馆", destination="东区图书馆")
+            rejected = await self.socket.result("wrong")
+            self.assertEqual(rejected["error"], "phone_target_unconfirmed")
+        self.assertFalse(self.runtime.submitted)
+
+    async def test_lightnav_failure_preserves_confirmed_phone_destination(self):
+        def phone(place, *, request_id):
+            return {"ok": True, "state": "navigating", "destination": place, "target_request_id": request_id}
+
+        self.socket.transcribe("turn", "到图书馆北门")
+        with patch("agent_harness.realtime.set_amap_destination", side_effect=phone), \
+             patch.object(self.runtime, "netnav_submit", return_value={
+                 "ok": False, "accepted": False, "reason": "motion_executor_unavailable"}):
+            self.socket.call("split", "netnav_submit", instruction="到图书馆北门", destination="图书馆北门")
+            result = await self.socket.result("split")
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["reason"], "motion_executor_unavailable")
+        self.assertEqual(result["phone_navigation"]["state"], "navigating")
+
+    async def test_stop_while_setting_phone_target_preserves_receipt_and_skips_lightnav(self):
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        release = threading.Event()
+
+        def phone(place, *, request_id):
+            loop.call_soon_threadsafe(started.set)
+            release.wait(2)
+            return {"ok": True, "destination": place, "target_request_id": request_id, "state": "navigating"}
+
+        self.socket.transcribe("turn", "去高新区图书馆")
+        with patch("agent_harness.realtime.set_amap_destination", side_effect=phone):
+            self.socket.call("pending", "netnav_submit", instruction="去高新区图书馆", destination="高新区图书馆")
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                self.socket.call("stop", "navigation_stop", reason="用户要求停止")
+                self.assertTrue((await self.socket.result("stop"))["ok"])
+            finally:
+                release.set()
+            result = await self.socket.result("pending")
+        self.assertEqual(result["error"], "awaiting_user_instruction")
+        self.assertTrue(result["phone_navigation"]["ok"])
+        self.assertFalse(self.runtime.submitted)
 
     async def test_navigation_displays_wait_recovery_and_failure_while_voice_stays_live(self):
         request_id = "voice-nav-1"

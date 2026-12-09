@@ -2,6 +2,7 @@
 from collections import OrderedDict
 import io
 import json
+import re
 import threading
 import time
 import uuid
@@ -109,7 +110,8 @@ class PhoneFrameJoin:
 
 
 class LightNavRosBridge:
-    def __init__(self, node, *, preview=False, archive=None, require_localization=True, odometry_source=None):
+    def __init__(self, node, *, preview=False, archive=None, require_localization=True, odometry_source=None,
+                 phone_navigation=None):
         from geometry_msgs.msg import Pose2D
         from plan_interfaces.msg import LightNavTrajectory
         from plan_interfaces.srv import CancelLightNavTracking
@@ -148,7 +150,8 @@ class LightNavRosBridge:
         self.navigation = LightNavNavigation(self.publish, self.cancel_tracker,
                                             round_sink=self.archive_round if self.archive is not None else None,
                                             journal=self.journal, require_localization=require_localization,
-                                            odometry_source=odometry_source)
+                                            odometry_source=odometry_source,
+                                            phone_navigation=phone_navigation or node.phone_navigation)
         self.status_subscription = node.create_subscription(
             String, "/lightnav/preview/status" if preview else "/g1/controller/status", self.on_tracker_status, 10)
         if preview:
@@ -340,13 +343,18 @@ class LightNavRosBridge:
         if not isinstance(owner, str) or not owner:
             return {"ok": False, "error": "session_owner_missing"}
         if operation == "lightnav_navigate":
-            if payload.keys() - {"owner_id","op","task_id","source","call_id","task_started_at_ns","instruction","camera_source"}:
+            context_fields = ("task_id", "task_started_at_ns", "source", "call_id", "amap_target_request_id")
+            if payload.keys() - {"owner_id", "op", "instruction", "camera_source", *context_fields}:
+                return {"ok": False, "reason": "invalid_arguments"}
+            if "amap_target_request_id" in payload and (
+                    not isinstance(payload["amap_target_request_id"], str) or
+                    not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", payload["amap_target_request_id"])):
                 return {"ok": False, "reason": "invalid_arguments"}
             if owner in self.closed_owners:
                 return {"ok": False, "reason": "session_closed"}
             if not self.preview and not self.cancel.service_is_ready():
                 return {"ok": False, "reason": "motion_executor_unavailable"}
-            context = {key: payload[key] for key in ("task_id","task_started_at_ns","source","call_id") if key in payload}
+            context = {key: payload[key] for key in context_fields if key in payload}
             result = self.navigation.navigate(payload.get("instruction"), camera_source=payload.get("camera_source", "phone"), **context)
             request_id = result.get("request_id")
             if result.get("accepted"):

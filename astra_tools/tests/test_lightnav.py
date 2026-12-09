@@ -268,6 +268,33 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual([r[0]["seq"] for r in self.rounds],[1,2,3])
         self.assertEqual(len({r[0]["task_started_at_ns"] for r in self.rounds}),1)
 
+    def test_amap_changes_apply_to_next_frame_in_same_episode_and_archive_exact_instruction(self):
+        def step(index, text):
+            return dict(source="amap_web_walking", state="navigating", fresh=True, navigable=True,
+                        navigation=dict(step_index=index, instruction=text, distance_to_next_turn_m=15))
+        route = Mock(return_value=step(0, "左转"))
+        self.nav.phone_navigation = route
+        goal = "走到门口"
+        with patch("agent_harness.lightnav.amap_switch.enabled", return_value=True) as switch:
+            self.nav.navigate(goal)
+            self.frame(1, b"hold")
+            self.assertTrue(self.entered.wait(2))
+            route.return_value = step(1, "右转")
+            self.frame(2, b"next")
+            self.release.set()
+            wait_for(lambda: len(self.rounds) == 2)
+            switch.return_value = False
+            self.frame(3, b"final")
+            wait_for(lambda: len(self.rounds) == 3)
+        expected = [goal + "\n高德步行导航当前路段：" + turn + "（距本路段终点约 15 米）" for turn in ("左转", "右转")] + [goal]
+        self.assertEqual([call[0] for call in self.calls], expected)
+        records = [record for record, _ in self.rounds]
+        self.assertEqual([r["instruction"] for r in records], expected)
+        self.assertEqual([r["task_instruction"] for r in records], [goal] * 3)
+        self.assertEqual([r["amap_guidance"]["applied"] for r in records], [True, True, False])
+        self.assertEqual(route.call_count, 2)
+        self.assertEqual(len(self.sessions), 1)
+
     def test_replacement_fences_old_reply_and_starts_new_episode(self):
         previous=self.nav.navigate("one")["request_id"]
         self.frame(1,b"hold");self.assertTrue(self.entered.wait(2))

@@ -4,9 +4,9 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from agent_harness.phone_navigation import navigation_observation, navigation_record_from_message
+from agent_harness.phone_navigation import instruction_with_amap, navigation_observation, navigation_record_from_message
 from agent_harness.ros_subscribers import RosSensorNode
 
 
@@ -45,6 +45,70 @@ class NavigationBuffer:
 
 
 class PhoneNavigationTests(unittest.TestCase):
+    def test_model_input_contains_only_the_current_step(self):
+        payload = snapshot()
+        payload.update(route_name="secret route name", route_id="secret_route_id", web_service_api_key="secret key")
+        payload["navigation"]["waypoint_history"] = ["private waypoint"]
+        def current():
+            return navigation_observation(record(payload), TOPIC)
+        instruction, guidance = instruction_with_amap("去门口", True, current)
+        self.assertEqual(instruction, "去门口\n高德步行导航当前路段：向前行走后右转（距本路段终点约 25 米）")
+        self.assertEqual(guidance, dict(enabled=True, applied=True, state="navigating",
+                                       source="amap_web_walking", step_index=0))
+        payload["navigation"].update(instruction="", action="左转", assistant_action="上台阶",
+                                     distance_to_next_turn_m=None, step_index=1)
+        instruction, guidance = instruction_with_amap("去门口", True, current)
+        self.assertEqual(instruction, "去门口\n高德步行导航当前路段：左转，上台阶")
+        self.assertEqual(guidance["step_index"], 1)
+
+    def test_unusable_or_disabled_guidance_preserves_exact_task(self):
+        task = "Follow the path."
+        missing_step = snapshot()
+        missing_step["navigation"].update(instruction=" ", action="", assistant_action="")
+        def unavailable():
+            raise OSError("sensor unavailable")
+        for enabled, reader, state in (
+                (False, lambda: self.fail("disabled guidance read the sensor"), "disabled"),
+                (True, None, "unavailable"),
+                (True, unavailable, "read_error"),
+                (True, lambda: navigation_observation(record(dict(snapshot(), state="arrived")), TOPIC), "arrived"),
+                (True, lambda: navigation_observation(record(dict(snapshot(), state="off_route")), TOPIC), "off_route"),
+                (True, lambda: navigation_observation(record(dict(snapshot(), snapshot_age_seconds=60)), TOPIC), "stale"),
+                (True, lambda: navigation_observation(record(missing_step), TOPIC), "missing_step_text")):
+            with self.subTest(state=state):
+                self.assertEqual(instruction_with_amap(task, enabled, reader),
+                                 (task, dict(enabled=enabled, applied=False, state=state)))
+
+    def test_voice_destination_must_match_phone_receipt(self):
+        for request_id in ("old", "", None, "current"):
+            payload = dict(snapshot(), target_request_id=request_id)
+            text, guidance = instruction_with_amap("去门口", True, lambda: navigation_observation(record(payload), TOPIC),
+                                                   target_request_id="current")
+            if request_id == "current":
+                self.assertTrue(guidance["applied"])
+                self.assertIn("右转", text)
+            else:
+                self.assertEqual(text, "去门口")
+                self.assertEqual(guidance["state"], "target_mismatch")
+
+    def test_standalone_preview_reads_same_route_contract_as_live_bridge(self):
+        from agent_harness.config import Settings
+        from agent_harness.lightnav_preview import attach_phone_navigation
+        node = Mock()
+        with patch.dict("sys.modules", {"std_msgs.msg": SimpleNamespace(String=object)}):
+            preview_route = attach_phone_navigation(node)
+        self.assertEqual(node.create_subscription.call_count, 1)
+        _, topic, ingest, _ = node.create_subscription.call_args.args
+        self.assertEqual(topic, Settings().phone_navigation_topic)
+        live = NavigationBuffer()
+        self.assertEqual(preview_route()["state"], "unavailable")
+        for state in ("navigating", "stopped"):
+            message = SimpleNamespace(data=json.dumps(dict(snapshot(), state=state)))
+            live._phone_navigation_cb(message)
+            ingest(message)
+            self.assertEqual(instruction_with_amap("goal", True, live.phone_navigation),
+                             instruction_with_amap("goal", True, preview_route))
+
     def test_saved_route_identity_survives_without_loading_full_history(self):
         payload = snapshot()
         payload.update(route_id="r_1", route_version="a" * 64, route_saved=True,

@@ -33,7 +33,7 @@ LOGGED_OPS = MOTION_WRITES | CAMERA_READS | {"archive_information"} | GIMBAL_WRI
 TASK_LOGGED_OPS = LOGGED_OPS | {"lightnav_status", "lightnav_query", "snapshot"}
 _TASK_FIELDS = ("task_id", "task_started_at_ns", "owner_id", "source", "call_id")
 _MOTION_ARGUMENTS = {
-    "lightnav_navigate": ("op", "owner_id", "instruction", "camera_source"),
+    "lightnav_navigate": ("op", "owner_id", "instruction", "camera_source", "amap_target_request_id"),
     "lightnav_stop": ("op", "owner_id", "reason", "close_session"),
     "lightnav_query": ("op", "owner_id", "request_id"),
     **{operation: ("op", *GIMBAL_AXES) for operation in GIMBAL_WRITES},

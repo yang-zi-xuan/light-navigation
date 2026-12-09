@@ -174,3 +174,39 @@ def navigation_observation(record, topic, freshness_ms=5000.0):
         result["error"] = ("Phone navigation is stale" if payload["state"] in {"navigating", "arrived"} and not result["fresh"]
                            else "Phone navigation is not ready: " + payload["state"])
     return result
+
+
+def instruction_with_amap(task, enabled, read_navigation, target_request_id=None):
+    """Resolve the exact text for one model round from a validated phone observation."""
+    guidance = {"enabled": enabled, "applied": False, "state": "disabled"}
+    if not enabled:
+        return task, guidance
+    guidance["state"] = "unavailable"
+    if read_navigation is None:
+        return task, guidance
+    try:
+        snapshot = read_navigation()
+    except Exception:
+        # A failed auxiliary sensor read must not interrupt a visual navigation episode.
+        guidance["state"] = "read_error"
+        return task, guidance
+    guidance["state"] = snapshot["state"]
+    if not snapshot["navigable"]:
+        if snapshot["state"] == "navigating" and not snapshot["fresh"]:
+            guidance["state"] = "stale"
+        return task, guidance
+    if target_request_id is not None and snapshot.get("target_request_id") != target_request_id:
+        guidance["state"] = "target_mismatch"
+        return task, guidance
+    nav = snapshot["navigation"]
+    text = nav["instruction"].strip() or "，".join(
+        action.strip() for action in (nav["action"], nav["assistant_action"]) if action.strip())
+    if not text:
+        guidance["state"] = "missing_step_text"
+        return task, guidance
+    instruction = task + "\n高德步行导航当前路段：" + text
+    distance = nav["distance_to_next_turn_m"]
+    if distance is not None:
+        instruction += "（距本路段终点约 %.0f 米）" % distance
+    guidance.update(applied=True, source=snapshot["source"], step_index=int(nav["step_index"]))
+    return instruction, guidance

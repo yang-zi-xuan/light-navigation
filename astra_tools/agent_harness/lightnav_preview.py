@@ -95,7 +95,8 @@ class TrackerReceipts:
 class PreviewBridge(LightNavRosBridge):
     def __init__(self, node, rounds, receipts, odometry_source):
         self.receipts = receipts
-        super().__init__(node, preview=True, archive=rounds, odometry_source=odometry_source)
+        super().__init__(node, preview=True, archive=rounds, odometry_source=odometry_source,
+                         phone_navigation=attach_phone_navigation(node))
 
     def on_tracker_report(self, value):
         super().on_tracker_report(value)
@@ -170,6 +171,23 @@ def motor_graph(node, tracker, namespace, node_not_found):
         return None
     return dict(preview_motor_publishers=len(unsafe), publishers=publishers,
                 domain_cmd_vel_ori_publishers=node.count_publishers("/g1/cmd_vel_ori"))
+
+
+def attach_phone_navigation(node):
+    from std_msgs.msg import String
+    from .config import Settings
+    from .phone_navigation import navigation_observation, navigation_record_from_message
+
+    settings = Settings()
+    topic = settings.phone_navigation_topic
+    latest = None
+
+    def receive(msg):
+        nonlocal latest
+        latest = navigation_record_from_message(msg, topic)
+
+    node.create_subscription(String, topic, receive, 10)
+    return lambda: navigation_observation(latest, topic, settings.phone_navigation_freshness_ms)
 
 
 def attach_camera(node, bridge, source):

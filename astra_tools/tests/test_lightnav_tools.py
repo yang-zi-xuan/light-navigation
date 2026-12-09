@@ -86,9 +86,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         sent = request.call_args.args[0]
         self.assertEqual((sent["op"],sent["instruction"],sent["call_id"]),("lightnav_navigate","full route","tool1"))
         self.assertEqual(sent["camera_source"], "insta360")
-        await runtime.netnav_submit("full route", preview=True)
+        self.assertNotIn("amap_target_request_id", sent)
+        await runtime.netnav_submit("full route", preview=True, amap_target_request_id="target_123")
         self.assertEqual(request.call_args.args[0]["op"],"netnav_preview")
         self.assertEqual(request.call_args.args[0]["camera_source"], "insta360")
+        self.assertEqual(request.call_args.args[0]["amap_target_request_id"], "target_123")
         await runtime.close(cancel=False)
 
     async def test_submission_preserves_both_caller_and_selected_camera(self):
@@ -163,6 +165,16 @@ class BridgeTests(unittest.TestCase):
         result = self.bridge.request({"op": "lightnav_stop", "owner_id": "owner2", "reason": "requested"})
         self.assertTrue(result["stopped"])
         self.bridge.navigation.stop.assert_called_once_with("requested")
+
+    def test_destination_id_is_bound_to_the_submitted_task(self):
+        self.bridge.navigation.navigate.return_value = {"ok": True, "accepted": True, "request_id": "nav"}
+        payload = {"op": "lightnav_navigate", "owner_id": "owner", "instruction": "走到门口"}
+        for invalid in (False, "", " "):
+            self.assertEqual(self.bridge.request(dict(payload, amap_target_request_id=invalid))["reason"],
+                             "invalid_arguments")
+        self.assertTrue(self.bridge.request(dict(payload, amap_target_request_id="target_123"))["accepted"])
+        self.bridge.navigation.navigate.assert_called_once_with("走到门口", camera_source="phone",
+                                                                amap_target_request_id="target_123")
 
     def test_unknown_owner_does_not_claim_stop_after_bridge_restart(self):
         result = self.bridge.request({"op": "lightnav_stop", "owner_id": "previous", "reason": "requested"})

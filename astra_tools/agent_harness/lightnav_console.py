@@ -9,13 +9,14 @@ import stat
 import sys
 import uuid
 
+from . import amap_switch
 from .codex_runtime import RobotRuntime
 from .navigation_notices import END_MESSAGES, TaskNotices
 
 
 HELP = (
     "输入导航指令后回车。/source [phone|insta360] 查看或选择下一条任务的相机，"
-    "/status 查看状态，/query [请求ID] 查询回执，"
+    "/amap [on|off|status] 控制手机高德文字接入，/status 查看状态，/query [请求ID] 查询回执，"
     "/watch [请求ID] 跟踪进度，/stop 停止本会话，/exit 退出。任务结束时自动提示。"
 )
 CAMERAS = {"phone": "胸前手机", "insta360": "Insta360 全景"}
@@ -108,6 +109,12 @@ async def run_console(runtime, read_line, output, shutdown, source="phone"):
                     continue
                 source = value or source
                 output(f"下一条任务的相机 · {CAMERAS[source]} ({source})")
+            elif command == "/amap":
+                try:
+                    setting = amap_switch.configure(value or "status")
+                    output("高德导航文字接入 · " + ("已开启" if setting["amap_guidance_enabled"] else "已关闭"))
+                except (ValueError, OSError) as exc:
+                    output(f"高德开关操作失败 · {exc}")
             elif command == "/status" and not value:
                 receipt, _ = await runtime.call("navigation_status", {})
                 show(output, "导航状态", receipt)

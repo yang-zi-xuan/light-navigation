@@ -16,8 +16,10 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+from . import amap_switch
 from .decision_journal import safe_emit
 from .navigation_notices import notice_condition
+from .phone_navigation import instruction_with_amap
 
 
 HORIZON = 10
@@ -228,12 +230,13 @@ class _Task:
 class LightNavNavigation:
     """Serialize ownership and publication, leaving network I/O outside the control lock."""
     def __init__(self, publish, cancel, *, session_factory=LightNavSession, round_sink=None, journal=None,
-                 require_localization=True, odometry_source=None):
+                 require_localization=True, odometry_source=None, phone_navigation=None):
         self.odometry_source = configured_odometry_source(odometry_source)
         self.require_localization = require_localization
         self.publish = publish
         self.cancel = cancel
         self.session_factory = session_factory
+        self.phone_navigation = phone_navigation
         self.round_sink = round_sink
         self.journal = journal
         self.ready = threading.Condition()
@@ -554,16 +557,20 @@ class LightNavNavigation:
                 task.inference_sequence += 1
                 seq = task.inference_sequence
                 model_sequence += 1
+                instruction, guidance = instruction_with_amap(
+                    task.instruction, amap_switch.enabled(), self.phone_navigation,
+                    task.context.get("amap_target_request_id"))
                 sent_ns = time.time_ns()
                 next_tick = time.monotonic() + session.waypoint_dt_s
                 record = dict(task.context, request_id=task.request_id, seq=seq, inference_sequence=seq,
                               model_sequence=model_sequence, localization_revision_ns=revision,
                               odometry_source=self.odometry_source if revision else None,
                               camera_source=task.camera_source, camera_model=camera_model,
-                              instruction=task.instruction, capture_stamp_ns=capture, sent_ns=sent_ns,
+                              task_instruction=task.instruction, instruction=instruction, amap_guidance=guidance,
+                              capture_stamp_ns=capture, sent_ns=sent_ns,
                               pointing=None, visible=None, stop=None, waypoints=[], frame_timing=frame_timing)
                 try:
-                    prediction = session.predict(task.instruction, model_sequence, jpeg)
+                    prediction = session.predict(instruction, model_sequence, jpeg)
                     record.update(prediction.response_metadata, seq=seq, received_ns=time.time_ns(), stop=prediction.stop,
                                   waypoint_dt_s=prediction.waypoint_dt_s,
                                   waypoints=[[p.x, p.y, p.yaw] for p in prediction.waypoints])
