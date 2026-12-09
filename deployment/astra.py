@@ -173,8 +173,8 @@ def start_units(action, *units):
 def start(setup, voice, *, takeover=False, dry_run=False):
     if dry_run and not takeover:
         raise ValueError("--dry-run requires --takeover")
-    if takeover and setup.profile != "g1-15":
-        raise ValueError("工作区接管只在 G1 #15 配置中提供")
+    if takeover and setup.profile not in ("g1-11", "g1-15"):
+        raise ValueError("工作区接管只在 G1 #11 或 #15 配置中提供")
     if dry_run:
         return 0 if prepare_takeover(ROOT, setup.profile, dry_run=True) else 1
     if voice and not setup.voice_enabled:

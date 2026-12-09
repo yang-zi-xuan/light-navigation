@@ -134,7 +134,7 @@ def select_profile(requested=None, *, verify=True):
             raise ValueError(f"{requested} does not match this G1 ({serial or 'serial unavailable'})")
         return requested
     if detected is None:
-        raise ValueError("G1 profile unavailable; specify --profile old-g1 or --profile g1-15")
+        raise ValueError("G1 profile unavailable; specify a registered --profile")
     return detected
 
 

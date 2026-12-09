@@ -15,5 +15,12 @@
     "sdk_interface": "eth0",
     "sensor_launcher": "run_g1_15_sensors.sh",
     "sensor_config": "sensors_g1_15_navigation.yaml"
+  },
+  "g1-11": {
+    "default_pocket": "pocket4",
+    "serial": "1423825054067",
+    "sdk_interface": "eth0",
+    "sensor_launcher": "run_g1_15_sensors.sh",
+    "sensor_config": "sensors_g1_15_navigation.yaml"
   }
 }

@@ -277,8 +277,8 @@ def interrupt_owner(p, expected, legacy):
 
 
 def prepare_takeover(root, profile, dry_run=False):
-    if profile != "g1-15" or select_profile(profile) != "g1-15":
-        raise ValueError("跨工作区接管仅用于新 G1 (g1-15)")
+    if profile not in ("g1-11", "g1-15") or select_profile(profile) != profile:
+        raise ValueError("跨工作区接管仅用于已配置的 G1 #11 或 #15")
     legacy = (Path.home() / "astra-navigation").resolve()
     active = Path(root).resolve()
     if active == legacy:
