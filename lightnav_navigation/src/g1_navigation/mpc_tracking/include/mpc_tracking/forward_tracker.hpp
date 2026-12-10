@@ -433,8 +433,11 @@ private:
       const bool terminal_window = travel.end == join_limit_;
       double remaining = terminal_window ? end_plane->remaining : remainingArc();
       const double closing = std::max(0.0,velocity.vx*tx+velocity.vy*ty);
+      // For a first-order gait, total run-out is tau*v_measured plus the
+      // integral of the command (one held tick followed by deceleration).
+      // The tick is already included in the speed envelope below.
       remaining = std::max(0.0,remaining - 0.5*kPositionTolerance -
-                           (kResponseTime+kPreviewStep)*closing);
+                           kResponseTime*closing);
       const double max_speed = 2*remaining /
           (kPreviewStep + std::sqrt(kPreviewStep*kPreviewStep + 2*remaining/kLinearAcceleration));
       const double requested = command.vx*tx + command.vy*ty;
@@ -485,7 +488,11 @@ private:
         // Beyond an endpoint or reversing cusp the reference is at rest. Add
         // the squared predicted run-out distance: v*tau + v^2/(2*a).
         const double velocity_gain = carry / kResponseTime;
-        const double weight = stopping_time * stopping_time * velocity_gain;
+        // Only the part of this sample beyond the path endpoint is a hold.
+        // Charge its terminal cost continuously as the preview passes the
+        // endpoint, instead of braking for a full stop at the first touch.
+        const double held = std::clamp(t - (join_limit_ - progress_) * dt_, 0.0, stopping_time);
+        const double weight = held * held * velocity_gain;
         terminal_weight += weight * velocity_gain;
         sum.vx -= weight * (1.0 - velocity_gain) * velocity.vx;
         sum.vy -= weight * (1.0 - velocity_gain) * velocity.vy;
@@ -503,8 +510,6 @@ private:
     const double linear_denominator = denominator + terminal_weight;
     BodyTwist desired{(c*sum.vx + s*sum.vy)/linear_denominator, (-s*sum.vx + c*sum.vy)/linear_denominator,
                       std::clamp(sum.yaw_rate/yaw_denominator,-yaw_rate_limit_,yaw_rate_limit_)};
-    const double speed = std::hypot(desired.vx,desired.vy);
-    const double scale = speed > planar_speed_limit_ ? planar_speed_limit_/speed : 1.0;
     const double forward = travel.strength*(1.0-travel.lateral);
     // The steering reference is filtered across replacements. Gate translation
     // against the actual new course so the smoothing cannot launch a misaligned step.
@@ -512,8 +517,15 @@ private:
     const double alignment = blend(12*kPi/180,65*kPi/180,std::abs(error));
     const double along = std::cos(error)*desired.vx + std::sin(error)*desired.vy;
     desired.vx += forward * (along-desired.vx);
-    desired.vx *= scale * (1.0 - 0.90*travel.strength*travel.lateral) * (1.0-forward*alignment);
-    desired.vy *= scale * (1.0 - 0.92*forward) * (1.0-forward*alignment);
+    desired.vx *= 1.0 - 0.90*travel.strength*travel.lateral;
+    desired.vy *= 1.0 - 0.92*forward;
+    // Apply the speed budget to the gait axes we actually request. A lateral
+    // correction routed to yaw must not consume forward speed as well.
+    const double speed = std::hypot(desired.vx,desired.vy);
+    const double scale = speed > planar_speed_limit_ ? planar_speed_limit_/speed : 1.0;
+    const double aligned_scale = scale * (1.0-forward*alignment);
+    desired.vx *= aligned_scale;
+    desired.vy *= aligned_scale;
     return desired;
   }
 

@@ -302,6 +302,24 @@ static double rollingCruisePeak(double length, int frame_delay, int update_inter
   return 0;
 }
 
+// Replay a 0.65 m/s approach to the final half metre of a 1.5 m reference.
+// The rolling horizon has room for the handset command on a straight approach
+// and a moderate turn. A late replacement must still stop at the final plane.
+static void checkRollingApproach(double heading, double minimum_forward) {
+  Tracker tracker(1.11803398875,2.0);
+  assert(tracker.setPath(line(1.5,0),{},0.1));
+  const BodyTwist measured{0.65*std::cos(heading), -0.65*std::sin(heading), 0};
+  for (int tick=0; tick<20; ++tick) {
+    const Pose body{0.30 + 0.065*tick,0,heading};
+    const auto command=tracker.step(body,0.1,measured);
+    if (tick==10) {
+      assert(command.vx>=minimum_forward);
+      if (heading>0) assert(command.yaw_rate<0);
+    }
+    if (tick==19) assert(std::abs(command.vx)<1e-9 && std::abs(command.vy)<1e-9);
+  }
+}
+
 static void checkConfiguredLimits(double linear_limit, double angular_limit) {
   Tracker tracker(linear_limit,angular_limit);
   assert(tracker.setPath(line(10,0),{},0.1));
@@ -315,6 +333,8 @@ static void checkConfiguredLimits(double linear_limit, double angular_limit) {
 }
 
 int main() {
+  checkRollingApproach(0.0,0.9);
+  checkRollingApproach(0.48,0.85);
   checkConfiguredLimits(0.45,0.55);
   checkConfiguredLimits(1.4,2.0);
   OdomHistory h;
