@@ -538,6 +538,9 @@ def parser():
     amap_actions = amap.add_subparsers(dest="operation")
     for operation in ("on", "off", "status"):
         amap_actions.add_parser(operation)
+    watch = amap_actions.add_parser("watch", help="watch the phone's live walking directions")
+    watch.add_argument("--once", action="store_true", help="print one update and exit")
+    watch.add_argument("--jsonl", action="store_true", help="write one JSON object per update")
     amap_actions.add_parser("destination", help="start phone walking directions to a named place").add_argument("place")
     mcp = commands.add_parser("mcp")
     mcp.add_argument("server", choices=(*MCP_NAMES, "archive"))
@@ -581,6 +584,16 @@ def main(argv=None):
             return 0
         args = parser().parse_args(argv)
         if args.command == "amap":
+            if args.operation == "watch":
+                setup = read_deployment()
+                select_profile(setup.profile)
+                command = [sys.executable, "-m", "agent_harness.amap_monitor"]
+                if args.once:
+                    command.append("--once")
+                if args.jsonl:
+                    command.append("--jsonl")
+                exec_enrolled("background", command, tools_env(setup))
+                return 0
             if args.operation == "destination":
                 command = ["-m", "agent_harness.amap_destination", args.place]
             else:
