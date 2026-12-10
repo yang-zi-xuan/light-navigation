@@ -452,6 +452,80 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
             read.assert_called_once()
             self.assertEqual(self.runtime.submitted, [])
 
+    async def test_phone_route_entry_is_separate_from_the_first_planned_step(self):
+        entry = {"phase": "approaching_route", "entry_distance_m": 41, "entry_bearing_deg": 38,
+                 "instruction": "接近步行路线起点（直线约41米，按现场可通行路径接入）", "step_count": 2}
+        phone = {"available": True, "age_ms": 2, "snapshot_age_seconds": .1, "freshness_limit_ms": 5000,
+                 "ok": True, "navigable": True, "state": "navigating", "navigation": entry,
+                 "route_id": "r1", "route_version": "a" * 64, "destination": {"name": "图书馆"},
+                 "compass": {"axis": "rear_camera", "reference": "true_north", "accuracy": 3,
+                             "heading_deg": 65, "age_seconds": .2}}
+        plan = {"step_count": 2, "distance_m": 303, "duration_s": 242,
+                "steps": [{"instruction": "向南步行45米后右转"}, {"instruction": "穿过广场"}]}
+        with patch.object(self.runtime, "rpc", return_value={"ok": True, "sensors": {"phone_navigation": phone}}), \
+                patch("agent_harness.realtime.read_walking_plan", return_value=plan):
+            self.socket.call("entry", "amap_read_guidance")
+            result = await self.socket.result("entry")
+        self.assertEqual(result["route_entry"]["instruction"], entry["instruction"])
+        self.assertEqual(result["route_entry"]["entry_body_bearing_deg"], -27)
+        self.assertEqual(result["route_entry"]["entry_distance_m"], 41)
+        self.assertEqual(result["next_planned_step"], {"step_number": 1, **plan["steps"][0]})
+        self.assertEqual(result["planned_route"], plan)
+        self.assertFalse(result["guidance_available"])
+        self.assertNotIn("guidance", result)
+        self.assertNotIn("remaining_distance_m", result["route_entry"])
+        self.assertNotIn("remaining_duration_s", result["route_entry"])
+        self.assertNotIn("departure_from_current_heading", result["planned_route"])
+
+    async def test_off_route_reads_saved_plan_with_lightnav_amap_disabled(self):
+        phone = {"available": True, "age_ms": 20, "snapshot_age_seconds": .2,
+                 "freshness_limit_ms": 5000, "state": "off_route", "destination": {"name": "图书馆"},
+                 "route_id": "r1", "route_version": "a" * 64,
+                 "compass": {"axis": "rear_camera", "heading_deg": 90, "age_seconds": .1,
+                             "reference": "true_north", "accuracy": 3}}
+        plan = {"step_count": 1, "steps": [{"instruction": "向南步行45米右转"}]}
+        with tempfile.TemporaryDirectory() as config, patch.dict(os.environ, {"XDG_CONFIG_HOME": config}):
+            self.assertFalse(amap_switch.enabled())
+            for fields, expected in (({"off_route_distance_m": 32.0}, "32 米"),
+                                     ({"off_route_reversed": True}, "路线进度已明显回退"),
+                                     ({}, "偏离规划路线")):
+                bridge = {"ok": True, "sensors": {"phone_navigation": {**phone, **fields}}}
+                with self.subTest(fields=fields), patch.object(self.runtime, "rpc", new=AsyncMock(return_value=bridge)), \
+                        patch("agent_harness.realtime.read_walking_plan", return_value=plan):
+                    call_id = "off-route-" + str(len(self.socket.sent))
+                    self.socket.call(call_id, "amap_read_guidance")
+                    result = await self.socket.result(call_id)
+                    self.assertTrue(result["ok"])
+                    self.assertFalse(result["guidance_available"])
+                    self.assertEqual(result["state"], "off_route")
+                    self.assertIn(expected, result["status_detail"])
+                    self.assertIn("等待重新规划", result["status_detail"])
+                    self.assertEqual(result["destination"], "图书馆")
+                    self.assertEqual(result["planned_route"], plan)
+                    self.assertNotIn("departure_from_current_heading", result["planned_route"])
+                    self.assertNotIn("guidance", result)
+                    self.assertNotIn("next_planned_step", result)
+                    self.assertEqual({k: v for k, v in result.items() if k.startswith("off_route_")}, fields)
+            self.assertFalse(amap_switch.enabled())
+            self.assertEqual(self.runtime.submitted, [])
+
+    async def test_next_planned_step_follows_only_a_confirmed_current_step(self):
+        phone = {"available": True, "ok": True, "navigable": True, "freshness_limit_ms": 5000,
+                 "age_ms": 15, "snapshot_age_seconds": .1, "state": "navigating",
+                 "route_id": "r1", "route_version": "a" * 64,
+                 "navigation": {"instruction": "沿路直行，到路口右转", "step_index": 0, "step_count": 2}}
+        plan = {"step_count": 2, "steps": [{"instruction": "起点向南步行"}, {"instruction": "沿巷步行40米"}]}
+        bridge = {"ok": True, "sensors": {"phone_navigation": phone}}
+        with patch.object(self.runtime, "rpc", new=AsyncMock(return_value=bridge)), \
+                patch("agent_harness.realtime.read_walking_plan", return_value=plan):
+            result = await self.session.read_amap_guidance()
+            self.assertEqual(result["guidance"]["instruction"], "沿路直行，到路口右转")
+            self.assertEqual(result["next_planned_step"], {"step_number": 2, "instruction": "沿巷步行40米"})
+            phone["navigation"]["step_index"] = 1
+            self.assertNotIn("next_planned_step", await self.session.read_amap_guidance())
+            phone["navigation"].update(step_index=0, step_count=3)
+            self.assertNotIn("next_planned_step", await self.session.read_amap_guidance())
+
     async def test_saved_plan_keeps_future_bearings_and_labels_departure(self):
         phone = {"available": True, "age_ms": 12, "snapshot_age_seconds": .1,
                  "freshness_limit_ms": 5000, "state": "waiting_location", "ok": False,

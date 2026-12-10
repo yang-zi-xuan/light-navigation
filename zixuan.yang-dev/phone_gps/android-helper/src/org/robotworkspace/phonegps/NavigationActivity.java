@@ -587,6 +587,10 @@ public final class NavigationActivity extends Activity {
                                     routeSaved = false; routeId = routeVersion = ""; routeName = requestRouteName;
                                     storageNotice = "完整路线已生成，但历史保存失败；当前指引未保存";
                                 }
+                                // The provider may snap the first walking point to its road network.
+                                // Anchor the initial gap to the fix actually used for the request.
+                                planned.approach = RouteApproach.fromPlan(RouteModel.distance(converted, planned.startPoint()),
+                                        planned.locate(converted, false).offRoute, routeTolerance(fix));
                                 route = planned; needReplan = false; arrivalFixes = 0;
                                 requiresPlan = false; previewOnly = false;
                                 routeWaypointBase = requestWaypointBase;
@@ -616,10 +620,23 @@ public final class NavigationActivity extends Activity {
         });
     }
 
+    private static double routeTolerance(Location fix) { return Math.max(25, fix.getAccuracy() * 1.5); }
+
     private void updateProgress() {
         if (route == null || mapPoint == null) return;
         RouteModel.Progress candidate = route.locate(mapPoint, false);
-        double threshold = Math.max(25, mapFix.getAccuracy() * 1.5);
+        double threshold = routeTolerance(mapFix);
+        if (route.approach != null) {
+            AmapClient.Point start = route.startPoint();
+            if (route.approach.update(RouteModel.distance(mapPoint, start),
+                    RouteApproach.bearing(mapPoint.lon, mapPoint.lat, start.lon, start.lat), candidate.offRoute, threshold)) {
+                // No AMap road step or turn has been reached while approaching the polyline.
+                needReplan = false; arrivalFixes = 0; progress = candidate;
+                setState("navigating", "正在接入高德步行路线起点", "");
+                return;
+            }
+            route.approach = null;
+        }
         boolean reversed = candidate.arc + Math.max(30, mapFix.getAccuracy() * 1.5) < route.matchedArc;
         if (candidate.offRoute > threshold || reversed) {
             needReplan = true; arrivalFixes = 0;
@@ -954,14 +971,26 @@ public final class NavigationActivity extends Activity {
         JSONObject guidance = null;
         if (!previewOnly && !requiresPlan && progress != null && route != null && mapFix != null && age(mapFix) <= MAX_FIX_AGE_MS
                 && ("navigating".equals(state) || "arrived".equals(state))) {
-            RouteModel.Step step = route.steps.get(progress.step);
-            guidance = new JSONObject().put("instruction", step.instruction).put("road", step.road)
+            if (route.approach != null) {
+                RouteApproach entry = route.approach;
+                guidance = new JSONObject().put("phase", "approaching_route")
+                        .put("entry_bearing_deg", entry.bearing).put("entry_distance_m", entry.distance)
+                        .put("instruction", entry.instruction()).put("road", "").put("action", "").put("assistant_action", "")
+                        .put("step_index", JSONObject.NULL).put("step_count", route.steps.size())
+                        .put("remaining_distance_m", JSONObject.NULL).put("remaining_duration_s", JSONObject.NULL)
+                        .put("distance_to_next_turn_m", JSONObject.NULL)
+                        .put("distance_to_destination_m", Math.round(RouteModel.distance(mapPoint, destination)))
+                        .put("off_route_distance_m", Math.round(progress.offRoute)).put("next_waypoint", route.startPoint().json("gcj02"));
+            } else {
+                RouteModel.Step step = route.steps.get(progress.step);
+                guidance = new JSONObject().put("instruction", step.instruction).put("road", step.road)
                     .put("action", step.action).put("assistant_action", step.assistant)
                     .put("step_index", progress.step).put("step_count", route.steps.size())
                     .put("remaining_distance_m", Math.round(progress.remaining)).put("remaining_duration_s", Math.round(progress.duration))
                     .put("distance_to_next_turn_m", Math.round(progress.nextTurn))
                     .put("distance_to_destination_m", Math.round(RouteModel.distance(mapPoint, destination)))
                     .put("off_route_distance_m", Math.round(progress.offRoute)).put("next_waypoint", progress.waypoint.json("gcj02"));
+            }
         }
         value.put("navigation", guidance == null ? JSONObject.NULL : guidance); return value;
     }
@@ -1019,7 +1048,8 @@ public final class NavigationActivity extends Activity {
         if (!routeName.isEmpty()) status += "\n路线：" + routeName + (routeSaved ? " · 已保存" : " · 未保存");
         statusView.setText(status);
         boolean showGuidance = progress != null && route != null && "navigating".equals(state);
-        if (showGuidance) guidanceView.setText(String.format(Locale.CHINA, "%s\n距下一步约 %.0f m · 剩余 %.0f m · 预计 %.1f 分钟",
+        if (showGuidance && route.approach != null) guidanceView.setText(route.approach.instruction());
+        else if (showGuidance) guidanceView.setText(String.format(Locale.CHINA, "%s\n距下一步约 %.0f m · 剩余 %.0f m · 预计 %.1f 分钟",
                 route.steps.get(progress.step).instruction, progress.nextTurn, progress.remaining, progress.duration / 60));
         else if (previewOnly && route != null) guidanceView.setText(String.format(Locale.CHINA,
                 "历史 / 已停止路线预览\n约 %.0f m · 预计 %.1f 分钟\n点“开始导航”后，从当前手机定位重新规划。", route.distance, route.duration / 60));
@@ -1033,6 +1063,8 @@ public final class NavigationActivity extends Activity {
         if (mapNavigationStatus != null) {
             String description;
             if (configIdentity.isEmpty()) description = "请先配置 Web 端 Key 和安全密钥；尚无有效步行导航。";
+            else if (showGuidance && displayedCurrent != null && route.approach != null)
+                description = route.approach.instruction();
             else if (showGuidance && displayedCurrent != null) {
                 String prefix = "步行导航（" + mapFix.getProvider() + "）· ";
                 int available = mapNavigationStatus.getWidth() - mapNavigationStatus.getPaddingLeft() - mapNavigationStatus.getPaddingRight();

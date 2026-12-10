@@ -138,6 +138,39 @@ def _coordinates(value, system):
             "coordinate_system": system}
 
 
+def _route_guidance(navigation, state):
+    if not isinstance(navigation, dict):
+        raise ValueError("navigation object required")
+    clean = {key: _text(navigation.get(key, ""), 512)
+             for key in ("instruction", "road", "action", "assistant_action")}
+    for key in ("distance_to_destination_m", "off_route_distance_m"):
+        clean[key] = _number(navigation.get(key))
+    clean["step_count"] = _integer(navigation.get("step_count"), minimum=1)
+    waypoint = navigation.get("next_waypoint")
+    clean["next_waypoint"] = None if waypoint is None else _coordinates(waypoint, "gcj02")
+    on_road_metrics = ("remaining_distance_m", "remaining_duration_s", "distance_to_next_turn_m")
+    if navigation.get("phase") == "approaching_route":
+        if state != "navigating" or waypoint is None or not clean["instruction"]:
+            raise ValueError("missing walking route entry")
+        if any(navigation.get(key) is not None for key in ("step_index", *on_road_metrics)):
+            raise ValueError("route entry cannot identify an active road segment")
+        bearing = _number(navigation.get("entry_bearing_deg"))
+        if bearing >= 360:
+            raise ValueError("invalid route entry bearing")
+        clean.update(phase="approaching_route", entry_bearing_deg=bearing,
+                     entry_distance_m=_number(navigation.get("entry_distance_m")), step_index=None)
+        clean.update(dict.fromkeys(on_road_metrics))
+    else:
+        if navigation.get("phase") not in (None, "on_route"):
+            raise ValueError("unknown walking phase")
+        for key in on_road_metrics:
+            clean[key] = _number(navigation.get(key))
+        clean["step_index"] = _integer(navigation.get("step_index"))
+        if clean["step_index"] >= clean["step_count"]:
+            raise ValueError("invalid route step")
+    return clean
+
+
 def failure_snapshot(status: str) -> dict:
     return {"schema_version": 1, "source": "amap_web_walking", "status": status,
             "state": "error", "navigable": False, "ok": False, "fresh": False,
@@ -177,6 +210,15 @@ def _sanitize_navigation_snapshot(raw, android_uptime_seconds, *, max_snapshot_a
             "snapshot_age_seconds": age, "effective_location_age_seconds": None,
             "read_at_unix_ms": int(time.time() * 1000),
         }
+        if raw["state"] == "off_route" and isinstance(raw.get("message"), str):
+            # The phone reports its route match in one of two fixed status messages.
+            # Expose measurements only; keep arbitrary device text out of tool replies.
+            message = raw["message"]
+            distance = re.fullmatch(r"偏离路线约 ([0-9]{1,8}) 米，等待重新规划", message)
+            if distance:
+                result["off_route_distance_m"] = int(distance.group(1))
+            elif message == "当前位置明显退离路线进度，等待重新规划":
+                result["off_route_reversed"] = True
         code = raw.get("error_code")
         if (isinstance(code, (str, int)) and not isinstance(code, bool)
                 and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", str(code)) and _text(str(code)) == str(code)):
@@ -227,22 +269,7 @@ def _sanitize_navigation_snapshot(raw, android_uptime_seconds, *, max_snapshot_a
             clean["name"] = _text(destination.get("name", ""), 256)
             result["destination"] = clean
         navigation = raw.get("navigation")
-        if navigation is not None:
-            if not isinstance(navigation, dict):
-                raise ValueError("navigation object required")
-            clean = {key: _text(navigation.get(key, ""), 512)
-                     for key in ("instruction", "road", "action", "assistant_action")}
-            for key in ("remaining_distance_m", "remaining_duration_s", "distance_to_next_turn_m",
-                        "distance_to_destination_m", "off_route_distance_m"):
-                clean[key] = _number(navigation.get(key))
-            clean["step_index"] = _integer(navigation.get("step_index"))
-            clean["step_count"] = _integer(navigation.get("step_count"), minimum=1)
-            if clean["step_index"] >= clean["step_count"]:
-                raise ValueError("invalid route step")
-            waypoint = navigation.get("next_waypoint")
-            clean["next_waypoint"] = None if waypoint is None else _coordinates(waypoint, "gcj02")
-        else:
-            clean = None
+        clean = None if navigation is None else _route_guidance(navigation, raw["state"])
         loc = result["location"]
         mapped = result["map_location"]
         result["fresh"] = bool(age <= max_snapshot_age_seconds and loc is not None and mapped is not None

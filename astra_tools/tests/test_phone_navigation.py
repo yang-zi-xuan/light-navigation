@@ -29,6 +29,18 @@ def snapshot():
     }
 
 
+def entry_snapshot(distance=41.0, bearing=36.0):
+    phone = snapshot()
+    phone["target_request_id"] = "goal"
+    phone["compass"] = {"axis": "rear_camera", "reference": "true_north", "heading_deg": 90,
+                        "age_seconds": .2, "accuracy": 3}
+    phone["navigation"].update(phase="approaching_route", entry_distance_m=distance, entry_bearing_deg=bearing,
+                               instruction=f"接近高德步行路线起点（直线约{distance:g}米，按现场可通行路径接入）",
+                               remaining_distance_m=None, remaining_duration_s=None, step_index=None,
+                               distance_to_next_turn_m=None)
+    return phone
+
+
 def record(payload=None):
     return navigation_record_from_message(SimpleNamespace(data=json.dumps(snapshot() if payload is None else payload)), TOPIC)
 
@@ -45,6 +57,51 @@ class NavigationBuffer:
 
 
 class PhoneNavigationTests(unittest.TestCase):
+    def test_model_gets_the_phone_entry_reference_until_it_reaches_the_route(self):
+        for distance, bearing, angle in [(41, 36, -54), (29, 117, 27)]:
+            phone = entry_snapshot(distance, bearing)
+            view = navigation_observation(record(phone), TOPIC)
+            self.assertTrue(view["navigable"])
+            self.assertNotIn("remaining_distance_m", view["navigation"])
+            for target in (None, "goal"):
+                message, log = instruction_with_amap("去图书馆", True, lambda: view, target)
+                self.assertTrue(log["applied"])
+                self.assertEqual(log["phase"], "approaching_route")
+                self.assertEqual(log["entry_distance_m"], distance)
+                self.assertEqual(log["entry_body_bearing_deg"], angle)
+                self.assertIn(phone["navigation"]["instruction"], message)
+                self.assertIn(f"{angle}°", message)
+                self.assertIn("根据画面选择可通行的接入路径", message)
+                self.assertNotIn("向前步行", message)
+                self.assertNotIn("step_index", log)
+                self.assertNotIn("remaining_distance_m", log)
+                self.assertNotIn("distance_to_next_turn_m", log)
+        phone = snapshot()
+        phone["target_request_id"] = "goal"
+        text, log = instruction_with_amap("去图书馆", True, lambda: navigation_observation(record(phone), TOPIC), "goal")
+        self.assertEqual(log["step_index"], 0)
+        self.assertNotIn("接入步行路线起点", text)
+
+    def test_route_entry_respects_fix_target_heading_and_disabled_flag(self):
+        phone = entry_snapshot()
+        def view():
+            return navigation_observation(record(phone), TOPIC)
+        self.assertEqual(instruction_with_amap("去图书馆", False, view)[0], "去图书馆")
+        self.assertEqual(instruction_with_amap("去图书馆", True, view, "another")[1]["state"], "target_mismatch")
+        phone["compass"]["reference"] = "magnetic_north"
+        self.assertEqual(instruction_with_amap("去图书馆", True, view, "goal")[1]["state"], "waiting_heading")
+        text, info = instruction_with_amap("去图书馆", True, view)
+        self.assertIn(phone["navigation"]["instruction"], text)
+        self.assertNotIn("entry_body_bearing_deg", info)
+        phone["effective_location_age_seconds"] = 10
+        self.assertFalse(instruction_with_amap("去图书馆", True, view)[1]["applied"])
+        for key, bad in [("entry_distance_m", -1), ("entry_bearing_deg", 360),
+                         ("next_waypoint", None), ("instruction", "")]:
+            with self.subTest(key=key):
+                phone = entry_snapshot()
+                phone["navigation"][key] = bad
+                self.assertFalse(view()["navigable"])
+
     def test_model_input_contains_only_the_current_step(self):
         payload = snapshot()
         payload.update(route_name="secret route name", route_id="secret_route_id", web_service_api_key="secret key")

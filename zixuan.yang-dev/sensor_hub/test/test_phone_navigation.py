@@ -33,6 +33,39 @@ def snapshot():
     }
 
 
+@pytest.mark.parametrize("message, expected", [
+    ("偏离路线约 41 米，等待重新规划", {"off_route_distance_m": 41}),
+    ("当前位置明显退离路线进度，等待重新规划", {"off_route_reversed": True}),
+    ("偏离路线约 41 米，等待重新规划。其他文字", {}),
+])
+def test_off_route_phone_details_are_measurements_only(message, expected):
+    raw = snapshot()
+    raw.update(state="off_route", message=message, navigation=None)
+    result = reader.sanitize_snapshot(raw, 100)
+    assert {k: v for k, v in result.items() if k.startswith("off_route_")} == expected
+    assert result["message"] == reader.MESSAGES["off_route"]
+    assert result["navigation"] is None and not result["navigable"]
+
+
+def test_route_entry_is_live_but_does_not_claim_a_road_step():
+    raw = snapshot()
+    nav = raw["navigation"]
+    nav.update(phase="approaching_route", entry_bearing_deg=291.5, entry_distance_m=41,
+               instruction="前往步行路线入口", step_index=None, remaining_distance_m=None,
+               remaining_duration_s=None, distance_to_next_turn_m=None)
+    snapshot_result = reader.sanitize_snapshot(raw, 100)
+    assert snapshot_result["navigable"]
+    entry = snapshot_result["navigation"]
+    assert entry["entry_distance_m"] == 41 and entry["entry_bearing_deg"] == 291.5
+    assert entry["step_index"] is None and entry["remaining_distance_m"] is None
+    for invalid in ({"entry_bearing_deg": 360}, {"entry_distance_m": -1},
+                    {"next_waypoint": None}, {"step_index": 0}):
+        raw["navigation"] = dict(nav, **invalid)
+        assert not reader.sanitize_snapshot(raw, 100)["navigable"]
+    raw["navigation"] = nav
+    assert not reader.sanitize_snapshot(raw, 130)["navigable"]
+
+
 def test_rear_camera_compass_ages_independently_of_gps():
     raw = snapshot()
     now = raw["updated_elapsed_realtime_ms"] / 1000

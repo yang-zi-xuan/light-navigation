@@ -292,6 +292,8 @@ def _remember_phone_guidance(record, previous, topic, freshness_ms):
     if route is None:
         return
     if observation["navigable"]:
+        if observation["navigation"].get("phase") == "approaching_route":
+            return  # An entry reference is not a confirmed road-network step.
         fix_time_ns = record["receive_time_ns"] - round(record["payload"]["effective_location_age_seconds"] * 1e9)
         record["confirmed_guidance"] = (route, fix_time_ns, observation["navigation"])
         return

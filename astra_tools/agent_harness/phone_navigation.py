@@ -143,6 +143,12 @@ def navigation_record_from_message(msg, topic):
                  "map_location": _position(payload.get("map_location"), "gcj02"),
                  "destination": _position(payload.get("destination"), "gcj02"),
                  "navigation": None}
+        if state == "off_route":
+            distance = payload.get("off_route_distance_m")
+            if type(distance) in (int, float) and _number(distance) is not None:
+                clean["off_route_distance_m"] = distance
+            if payload.get("off_route_reversed") is True:
+                clean["off_route_reversed"] = True
         compass = _body_compass(payload.get("compass"))
         if compass:
             clean["compass"] = compass
@@ -172,7 +178,19 @@ def navigation_record_from_message(msg, topic):
             for key in ["step_index", "step_count", "remaining_distance_m", "remaining_duration_s", "distance_to_next_turn_m", "distance_to_destination_m", "off_route_distance_m"]:
                 nav[key] = _number(navigation.get(key))
             nav["next_waypoint"] = _position(navigation.get("next_waypoint"), "gcj02")
-            if (nav["remaining_distance_m"] is not None and nav["step_index"] is not None
+            if navigation.get("phase") == "approaching_route":
+                distance = _number(navigation.get("entry_distance_m"))
+                bearing = _number(navigation.get("entry_bearing_deg"))
+                if (state == "navigating" and distance is not None and bearing is not None
+                        and bearing < 360 and nav["instruction"].strip() and nav["next_waypoint"]):
+                    # A road-network segment hasn't been matched. The phone reports a
+                    # straight-line reference to its start, without a walkable length or ETA.
+                    clean["navigation"] = {key: nav[key] for key in (
+                        "instruction", "step_count", "next_waypoint", "off_route_distance_m",
+                        "distance_to_destination_m") if nav[key] is not None}
+                    clean["navigation"].update(phase="approaching_route",
+                                               entry_distance_m=distance, entry_bearing_deg=bearing)
+            elif (nav["remaining_distance_m"] is not None and nav["step_index"] is not None
                     and nav["step_count"] is not None and nav["step_index"] < nav["step_count"]):
                 clean["navigation"] = nav
         record["payload"] = clean
@@ -234,6 +252,15 @@ def _spoken_route_step(navigation):
     return step
 
 
+def _route_entry(navigation, compass):
+    entry = {key: navigation[key] for key in
+             ("instruction", "entry_distance_m", "entry_bearing_deg", "step_count") if key in navigation}
+    if compass and compass["reference"] == "true_north" and compass["age_seconds"] <= 3:
+        delta = (entry["entry_bearing_deg"] - compass["heading_deg"] + 180) % 360 - 180
+        entry["entry_body_bearing_deg"] = round(delta, 2)  # Clockwise from body forward.
+    return entry
+
+
 def spoken_walking_guidance(observation):
     """Describe the current phone state and explicitly date any previous route step."""
     if not observation or not observation.get("available") or observation.get("state") not in STATES:
@@ -255,12 +282,29 @@ def spoken_walking_guidance(observation):
         result["destination"] = destination["name"]
     if observation.get("error_code"):
         result["error_code"] = observation["error_code"]
+    if state == "off_route":
+        detail = "手机高德报告已偏离规划路线"
+        distance = _number(observation.get("off_route_distance_m"))
+        if distance is not None:
+            result["off_route_distance_m"] = distance
+            detail += f"约 {distance:g} 米"
+        if observation.get("off_route_reversed") is True:
+            result["off_route_reversed"] = True
+            detail += "，手机定位对应的路线进度已明显回退"
+        result["status_detail"] = detail + "，正在等待重新规划，当前路段和下一步尚未确认。"
+        return result
     if state in {"arrived", "navigating"} and not observation.get("ok"):
         result["status"] = status if status not in {"ok", state} else "guidance_unavailable"
         if state == "arrived":
             result["state"] = "unconfirmed_arrival"
     if observation.get("navigable") and observation.get("navigation"):
-        step = _spoken_route_step(observation["navigation"])
+        navigation = observation["navigation"]
+        if navigation.get("phase") == "approaching_route":
+            result["phase"] = navigation["phase"]
+            result["status_detail"] = "正在接入步行路线起点。方位和直线距离仅描述起点的位置，实际接入路径需根据现场判断。"
+            result["route_entry"] = _route_entry(navigation, compass)
+            return result
+        step = _spoken_route_step(navigation)
         if step.get("instruction"):
             step["instruction"], _ = body_relative_instruction(step["instruction"], compass)
         result.update(guidance_available=True, guidance=step)
@@ -342,6 +386,19 @@ def instruction_with_amap(task, enabled, read_navigation, target_request_id=None
             guidance["state"] = "stale"
         return task, guidance
     nav = snapshot["navigation"]
+    if nav.get("phase") == "approaching_route":
+        entry = _route_entry(nav, snapshot.get("compass"))
+        guidance.update(phase=nav["phase"], source=snapshot["source"], **entry)
+        angle = entry.get("entry_body_bearing_deg")
+        if angle is None and target_request_id:
+            guidance["state"] = "waiting_heading"
+            return task, guidance
+        text = "接入步行路线起点。手机指引：" + entry["instruction"]
+        if angle is not None:
+            text += f" 起点相对机身正前方的方位为 {angle:g}°（右为正，左为负）。"
+        text += " 方位和直线距离仅用于定位起点，请根据画面选择可通行的接入路径。"
+        guidance["applied"] = True
+        return text + "\n总任务：" + task, guidance
     text = nav["instruction"].strip() or "，".join(
         action.strip() for action in (nav["action"], nav["assistant_action"]) if action.strip())
     if not text:

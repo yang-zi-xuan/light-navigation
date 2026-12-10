@@ -43,3 +43,14 @@ def test_walking_route_fix_quality_and_source_selection(tmp_path):
     ], check=True, capture_output=True, text=True, timeout=30)
     subprocess.run(["java", "-cp", str(tmp_path), "org.robotworkspace.phonegps.RouteFixPolicyTest"],
                    check=True, timeout=10)
+
+def test_walking_route_entry_at_provider_snap(tmp_path):
+    if not shutil.which("javac") or not shutil.which("java"):
+        pytest.skip("JDK required for walking entry guidance")
+    subprocess.run([
+        "javac", "-encoding", "UTF-8", "-d", str(tmp_path),
+        str(ROOT / "src/org/robotworkspace/phonegps/RouteApproach.java"),
+        str(ROOT / "tests/RouteApproachTest.java"),
+    ], check=True, capture_output=True, text=True, timeout=30)
+    subprocess.run(["java", "-cp", str(tmp_path), "org.robotworkspace.phonegps.RouteApproachTest"],
+                   check=True, timeout=10)

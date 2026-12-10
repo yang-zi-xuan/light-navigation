@@ -55,6 +55,10 @@ final class RouteModel {
     double distance, duration, length;
     double matchedArc;
 
+    RouteApproach approach;
+    AmapClient.Point startPoint() { return steps.get(0).points.get(0); }
+
+
     static RouteModel parse(JSONObject result) throws JSONException {
         JSONObject path = result.getJSONObject("route").getJSONArray("paths").getJSONObject(0);
         RouteModel route = new RouteModel();

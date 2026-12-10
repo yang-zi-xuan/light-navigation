@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from agent_harness.phone_navigation import instruction_with_amap
 from agent_harness.ros_subscribers import RosSensorNode
-from test_phone_navigation import NavigationBuffer, snapshot
+from test_phone_navigation import NavigationBuffer, entry_snapshot, snapshot
 
 
 class WalkingGuidanceHistoryTests(unittest.TestCase):
@@ -28,6 +28,14 @@ class WalkingGuidanceHistoryTests(unittest.TestCase):
 
     def publish(self, payload):
         self.node._phone_navigation_cb(SimpleNamespace(data=json.dumps(payload)))
+
+    def test_route_entry_is_not_remembered_as_a_confirmed_road_step(self):
+        self.publish(self.route)
+        entry = entry_snapshot()
+        self.publish(dict(self.route, navigation=entry["navigation"], compass=entry["compass"]))
+        self.assertTrue(self.node.phone_navigation()["navigable"])
+        self.publish(self.waiting)
+        self.assertNotIn("last_confirmed_guidance", self.node.phone_navigation())
 
     def test_missing_fix_retains_only_historical_guidance_with_monotonic_age(self):
         self.publish(self.route)

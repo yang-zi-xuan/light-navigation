@@ -101,7 +101,7 @@ def catalogue(sources, *, waypoints_only=False):
     }
     tools["amap_read_guidance"] = {
         "description": "读取手机高德当前的步行路线状态、目的地、当前路段指引、距下一转向的距离和剩余路程、时间。"
-                       "已规划路线的全程、预计用时和逐段文字可在没有 GPS 时读取。无需参数。",
+                       "可独立于 LightNav 辅助开关读取。偏航时返回手机的偏航状态；有已规划路线时可读取全程、预计用时和分段文字。无需参数。",
         "inputSchema": _schema({}),
     }
     tools["navigation_observe"] = {
@@ -187,12 +187,18 @@ def create_session(tools, voice, *, waypoints_only=False, video_source=None):
                          "只切换开关时只调用这个工具；同时要求行走时，在一次 netnav_submit 里用 use_amap 指明开关。")
     if "amap_read_guidance" in tools:
         instructions += ("询问手机高德步行路线、下一步怎么走或还剩多远时，用 amap_read_guidance 读取当前指引。"
-                         "这类询问只需读取。询问能否读取或整条路线时，直接报告手机已给出的目的地和"
+                         "LightNav 的高德辅助默认关闭也可以读取手机路线。这类询问只需读取。询问能否读取或整条路线时，直接报告手机已给出的目的地和"
                          "planned_route 中的全程、duration_text 或分段文字。已读到路线就明确告诉用户可以读取。"
                          "只问路线时直接介绍路线，询问实时进度时再解释定位状态。"
                          "departure_from_current_heading 只表示从路线起点出发时、相对本次查询机身朝向的第一段。"
                          "当前路段文字已经折算的左右对应机器人自身。"
                          "guidance_available 仅表示有实时路段进度；为真时可依此报告当前步骤和剩余距离。"
+                         "guidance 是当前路段指引，distance_to_next_turn_m 是距转向处的距离；next_planned_step 才是接下来的一个规划路段。"
+                         "phase 为 approaching_route 表示正在接入步行路线起点。此时读 route_entry 中的手机指引、距起点的直线距离及方位。"
+                         "entry_body_bearing_deg 是起点相对机身正前方的角度，向右为正；实际可行的接入路径由现场决定。"
+                         "接入阶段的 next_planned_step 是接入后的第一段，planned_route 的里程和用时仅覆盖已规划路网。"
+                         "若 state 为 off_route，说明 status_detail 给出的偏航情况和等待重新规划的状态。"
+                         "若同时有 planned_route，可介绍已保存的计划。当前路段和下一步尚未确认，不能用计划第一步代替。"
                          "询问当前进度时，如只有 last_confirmed_guidance，说清其距今时间。"
                          "若只有规划路线，可说明路线的第一步和总长，当前走到哪一步尚未确认。")
     instructions += ("客户端会按用户明确的语音命令切换持续视频来源。"
@@ -538,11 +544,19 @@ class Session:
         if phone.get("route_id") and phone.get("route_version"):
             plan = await asyncio.to_thread(read_walking_plan, phone["route_id"], phone["route_version"])
             if plan:
-                if plan["steps"] and result.get("compass"):
+                entry = result.get("route_entry")
+                if plan["steps"] and result.get("compass") and result["state"] != "off_route" and not entry:
                     departure, details = body_relative_instruction(plan["steps"][0]["instruction"], result["compass"])
                     if details.get("body_relative"):
                         plan["departure_from_current_heading"] = departure
                 result["planned_route"] = plan
+                current = result.get("guidance", {})
+                number = current.get("step_number")
+                if entry and entry.get("step_count") == plan["step_count"] and plan["steps"]:
+                    result["next_planned_step"] = {"step_number": 1, **plan["steps"][0]}
+                elif (number is not None and current.get("step_count") == plan["step_count"]
+                        and 0 < number < len(plan["steps"])):
+                    result["next_planned_step"] = {"step_number": number + 1, **plan["steps"][number]}
         return result
 
     def _block_motion(self):
