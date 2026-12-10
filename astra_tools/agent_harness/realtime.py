@@ -22,6 +22,7 @@ import uuid
 
 from jsonschema import Draft202012Validator, ValidationError
 
+from . import amap_switch
 from .amap_destination import read_walking_plan, set_amap_destination
 from .codex_runtime import RobotRuntime
 from .codex_tools import NAVIGATION_INSTRUCTION, TOOLS as NAVIGATION_TOOLS
@@ -92,6 +93,12 @@ def catalogue(sources, *, waypoints_only=False):
         "navigation_status", "navigation_query", "navigation_stop"
     )}
     tools.update(VOICE_TOOLS)
+    tools["amap_guidance_switch"] = {
+        "description": "开启、关闭或查询 LightNav 的高德步行指引开关。开启后，手机有有效当前路段的轮次才附加高德文字。"
+                       "开关在本机保存，当前任务下一轮及后续任务共用；开关本身不发起或停止行走。",
+        "inputSchema": _schema({"operation": {"type": "string", "enum": ["on", "off", "status"],
+                                "description": "on 开启，off 关闭，status 仅读取当前开关。"}}, ["operation"]),
+    }
     tools["amap_read_guidance"] = {
         "description": "读取手机高德当前的步行路线状态、目的地、当前路段指引、距下一转向的距离和剩余路程、时间。"
                        "已规划路线的全程、预计用时和逐段文字可在没有 GPS 时读取。无需参数。",
@@ -162,6 +169,11 @@ def create_session(tools, voice, *, waypoints_only=False, video_source=None):
             "根据 phone_navigation 和 LightNav 的各自回执说明进度。目的地有歧义时请用户补充地点，"
             "手机状态 waiting_location 表示等待定位，planning 表示正在规划，navigating 表示步行引导已启动。"
         )
+    if "amap_guidance_switch" in tools:
+        instructions += ("用户要求 LightNav 使用高德或关闭高德辅助时，调用 amap_guidance_switch，"
+                         "operation 分别填 on 或 off；问目前是否开启时填 status。按 amap_guidance_enabled 回答开或关。"
+                         "开启表示允许附加有效路段指引。仅当手机提供有效指引时，该轮才会附加高德文字。"
+                         "只切换开关时只调用这个工具；用户同时要求导航时，先确认开关回执，再提交导航任务。")
     if "amap_read_guidance" in tools:
         instructions += ("询问手机高德步行路线、下一步怎么走或还剩多远时，用 amap_read_guidance 读取当前指引。"
                          "这类询问只需读取。询问能否读取或整条路线时，直接报告手机已给出的目的地和"
@@ -266,12 +278,14 @@ class Session:
         self.tools = catalogue(sources, waypoints_only=waypoints_only)
         if observe_only:
             self.tools.pop("netnav_submit")
+            self.tools.pop("amap_guidance_switch")
         if observe_only or waypoints_only:
             self.tools.pop("pocket_set_view", None)
         self.validators = {key: Draft202012Validator(value["inputSchema"])
                            for key, value in self.tools.items()}
         self.handlers = {
             "navigation_observe": self.observe,
+            "amap_guidance_switch": self.switch_amap_guidance,
             "amap_read_guidance": self.read_amap_guidance,
             "phone_video": self.phone_video,
             "pocket_video": self.pocket_video,
@@ -302,6 +316,7 @@ class Session:
         self.motion_enabled = False
         self.motion_epoch = 0
         self.phone_target_lock = asyncio.Lock()
+        self.amap_switch_lock = asyncio.Lock()
         self.phone_request_namespace = uuid.uuid4()
 
     async def send(self, payload, priority=1, *, live_source=None, mic_received_ns=None):
@@ -489,6 +504,14 @@ class Session:
     async def status(self):
         return {**await self.runtime.status(), "active_video_source": self.source}
 
+    async def switch_amap_guidance(self, operation):
+        async with self.amap_switch_lock:
+            try:
+                state = await asyncio.to_thread(amap_switch.configure, operation)
+            except OSError:
+                return _error("amap_switch_unavailable")
+        return {"ok": True, **state}
+
     async def read_amap_guidance(self):
         snapshot = await self.runtime.rpc({"op": "snapshot"}, timeout_ms=1500)
         if not snapshot.get("ok"):
@@ -600,7 +623,7 @@ class Session:
             self.announce(f"{with_reason(label, reply.get('reason') or reply.get('error'))} · {instruction}")
         return {**reply, **phone_result}
 
-    async def _execute(self, name, arguments, call_id, epoch, batch_stops=()):
+    async def _execute(self, name, arguments, call_id, epoch, before_submit=()):
         started = time.monotonic()
         try:
             if name not in self.tools:
@@ -623,8 +646,10 @@ class Session:
             if name in VOICE_TOOLS:
                 result = await self.audio.tool(name, args)
             elif name == "netnav_submit":
-                if batch_stops:
-                    await asyncio.gather(*(asyncio.shield(task) for task in batch_stops))
+                if before_submit:
+                    results = await asyncio.gather(*(asyncio.shield(task) for task in before_submit))
+                    if any(reply.get("error") == "amap_switch_unavailable" for reply in results):
+                        return _error("amap_switch_unavailable", accepted=False)
                 result = await self.submit(**args, call_id=call_id, epoch=epoch)
             elif name in _VIDEO_TOOLS:
                 if epoch == self.motion_epoch and "started" in self.utterance.events:
@@ -675,14 +700,16 @@ class Session:
         if pending:
             # A valid stop closes this speech turn before a conflicting submit can reach the bridge.
             # An invalid stop returns its validation error without closing the turn.
-            stops = []
-            for call_id, item in sorted(pending.items(), key=lambda entry: entry[1].get("name") != "navigation_stop"):
+            # A switch in the same provider event must reach the shared flag before a new task reads it.
+            before_submit = []
+            first = {"navigation_stop", "amap_guidance_switch"}
+            for call_id, item in sorted(pending.items(), key=lambda entry: entry[1].get("name") not in first):
                 name = item.get("name")
                 task = asyncio.create_task(self._execute(
-                    name, item.get("arguments"), call_id, epoch, tuple(stops) if name == "netnav_submit" else ()))
+                    name, item.get("arguments"), call_id, epoch, tuple(before_submit) if name == "netnav_submit" else ()))
                 self.calls[call_id] = task
-                if name == "navigation_stop":
-                    stops.append(task)
+                if name in first:
+                    before_submit.append(task)
             calls = {call_id: self.calls[call_id] for call_id in pending}
             batch = asyncio.create_task(self._reply_to_batch(calls))
             self.batches.add(batch)

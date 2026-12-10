@@ -6,11 +6,14 @@ import hashlib
 from http import HTTPStatus
 import io
 import json
+import os
+import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from agent_harness import amap_switch
 from agent_harness.realtime import Session, _run, catalogue, main
 from agent_harness.realtime_diagnostics import AudioUploadWindow
 from agent_harness.realtime_video import VideoFrame
@@ -341,6 +344,42 @@ class WaypointsOnlyTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RealtimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_voice_controls_operator_amap_flag_without_submitting_a_goal(self):
+        with tempfile.TemporaryDirectory() as config, patch.dict(os.environ, {"XDG_CONFIG_HOME": config}):
+            for index, (operation, expected) in enumerate([
+                    ("status", False), ("on", True), ("on", True), ("status", True), ("off", False)]):
+                call = f"switch-{index}"
+                self.socket.call(call, "amap_guidance_switch", operation=operation)
+                self.assertEqual(await self.socket.result(call), {"ok": True, "amap_guidance_enabled": expected})
+                self.assertEqual(amap_switch.enabled(), expected)
+            self.socket.call("bad-op", "amap_guidance_switch", operation="toggle")
+            self.assertEqual((await self.socket.result("bad-op"))["error"], "invalid_arguments")
+            self.assertFalse(amap_switch.enabled())
+        self.assertEqual(self.runtime.submitted, [])
+        self.assertEqual(self.runtime.stops, [])
+
+    async def test_amap_switch_precedes_a_submit_in_the_same_event(self):
+        with tempfile.TemporaryDirectory() as config, patch.dict(os.environ, {"XDG_CONFIG_HOME": config}):
+            observed = []
+            async def submit(*args, **kwargs):
+                observed.append(amap_switch.enabled())
+                return {"ok": True}
+            with patch.object(self.session, "submit", side_effect=submit):
+                self.socket.push("response.function_call_arguments.done", items=[
+                    {"call_id": "goal", "name": "netnav_submit", "arguments": '{"instruction":"去门口"}'},
+                    {"call_id": "enable", "name": "amap_guidance_switch", "arguments": '{"operation":"on"}'}])
+                self.assertTrue((await self.socket.result("goal"))["ok"])
+                self.assertTrue((await self.socket.result("enable"))["amap_guidance_enabled"])
+            self.assertEqual(observed, [True])
+            with patch.object(amap_switch, "configure", side_effect=PermissionError), \
+                    patch.object(self.session, "submit", new=AsyncMock()) as dispatch:
+                self.socket.push("response.function_call_arguments.done", items=[
+                    {"call_id": "disable", "name": "amap_guidance_switch", "arguments": '{"operation":"off"}'},
+                    {"call_id": "another-goal", "name": "netnav_submit", "arguments": '{"instruction":"去门口"}'}])
+                self.assertEqual((await self.socket.result("disable"))["error"], "amap_switch_unavailable")
+                self.assertFalse((await self.socket.result("another-goal"))["accepted"])
+                dispatch.assert_not_awaited()
+
     async def test_read_walking_guidance_over_tool_protocol(self):
         phone = {"available": True, "ok": True, "navigable": True, "freshness_limit_ms": 5000,
                  "age_ms": 15, "snapshot_age_seconds": 0.1, "state": "navigating", "status": "ok",
@@ -838,6 +877,7 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
             observe_only=True,
         )
         self.assertNotIn("netnav_submit", session.tools)
+        self.assertNotIn("amap_guidance_switch", session.tools)
         self.assertNotIn("pocket_set_view", session.tools)
 
     async def test_auto_vad_tools_can_precede_final_transcription_without_commit(self):
