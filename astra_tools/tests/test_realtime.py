@@ -220,9 +220,28 @@ class Insta360CliTests(unittest.TestCase):
             self.assertIn("insta360_video", session.tools)
             self.assertEqual(session.source, "insta360_video")
             return 0
-        with patch("agent_harness.realtime._read_key", return_value="test"), patch("agent_harness.realtime._run", run):
+        with tempfile.TemporaryDirectory() as config, patch.dict(os.environ, {"XDG_CONFIG_HOME": config}), \
+                patch("agent_harness.realtime._read_key", return_value="test"), patch("agent_harness.realtime._run", run):
             self.assertEqual(main([]), 0)
             self.assertEqual(main(["--source", "insta360"]), 0)
+
+    def test_each_navigation_capable_launch_starts_with_amap_off(self):
+        states = []
+        async def run(args, key, sources):
+            states.append(amap_switch.enabled())
+            if not args.observe_only:
+                session = Session(Socket(), Runtime(), Audio(), Video(), sources=sources,
+                                  waypoints_only=args.waypoints_only)
+                result = await session.switch_amap_guidance("on")
+                self.assertTrue(result["amap_guidance_enabled"])
+            return 0
+
+        with tempfile.TemporaryDirectory() as config, patch.dict(os.environ, {"XDG_CONFIG_HOME": config}), \
+                patch("agent_harness.realtime._read_key", return_value="test"), patch("agent_harness.realtime._run", run):
+            amap_switch.configure("on")
+            for argv in ([], [], ["--waypoints-only"], ["--observe-only"]):
+                self.assertEqual(main(argv), 0)
+            self.assertEqual(states, [False, False, False, True])
 
 
 class Insta360RealtimeTests(unittest.IsolatedAsyncioTestCase):

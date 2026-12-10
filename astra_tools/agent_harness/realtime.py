@@ -973,6 +973,12 @@ def main(argv=None):
         key = _read_key(args.api_key_file)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"无法读取豆包凭据文件 ({type(exc).__name__})。检查路径和文件权限。\n")
+    # Reset only for an operator launch, before _run's reconnect loop.
+    if not args.observe_only:
+        try:
+            amap_switch.configure("off")
+        except OSError as exc:
+            parser.exit(1, f"无法关闭 LightNav 高德指引（{type(exc).__name__}）。请检查本机配置目录。\n")
     try:
         return asyncio.run(_run(args, key, sources))
     except KeyboardInterrupt:
