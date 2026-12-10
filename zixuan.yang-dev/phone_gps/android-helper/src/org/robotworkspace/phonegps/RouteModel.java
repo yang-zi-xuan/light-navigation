@@ -14,6 +14,18 @@ final class RouteModel {
         final double distance, duration;
         final List<AmapClient.Point> points = new ArrayList<AmapClient.Point>();
         double start, end;
+
+        Double departureBearing() {
+            if (points.size() < 2) return null;
+            AmapClient.Point first = points.get(0);
+            for (int i = 1; i < points.size(); i++) {
+                AmapClient.Point point = points.get(i);
+                if (RouteModel.distance(first, point) >= 1.0)
+                    return RouteApproach.bearing(first.lon, first.lat, point.lon, point.lat);
+            }
+            return null;
+        }
+
         Step(JSONObject value) throws JSONException {
             instruction = RouteStore.cleanText(AmapClient.text(value, "instruction"), 2000);
             road = RouteStore.cleanText(AmapClient.text(value, "road"), 500);

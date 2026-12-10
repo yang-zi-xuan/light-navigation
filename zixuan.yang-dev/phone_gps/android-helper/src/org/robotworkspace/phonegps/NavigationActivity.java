@@ -75,7 +75,7 @@ public final class NavigationActivity extends Activity {
     // argument; actual Web credentials stay inside PhoneMapView's private config flow.
     private String configIdentity = "", sessionId = UUID.randomUUID().toString();
     private String state = "idle", message = "请输入目的地，然后开始步行导航", errorCode = "";
-    private AmapClient.Point destination, mapPoint;
+    private AmapClient.Point destination, mapPoint, committedPlanningOrigin;
     private String destinationLabel = "";
     private volatile Location lastFix;
     private RouteLocationSource routeLocation;
@@ -88,6 +88,16 @@ public final class NavigationActivity extends Activity {
     private long nextGpsAttempt;
     private Location mapFix;
     private RouteModel route;
+    private static final class ConfirmedRoad {
+        final RouteModel route;
+        final Location fix;
+        final AmapClient.Point point;
+        final RouteModel.Progress progress;
+        ConfirmedRoad(RouteModel route, Location fix, AmapClient.Point point, RouteModel.Progress progress) {
+            this.route = route; this.fix = new Location(fix); this.point = point; this.progress = progress;
+        }
+    }
+    private ConfirmedRoad confirmedRoad;
     private RouteStore routeStore;
 
     // An automatic replan remains private until the main thread commits it for this generation.
@@ -647,6 +657,8 @@ public final class NavigationActivity extends Activity {
             storageNotice = "完整路线已生成，但历史保存失败；当前指引未保存";
         }
         route = offer.model;
+        committedPlanningOrigin = offer.origin;
+        confirmedRoad = null;
         routeWaypointBase = offer.waypointBase;
         requiresPlan = false; previewOnly = false; needReplan = false;
         pendingRoute = null;
@@ -655,6 +667,7 @@ public final class NavigationActivity extends Activity {
     private boolean resolvePendingRoute(RouteModel.Progress current, long fixMs) {
         RouteOffer offer = pendingRoute;
         RouteModel.Progress candidate = offer.model.locate(mapPoint);
+        offer.handoff.observeProvider(mapFix.getProvider());
         WalkingRouteHandoff.Decision decision = offer.handoff.compare(fixMs, mapFix.getAccuracy(),
                 route.match.arc, current.arc, current.offRoute, candidate.arc, candidate.offRoute,
                 RouteModel.distance(mapPoint, offer.origin), RouteModel.distance(mapPoint, offer.model.startPoint()));
@@ -676,6 +689,11 @@ public final class NavigationActivity extends Activity {
     }
 
     private static double routeTolerance(Location fix) { return Math.max(25, fix.getAccuracy() * 1.5); }
+
+    private boolean canHoldRoad() {
+        return confirmedRoad != null && confirmedRoad.route == route && WalkingRouteMatch.canHoldGuidance(
+                SystemClock.elapsedRealtime(), confirmedRoad.fix.getElapsedRealtimeNanos() / 1000000L);
+    }
 
     private void updateProgress() {
         if (route == null || mapPoint == null) return;
@@ -702,17 +720,30 @@ public final class NavigationActivity extends Activity {
             }
             route.approach = null;
         }
+        route.match.observeProvider(mapFix.getProvider());
         WalkingRouteMatch.Deviation deviation = route.match.deviation(
                 candidate.offRoute, candidate.arc, mapFix.getAccuracy(), fixMs);
         if (deviation != WalkingRouteMatch.Deviation.ON_ROUTE) {
-            needReplan = deviation == WalkingRouteMatch.Deviation.OFF_ROUTE;
             route.match.arrival.reset();
-            progress = candidate;
-            setState("off_route", needReplan ? "连续定位确认已偏离路线，等待重新规划" : "正在用新的定位确认是否偏离路线", "");
+            needReplan = deviation == WalkingRouteMatch.Deviation.OFF_ROUTE;
+            if (needReplan) {
+                confirmedRoad = null; progress = null;
+                String detail = route.match.behind(candidate.arc, mapFix.getAccuracy())
+                        ? "当前位置明显退离路线进度，等待重新规划"
+                        : String.format(Locale.CHINA, "偏离路线约 %.0f 米，等待重新规划", candidate.offRoute);
+                setState("off_route", detail, "off_route_confirmed");
+            } else if (canHoldRoad()) {
+                progress = confirmedRoad.progress;
+                setState("navigating", "定位波动，沿用已确认指引", "guidance_held");
+            } else {
+                progress = null;
+                setState("waiting_location", "定位波动，正在确认是否偏离路线", "checking_deviation");
+            }
             return;
         }
         needReplan = false;
         progress = route.advance(candidate, mapFix.getAccuracy(), fixMs);
+        confirmedRoad = new ConfirmedRoad(route, mapFix, mapPoint, progress);
         for (int i = 0; i < route.waypointEnds.size(); i++) {
             if (route.match.arc < route.waypointEnds.get(i)) break;
             waypointCursor = Math.min(waypoints.size(), Math.max(waypointCursor, routeWaypointBase + i + 1));
@@ -808,6 +839,8 @@ public final class NavigationActivity extends Activity {
         JSONArray target = record.getJSONArray("destination");
         AmapClient.Point loadedDestination = new AmapClient.Point(target.getDouble(0), target.getDouble(1));
         List<AmapClient.Point> loadedWaypoints = RouteStore.parseWaypoints(record.getJSONArray("waypoints"));
+        JSONArray savedOrigin = record.getJSONArray("origin");
+        AmapClient.Point loadedOrigin = new AmapClient.Point(savedOrigin.getDouble(0), savedOrigin.getDouble(1));
         String loadedName = record.getString("name");
         record.getString("route_id"); record.getString("route_version");
         stopNavigation("idle", "已加载历史路线预览；点开始后从当前有效定位重新规划");
@@ -816,6 +849,7 @@ public final class NavigationActivity extends Activity {
         adoptLegacyTarget(waypoints);
         planningWaypointCount = waypoints.size();
         route = model; progress = null; mapPoint = null; mapFix = null; lastFix = null;
+        committedPlanningOrigin = loadedOrigin;
         requiresPlan = false; previewOnly = true;
         longitude.setText(Double.toString(destination.lon));
         latitude.setText(Double.toString(destination.lat));
@@ -992,7 +1026,7 @@ public final class NavigationActivity extends Activity {
         listening = false;
     }
     private void stopNavigation(String nextState, String text) {
-        generation++; pendingRoute = null; active = false; busy = false; needReplan = false; apiFailed = false;
+        generation++; pendingRoute = null; confirmedRoad = null; active = false; busy = false; needReplan = false; apiFailed = false;
         routeLocation.stop();
         requiresPlan = false; previewOnly = route != null;
         progress = null; setState(nextState, text, ""); publish();
@@ -1002,6 +1036,14 @@ public final class NavigationActivity extends Activity {
     }
 
     private JSONObject snapshot() throws JSONException {
+        if ("guidance_held".equals(errorCode) && !canHoldRoad())
+            setState("waiting_location", "定位仍在核对，上次确认的路段指引已过期", "checking_deviation");
+        boolean held = "guidance_held".equals(errorCode);
+        // Keep the original fix, geometry, progress and age together. A suspect
+        // fix may trigger this snapshot but must not refresh the old guidance.
+        Location mapFix = held && confirmedRoad != null ? confirmedRoad.fix : this.mapFix;
+        AmapClient.Point mapPoint = held && confirmedRoad != null ? confirmedRoad.point : this.mapPoint;
+        RouteModel.Progress progress = this.progress;
         JSONObject value = new JSONObject().put("schema_version", 1).put("source", "amap_web_walking")
                 .put("routing_provider", "amap_jsapi")
                 .put("session_id", sessionId).put("seq", ++seq).put("updated_at_unix_ms", System.currentTimeMillis())
@@ -1018,7 +1060,7 @@ public final class NavigationActivity extends Activity {
         value.put("coarse_location", coarseSnapshot == null ? JSONObject.NULL : coarseSnapshot);
         AmapClient.Point routeOrigin = route == null || route.steps.isEmpty() || route.steps.get(0).points.isEmpty()
                 ? null : route.steps.get(0).points.get(0);
-        value.put("compass", compass.snapshot(lastFix == null ? mapFix : lastFix, routeOrigin));
+        value.put("compass", compass.snapshot(held || lastFix == null ? mapFix : lastFix, routeOrigin));
         value.put("target_request_id", targetRequestId).put("target_waypoints", targetWaypoints);
         if (!targetUpdateStatus.isEmpty()) value.put("target_update_status", targetUpdateStatus);
         if (!routeId.isEmpty()) value.put("route_id", routeId);
@@ -1033,7 +1075,10 @@ public final class NavigationActivity extends Activity {
                     .put("provider", sample.getProvider()).put("age_ms", age(sample)).put("is_mock", sample.isFromMockProvider());
         }
         value.put("location", raw == null ? JSONObject.NULL : raw);
-        value.put("map_location", mapPoint == null || mapFix == null ? JSONObject.NULL : mapPoint.json("gcj02").put("age_ms", age(mapFix)));
+        value.put("map_location", mapPoint == null || mapFix == null ? JSONObject.NULL : mapPoint.json("gcj02")
+                .put("age_ms", age(mapFix)).put("provider", mapFix.getProvider())
+                .put("accuracy_m", mapFix.hasAccuracy() && RouteModel.finite(mapFix.getAccuracy())
+                        ? mapFix.getAccuracy() : JSONObject.NULL));
         value.put("destination", destination == null ? JSONObject.NULL : destination.json("gcj02").put("name", destinationLabel));
         JSONObject guidance = null;
         if (!previewOnly && !requiresPlan && progress != null && route != null && mapFix != null && age(mapFix) <= MAX_FIX_AGE_MS
@@ -1057,6 +1102,12 @@ public final class NavigationActivity extends Activity {
                     .put("distance_to_next_turn_m", Math.round(progress.nextTurn))
                     .put("distance_to_destination_m", Math.round(RouteModel.distance(mapPoint, destination)))
                     .put("off_route_distance_m", Math.round(progress.offRoute)).put("next_waypoint", progress.waypoint.json("gcj02"));
+                if (progress.step + 1 < route.steps.size()) {
+                    RouteModel.Step next = route.steps.get(progress.step + 1);
+                    guidance.put("next_step_index", progress.step + 1).put("next_step_instruction", next.instruction);
+                    Double bearing = next.departureBearing();
+                    if (bearing != null) guidance.put("next_step_bearing_deg", bearing);
+                }
             }
         }
         value.put("navigation", guidance == null ? JSONObject.NULL : guidance); return value;
@@ -1125,7 +1176,9 @@ public final class NavigationActivity extends Activity {
         AmapClient.Point displayedCurrent = previewOnly || mapFix == null || age(mapFix) > MAX_FIX_AGE_MS ? null : mapPoint;
         List<AmapClient.Point> displayedWaypoints = waypoints.subList(Math.min(waypointCursor, waypoints.size()), waypoints.size());
         routeView.update(displayedRoute, displayedCurrent, destination, displayedWaypoints, previewOnly);
-        if (phoneMapView != null) phoneMapView.update(displayedRoute, displayedCurrent, destination, displayedWaypoints, previewOnly);
+        if (phoneMapView != null) phoneMapView.update(displayedRoute, displayedCurrent, destination,
+                displayedWaypoints, previewOnly, displayedRoute == null ? null : committedPlanningOrigin,
+                displayedCurrent == null ? null : mapFix);
         if (phoneMapView != null) phoneMapView.updateCoarse(coarseSnapshot);
         if (mapNavigationStatus != null) {
             String description;
