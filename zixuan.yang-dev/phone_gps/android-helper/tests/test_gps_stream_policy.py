@@ -50,6 +50,8 @@ def test_walking_route_entry_at_provider_snap(tmp_path):
     subprocess.run([
         "javac", "-encoding", "UTF-8", "-d", str(tmp_path),
         str(ROOT / "src/org/robotworkspace/phonegps/WalkingRouteMatch.java"),
+        str(ROOT / "src/org/robotworkspace/phonegps/WalkingRouteHandoff.java"),
+        str(ROOT / "tests/WalkingRouteHandoffTest.java"),
         str(ROOT / "src/org/robotworkspace/phonegps/RouteApproach.java"),
         str(ROOT / "tests/WalkingRouteMatchTest.java"),
         str(ROOT / "tests/RouteApproachTest.java"),
@@ -57,4 +59,6 @@ def test_walking_route_entry_at_provider_snap(tmp_path):
     subprocess.run(["java", "-cp", str(tmp_path), "org.robotworkspace.phonegps.RouteApproachTest"],
                    check=True, timeout=10)
     subprocess.run(["java", "-cp", str(tmp_path), "org.robotworkspace.phonegps.WalkingRouteMatchTest"],
+                   check=True, timeout=10)
+    subprocess.run(["java", "-cp", str(tmp_path), "org.robotworkspace.phonegps.WalkingRouteHandoffTest"],
                    check=True, timeout=10)

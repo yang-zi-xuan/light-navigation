@@ -89,6 +89,28 @@ public final class NavigationActivity extends Activity {
     private Location mapFix;
     private RouteModel route;
     private RouteStore routeStore;
+
+    // An automatic replan remains private until the main thread commits it for this generation.
+    private static final class RouteOffer {
+        final RouteModel model;
+        final AmapClient.Point origin, target;
+        final String name;
+        final List<AmapClient.Point> waypoints;
+        final int waypointBase;
+        WalkingRouteHandoff handoff;
+
+        RouteOffer(RouteModel model, AmapClient.Point origin, AmapClient.Point target,
+                   String name, List<AmapClient.Point> waypoints, int waypointBase) {
+            this.model = model;
+            this.origin = origin;
+            this.target = target;
+            this.name = name;
+            this.waypoints = waypoints;
+            this.waypointBase = waypointBase;
+        }
+    }
+    private RouteOffer pendingRoute;
+
     private List<AmapClient.Point> waypoints = new ArrayList<AmapClient.Point>();
     private String targetRequestId = "", targetUpdateStatus = "";
     private JSONArray targetWaypoints = new JSONArray();
@@ -413,7 +435,7 @@ public final class NavigationActivity extends Activity {
         configIdentity = phoneMapView != null && phoneMapView.hasConfiguration()
                 ? phoneMapView.configurationIdentity() : "";
         if (active && !configIdentity.equals(previous)) {
-            generation++; busy = false; apiFailed = false; route = null; progress = null;
+            generation++; pendingRoute = null; busy = false; apiFailed = false; route = null; progress = null;
             needReplan = false; convertedFixNanos = 0; nextNetworkAttempt = 0;
         }
         if (webKeyInput != null) webKeyInput.setHint(configIdentity.isEmpty()
@@ -434,7 +456,7 @@ public final class NavigationActivity extends Activity {
             configIdentity = phoneMapView.configurationIdentity();
             webKeyInput.setText(""); securityInput.setText("");
             loadKey();
-            generation++; busy = false; apiFailed = false; route = null; progress = null;
+            generation++; pendingRoute = null; busy = false; apiFailed = false; route = null; progress = null;
             convertedFixNanos = 0; nextNetworkAttempt = 0;
             setState(active ? "waiting_location" : "idle", "一组地图与导航配置已保存到手机私有文件", "");
             if (active) beginLocation();
@@ -453,7 +475,7 @@ public final class NavigationActivity extends Activity {
             toast("目的地或途经点无效，请检查 GCJ02 坐标及最多 8 个途经点"); return;
         }
         adoptLegacyTarget(requestedWaypoints);
-        generation++; busy = false; active = true; apiFailed = false; needReplan = false;
+        generation++; pendingRoute = null; busy = false; active = true; apiFailed = false; needReplan = false;
         // Keep the prior complete route object until its replacement is complete.
         // It is never exposed as guidance for this new target while planning.
         requiresPlan = true; previewOnly = false;
@@ -528,6 +550,7 @@ public final class NavigationActivity extends Activity {
 
     private void requestUpdate(final boolean plan) {
         final long requestGeneration = generation;
+        final boolean automaticReplan = plan && needReplan && route != null && !requiresPlan;
         final Location fix = new Location(lastFix);
         final AmapClient.Point target = destination;
         final String requestConfigIdentity = configIdentity;
@@ -574,25 +597,18 @@ public final class NavigationActivity extends Activity {
                                 publish(); return;
                             }
                             if (planned != null) {
-                                try {
-                                    // This main-thread generation check and serialized store save
-                                    // prevent a superseded request from creating or adopting history.
-                                    if (routeStore == null) throw new java.io.IOException("Store unavailable");
-                                    JSONObject record = routeStore.save(requestRouteName, converted, target, requestWaypoints, planned);
-                                    adoptRouteMetadata(record);
-                                } catch (Exception failedSave) {
-                                    // Planning is complete and valid even if local history is full
-                                    // or unavailable. Continue guidance with an explicit unsaved flag.
-                                    routeSaved = false; routeId = routeVersion = ""; routeName = requestRouteName;
-                                    storageNotice = "完整路线已生成，但历史保存失败；当前指引未保存";
-                                }
-                                // The provider may snap the first walking point to its road network.
-                                // Anchor the initial gap to the fix actually used for the request.
+                                RouteOffer offer = new RouteOffer(planned, converted, target,
+                                        requestRouteName, requestWaypoints, requestWaypointBase);
                                 planned.approach = RouteApproach.fromPlan(RouteModel.distance(converted, planned.startPoint()),
                                         planned.locate(converted).offRoute, routeTolerance(fix));
-                                route = planned; needReplan = false;
-                                requiresPlan = false; previewOnly = false;
-                                routeWaypointBase = requestWaypointBase;
+                                if (automaticReplan) {
+                                    offer.handoff = new WalkingRouteHandoff(convertedSample.getElapsedRealtimeNanos() / 1000000L,
+                                            route.locate(mapped).arc, planned.locate(mapped).arc);
+                                    pendingRoute = offer;
+                                    needReplan = false;
+                                } else {
+                                    commitRoute(offer);
+                                }
                             }
                             apiFailed = false; convertedFixNanos = convertedSample.getElapsedRealtimeNanos();
                             mapFix = convertedSample; mapPoint = mapped;
@@ -619,6 +635,45 @@ public final class NavigationActivity extends Activity {
         });
     }
 
+    private void commitRoute(RouteOffer offer) {
+        // Called on the main thread only. The externally visible ID, geometry and lookup cursor
+        // change together before the next publication. Unconfirmed candidates never enter history.
+        try {
+            if (routeStore == null) throw new java.io.IOException("Store unavailable");
+            adoptRouteMetadata(routeStore.save(offer.name, offer.origin, offer.target, offer.waypoints, offer.model));
+        } catch (Exception failedSave) {
+            routeSaved = false; routeId = routeVersion = ""; routeName = offer.name;
+            storageNotice = "完整路线已生成，但历史保存失败；当前指引未保存";
+        }
+        route = offer.model;
+        routeWaypointBase = offer.waypointBase;
+        requiresPlan = false; previewOnly = false; needReplan = false;
+        pendingRoute = null;
+    }
+
+    private boolean resolvePendingRoute(RouteModel.Progress current, long fixMs) {
+        RouteOffer offer = pendingRoute;
+        RouteModel.Progress candidate = offer.model.locate(mapPoint);
+        WalkingRouteHandoff.Decision decision = offer.handoff.compare(fixMs, mapFix.getAccuracy(),
+                route.match.arc, current.arc, current.offRoute, candidate.arc, candidate.offRoute,
+                RouteModel.distance(mapPoint, offer.origin));
+        if (decision == WalkingRouteHandoff.Decision.SWITCH) {
+            commitRoute(offer);
+            return true;
+        }
+        if (decision == WalkingRouteHandoff.Decision.KEEP) {
+            pendingRoute = null; needReplan = false;
+            return true;
+        }
+        if (decision == WalkingRouteHandoff.Decision.REPLAN) {
+            // Keep suppressing old guidance while the network request is throttled or running.
+            needReplan = true;
+        }
+        progress = null;
+        setState("planning", "正在通过连续定位确认改用新的步行路线", "confirming_reroute");
+        return false;
+    }
+
     private static double routeTolerance(Location fix) { return Math.max(25, fix.getAccuracy() * 1.5); }
 
     private void updateProgress() {
@@ -626,6 +681,14 @@ public final class NavigationActivity extends Activity {
         RouteModel.Progress candidate = route.locate(mapPoint);
         double threshold = routeTolerance(mapFix);
         long fixMs = mapFix.getElapsedRealtimeNanos() / 1000000L;
+        if (pendingRoute != null) {
+            if (!resolvePendingRoute(candidate, fixMs)) return;
+            candidate = route.locate(mapPoint);
+            if (fixIssue() != null || age(mapFix) > MAX_FIX_AGE_MS) {
+                setState("waiting_location", "等待切换路线后的有效定位", "stale_position");
+                return;
+            }
+        }
         if (route.approach != null) {
             AmapClient.Point start = route.startPoint();
             if (route.approach.update(RouteModel.distance(mapPoint, start),
@@ -763,8 +826,10 @@ public final class NavigationActivity extends Activity {
     private void resumeAfterUpdate(JSONObject previous) {
         try {
             String stateBefore = previous.getString("state");
+            boolean reconfirm = previous.optBoolean("route_change_pending");
             if (!previous.optBoolean("route_saved") || !("waiting_location".equals(stateBefore)
-                    || "navigating".equals(stateBefore) || "off_route".equals(stateBefore))) return;
+                    || "navigating".equals(stateBefore) || "off_route".equals(stateBefore)
+                    || ("planning".equals(stateBefore) && reconfirm))) return;
             String id = previous.getString("route_id");
             JSONObject record = routeStore.load(id);
             if (!record.getString("route_version").equals(previous.getString("route_version"))) return;
@@ -777,7 +842,7 @@ public final class NavigationActivity extends Activity {
             destinationLabel = target.getString("name");
             destinationName.setText(destinationLabel);
             if (targetRequestId.isEmpty()) adoptLegacyTarget(waypoints);
-            active = true; previewOnly = false;
+            active = true; previewOnly = false; needReplan = reconfirm;
             beginLocation(); publish();
         } catch (Exception unavailable) {
             toast("更新后未能恢复原路线，请从路线历史中选择");
@@ -926,7 +991,7 @@ public final class NavigationActivity extends Activity {
         listening = false;
     }
     private void stopNavigation(String nextState, String text) {
-        generation++; active = false; busy = false; needReplan = false; apiFailed = false;
+        generation++; pendingRoute = null; active = false; busy = false; needReplan = false; apiFailed = false;
         routeLocation.stop();
         requiresPlan = false; previewOnly = route != null;
         progress = null; setState(nextState, text, ""); publish();
@@ -942,6 +1007,7 @@ public final class NavigationActivity extends Activity {
                 .put("updated_elapsed_realtime_ms", SystemClock.elapsedRealtime())
                 .put("state", state).put("message", message).put("error_code", errorCode.isEmpty() ? JSONObject.NULL : errorCode);
         value.put("route_saved", routeSaved).put("planning_waypoint_count", planningWaypointCount);
+        value.put("route_change_pending", pendingRoute != null || needReplan);
         value.put("map_view_ready", phoneMapView != null && phoneMapView.snapshotReady())
                 .put("map_capture_supported", phoneMapView != null && phoneMapView.snapshotCaptureSupported())
                 .put("map_view_visible", phoneMapView != null && phoneMapView.snapshotVisible())
