@@ -282,6 +282,9 @@ def spoken_walking_guidance(observation):
         result["destination"] = destination["name"]
     if observation.get("error_code"):
         result["error_code"] = observation["error_code"]
+    if state == "planning" and observation.get("error_code") == "confirming_reroute":
+        result["status_detail"] = "手机正在用新定位核对候选路线，尚未切换，当前没有可确认的步行指引。"
+        return result
     if state == "off_route":
         detail = "手机高德报告已偏离规划路线"
         distance = _number(observation.get("off_route_distance_m"))

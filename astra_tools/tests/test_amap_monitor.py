@@ -23,6 +23,21 @@ class MonitorTest(unittest.TestCase):
         self.assertIsNone(sample["next_instruction"])
         self.assertIn("供参考", amap_monitor.format_line(sample))
 
+    def test_candidate_route_has_no_turn_until_phone_adopts_it(self):
+        reader = Mock()
+        reader.read_navigation.return_value = {
+            "schema_version": 1, "source": "amap_web_walking", "state": "planning",
+            "status": "planning", "error_code": "confirming_reroute", "snapshot_age_seconds": 0,
+            "route_id": "old", "route_version": "a" * 64,
+        }
+        old = {"step_count": 1, "steps": [{"instruction": "沿旧路线走"}]}
+        with patch.object(amap_monitor, "_phone_reader", return_value=reader), \
+                patch.object(amap_monitor, "read_walking_plan", return_value=old):
+            sample = amap_monitor.Monitor().sample(wait_plan=True)
+        self.assertEqual(sample["status_label"], "候选路线待确认")
+        self.assertIsNone(sample["instruction"])
+        self.assertIsNone(sample["planned_first_instruction"])
+
     def test_usb_disconnection_is_reported_without_cached_directions(self):
         reader = Mock()
         reader.read_navigation.return_value = {"schema_version": 1, "source": "amap_web_walking",

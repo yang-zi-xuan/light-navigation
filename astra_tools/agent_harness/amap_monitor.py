@@ -59,6 +59,7 @@ class Monitor:
                 if wait_plan:
                     self.worker.join(timeout=1)
                     return self.sample()
+        pending = spoken.get("error_code") == "confirming_reroute"
         status = observed.get("status") or raw.get("status")
         state = observed.get("state")
         entry, step = spoken.get("route_entry"), spoken.get("guidance")
@@ -72,6 +73,8 @@ class Monitor:
         source_time = raw.get("updated_at_unix_ms")
         phone_text = (observed.get("navigation") or {}).get("instruction")
         title = "接入步行路网" if entry else ("已到达" if state == "arrived" and observed.get("ok") else STATUS.get(status, status))
+        if pending:
+            title = "候选路线待确认"
         return {
             "read_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "phone_time_ms": source_time, "seq": raw.get("seq"), "state": state,
@@ -79,7 +82,7 @@ class Monitor:
             "destination": (observed.get("destination") or {}).get("name"),
             "route_id": route[0], "route_version": route[1], "lightnav_enabled": amap_switch.enabled(),
             "instruction": current.get("instruction"), "phone_instruction": phone_text, "next_instruction": following,
-            "planned_first_instruction": steps[0]["instruction"] if steps else None,
+            "planned_first_instruction": steps[0]["instruction"] if steps and not pending else None,
             "step": number, "steps": (self.plan or {}).get("step_count") or current.get("step_count"),
             "entry_distance_m": current.get("entry_distance_m"),
             "entry_body_bearing_deg": current.get("entry_body_bearing_deg"),

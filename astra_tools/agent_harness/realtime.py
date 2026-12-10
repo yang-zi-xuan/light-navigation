@@ -539,7 +539,8 @@ class Session:
                     or snapshot.get("reason") or "bridge_unavailable"}
         phone = snapshot["sensors"].get("phone_navigation")
         result = spoken_walking_guidance(phone)
-        if not result.get("ok") or result["state"] in {"idle", "stopped"}:
+        if (not result.get("ok") or result["state"] in {"idle", "stopped"}
+                or result.get("error_code") == "confirming_reroute"):
             return result
         if phone.get("route_id") and phone.get("route_version"):
             plan = await asyncio.to_thread(read_walking_plan, phone["route_id"], phone["route_version"])
