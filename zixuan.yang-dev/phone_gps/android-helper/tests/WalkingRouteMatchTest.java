@@ -45,6 +45,18 @@ public final class WalkingRouteMatchTest {
         check(match.deviation(2, 4, 8, ms += 3000) == WalkingRouteMatch.Deviation.CHECKING);
         check(match.deviation(2, 3, 8, ms += 3000) == WalkingRouteMatch.Deviation.CHECKING);
         check(match.deviation(2, 0, 8, ms += 3000) == WalkingRouteMatch.Deviation.OFF_ROUTE);
+        // A suspect fix between two readings of the outgoing leg breaks turn evidence.
+        WalkingRouteMatch corner = new WalkingRouteMatch();
+        corner.advance(0, 48, 50, 0, 50, 6, 1000);
+        corner.advance(1, 56, 50, 50, 90, 6, 3000);
+        check(corner.step == 0);
+        check(corner.deviation(47, 60, 6, 5000) == WalkingRouteMatch.Deviation.CHECKING);
+        check(corner.deviation(4, 57, 6, 7000) == WalkingRouteMatch.Deviation.ON_ROUTE);
+        corner.advance(1, 57, 50, 50, 90, 6, 7000);
+        check(corner.step == 0);
+        corner.advance(1, 59, 50, 50, 90, 6, 9000);
+        check(corner.step == 1);
+
         WalkingRouteMatch straight = new WalkingRouteMatch();
         straight.observeProvider("gps");
         straight.advance(0, 10, 110, 0, 110, 6, 1000);

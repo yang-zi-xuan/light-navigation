@@ -70,12 +70,16 @@ final class WalkingRouteMatch {
                     forwardJump.reset();
                     jumpArc = rawArc;
                 }
-                if (!forwardJump.observe(1, fixMs)) return Deviation.CHECKING;
+                if (!forwardJump.observe(1, fixMs)) {
+                    crossing.reset();
+                    return Deviation.CHECKING;
+                }
             }
             forwardJump.reset();
             return Deviation.ON_ROUTE;
         }
         forwardJump.reset();
+        crossing.reset();
         return departure.observe(behind ? 1 : 0, fixMs) ? Deviation.OFF_ROUTE : Deviation.CHECKING;
     }
 
