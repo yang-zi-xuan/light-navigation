@@ -176,6 +176,40 @@ def navigation_observation(record, topic, freshness_ms=5000.0):
     return result
 
 
+def spoken_walking_guidance(observation):
+    """Select the current route details from the bridge's validated phone observation."""
+    if not observation or not observation.get("available") or observation.get("state") not in STATES:
+        return {"ok": False, "state": "unavailable", "reason": "phone_navigation_unavailable"}
+    age = observation.get("age_ms")
+    phone_age = observation.get("snapshot_age_seconds")
+    limit = observation["freshness_limit_ms"]
+    if age is None or age > limit or (phone_age is not None and phone_age * 1000 > limit):
+        return {"ok": False, "state": "unavailable", "reason": "stale_snapshot"}
+
+    state = observation["state"]
+    status = observation.get("status") or state
+    result = {"ok": True, "state": state, "status": status, "guidance_available": False}
+    destination = observation.get("destination") or {}
+    if destination.get("name"):
+        result["destination"] = destination["name"]
+    if observation.get("error_code"):
+        result["error_code"] = observation["error_code"]
+    if state in {"arrived", "navigating"} and not observation.get("ok"):
+        result["status"] = status if status not in {"ok", state} else "guidance_unavailable"
+        if state == "arrived":
+            result["state"] = "unconfirmed_arrival"
+    if observation.get("navigable") and observation.get("navigation"):
+        nav = observation["navigation"]
+        result["guidance_available"] = True
+        result["guidance"] = {key: nav[key] for key in (
+            "instruction", "road", "action", "assistant_action", "distance_to_next_turn_m",
+            "remaining_distance_m", "remaining_duration_s", "step_count",
+        ) if nav.get(key) not in (None, "")}
+        if nav.get("step_index") is not None:
+            result["guidance"]["step_number"] = int(nav["step_index"]) + 1
+    return result
+
+
 def instruction_with_amap(task, enabled, read_navigation, target_request_id=None):
     """Resolve the exact text for one model round from a validated phone observation."""
     guidance = {"enabled": enabled, "applied": False, "state": "disabled"}

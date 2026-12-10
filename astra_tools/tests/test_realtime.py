@@ -9,7 +9,7 @@ import json
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from agent_harness.realtime import Session, _run, catalogue, main
 from agent_harness.realtime_diagnostics import AudioUploadWindow
@@ -341,6 +341,42 @@ class WaypointsOnlyTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RealtimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_read_walking_guidance_over_tool_protocol(self):
+        phone = {"available": True, "ok": True, "navigable": True, "freshness_limit_ms": 5000,
+                 "age_ms": 15, "snapshot_age_seconds": 0.1, "state": "navigating", "status": "ok",
+                 "destination": {"name": "终点", "longitude": 110}, "navigation": {
+                     "instruction": "前方左转", "step_index": 0, "step_count": 3,
+                     "distance_to_next_turn_m": 0, "remaining_distance_m": 120, "next_waypoint": {}}}
+        bridge = {"ok": True, "sensors": {"phone_navigation": phone}}
+        with patch.object(self.runtime, "rpc", new=AsyncMock(return_value=bridge)) as rpc:
+            self.socket.call("walking", "amap_read_guidance")
+            result = await self.socket.result("walking")
+            rpc.assert_awaited_once_with({"op": "snapshot"}, timeout_ms=1500)
+        self.assertEqual(result, {"ok": True, "state": "navigating", "status": "ok",
+                                  "destination": "终点", "guidance_available": True, "guidance": {
+                                      "instruction": "前方左转", "step_number": 1, "step_count": 3,
+                                      "distance_to_next_turn_m": 0, "remaining_distance_m": 120}})
+        self.assertEqual(self.runtime.submitted, [])
+
+    async def test_walking_guidance_reports_waits_and_drops_stale_steps(self):
+        base = {"available": True, "freshness_limit_ms": 5000, "age_ms": 12,
+                "snapshot_age_seconds": .1, "navigation": {"instruction": "上次的路段"}}
+        for fields, state in [
+                ({"state": "waiting_location"}, "waiting_location"), ({"state": "idle"}, "idle"),
+                ({"state": "navigating", "status": "stale_location"}, "navigating"),
+                ({"state": "arrived", "ok": True}, "arrived"),
+                ({"state": "arrived", "ok": False}, "unconfirmed_arrival"),
+                ({"state": "navigating", "age_ms": 5100, "navigable": True}, "unavailable")]:
+            snapshot = {"ok": True, "sensors": {"phone_navigation": {**base, **fields}}}
+            with self.subTest(state=state), patch.object(self.runtime, "rpc", new=AsyncMock(return_value=snapshot)):
+                result = await self.session.read_amap_guidance()
+                self.assertEqual(result["state"], state)
+                self.assertNotIn("guidance", result)
+        for reply, reason in [({"ok": False, "reason": "bridge_unavailable"}, "bridge_unavailable"),
+                              ({"ok": True, "sensors": {}}, "phone_navigation_unavailable")]:
+            with patch.object(self.runtime, "rpc", new=AsyncMock(return_value=reply)):
+                self.assertEqual((await self.session.read_amap_guidance())["reason"], reason)
+
     async def asyncSetUp(self):
         self.socket = Socket()
         self.runtime = Runtime()

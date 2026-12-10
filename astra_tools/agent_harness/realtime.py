@@ -28,6 +28,7 @@ from .codex_tools import NAVIGATION_INSTRUCTION, TOOLS as NAVIGATION_TOOLS
 from .config import RGB_CAMERA_OPERATIONS
 from .g1_voice_protocol import TOOLS as VOICE_TOOLS
 from .navigation_notices import TaskNotices, with_reason
+from .phone_navigation import spoken_walking_guidance
 from .pocket_camera import active_pocket_camera
 from .realtime_diagnostics import AudioUploadWindow, ResponseTiming, SpeechTurn
 from .realtime_video import VideoWorker
@@ -91,6 +92,11 @@ def catalogue(sources, *, waypoints_only=False):
         "navigation_status", "navigation_query", "navigation_stop"
     )}
     tools.update(VOICE_TOOLS)
+    tools["amap_read_guidance"] = {
+        "description": "读取手机高德当前的步行路线状态、目的地、当前路段指引、距下一转向的距离和剩余路程、时间。"
+                       "无需参数。可以在机器人静止和 LightNav 高德开关关闭时查询。",
+        "inputSchema": _schema({}),
+    }
     tools["navigation_observe"] = {
         "description": "发送指定来源的单张 JPEG，返回 frame_id。insta360 是相机坐标系的 360° 全景图，insta360_video 取同一投影的最新视频帧。",
         "inputSchema": _schema({"source": {"type": "string", "enum": list(sources)}}, ["source"]),
@@ -156,6 +162,10 @@ def create_session(tools, voice, *, waypoints_only=False, video_source=None):
             "根据 phone_navigation 和 LightNav 的各自回执说明进度。目的地有歧义时请用户补充地点，"
             "手机状态 waiting_location 表示等待定位，planning 表示正在规划，navigating 表示步行引导已启动。"
         )
+    if "amap_read_guidance" in tools:
+        instructions += ("询问手机高德步行路线、下一步怎么走或还剩多远时，用 amap_read_guidance 读取当前指引。"
+                         "这类询问只需读取。按回执说明等待定位、路线空闲或数据过期；"
+                         "guidance_available 为真时，按当前路段和距离回答。")
     instructions += ("客户端会按用户明确的语音命令切换持续视频来源。"
                      "可用 navigation_status 核对当前来源。navigation_observe 只取单张图片。")
     if "insta360_video" in tools:
@@ -256,6 +266,7 @@ class Session:
                            for key, value in self.tools.items()}
         self.handlers = {
             "navigation_observe": self.observe,
+            "amap_read_guidance": self.read_amap_guidance,
             "phone_video": self.phone_video,
             "pocket_video": self.pocket_video,
             "insta360_video": self.insta360_video,
@@ -471,6 +482,13 @@ class Session:
 
     async def status(self):
         return {**await self.runtime.status(), "active_video_source": self.source}
+
+    async def read_amap_guidance(self):
+        snapshot = await self.runtime.rpc({"op": "snapshot"}, timeout_ms=1500)
+        if not snapshot.get("ok"):
+            return {"ok": False, "state": "unavailable", "reason": snapshot.get("error")
+                    or snapshot.get("reason") or "bridge_unavailable"}
+        return spoken_walking_guidance(snapshot["sensors"].get("phone_navigation"))
 
     def _block_motion(self):
         self.motion_enabled = False
