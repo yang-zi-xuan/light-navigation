@@ -13,13 +13,22 @@ final class RouteFixPolicy {
                 && latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180;
     }
 
-    static boolean prefer(String candidate, long candidateNs, String current, long currentNs, long nowNs) {
+    // Compare fixes in the same freshness window in meters. Age accounts for motion
+    // since acquisition. Similar quality favors GNSS over a provider switch.
+    private static double uncertainty(String provider, double accuracy, long stamp, long now) {
+        double ageSeconds = (now - stamp) / 1e9;
+        double tieAllowance = "gps".equals(provider) ? 0 : "fused".equals(provider) ? 2 : 3;
+        return accuracy + ageSeconds + tieAllowance;
+    }
+
+    static boolean prefer(String candidate, long candidateNs, double candidateAccuracy,
+                          String current, long currentNs, double currentAccuracy, long nowNs) {
         if (current == null) return true;
-        // A fresh fallback must not be hidden behind a GPS sample already too old at the G1 bridge.
         boolean freshCandidate = nowNs - candidateNs <= GpsStreamPolicy.GPS_MAX_AGE_NANOS;
         boolean freshCurrent = nowNs - currentNs <= GpsStreamPolicy.GPS_MAX_AGE_NANOS;
         if (freshCandidate != freshCurrent) return freshCandidate;
-        if ("gps".equals(current) != "gps".equals(candidate)) return "gps".equals(candidate);
-        return candidateNs > currentNs;
+        double next = uncertainty(candidate, candidateAccuracy, candidateNs, nowNs);
+        double selected = uncertainty(current, currentAccuracy, currentNs, nowNs);
+        return next < selected || (next == selected && candidateNs > currentNs);
     }
 }

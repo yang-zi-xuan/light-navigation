@@ -38,6 +38,22 @@ class MonitorTest(unittest.TestCase):
         self.assertIsNone(sample["instruction"])
         self.assertIsNone(sample["planned_first_instruction"])
 
+    def test_map_pin_reports_paired_provider_even_if_newer_gps_is_available(self):
+        raw = {"schema_version": 1, "source": "amap_web_walking", "state": "off_route",
+               "status": "off_route", "snapshot_age_seconds": 0.3,
+               "map_location": {"coordinate_system": "gcj02", "longitude": 2, "latitude": 1,
+                                "accuracy_m": 37, "provider": "network", "age_ms": 2000},
+               "location": {"coordinate_system": "wgs84", "longitude": 2.01, "latitude": 1,
+                            "accuracy_m": 8, "provider": "gps", "age_ms": 200}}
+        reader = Mock()
+        reader.read_navigation.return_value = raw
+        with patch.object(amap_monitor, "_phone_reader", return_value=reader):
+            sample = amap_monitor.Monitor().sample()
+        self.assertEqual(sample["accuracy_m"], 37)
+        self.assertEqual(sample["map_fix"]["provider"], "network")
+        self.assertAlmostEqual(sample["fix_age_s"], 2.3, places=1)
+
+
     def test_usb_disconnection_is_reported_without_cached_directions(self):
         reader = Mock()
         reader.read_navigation.return_value = {"schema_version": 1, "source": "amap_web_walking",

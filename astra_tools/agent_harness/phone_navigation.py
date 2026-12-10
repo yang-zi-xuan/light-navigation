@@ -49,28 +49,38 @@ def _body_compass(value, elapsed=0.0):
             "age_seconds": age + elapsed, "accuracy": value["accuracy"]}
 
 
-def body_relative_instruction(text, compass):
-    """Convert the first leg's map bearing. A turn at its far end still applies there."""
+def _departure_match(text):
     match = _WALK_HEADING.search(text)
-    if not match or re.search(r"左转|右转|掉头|调头|然后|随后|接着|到达|[。；;]", text[:match.start()]):
-        return text, {}
-    bearing = _BEARINGS[match[1]]
-    details = {"map_instruction": text, "map_bearing_deg": bearing}
-    # The phone navigation bridge normally publishes one update per second.
+    if match and not re.search(r"左转|右转|掉头|调头|然后|随后|接着|到达|[。；;]", text[:match.start()]):
+        return match
+    return None
+
+
+def _body_direction(bearing, compass):
+    details = {"map_bearing_deg": bearing}
     if not compass:
-        return text, {**details, "body_relative": False, "heading_status": "unavailable"}
+        return {**details, "body_relative": False, "heading_status": "unavailable"}
     if compass["age_seconds"] > 3:
-        return text, {**details, "body_relative": False, "heading_status": "stale"}
+        return {**details, "body_relative": False, "heading_status": "stale"}
     if compass["reference"] != "true_north":
-        return text, {**details, "body_relative": False, "heading_status": "magnetic_north_only"}
+        return {**details, "body_relative": False, "heading_status": "magnetic_north_only"}
     heading = compass["heading_deg"]
     delta = (bearing - heading + 180) % 360 - 180
-    sector = math.floor((delta + 22.5) / 45) % 8
+    return {**details, "body_relative": True, "heading_deg": round(heading, 2),
+            "heading_age_s": round(compass["age_seconds"], 3), "turn_deg_clockwise": round(delta, 2)}
+
+
+def body_relative_instruction(text, compass):
+    """Convert the first leg's map bearing. A turn at its far end still applies there."""
+    match = _departure_match(text)
+    if not match:
+        return text, {}
+    direction = {"map_instruction": text, **_body_direction(_BEARINGS[match[1]], compass)}
+    if not direction["body_relative"]:
+        return text, direction
+    sector = math.floor((direction["turn_deg_clockwise"] + 22.5) / 45) % 8
     suffix = re.sub(r"(?<=米)(?=左转|右转|掉头)", "后", text[match.end():], count=1)
-    return text[:match.start()] + _TURNS[sector] + suffix, {
-        **details, "body_relative": True, "heading_deg": round(heading, 2),
-        "heading_age_s": round(compass["age_seconds"], 3), "turn_deg_clockwise": round(delta, 2),
-    }
+    return text[:match.start()] + _TURNS[sector] + suffix, direction
 
 
 def _position(value, coordinate_system):
@@ -84,6 +94,8 @@ def _position(value, coordinate_system):
     for key in ["accuracy_m", "age_ms"]:
         if key in value:
             result[key] = _number(value[key])
+    if coordinate_system == "gcj02" and value.get("provider") in ("gps", "network", "fused"):
+        result["provider"] = value["provider"]
     if coordinate_system == "wgs84":
         result["provider"] = _text(value.get("provider"), 32)
         result["is_mock"] = bool(value.get("is_mock"))
@@ -192,6 +204,13 @@ def navigation_record_from_message(msg, topic):
                                                entry_distance_m=distance, entry_bearing_deg=bearing)
             elif (nav["remaining_distance_m"] is not None and nav["step_index"] is not None
                     and nav["step_count"] is not None and nav["step_index"] < nav["step_count"]):
+                index = navigation.get("next_step_index")
+                if (type(index) is int and index == nav["step_index"] + 1 and index < nav["step_count"]):
+                    nav["next_step_index"] = index
+                    nav["next_step_instruction"] = _text(navigation.get("next_step_instruction"), 500)
+                    bearing = _number(navigation.get("next_step_bearing_deg"))
+                    if bearing is not None and bearing < 360:
+                        nav["next_step_bearing_deg"] = bearing
                 clean["navigation"] = nav
         record["payload"] = clean
     except (ValueError, TypeError, OverflowError):
@@ -261,6 +280,14 @@ def _route_entry(navigation, compass):
     return entry
 
 
+def map_fix_diagnostics(snapshot):
+    """Report the phone fix paired with the plotted GCJ-02 position, including its age."""
+    mapped = snapshot.get("map_location")
+    if not mapped:
+        return None
+    return {**mapped, "age_s": snapshot.get("effective_map_location_age_seconds")}
+
+
 def spoken_walking_guidance(observation):
     """Describe the current phone state and explicitly date any previous route step."""
     if not observation or not observation.get("available") or observation.get("state") not in STATES:
@@ -285,6 +312,11 @@ def spoken_walking_guidance(observation):
     if state == "planning" and observation.get("error_code") == "confirming_reroute":
         result["status_detail"] = "手机正在用新定位核对候选路线，尚未切换，当前没有可确认的步行指引。"
         return result
+    if observation.get("error_code") == "checking_deviation":
+        result["status_detail"] = "定位与已确认路段不一致，正在等待新的定位核对。"
+        return result
+    if observation.get("error_code") == "guidance_held":
+        result["status_detail"] = "定位出现波动，暂时沿用最近确认的路段。"
     if state == "off_route":
         detail = "手机高德报告已偏离规划路线"
         distance = _number(observation.get("off_route_distance_m"))
@@ -308,7 +340,11 @@ def spoken_walking_guidance(observation):
             result["route_entry"] = _route_entry(navigation, compass)
             return result
         step = _spoken_route_step(navigation)
-        if step.get("instruction"):
+        junction = _junction_instruction(navigation, compass)
+        if junction:
+            step["instruction"], details = junction
+            step.update(details)
+        elif step.get("instruction"):
             step["instruction"], _ = body_relative_instruction(step["instruction"], compass)
         result.update(guidance_available=True, guidance=step)
     elif state in {"waiting_location", "navigating"}:
@@ -326,6 +362,63 @@ def spoken_walking_guidance(observation):
 _STEP_LENGTH = r"(?:(?:大约|约)?\s*\d+(?:\.\d+)?\s*(?:公里|千米|米))"
 _LEG_START = re.compile(r"\s*(?:出发[，,、]?\s*)?(?:步行|行走|行进|前进|直行|出发|走|行)\s*(?:" + _STEP_LENGTH + r")?")
 _WALK_LENGTH = re.compile(r"(步行|行走|行进|前进|直行|走|行)\s*" + _STEP_LENGTH)
+
+
+def _junction_instruction(nav, compass):
+    """At a reported step end, describe the outgoing leg in the current body frame."""
+    distance = nav.get("distance_to_next_turn_m")
+    index, count = nav.get("step_index"), nav.get("step_count")
+    if distance is None or distance > 0.5 or index is None or count is None:
+        return None
+    if index + 1 >= count:
+        return "高德当前指引已到最后一段末端，请结合画面确认目的地位置。", {"phase": "final_step_end"}
+
+    raw = nav.get("instruction", "")
+    info = {"phase": "junction", "map_instruction": raw}
+    action = nav.get("action") or ""
+    if not action:
+        match = _WALK_LENGTH.search(raw)
+        tail = raw[match.end():].strip("，, 。") if match else ""
+        action = re.sub(r"^(?:然后|后|在路口)", "", tail)
+        if not action and re.fullmatch(r"(?:前方|在路口)?(?:左转|右转|掉头|直行)", raw):
+            action = re.sub(r"^(?:前方|在路口)", "", raw)
+    assistant_action = nav.get("assistant_action") or ""
+    actions = "，".join(dict.fromkeys(a for a in (action, assistant_action) if a))
+    if actions:
+        info["junction_maneuver"] = actions
+    next_index = nav.get("next_step_index")
+    if next_index == index + 1:
+        next_text = nav.get("next_step_instruction", "")
+        bearing = nav.get("next_step_bearing_deg")
+        if bearing is None:
+            # Only a departure heading can define the outgoing leg; words after
+            # an intervening crossing or maneuver may describe a later heading.
+            match = _departure_match(next_text)
+            if match and not re.search(r"后|再|穿过|经过|通过|到达", next_text[:match.start()]):
+                bearing = _BEARINGS[match[1]]
+        info.update(next_step_index=next_index, next_step_instruction=next_text)
+        if bearing is not None:
+            info.update(next_step_bearing_deg=bearing, bearing_basis="next_step_departure",
+                        **_body_direction(bearing, compass))
+            if info["body_relative"]:
+                delta = info["turn_deg_clockwise"]
+                if abs(delta) < 22.5:
+                    instruction = "从当前路口向机身前方进入下一段。"
+                elif abs(delta) >= 179.5:
+                    instruction = "在当前路口掉头，进入下一段。"
+                else:
+                    side = "右" if delta > 0 else "左"
+                    instruction = f"在当前路口向{side}转约{abs(delta):.0f}度，进入下一段。"
+                notes = [a for a in dict.fromkeys((action, assistant_action)) if a and not re.fullmatch(
+                    r"(?:向|稍向)?(?:左|右)(?:前方|后方)?转弯?|(?:向左|向右)?转弯|掉头|调头|直行", a)]
+                if notes:
+                    instruction += "高德路口提示：" + "，".join(notes) + "。"
+                return instruction, info
+    if actions:
+        return f"在当前路口，按高德标注的“{actions}”进入下一段；转向以原路线进入路口的方向为基准。", info
+    if info.get("next_step_instruction"):
+        return f"当前路段已到路口，请结合画面确认入口。下一段高德原文：“{info['next_step_instruction']}”。", info
+    return "当前路段已到路口，请结合现场画面确认下一段入口。", info
 
 
 def _bound_step_text(text, direction, remaining):
@@ -375,6 +468,13 @@ def instruction_with_amap(task, enabled, read_navigation, target_request_id=None
         return task, guidance
     state = snapshot.get("state", "unavailable")
     guidance["state"] = state
+    # Kept in the local navigation journal. The model receives the instruction text only.
+    for key, value in (("phone_seq", snapshot.get("seq")), ("route_version", snapshot.get("route_version")),
+                       ("map_fix", map_fix_diagnostics(snapshot))):
+        if value is not None:
+            guidance[key] = value
+    if snapshot.get("error_code"):
+        guidance["phone_status"] = snapshot["error_code"]
     if target_request_id and snapshot.get("target_request_id") != target_request_id:
         guidance["state"] = "target_mismatch"
         return task, guidance
@@ -404,20 +504,24 @@ def instruction_with_amap(task, enabled, read_navigation, target_request_id=None
         return text + "\n总任务：" + task, guidance
     text = nav["instruction"].strip() or "，".join(
         action.strip() for action in (nav["action"], nav["assistant_action"]) if action.strip())
-    if not text:
+    junction = _junction_instruction(nav, snapshot.get("compass"))
+    if junction:
+        text, direction = junction
+    elif text:
+        text, direction = body_relative_instruction(text, snapshot.get("compass"))
+    else:
         guidance["state"] = "missing_step_text"
         return task, guidance
-    text, direction = body_relative_instruction(text, snapshot.get("compass"))
     guidance.update(direction)
     if target_request_id and direction.get("body_relative") is False:
         guidance["state"] = "waiting_heading"
         return task, guidance
     distance = nav["distance_to_next_turn_m"]
     if target_request_id:
-        instruction = _bound_step_text(text, direction, distance) + "\n总任务：" + task
+        instruction = (text if junction else _bound_step_text(text, direction, distance)) + "\n总任务：" + task
     else:
         instruction = task + "\n高德步行导航当前路段：" + text
-        if distance is not None:
+        if distance is not None and not junction:
             instruction += "（距本路段终点约 %.0f 米）" % distance
     guidance.update(applied=True, source=snapshot["source"], step_index=int(nav["step_index"]))
     if nav.get("step_count") is not None:

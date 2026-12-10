@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from . import amap_switch
 from .amap_destination import _phone_reader, read_walking_plan
-from .phone_navigation import navigation_observation, navigation_record_from_message, spoken_walking_guidance
+from .phone_navigation import map_fix_diagnostics, navigation_observation, navigation_record_from_message, spoken_walking_guidance
 
 
 STATUS = {
@@ -75,6 +75,12 @@ class Monitor:
         title = "接入步行路网" if entry else ("已到达" if state == "arrived" and observed.get("ok") else STATUS.get(status, status))
         if pending:
             title = "候选路线待确认"
+        elif spoken.get("error_code") == "checking_deviation":
+            title = "定位波动，正在核对"
+        elif spoken.get("error_code") == "guidance_held":
+            title = "定位波动，沿用已确认路段"
+        mapped = map_fix_diagnostics(observed) or {}
+
         return {
             "read_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "phone_time_ms": source_time, "seq": raw.get("seq"), "state": state,
@@ -84,13 +90,14 @@ class Monitor:
             "instruction": current.get("instruction"), "phone_instruction": phone_text, "next_instruction": following,
             "planned_first_instruction": steps[0]["instruction"] if steps and not pending else None,
             "step": number, "steps": (self.plan or {}).get("step_count") or current.get("step_count"),
+            "phase": current.get("phase"),
             "entry_distance_m": current.get("entry_distance_m"),
             "entry_body_bearing_deg": current.get("entry_body_bearing_deg"),
             "distance_to_turn_m": current.get("distance_to_next_turn_m"),
             "remaining_m": current.get("remaining_distance_m"),
             "remaining_s": current.get("remaining_duration_s"),
-            "fix_age_s": observed.get("effective_location_age_seconds"),
-            "accuracy_m": (observed.get("location") or {}).get("accuracy_m"),
+            "fix_age_s": mapped.get("age_s"), "accuracy_m": mapped.get("accuracy_m"),
+            "map_fix": mapped or None,
         }
 
 
@@ -101,11 +108,17 @@ def format_line(sample):
     fields = [local_time, sample["status_label"] or "未知状态",
               sample.get("destination") or "未设置目的地", instruction]
     if sample.get("phone_instruction") and sample["phone_instruction"] != instruction:
-        fields.append("手机原文 " + sample["phone_instruction"])
+        label = "当前路段原文 " if sample.get("phase") in {"junction", "final_step_end"} else "手机原文 "
+        fields.append(label + sample["phone_instruction"])
     if sample.get("entry_distance_m") is not None:
         fields.append(f"距入口直线 {sample['entry_distance_m']:.0f} 米")
-    if sample.get("distance_to_turn_m") is not None:
+    if sample.get("distance_to_turn_m") is not None and sample.get("phase") not in {"junction", "final_step_end"}:
         fields.append(f"距下次转弯 {sample['distance_to_turn_m']:g} 米")
+    fix = sample.get("map_fix") or {}
+    if fix.get("provider"):
+        source = {"gps": "卫星 GPS", "network": "网络定位", "fused": "融合定位"}.get(fix["provider"], fix["provider"])
+        accuracy = fix.get("accuracy_m")
+        fields.append("地图定位 " + source + ("" if accuracy is None else f"（估计精度 {accuracy:g} 米）"))
     if sample.get("remaining_m") is not None:
         fields.append(f"剩余 {sample['remaining_m']:g} 米")
     if following:

@@ -546,12 +546,13 @@ class Session:
             plan = await asyncio.to_thread(read_walking_plan, phone["route_id"], phone["route_version"])
             if plan:
                 entry = result.get("route_entry")
-                if plan["steps"] and result.get("compass") and result["state"] != "off_route" and not entry:
+                current = result.get("guidance", {})
+                if (plan["steps"] and result.get("compass") and result["state"] != "off_route"
+                        and not entry and current.get("phase") not in {"junction", "final_step_end"}):
                     departure, details = body_relative_instruction(plan["steps"][0]["instruction"], result["compass"])
                     if details.get("body_relative"):
                         plan["departure_from_current_heading"] = departure
                 result["planned_route"] = plan
-                current = result.get("guidance", {})
                 number = current.get("step_number")
                 if entry and entry.get("step_count") == plan["step_count"] and plan["steps"]:
                     result["next_planned_step"] = {"step_number": 1, **plan["steps"][0]}

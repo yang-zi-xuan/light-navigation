@@ -8,6 +8,7 @@
 html,body,#map{margin:0;width:100%;height:100%;overflow:hidden;background:#eef2f1;font-family:sans-serif}
 #notice{position:absolute;bottom:8px;left:8px;right:8px;z-index:20;border-radius:6px;padding:7px 10px;background:#fffffff0;color:#243b48;font-size:12px;pointer-events:none}
 .pin{min-width:24px;height:24px;line-height:24px;border-radius:14px;padding:0 5px;text-align:center;background:#2457a7;color:#fff;border:2px solid white;box-shadow:0 1px 5px #0006;font:13px/24px sans-serif}
+.pin.origin{background:#427345}.pin.departure{background:#555d6b}
 .pin.current{background:#177ed9}.pin.destination{background:#b84432}.pin.waypoint{background:#975b16}
 .pin.coarse{background:#d97706;border-style:dashed}
 </style>
@@ -184,7 +185,7 @@ html,body,#map{margin:0;width:100%;height:100%;overflow:hidden;background:#eef2f
   }
   function marker(at,label,kind) {
     var element=document.createElement("div");element.className="pin "+kind;element.textContent=label;
-    var result=new AMap.Marker({position:point(at),content:element,anchor:"bottom-center"});
+    var result=new AMap.Marker({position:point(at),content:element,anchor:kind==="departure"?"top-right":kind==="origin"?"top-left":"bottom-center"});
     state.map.add(result);state.overlays.push(result);
   }
   function render(value) {
@@ -195,11 +196,20 @@ html,body,#map{margin:0;width:100%;height:100%;overflow:hidden;background:#eef2f
       if(path.length>MAX_POINTS)throw new Error("invalid_response");
       if(path.length>1) {
         var line=new AMap.Polyline({path:path.map(point),strokeColor:value.preview?"#765999":"#235bb5",strokeWeight:6,strokeOpacity:.85});
-        state.map.add(line);state.overlays.push(line);marker(path[0],"起","origin");
+        state.map.add(line);state.overlays.push(line);
+        marker(path[0],"步行线起点","origin");
+        if(value.planning_origin)marker(value.planning_origin,"规划出发定位","departure");
       }
       (value.waypoints||[]).slice(0,8).forEach(function(p,index){marker(p,String(index+1),"waypoint");});
       if(value.destination)marker(value.destination,"终","destination");
-      if(value.current)marker(value.current,"我","current");
+      if(value.current){
+        if(finite(value.current_accuracy_m) && value.current_accuracy_m>0){
+          var circle=new AMap.Circle({center:point(value.current),radius:value.current_accuracy_m,
+            strokeColor:"#177ed9",strokeWeight:1,strokeOpacity:.7,fillColor:"#177ed9",fillOpacity:.10,zIndex:40});
+          state.map.add(circle);state.overlays.push(circle);
+        }
+        marker(value.current,"机器人定位","current");
+      }
       updateNotice();
       if(!state.viewport && value.route_changed!==false && state.overlays.length)state.map.setFitView(state.overlays,false,[45,25,40,25]);
       if(typeof state.map.resize==="function")state.map.resize();
@@ -228,8 +238,10 @@ html,body,#map{margin:0;width:100%;height:100%;overflow:hidden;background:#eef2f
   }
   function updateNotice() {
     var strict=state.render||{}, value=state.coarseRender;
-    var base=strict.current ? (strict.preview?"已保存路线预览；开始时重新规划":"蓝点：有效手机定位转换位置；地图显示不代表已导航")
-      : "尚无有效手机定位；仅浏览地图 / 路线预览";
+    var provider={gps:"卫星 GPS",fused:"融合定位",network:"网络定位"}[strict.current_provider]||"手机";
+    var base=strict.current ? ("机器人定位："+provider+(finite(strict.current_accuracy_m)?"，手机估计精度约 "+Math.round(strict.current_accuracy_m)+" 米":""))
+      : "暂无有效机器人定位";
+    if(strict.route && strict.route.length>1)base+="。步行线起点是高德返回的路线第一点";
     if(coarseValid()) {
       var age=value.age_ms+Math.max(0,clock()-state.coarseReceived);
       base+="。橙色‘约’：粗定位参考 ±"+Math.round(value.accuracy_m)+"m，年龄 "+(age/1000).toFixed(1)+"s";

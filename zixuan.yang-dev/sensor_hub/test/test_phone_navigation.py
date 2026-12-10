@@ -66,6 +66,18 @@ def test_route_entry_is_live_but_does_not_claim_a_road_step():
     assert not reader.sanitize_snapshot(raw, 130)["navigable"]
 
 
+def test_map_point_keeps_its_own_fix_source_and_accuracy():
+    raw = snapshot()
+    raw.update(state="off_route", navigation=None)
+    raw["map_location"].update(provider="network", accuracy_m=37, age_ms=2100)
+    raw["location"].update(provider="gps", accuracy_m=8, age_ms=200)
+    result = reader.sanitize_snapshot(raw, 100)
+    assert result["map_location"]["provider"] == "network"
+    assert result["map_location"]["accuracy_m"] == 37
+    assert result["location"]["provider"] == "gps"
+    assert result["map_location"]["age_ms"] == 2100
+
+
 def test_rear_camera_compass_ages_independently_of_gps():
     raw = snapshot()
     now = raw["updated_elapsed_realtime_ms"] / 1000
@@ -440,3 +452,19 @@ def test_lightnav_phone_app_selection(tmp_path, monkeypatch):
     path.write_text("unknown.package", encoding="ascii")
     with pytest.raises(ValueError):
         apps.selected()
+
+def test_adjacent_road_exit_is_separate_from_the_following_turn():
+    raw = snapshot()
+    raw["navigation"].update(instruction="向东步行43米左转", action="左转", distance_to_next_turn_m=0,
+                             next_step_index=1, next_step_instruction="沿詹天佑路步行52米右转", next_step_bearing_deg=0)
+    result = reader.sanitize_snapshot(raw, 100)["navigation"]
+    assert result["action"] == "左转"
+    assert (result["next_step_index"], result["next_step_instruction"], result["next_step_bearing_deg"]) == (
+        1, "沿詹天佑路步行52米右转", 0)
+    raw["navigation"]["next_step_bearing_deg"] = 360
+    assert "next_step_bearing_deg" not in reader.sanitize_snapshot(raw, 100)["navigation"]
+    for invalid in (0, 2, True, None):
+        raw["navigation"]["next_step_index"] = invalid
+        result = reader.sanitize_snapshot(raw, 100)["navigation"]
+        assert "next_step_bearing_deg" not in result and "next_step_instruction" not in result
+        assert result["instruction"] == "向东步行43米左转"

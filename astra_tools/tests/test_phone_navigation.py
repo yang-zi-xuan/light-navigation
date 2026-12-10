@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from agent_harness.phone_navigation import instruction_with_amap, navigation_observation, navigation_record_from_message
+from agent_harness.phone_navigation import spoken_walking_guidance
 from agent_harness.ros_subscribers import RosSensorNode
 
 
@@ -57,6 +58,67 @@ class NavigationBuffer:
 
 
 class PhoneNavigationTests(unittest.TestCase):
+    def test_zero_metre_junction_uses_outgoing_geometry_and_current_compass(self):
+        # 11号 15:52:56，传入路段向东43米左转，实际下一段起始切向正北。
+        phone = snapshot()
+        phone["target_request_id"] = "library"
+        phone["compass"] = {"axis": "rear_camera", "reference": "true_north", "heading_deg": 358,
+                            "accuracy": 3, "age_seconds": .5}
+        nav = phone["navigation"]
+        nav.update(instruction="向东步行43米左转", action="左转", distance_to_next_turn_m=0,
+                   step_index=0, step_count=4, next_step_index=1, next_step_bearing_deg=0,
+                   next_step_instruction="沿詹天佑路步行52米右转")
+        for i, heading, expected in [(0,358,"向机身前方"),(1,90,"向左转约90度"),(2,270,"向右转约90度")]:
+            nav.update(step_index=i, next_step_index=i+1)
+            phone["compass"]["heading_deg"] = heading
+            view = navigation_observation(record(phone), TOPIC)
+            spoken = spoken_walking_guidance(view)["guidance"]
+            self.assertEqual(spoken["step_number"], i+1)
+            self.assertIn(expected, spoken["instruction"])
+            for target in ("library", None):
+                text, details = instruction_with_amap("去图书馆", True, lambda: view, target)
+                self.assertIn(spoken["instruction"], text)
+                self.assertNotIn("步行0米", text)
+                self.assertNotIn("转弯", text)
+                self.assertNotIn("52米右转", text)
+                self.assertEqual(details["phase"], "junction")
+                self.assertEqual(details["map_bearing_deg"], 0)
+                self.assertEqual(details["map_instruction"], nav["instruction"])
+                self.assertEqual(details["bearing_basis"], "next_step_departure")
+        self.assertEqual(instruction_with_amap("目标", True, lambda: view, "other")[1]["state"], "target_mismatch")
+
+    def test_junction_fallback_late_actions_unknown_bearing_and_final_segment(self):
+        phone = snapshot()
+        phone["target_request_id"] = "goal"
+        nav = phone["navigation"]
+        nav.update(instruction="向东步行43米左转", action="左转", distance_to_next_turn_m=0,
+                   next_step_index=1, next_step_instruction="穿过人行横道后向北步行20米")
+        def result():
+            return instruction_with_amap("去图书馆", True, lambda: navigation_observation(record(phone), TOPIC), "goal")
+        message, info = result()
+        self.assertIn("以原路线进入路口的方向为基准", message)
+        self.assertNotIn("map_bearing_deg", info)
+        nav.update(next_step_index=2, next_step_bearing_deg=180)
+        self.assertNotIn("next_step_index", result()[1])  # wrong or stale index
+        nav.update(next_step_index=1, next_step_instruction="向北步行20米", next_step_bearing_deg=361)
+        self.assertEqual(result()[1]["state"], "waiting_heading")
+        phone["compass"] = {"axis": "rear_camera", "reference": "true_north", "heading_deg": 359,
+                            "accuracy": 3, "age_seconds": .2}
+        nav.update(action="上台阶", assistant_action="通过人行横道")
+        message, info = result()
+        self.assertIn("向机身前方", message)
+        self.assertIn("上台阶", message)
+        self.assertIn("通过人行横道", message)
+        nav.update(step_index=2, step_count=3, instruction="到达目的地")
+        message, info = result()
+        self.assertEqual(info["phase"], "final_step_end")
+        self.assertNotIn("arrival_confirmed", info)
+        self.assertNotIn("转", message)
+        self.assertNotIn("0米", message)
+        nav.update(step_index=1, next_step_index=2, next_step_instruction="", action="", assistant_action="",
+                   instruction="行至路口")
+        self.assertIn("确认下一段入口", result()[0])
+
     def test_model_gets_the_phone_entry_reference_until_it_reaches_the_route(self):
         for distance, bearing, angle in [(41, 36, -54), (29, 117, 27)]:
             phone = entry_snapshot(distance, bearing)
@@ -104,13 +166,20 @@ class PhoneNavigationTests(unittest.TestCase):
 
     def test_model_input_contains_only_the_current_step(self):
         payload = snapshot()
-        payload.update(route_name="secret route name", route_id="secret_route_id", web_service_api_key="secret key")
+        payload.update(route_name="secret route name", route_id="secret_route_id", route_version="a"*64,
+                       web_service_api_key="secret key")
         payload["navigation"]["waypoint_history"] = ["private waypoint"]
         def current():
             return navigation_observation(record(payload), TOPIC)
         instruction, guidance = instruction_with_amap("去门口", True, current)
         self.assertEqual(instruction, "去门口\n高德步行导航当前路段：向前行走后右转（距本路段终点约 25 米）")
         self.assertAlmostEqual(guidance.pop("location_age_s"), .2, delta=.05)
+        fix = guidance.pop("map_fix")
+        self.assertAlmostEqual(fix["age_s"], .2, delta=.05)
+        self.assertEqual(fix["latitude"], payload["map_location"]["latitude"])
+        self.assertEqual(fix["coordinate_system"], "gcj02")
+        self.assertEqual(guidance.pop("phone_seq"), payload["seq"])
+        self.assertEqual(guidance.pop("route_version"), payload["route_version"])
         self.assertEqual(guidance, dict(enabled=True, applied=True, state="navigating",
                                        source="amap_web_walking", step_index=0, step_count=3,
                                        remaining_distance_m=125, distance_to_next_turn_m=25))
@@ -164,8 +233,14 @@ class PhoneNavigationTests(unittest.TestCase):
                 (True, lambda: navigation_observation(record(dict(snapshot(), snapshot_age_seconds=60)), TOPIC), "stale"),
                 (True, lambda: navigation_observation(record(missing_step), TOPIC), "missing_step_text")):
             with self.subTest(state=state):
-                self.assertEqual(instruction_with_amap(task, enabled, reader),
-                                 (task, dict(enabled=enabled, applied=False, state=state)))
+                instruction, info = instruction_with_amap(task, enabled, reader)
+                self.assertEqual(instruction, task)
+                self.assertEqual({key: info[key] for key in ("enabled", "applied", "state")},
+                                 dict(enabled=enabled, applied=False, state=state))
+                if state in {"disabled", "unavailable", "read_error"}:
+                    self.assertNotIn("map_fix", info)
+                else:
+                    self.assertEqual(info["map_fix"]["coordinate_system"], "gcj02")
 
     def test_voice_destination_must_match_phone_receipt(self):
         for request_id in ("old", "", None, "current"):

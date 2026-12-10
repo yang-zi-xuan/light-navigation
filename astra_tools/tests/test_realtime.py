@@ -426,7 +426,9 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
             rpc.assert_awaited_once_with({"op": "snapshot"}, timeout_ms=1500)
         self.assertEqual(result, {"ok": True, "state": "navigating", "status": "ok",
                                   "destination": "终点", "guidance_available": True, "guidance": {
-                                      "instruction": "前方左转", "step_number": 1, "step_count": 3,
+                                      "instruction": "在当前路口，按高德标注的“左转”进入下一段；转向以原路线进入路口的方向为基准。",
+                                      "map_instruction": "前方左转", "phase": "junction", "junction_maneuver": "左转",
+                                      "step_number": 1, "step_count": 3,
                                       "distance_to_next_turn_m": 0, "remaining_distance_m": 120}})
         self.assertEqual(self.runtime.submitted, [])
 

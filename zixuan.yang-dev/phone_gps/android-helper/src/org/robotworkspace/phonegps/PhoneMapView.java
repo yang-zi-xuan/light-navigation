@@ -369,7 +369,8 @@ final class PhoneMapView extends FrameLayout {
     }
 
     void update(RouteModel route, AmapClient.Point current, AmapClient.Point destination,
-                List<AmapClient.Point> waypoints, boolean preview) {
+                List<AmapClient.Point> waypoints, boolean preview, AmapClient.Point planningOrigin,
+                android.location.Location currentFix) {
         if (destroyed) return;
         renderRevision++;
         try {
@@ -382,12 +383,17 @@ final class PhoneMapView extends FrameLayout {
             if (waypoints != null) for (AmapClient.Point point : waypoints) via.put(pair(point));
             JSONObject value = new JSONObject().put("generation", generation).put("route", points)
                     .put("current", current == null ? JSONObject.NULL : pair(current))
+                    .put("planning_origin", route == null || planningOrigin == null ? JSONObject.NULL : pair(planningOrigin))
+                    .put("current_accuracy_m", current == null || currentFix == null || !currentFix.hasAccuracy()
+                            ? JSONObject.NULL : currentFix.getAccuracy())
+                    .put("current_provider", current == null || currentFix == null ? JSONObject.NULL : currentFix.getProvider())
                     .put("destination", destination == null ? JSONObject.NULL : pair(destination))
                     .put("waypoints", via).put("preview", preview);
             lastRender = value; renderedRoute = route;
             JSONObject delta = new JSONObject().put("generation", generation).put("current", value.get("current"))
                     .put("destination", value.get("destination")).put("waypoints", via).put("preview", preview)
-                    .put("route_changed", changed);
+                    .put("planning_origin", value.get("planning_origin")).put("current_provider", value.get("current_provider"))
+                    .put("current_accuracy_m", value.get("current_accuracy_m")).put("route_changed", changed);
             if (changed) delta.put("route", points);
             render(delta);
         } catch (Exception ignored) { /* Invalid geometry cannot affect navigation state. */ }

@@ -21,11 +21,12 @@ final class RouteFixPolicyTest {
             check(!RouteFixPolicy.usable(source, fresh, now, 10, false, 31, Double.NaN));
         }
         check(!RouteFixPolicy.usable("unknown", fresh, now, 10, false, 31, 117));
-        check(RouteFixPolicy.prefer("gps", fresh, "network", now, now));
-        check(!RouteFixPolicy.prefer("network", now, "gps", fresh, now));
-        check(RouteFixPolicy.prefer("fused", now, "network", fresh, now));
-        check(!RouteFixPolicy.prefer("network", fresh, "fused", now, now));
-        check(RouteFixPolicy.prefer("network", fresh, null, 0, now));
-        check(RouteFixPolicy.prefer("network", fresh, "gps", now - 6_000_000_000L, now));
+        check(RouteFixPolicy.prefer("gps", fresh, 12, "network", now, 12, now));
+        check(!RouteFixPolicy.prefer("network", now, 12, "gps", fresh, 12, now));
+        check(RouteFixPolicy.prefer("fused", now, 8, "gps", fresh, 45, now));
+        check(!RouteFixPolicy.prefer("gps", now, 45, "fused", fresh, 8, now));
+        check(!RouteFixPolicy.prefer("network", now, 36, "gps", fresh, 12, now));
+        check(RouteFixPolicy.prefer("network", fresh, 30, null, 0, 0, now));
+        check(RouteFixPolicy.prefer("network", fresh, 36, "gps", now - 6_000_000_000L, 8, now));
     }
 }

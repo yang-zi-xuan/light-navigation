@@ -50,8 +50,8 @@ final class RouteLocationSource implements LocationListener {
                 Location fix = fixes.get(provider);
                 long now = SystemClock.elapsedRealtimeNanos();
                 if (usable(fix, now) && RouteFixPolicy.prefer(provider,
-                        fix.getElapsedRealtimeNanos(), best == null ? null : best.getProvider(),
-                        best == null ? 0 : best.getElapsedRealtimeNanos(), now)) best = fix;
+                        fix.getElapsedRealtimeNanos(), fix.getAccuracy(), best == null ? null : best.getProvider(),
+                        best == null ? 0 : best.getElapsedRealtimeNanos(), best == null ? 0 : best.getAccuracy(), now)) best = fix;
             } catch (IllegalArgumentException | SecurityException unavailable) {
                 fixes.remove(provider);
             }

@@ -168,6 +168,16 @@ def _route_guidance(navigation, state):
         clean["step_index"] = _integer(navigation.get("step_index"))
         if clean["step_index"] >= clean["step_count"]:
             raise ValueError("invalid route step")
+        next_index = navigation.get("next_step_index")
+        if (type(next_index) is int and next_index == clean["step_index"] + 1
+                and next_index < clean["step_count"]):
+            clean["next_step_index"] = next_index
+            text = navigation.get("next_step_instruction")
+            if isinstance(text, str) and text:
+                clean["next_step_instruction"] = _text(text[:512], 512)
+            bearing = navigation.get("next_step_bearing_deg")
+            if type(bearing) in (int, float) and 0 <= bearing < 360:
+                clean["next_step_bearing_deg"] = bearing
     return clean
 
 
@@ -262,6 +272,10 @@ def _sanitize_navigation_snapshot(raw, android_uptime_seconds, *, max_snapshot_a
         if map_location is not None:
             clean = _coordinates(map_location, "gcj02")
             clean["age_ms"] = _number(map_location.get("age_ms"))
+            if map_location.get("provider") in ("gps", "network", "fused"):
+                clean["provider"] = map_location["provider"]
+            if map_location.get("accuracy_m") is not None:
+                clean["accuracy_m"] = _number(map_location["accuracy_m"])
             result["map_location"] = clean
         destination = raw.get("destination")
         if destination is not None:
