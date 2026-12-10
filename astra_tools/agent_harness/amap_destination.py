@@ -25,6 +25,43 @@ def _phone_reader():
     return module
 
 
+def read_walking_plan(route_id, route_version):
+    """Read the phone's saved, start-to-finish plan independently of live progress."""
+    if (not isinstance(route_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", route_id)
+            or not isinstance(route_version, str) or not re.fullmatch(r"[a-f0-9]{64}", route_version)):
+        return None
+    try:
+        reader = _phone_reader()
+        serial = reader.find_serial(os.getenv("ANDROID_SERIAL") or None)
+        record = reader.export_route(serial, route_id)
+        if record.get("route_id") != route_id or record.get("route_version") != route_version:
+            return None
+        # A different route may have been selected since the bridge snapshot.
+        # Check its identity without requiring a usable position or turn reading.
+        current = reader.read_navigation(serial)
+        if (current.get("route_id") != route_id or current.get("route_version") != route_version
+                or not current.get("destination")
+                or current.get("state") not in {"waiting_location", "planning", "navigating", "off_route", "arrived"}):
+            return None
+        walking = record.get("walking")
+        if not isinstance(walking, dict) or not isinstance(walking.get("actions"), list):
+            return None
+        actions = walking["actions"]
+        steps = []
+        for step in actions[:12]:
+            if not isinstance(step, dict):
+                return None
+            steps.append({"instruction": reader._text(step.get("instruction"), 512),
+                          "distance_m": reader._number(step.get("distance_m"))})
+        duration = reader._number(walking.get("duration_s"))
+        minutes, seconds = divmod(round(duration), 60)
+        return {"distance_m": reader._number(walking.get("distance_m")),
+                "duration_s": duration, "duration_text": f"{minutes}分{seconds}秒",
+                "step_count": len(actions), "steps": steps}
+    except (ImportError, OSError, RuntimeError, ValueError, OverflowError):
+        return None
+
+
 def _normalized(text):
     return "".join(unicodedata.normalize("NFKC", text).casefold().split())
 

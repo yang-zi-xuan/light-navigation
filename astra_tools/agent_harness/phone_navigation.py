@@ -176,8 +176,18 @@ def navigation_observation(record, topic, freshness_ms=5000.0):
     return result
 
 
+def _spoken_route_step(navigation):
+    step = {key: navigation[key] for key in (
+        "instruction", "road", "action", "assistant_action", "distance_to_next_turn_m",
+        "remaining_distance_m", "remaining_duration_s", "step_count",
+    ) if navigation.get(key) not in (None, "")}
+    if navigation.get("step_index") is not None:
+        step["step_number"] = int(navigation["step_index"]) + 1
+    return step
+
+
 def spoken_walking_guidance(observation):
-    """Select the current route details from the bridge's validated phone observation."""
+    """Describe the current phone state and explicitly date any previous route step."""
     if not observation or not observation.get("available") or observation.get("state") not in STATES:
         return {"ok": False, "state": "unavailable", "reason": "phone_navigation_unavailable"}
     age = observation.get("age_ms")
@@ -199,14 +209,14 @@ def spoken_walking_guidance(observation):
         if state == "arrived":
             result["state"] = "unconfirmed_arrival"
     if observation.get("navigable") and observation.get("navigation"):
-        nav = observation["navigation"]
-        result["guidance_available"] = True
-        result["guidance"] = {key: nav[key] for key in (
-            "instruction", "road", "action", "assistant_action", "distance_to_next_turn_m",
-            "remaining_distance_m", "remaining_duration_s", "step_count",
-        ) if nav.get(key) not in (None, "")}
-        if nav.get("step_index") is not None:
-            result["guidance"]["step_number"] = int(nav["step_index"]) + 1
+        result.update(guidance_available=True, guidance=_spoken_route_step(observation["navigation"]))
+    elif state in {"waiting_location", "navigating"}:
+        previous = observation.get("last_confirmed_guidance")
+        if previous and previous.get("navigation"):
+            result["last_confirmed_guidance"] = {
+                "age_seconds": round(previous["age_seconds"], 1),
+                **_spoken_route_step(previous["navigation"]),
+            }
     return result
 
 

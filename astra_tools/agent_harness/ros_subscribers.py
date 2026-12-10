@@ -255,6 +255,67 @@ def _encode_bgr_jpeg(image, max_width: int, quality: int) -> tuple[bytes, int, i
     return encoded.tobytes(), width, height
 
 
+def _walking_route_key(observation):
+    destination = observation.get("destination")
+    session = observation.get("session_id")
+    if not session or not destination or observation.get("target_update_status") == "cleared":
+        return None
+    return (session, destination["longitude"], destination["latitude"], destination.get("name"),
+            observation.get("target_request_id"), observation.get("target_waypoints"),
+            observation.get("route_id"), observation.get("route_version"))
+
+
+def _waiting_for_phone_fix(observation):
+    limit = observation["freshness_limit_ms"]
+    phone_age = observation.get("snapshot_age_seconds")
+    if (observation.get("age_ms") is None or observation["age_ms"] > limit
+            or phone_age is None or phone_age * 1000 > limit):
+        return False
+    state, status = observation["state"], observation.get("status")
+    if state == "waiting_location":
+        return (status in ("waiting_location", "") and
+                observation.get("error_code") in ("location_unavailable", ""))
+    if state != "navigating" or observation.get("error_code"):
+        return False
+    if status in ("stale_location", "poor_accuracy"):
+        return True
+    # A fix valid at publication may have aged out since this same message arrived.
+    return status in ("ok", "") and any(
+        age is not None and age * 1000 > limit for age in (
+            observation.get("effective_location_age_seconds"),
+            observation.get("effective_map_location_age_seconds")))
+
+
+def _remember_phone_guidance(record, previous, topic, freshness_ms):
+    observation = navigation_observation(record, topic, freshness_ms)
+    route = _walking_route_key(observation)
+    if route is None:
+        return
+    if observation["navigable"]:
+        fix_time_ns = record["receive_time_ns"] - round(record["payload"]["effective_location_age_seconds"] * 1e9)
+        record["confirmed_guidance"] = (route, fix_time_ns, observation["navigation"])
+        return
+    if not previous or not _waiting_for_phone_fix(observation):
+        return
+    cached = previous.get("confirmed_guidance")
+    since_previous = (record["receive_time_ns"] - previous["receive_time_ns"]) / 1e6
+    old_seq = (previous.get("payload") or {}).get("seq")
+    new_seq = observation.get("seq")
+    if (cached and cached[0] == route and 0 <= since_previous <= freshness_ms
+            and (old_seq is None or new_seq is None or new_seq >= old_seq)):
+        record["confirmed_guidance"] = cached
+
+
+def _phone_route_observation(record, topic, freshness_ms):
+    observation = navigation_observation(record, topic, freshness_ms)
+    cached = record.get("confirmed_guidance") if record else None
+    if cached and not observation["navigable"] and _waiting_for_phone_fix(observation):
+        _, fix_time_ns, navigation = cached
+        observation["last_confirmed_guidance"] = {
+            "navigation": navigation, "age_seconds": max(0.0, (time.monotonic_ns() - fix_time_ns) / 1e9)}
+    return observation
+
+
 class RosSensorNode(Node if ROS_AVAILABLE else object):
     def __init__(self, joystick_topic: str, color_topic: str = "/sensors/realsense/color/image_raw", color_max_width: int = 640, color_jpeg_quality: int = 80, phone_topic: str = "/sensors/phone/image_raw", phone_freshness_ms: float = 2500.0, color_zmq_addr: str = "tcp://127.0.0.1:5558", phone_image_hd_topic: str = "/sensors/phone/image_hd_raw", phone_image_hd_max_width: int = 0, phone_image_hd_jpeg_quality: int = 95, phone_image_hd_freshness_ms: float = 2500.0, phone_gps_topic: str = "/sensors/phone/gps/fix", phone_gps_freshness_ms: float = 5000.0, phone_navigation_topic: str = "/sensors/phone/navigation", phone_navigation_freshness_ms: float = 5000.0, pocket3_image_topic: str = "/sensors/pocket3/image_low_raw", pocket3_image_max_width: int = 0, pocket3_image_jpeg_quality: int = 90, pocket3_image_freshness_ms: float = 2500.0, pocket3_image_hd_topic: str = "/sensors/pocket3/image_hd_raw", pocket3_image_hd_max_width: int = 0, pocket3_image_hd_jpeg_quality: int = 95, pocket3_image_hd_freshness_ms: float = 2500.0, pocket4_image_topic: str = "/sensors/pocket4/image_low_raw", pocket4_image_jpeg_quality: int = 85, pocket4_image_freshness_ms: float = 2500.0, pocket4_image_hd_topic: str = "/sensors/pocket4/image_hd_raw", pocket4_image_hd_jpeg_quality: int = 90, pocket4_image_hd_freshness_ms: float = 3000.0,
                  *, navigation_observation_only=False,
@@ -359,12 +420,14 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
     def _phone_navigation_cb(self, msg):
         record = navigation_record_from_message(msg, self.phone_navigation_topic)
         with self._lock:
+            _remember_phone_guidance(record, self._sensors.get("phone_navigation"),
+                                     self.phone_navigation_topic, self.phone_navigation_freshness_ms)
             self._sensors["phone_navigation"] = record
 
     def phone_navigation(self):
         with self._lock:
             record = self._sensors.get("phone_navigation")
-        return navigation_observation(record, self.phone_navigation_topic, self.phone_navigation_freshness_ms)
+        return _phone_route_observation(record, self.phone_navigation_topic, self.phone_navigation_freshness_ms)
 
     def _store_image(self, sensor_key: str, topic: str, jpeg_attr: str, msg, max_width=None, quality=None):
         now = time.monotonic_ns()
@@ -576,7 +639,7 @@ class RosSensorNode(Node if ROS_AVAILABLE else object):
             pocket4_hd_cached = getattr(self, "_pocket4_hd_jpeg", None) is not None
         data["phone_gps"] = gps_observation(data.get("phone_gps"), self.phone_gps_topic, self.phone_gps_freshness_ms)
         if "phone_navigation" in data:
-            data["phone_navigation"] = navigation_observation(data["phone_navigation"], self.phone_navigation_topic, self.phone_navigation_freshness_ms)
+            data["phone_navigation"] = _phone_route_observation(data["phone_navigation"], self.phone_navigation_topic, self.phone_navigation_freshness_ms)
         zmq_color = None if self._rgb is None else self._rgb.meta()
         current = data.get("realsense_color")
         if zmq_color is not None and (current is None or int(zmq_color["receive_time_ns"]) >= int(current.get("receive_time_ns") or 0)):

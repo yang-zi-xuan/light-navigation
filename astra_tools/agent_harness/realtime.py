@@ -22,7 +22,7 @@ import uuid
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from .amap_destination import set_amap_destination
+from .amap_destination import read_walking_plan, set_amap_destination
 from .codex_runtime import RobotRuntime
 from .codex_tools import NAVIGATION_INSTRUCTION, TOOLS as NAVIGATION_TOOLS
 from .config import RGB_CAMERA_OPERATIONS
@@ -94,7 +94,7 @@ def catalogue(sources, *, waypoints_only=False):
     tools.update(VOICE_TOOLS)
     tools["amap_read_guidance"] = {
         "description": "读取手机高德当前的步行路线状态、目的地、当前路段指引、距下一转向的距离和剩余路程、时间。"
-                       "无需参数。可以在机器人静止和 LightNav 高德开关关闭时查询。",
+                       "已规划路线的全程、预计用时和逐段文字可在没有 GPS 时读取。无需参数。",
         "inputSchema": _schema({}),
     }
     tools["navigation_observe"] = {
@@ -164,8 +164,12 @@ def create_session(tools, voice, *, waypoints_only=False, video_source=None):
         )
     if "amap_read_guidance" in tools:
         instructions += ("询问手机高德步行路线、下一步怎么走或还剩多远时，用 amap_read_guidance 读取当前指引。"
-                         "这类询问只需读取。按回执说明等待定位、路线空闲或数据过期；"
-                         "guidance_available 为真时，按当前路段和距离回答。")
+                         "这类询问只需读取。询问能否读取或整条路线时，直接报告手机已给出的目的地和"
+                         "planned_route 中的全程、duration_text 或分段文字。已读到路线就明确告诉用户可以读取。"
+                         "只问路线时直接介绍路线，询问实时进度时再解释定位状态。"
+                         "guidance_available 仅表示有实时路段进度；为真时可依此报告当前步骤和剩余距离。"
+                         "询问当前进度时，如只有 last_confirmed_guidance，说清其距今时间。"
+                         "若只有规划路线，可说明路线的第一步和总长，当前走到哪一步尚未确认。")
     instructions += ("客户端会按用户明确的语音命令切换持续视频来源。"
                      "可用 navigation_status 核对当前来源。navigation_observe 只取单张图片。")
     if "insta360_video" in tools:
@@ -488,7 +492,15 @@ class Session:
         if not snapshot.get("ok"):
             return {"ok": False, "state": "unavailable", "reason": snapshot.get("error")
                     or snapshot.get("reason") or "bridge_unavailable"}
-        return spoken_walking_guidance(snapshot["sensors"].get("phone_navigation"))
+        phone = snapshot["sensors"].get("phone_navigation")
+        result = spoken_walking_guidance(phone)
+        if not result.get("ok") or result["state"] in {"idle", "stopped"}:
+            return result
+        if phone.get("route_id") and phone.get("route_version"):
+            plan = await asyncio.to_thread(read_walking_plan, phone["route_id"], phone["route_version"])
+            if plan:
+                result["planned_route"] = plan
+        return result
 
     def _block_motion(self):
         self.motion_enabled = False

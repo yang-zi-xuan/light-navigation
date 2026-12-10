@@ -84,3 +84,38 @@ class AmapDestinationTests(unittest.TestCase):
         with patch.object(amap, "_dialog", side_effect=[(points, (1, 2, 3, 8)), (points, (1, 2, 3, 8))]):
             merged = amap._all_choices(reader, "phone", (points[:1], (1, 2, 3, 8)))
         self.assertEqual(merged, points)
+
+    def test_read_saved_plan_without_live_guidance(self):
+        version = "a" * 64
+        reader = amap._phone_reader()
+        active = {"state": "waiting_location", "destination": {"name": "图书馆"},
+                  "route_id": "route", "route_version": version, "navigation": None}
+        action = {"instruction": "向北步行", "distance_m": 30}
+        saved = {"route_id": "route", "route_version": version, "walking": {
+            "actions": [action] * 15, "distance_m": 450, "duration_s": 340, "path": [[120, 30]]}}
+        with patch.object(amap, "_phone_reader", return_value=reader), \
+                patch.dict(amap.os.environ, {"ANDROID_SERIAL": "phone"}), \
+                patch.object(reader, "find_serial", return_value="phone") as select, \
+                patch.object(reader, "export_route", return_value=saved) as export, \
+                patch.object(reader, "read_navigation", return_value=active):
+            plan = amap.read_walking_plan("route", version)
+            self.assertEqual(plan, {"distance_m": 450, "duration_s": 340, "duration_text": "5分40秒", "step_count": 15,
+                                    "steps": [action] * 12})
+            select.assert_called_once_with("phone")
+            export.assert_called_once_with("phone", "route")
+            active["route_id"] = "new_route"
+            self.assertIsNone(amap.read_walking_plan("route", version))
+            active["route_id"] = "route"
+            active["state"] = "stopped"
+            self.assertIsNone(amap.read_walking_plan("route", version))
+            active["state"] = "waiting_location"
+            saved["route_version"] = "b" * 64
+            self.assertIsNone(amap.read_walking_plan("route", version))
+            export.side_effect = reader.NavigationError("disconnected")
+            self.assertIsNone(amap.read_walking_plan("route", version))
+
+    def test_unbound_destination_does_not_read_saved_routes(self):
+        with patch.object(amap, "_phone_reader", side_effect=AssertionError):
+            self.assertIsNone(amap.read_walking_plan(None, None))
+            self.assertIsNone(amap.read_walking_plan("../route", "a" * 64))
+            self.assertIsNone(amap.read_walking_plan("route", "unknown"))

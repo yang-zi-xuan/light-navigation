@@ -358,6 +358,47 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
                                       "distance_to_next_turn_m": 0, "remaining_distance_m": 120}})
         self.assertEqual(self.runtime.submitted, [])
 
+    async def test_voice_reads_planned_route_without_location_or_prior_fix(self):
+        phone = {"available": True, "age_ms": 12, "snapshot_age_seconds": .1,
+                 "freshness_limit_ms": 5000, "state": "waiting_location", "ok": False,
+                 "destination": {"name": "图书馆"}, "route_id": "r1", "route_version": "a" * 64}
+        read_plan = "agent_harness.realtime.read_walking_plan"
+        plan = {"distance_m": 303, "duration_s": 242, "step_count": 4,
+                "steps": [{"instruction": "向南步行45米右转"}]}
+        response = {"ok": True, "sensors": {"phone_navigation": phone}}
+        with patch.object(self.runtime, "rpc", new=AsyncMock(return_value=response)), patch(read_plan, return_value=plan) as read:
+            self.socket.call("amap-indoor", "amap_read_guidance")
+            result = await self.socket.result("amap-indoor")
+            read.assert_called_once_with("r1", "a" * 64)
+            self.assertEqual(result["planned_route"], plan)
+            self.assertEqual(result["destination"], "图书馆")
+            self.assertFalse(result["guidance_available"])
+            self.assertNotIn("last_confirmed_guidance", result)
+            self.assertNotIn("guidance", result)
+            phone.pop("route_id")
+            self.assertNotIn("planned_route", await self.session.read_amap_guidance())
+            read.assert_called_once()
+            self.assertEqual(self.runtime.submitted, [])
+
+    async def test_voice_marks_previous_steps_with_age_only_during_location_gaps(self):
+        phone = {"available": True, "age_ms": 20, "snapshot_age_seconds": .2,
+                 "freshness_limit_ms": 5000, "destination": {"name": "图书馆"},
+                 "last_confirmed_guidance": {"age_seconds": 16.73, "navigation": {
+                     "instruction": "沿路向南右转", "remaining_distance_m": 230, "step_index": 0,
+                     "next_waypoint": {"longitude": 117.0}}}}
+        for state in ("waiting_location", "navigating", "idle", "stopped", "planning", "arrived"):
+            snapshot = {"ok": True, "sensors": {"phone_navigation": {**phone, "state": state}}}
+            with self.subTest(state=state), patch.object(self.runtime, "rpc", new=AsyncMock(return_value=snapshot)):
+                result = await self.session.read_amap_guidance()
+                self.assertFalse(result["guidance_available"])
+                self.assertNotIn("guidance", result)
+                if state in {"waiting_location", "navigating"}:
+                    self.assertEqual(result["last_confirmed_guidance"], {
+                        "age_seconds": 16.7, "instruction": "沿路向南右转",
+                        "remaining_distance_m": 230, "step_number": 1})
+                else:
+                    self.assertNotIn("last_confirmed_guidance", result)
+
     async def test_walking_guidance_reports_waits_and_drops_stale_steps(self):
         base = {"available": True, "freshness_limit_ms": 5000, "age_ms": 12,
                 "snapshot_age_seconds": .1, "navigation": {"instruction": "上次的路段"}}
