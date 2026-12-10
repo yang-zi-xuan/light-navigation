@@ -4,20 +4,20 @@ package org.robotworkspace.phonegps;
 final class WalkingRouteHandoff {
     enum Decision { WAIT, KEEP, SWITCH, REPLAN }
     private final WalkingRouteMatch.Evidence evidence = new WalkingRouteMatch.Evidence(3, 6000);
-    private final long lastFixAtOffer;
     private long lastFix;
-    private final double initialOldArc, initialNewArc;
+    private final double initialOldArc, initialNewArc, entryLength;
 
-    WalkingRouteHandoff(long offeredFixMs, double oldArc, double newArc) {
-        lastFix = lastFixAtOffer = offeredFixMs;
+    WalkingRouteHandoff(long offeredFixMs, double oldArc, double newArc, double entryLength) {
+        lastFix = offeredFixMs;
+        this.entryLength = entryLength;
         initialOldArc = oldArc;
         initialNewArc = newArc;
     }
 
     Decision compare(long fixMs, double accuracy, double committedArc, double oldArc, double oldOffset,
-                     double newArc, double newOffset, double distanceFromPlanOrigin) {
+                     double newArc, double newOffset, double distanceFromPlanOrigin, double entryDistance) {
         // The fix which produced the candidate and duplicates do not demonstrate a better fit.
-        if (fixMs <= lastFixAtOffer || fixMs <= lastFix) return Decision.WAIT;
+        if (fixMs <= lastFix) return Decision.WAIT;
         lastFix = fixMs;
         double tolerance = Math.max(25, 1.5 * accuracy);
         double margin = WalkingRouteMatch.uncertaintyMargin(accuracy);
@@ -31,8 +31,13 @@ final class WalkingRouteHandoff {
         // route supplies directional evidence. No compass or robot-body heading is required.
         boolean reverseTravel = behind && newArc - initialNewArc >= separation
                 && oldArc <= initialOldArc + separation * 0.5;
+        // AMap sometimes snaps the start of a walking route onto a road some distance away.
+        // A fix near the requested origin or its finite connector can validate an entry before
+        // reaching the road, provided that the entry is distinctly closer than the old route.
+        boolean betterEntry = oldFar && !newNear && oldOffset - entryDistance >= Math.max(10, 1.5 * accuracy)
+                && onEntryConnector(distanceFromPlanOrigin, entryDistance, separation);
         Decision vote;
-        if (newNear && ((oldFar && oldOffset - newOffset >= separation) || reverseTravel)) {
+        if (betterEntry || (newNear && ((oldFar && oldOffset - newOffset >= separation) || reverseTravel))) {
             vote = Decision.SWITCH;
         } else if (!behind && oldOffset <= tolerance && (!newNear || oldOffset <= newOffset + separation)) {
             vote = Decision.KEEP;
@@ -44,5 +49,14 @@ final class WalkingRouteHandoff {
             return Decision.WAIT;
         }
         return evidence.observe(vote.ordinal(), fixMs) ? vote : Decision.WAIT;
+    }
+
+    private boolean onEntryConnector(double fromOrigin, double toEntry, double uncertainty) {
+        if (entryLength <= 0 || Double.isNaN(toEntry) || Double.isInfinite(toEntry)) return false;
+        if (fromOrigin <= uncertainty || toEntry <= uncertainty) return true;
+        // Along-track and cross-track distances to the finite origin-to-entry segment.
+        double along = (fromOrigin * fromOrigin + entryLength * entryLength - toEntry * toEntry) / (2 * entryLength);
+        return along >= 0 && along <= entryLength
+                && fromOrigin * fromOrigin - along * along <= uncertainty * uncertainty;
     }
 }

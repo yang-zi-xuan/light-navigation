@@ -603,7 +603,8 @@ public final class NavigationActivity extends Activity {
                                         planned.locate(converted).offRoute, routeTolerance(fix));
                                 if (automaticReplan) {
                                     offer.handoff = new WalkingRouteHandoff(convertedSample.getElapsedRealtimeNanos() / 1000000L,
-                                            route.locate(mapped).arc, planned.locate(mapped).arc);
+                                            route.locate(mapped).arc, planned.locate(mapped).arc,
+                                            planned.approach == null ? 0 : RouteModel.distance(converted, planned.startPoint()));
                                     pendingRoute = offer;
                                     needReplan = false;
                                 } else {
@@ -656,7 +657,7 @@ public final class NavigationActivity extends Activity {
         RouteModel.Progress candidate = offer.model.locate(mapPoint);
         WalkingRouteHandoff.Decision decision = offer.handoff.compare(fixMs, mapFix.getAccuracy(),
                 route.match.arc, current.arc, current.offRoute, candidate.arc, candidate.offRoute,
-                RouteModel.distance(mapPoint, offer.origin));
+                RouteModel.distance(mapPoint, offer.origin), RouteModel.distance(mapPoint, offer.model.startPoint()));
         if (decision == WalkingRouteHandoff.Decision.SWITCH) {
             commitRoute(offer);
             return true;
