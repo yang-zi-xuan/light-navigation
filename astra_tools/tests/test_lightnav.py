@@ -102,6 +102,27 @@ class NativeTests(unittest.TestCase):
         self.assertTrue(all(r["data"]["instruction"] == "full route" for r in requests[2:]))
         connection.close.assert_called_once()
 
+    def test_negotiated_binary_frame_preserves_unicode_and_jpeg(self):
+        ws = Mock()
+        ws.recv.side_effect = [json.dumps({"action": a, "data": d}) for a, d in (
+            ("login", {"rc": 0, "horizon": 10, "waypoint_dt_s": .1, "task": "vlnce",
+                       "image_transport": "binary_jpeg_v1"}),
+            ("reset", {"rc": 0}),
+            ("next", {"rc": 0, "seq": 1, "actions": {"actions": [[0, 0, 0]] * 10},
+                      "waypoint_dt_s": .1, "stop": False}))]
+        jpeg = bytes(range(256))
+        with patch("socket.create_connection") as open_socket:
+            open_socket.return_value.getpeername.return_value = ("127.0.0.1", 18150)
+            with LightNavSession(connector=Mock(return_value=ws)) as session:
+                result = session.predict("沿步道前行", 1, jpeg)
+        packet = ws.send.call_args.args[0]
+        header_end = 4 + int.from_bytes(packet[:4], "big")
+        self.assertEqual(json.loads(packet[4:header_end]), {
+            "action": "next", "data": {"seq": 1, "instruction": "沿步道前行"}})
+        self.assertEqual(packet[header_end:], jpeg)
+        self.assertEqual(result.response_metadata["image_transport"], "binary_jpeg_v1")
+        self.assertEqual(result.response_metadata["request_bytes"], len(packet))
+
     def test_setup_rejects_bad_login_or_reset_and_closes_the_connection(self):
         login = {"action": "login", "data": {"rc": 0, "task": "vlnce", "horizon": 10, "waypoint_dt_s": .1}}
         reset = {"action": "reset", "data": {"rc": 0}}

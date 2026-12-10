@@ -74,6 +74,7 @@ class LightNavSession:
         self.interrupted = threading.Event()
         self.horizon = None
         self.waypoint_dt_s = None
+        self.binary_images = False
 
     def _tls_options(self):
         # Only use the site's credentials for the exact WSS URL they accompany.
@@ -126,6 +127,7 @@ class LightNavSession:
             self._send("login", {"clientId": "astra-navigation"})
             self._send("reset", {"camera": self.camera})
             login = self._receive("login")
+            self.binary_images = login.get("image_transport") == "binary_jpeg_v1"
             self.horizon = login.get("horizon")
             self.waypoint_dt_s = login.get("waypoint_dt_s")
             if (login.get("task") != "vlnce" or self.horizon != HORIZON or
@@ -140,10 +142,26 @@ class LightNavSession:
                 sock.close()
             raise
 
-    def _send(self, action, data):
+    def _send(self, action, data, jpeg=None):
         if self.interrupted.is_set():
             raise InterruptedError("LightNav episode invalidated")
-        self.connection.send(json.dumps({"action": action, "data": data}, ensure_ascii=False, separators=(",", ":")))
+        if jpeg is not None:
+            if self.binary_images:
+                header = json.dumps({"action": action, "data": data}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                size = 4 + len(header) + len(jpeg)
+                if size > MAX_REQUEST_BYTES:
+                    raise ModelReplyError("LightNav image too large")
+                self.connection.send(len(header).to_bytes(4, "big") + header + jpeg)
+                return size
+            if len(jpeg) * 4 // 3 + 8192 > MAX_REQUEST_BYTES:
+                raise ModelReplyError("LightNav image too large")
+            data = {**data, "image": base64.b64encode(jpeg).decode("ascii")}
+        message = json.dumps({"action": action, "data": data}, ensure_ascii=False, separators=(",", ":"))
+        payload = message.encode("utf-8")
+        if len(payload) > MAX_REQUEST_BYTES:
+            raise ModelReplyError("LightNav message too large")
+        self.connection.send(message)
+        return len(payload)
 
     def _receive(self, action, seq=None):
         raw = self.connection.recv(timeout=self.timeout)
@@ -164,10 +182,7 @@ class LightNavSession:
         return response
 
     def predict(self, instruction, seq, jpeg):
-        if len(jpeg) * 4 // 3 + 8192 > MAX_REQUEST_BYTES:
-            raise ModelReplyError("LightNav image too large")
-        self._send("next", {"seq": seq, "instruction": instruction,
-                            "image": base64.b64encode(jpeg).decode("ascii")})
+        request_size = self._send("next", {"seq": seq, "instruction": instruction}, jpeg)
         response = self._receive("next", seq)
         if type(response.get("seq")) is not int or response["seq"] != seq:
             raise RuntimeError("LightNav reply sequence mismatch")
@@ -179,7 +194,8 @@ class LightNavSession:
                 or not _finite(dt) or dt <= 0 or type(response.get("stop")) is not bool):
             raise ModelReplyError("invalid LightNav waypoint prediction")
         metadata = {key: response.get(key) for key in ("seq", "latency_ms", "pointing", "visible")}
-        metadata["step"] = actions.get("step")
+        metadata.update(step=actions.get("step"), image_transport="binary_jpeg_v1" if self.binary_images else "base64_json",
+                        jpeg_bytes=len(jpeg), request_bytes=request_size)
         return Prediction(tuple(Pose2D(*row) for row in rows), dt, response["stop"], metadata)
 
     def close(self):
