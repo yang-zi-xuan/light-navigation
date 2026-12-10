@@ -94,6 +94,31 @@ class LightNavConsoleTests(unittest.IsolatedAsyncioTestCase):
                                  states)
             self.assertEqual(bridge.submissions, 0)
 
+    async def test_amap_model_stop_waits_for_arrival_and_announces_tracking_once(self):
+        messages = []
+        notices = TaskNotices(None, messages.append)
+        try:
+            notices.track("route", "去图书馆")
+            for reason in ("waiting_heading", "waiting_location", "target_mismatch", "amap_model_stop",
+                           "stale", "amap_model_stop"):
+                notices.observe("route", dict(ok=True, request_id="route", state="waiting_amap", reason=reason))
+            self.assertEqual(len(messages), 2)
+            self.assertIn("等待手机更新机身朝向", messages[0])
+            self.assertIn("执行器已确认停止。高德尚未确认到达", messages[1])
+            self.assertIn("route", notices.pending)
+            for state in ("waiting_frame", "tracking", "tracking"):
+                notices.observe("route", dict(ok=True, request_id="route", state=state))
+            self.assertEqual(len(messages), 3)
+            self.assertIn("已接入新轨迹", messages[-1])
+            notices.observe("route", dict(ok=True, request_id="route", state="completed", reason="amap_arrived"))
+            self.assertIn("高德已确认到达目的地，执行器已确认停止", messages[-1])
+            self.assertNotIn("route", notices.pending)
+            notices.track("preview", "去图书馆", preview=True)
+            notices.observe("preview", dict(ok=True, request_id="preview", state="completed", reason="amap_arrived"))
+            self.assertIn("高德已确认到达目的地，航点预览已完成", messages[-1])
+        finally:
+            await notices.close()
+
     async def test_localization_wait_announces_resume_only_after_tracking(self):
         messages = []
         notices = TaskNotices(None, messages.append)

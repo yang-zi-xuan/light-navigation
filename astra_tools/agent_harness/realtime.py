@@ -127,10 +127,14 @@ def catalogue(sources, *, waypoints_only=False):
     tools["netnav_submit"] = {
         "description": ("使用 Insta360 全景视频帧持续预览 LightNav 航点。" if waypoints_only
                         else "使用 Insta360 全景视频帧持续执行完整导航任务，返回请求 ID。")
-                       + "可同时向手机高德下发步行目的地。回执中的 phone_navigation 表示手机处理结果，"
+                       + "明确的行走、出发、跟随或更换目标指令应在本轮直接提交一次。"
+                         "可以同时设置手机步行目的地和 LightNav 的高德指引。phone_navigation 表示手机处理结果，"
                          "accepted 表示 LightNav 是否受理任务。",
         "inputSchema": _schema({
             "instruction": NAVIGATION_INSTRUCTION,
+            "use_amap": {"type": "boolean",
+                         "description": "本次起持续开启或关闭高德步行指引。沿手机当前路线走填 true；明确只用视觉填 false。"
+                                        "设置 destination 时默认 true；两个参数都省略时沿用当前配置。"},
             "destination": {"type": "string", "minLength": 1, "maxLength": 1300,
                             "description": "可选。用户指定的地名（最多200字），保留校区、分店和出入口。"
                                            "用户选定同名地点后，原样填入相应的 candidates 条目。纯视觉任务省略。"},
@@ -163,17 +167,24 @@ def create_session(tools, voice, *, waypoints_only=False, video_source=None):
         instructions = "你通过 G1 的麦克风、扬声器和摄像头与用户通话。这是无电机输出的音视频测试会话。"
     else:
         instructions += (
-            "用户要去有名称的地点或地址时，一次调用 netnav_submit。instruction 保留用户的完整导航任务，"
-            "destination 填用户指定的地图目的地，保留校区、分店、入口等限定，不推测坐标。"
-            "室内视觉目标、相对移动或用户要求只用视觉时，只填 instruction。"
+            "用户明确命令行走、出发、跟随或改去另一个目标时，立即在本轮调用一次 netnav_submit，再答复。"
+            "说“走”“出发”时沿用用户最近待执行的目标；没有待执行目标时，提交向前走。目标明确就直接提交，无需再请用户确认或重复。"
+            "用户换目标时直接提交新目标接替；同一目标已在执行时沿用已有请求。明确要求停下时调用 navigation_stop。"
+            "仅询问、假设、转述或否定行走时不提交。只有收到 accepted=true 和 request_id 才报告已受理；"
+            "受理回执只代表已提交，不能据此声称机器人已经迈步或到达。失败时告知原因。"
+            "instruction 保留用户的完整导航任务。要去有名称的地点或地址时，destination 填地点全名，保留校区、分店、入口。"
+            "明确沿手机上已经选好的路线走时省略 destination 并填 use_amap=true。"
+            "要求只用视觉行走时填 use_amap=false；普通相对运动省略 destination 和 use_amap。"
             "根据 phone_navigation 和 LightNav 的各自回执说明进度。目的地有歧义时请用户补充地点，"
             "手机状态 waiting_location 表示等待定位，planning 表示正在规划，navigating 表示步行引导已启动。"
         )
     if "amap_guidance_switch" in tools:
         instructions += ("用户要求 LightNav 使用高德或关闭高德辅助时，调用 amap_guidance_switch，"
                          "operation 分别填 on 或 off；问目前是否开启时填 status。按 amap_guidance_enabled 回答开或关。"
-                         "开启表示允许附加有效路段指引。仅当手机提供有效指引时，该轮才会附加高德文字。"
-                         "只切换开关时只调用这个工具；用户同时要求导航时，先确认开关回执，再提交导航任务。")
+                         "查询开没开必须实际读 status。手机已规划路线、已选好目的地或能读到指引，都不足以断定 LightNav 开关开启。"
+                         "开启表示允许附加有效路段；要说明某一轮实际采用了高德，需要该轮的采用记录。"
+                         "导航受理回执若含 amap_guidance_enabled，以返回值报告开关状态。"
+                         "只切换开关时只调用这个工具；同时要求行走时，在一次 netnav_submit 里用 use_amap 指明开关。")
     if "amap_read_guidance" in tools:
         instructions += ("询问手机高德步行路线、下一步怎么走或还剩多远时，用 amap_read_guidance 读取当前指引。"
                          "这类询问只需读取。询问能否读取或整条路线时，直接报告手机已给出的目的地和"
@@ -504,10 +515,13 @@ class Session:
     async def status(self):
         return {**await self.runtime.status(), "active_video_source": self.source}
 
-    async def switch_amap_guidance(self, operation):
+    async def switch_amap_guidance(self, operation, *, epoch=None):
         async with self.amap_switch_lock:
             try:
-                state = await asyncio.to_thread(amap_switch.configure, operation)
+                if epoch is not None and not self._can_submit(epoch):
+                    return _error("awaiting_user_instruction")
+                # The check and the local atomic flag change belong to the same speech turn.
+                state = amap_switch.configure(operation)
             except OSError:
                 return _error("amap_switch_unavailable")
         return {"ok": True, **state}
@@ -580,7 +594,7 @@ class Session:
     def _can_submit(self, epoch):
         return not self.closing and self.motion_enabled and epoch == self.motion_epoch
 
-    async def submit(self, instruction, destination=None, *, call_id, epoch):
+    async def submit(self, instruction, destination=None, use_amap=None, *, call_id, epoch):
         selected = {}
         phone_result = {}
         if destination is not None:
@@ -602,10 +616,31 @@ class Session:
                     selected["amap_target_request_id"] = target_id
                     self.announce(f"手机已接收高德目的地 · {phone.get('destination') or destination}"
                                   f"（{phone.get('state') or '状态待确认'}）")
+                    if use_amap is None:
+                        use_amap = True
+        elif use_amap and self._can_submit(epoch):
+            snapshot = await self.runtime.rpc({"op": "snapshot"}, timeout_ms=1500)
+            route = snapshot.get("sensors", {}).get("phone_navigation") or {}
+            info = spoken_walking_guidance(route)
+            if (not info.get("ok") or route.get("snapshot_age_seconds") is None
+                    or not route.get("target_request_id") or not route.get("destination")
+                    or route.get("target_update_status") == "cleared"
+                    or route.get("state") not in {"waiting_location", "planning", "navigating", "off_route", "arrived"}):
+                message = "手机尚未确认当前步行目的地，请指定目的地或先在手机上选好路线。"
+                self.announce(f"导航提交失败 · {message}")
+                return _error("amap_current_target_unavailable", accepted=False, message=message)
+            selected["amap_target_request_id"] = route["target_request_id"]
         if not self._can_submit(epoch):
             message = "这次提交已失效，请等待用户给出新的导航指令。"
             self.announce(f"导航提交失败 · {message} · {instruction}")
             return _error("awaiting_user_instruction", accepted=False, message=message, **phone_result)
+        if use_amap is not None:
+            state = await self.switch_amap_guidance("on" if use_amap else "off", epoch=epoch)
+            if not state.get("ok") or state.get("amap_guidance_enabled") is not use_amap:
+                reason = state.get("error") or "amap_switch_unconfirmed"
+                self.announce(with_reason("导航提交失败", reason))
+                return _error(reason, accepted=False, **phone_result)
+            phone_result["amap_guidance_enabled"] = use_amap
         try:
             reply = await self.runtime.netnav_submit(instruction, call_id=call_id, preview=self.waypoints_only, **selected)
         except Exception:
@@ -631,10 +666,11 @@ class Session:
             if not isinstance(arguments, str) or len(arguments) > 16_384:
                 return _error("invalid_arguments")
             args = _json(arguments)
-            if name in _VIDEO_TOOLS and isinstance(args, dict):
-                enabled = args.get("enabled")
-                if isinstance(enabled, str) and enabled.casefold() in ("true", "false"):
-                    args["enabled"] = enabled.casefold() == "true"
+            if isinstance(args, dict) and (name in _VIDEO_TOOLS or name == "netnav_submit"):
+                boolean_field = "use_amap" if name == "netnav_submit" else "enabled"
+                value = args.get(boolean_field)
+                if isinstance(value, str) and value.casefold() in ("true", "false"):
+                    args[boolean_field] = value.casefold() == "true"
             self.validators[name].validate(args)
             if any(isinstance(value, str) and not value.strip() for value in args.values()):
                 return _error("invalid_arguments")

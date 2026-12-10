@@ -311,7 +311,18 @@ class Pocket3RealtimeTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(task, timeout=1)
 
 
+def isolated_amap_config(case):
+    directory = tempfile.TemporaryDirectory()
+    case.addCleanup(directory.cleanup)
+    environment = patch.dict(os.environ, {"XDG_CONFIG_HOME": directory.name})
+    environment.start()
+    case.addCleanup(environment.stop)
+
+
 class WaypointsOnlyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        isolated_amap_config(self)
+
     async def test_voice_preview_can_only_submit_an_instruction(self):
         runtime=Runtime()
         session=Session(Socket(),runtime,Audio(),Video(),sources=("phone","pocket3"),waypoints_only=True)
@@ -344,6 +355,9 @@ class WaypointsOnlyTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RealtimeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        isolated_amap_config(self)
+
     async def test_voice_controls_operator_amap_flag_without_submitting_a_goal(self):
         with tempfile.TemporaryDirectory() as config, patch.dict(os.environ, {"XDG_CONFIG_HOME": config}):
             for index, (operation, expected) in enumerate([
@@ -490,7 +504,7 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(handshake["session"]["model"], "1.3.0.0")
         self.assertEqual(handshake["extension"]["video"]["frame_rate"], 2)
         navigation_tool = next(tool for tool in handshake["session"]["tools"] if tool["name"] == "netnav_submit")
-        self.assertEqual(set(navigation_tool["parameters"]["properties"]), {"instruction", "destination"})
+        self.assertEqual(set(navigation_tool["parameters"]["properties"]), {"instruction", "destination", "use_amap"})
         self.assertEqual(navigation_tool["parameters"]["required"], ["instruction"])
 
     async def close_session(self, task):
@@ -544,9 +558,35 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         target_id = result["phone_navigation"]["target_request_id"]
         set_target.assert_called_once_with(place, request_id=target_id)
         self.assertTrue(result["accepted"])
+        self.assertTrue(result["amap_guidance_enabled"])
+        self.assertTrue(amap_switch.enabled())
         self.assertEqual(result["phone_navigation"]["state"], "waiting_location")
         self.assertEqual(self.runtime.submitted, [(task, {
             "preview": False, "call_id": "both", "amap_target_request_id": target_id})])
+
+    async def test_existing_amap_route_binds_target_while_gps_waits(self):
+        self.socket.transcribe("start", "按手机上的路线走")
+        phone = {"available": True, "age_ms": 12, "snapshot_age_seconds": .3, "freshness_limit_ms": 5000,
+                 "state": "waiting_location", "target_request_id": "map-target", "destination": {"name": "图书馆"}}
+        with patch.object(self.runtime, "rpc", new=AsyncMock(return_value={"ok": True, "sensors": {"phone_navigation": phone}})):
+            self.socket.call("guide", "netnav_submit", instruction="按手机上的路线走", use_amap="True")
+            result = await self.socket.result("guide")
+        self.assertTrue(result["accepted"] and result["amap_guidance_enabled"])
+        self.assertEqual(self.runtime.submitted[-1][1]["amap_target_request_id"], "map-target")
+        self.socket.call("visual", "netnav_submit", instruction="这次只看图向前走", use_amap=False)
+        self.assertFalse((await self.socket.result("visual"))["amap_guidance_enabled"])
+        self.assertFalse(amap_switch.enabled())
+
+    async def test_missing_or_stale_saved_route_does_not_submit_or_change_switch(self):
+        self.socket.transcribe("start", "沿已经选好的高德路线走")
+        phone = {"available": True, "age_ms": 6000, "snapshot_age_seconds": .3, "freshness_limit_ms": 5000,
+                 "state": "waiting_location", "target_request_id": "previous", "destination": {"name": "图书馆"}}
+        for i, item in enumerate((None,phone)):
+            with patch.object(self.runtime, "rpc", new=AsyncMock(return_value={"ok": True, "sensors": {"phone_navigation": item}})):
+                self.socket.call(str(i), "netnav_submit", instruction="沿已经选好的高德路线走", use_amap=True)
+                self.assertEqual((await self.socket.result(str(i)))["error"], "amap_current_target_unavailable")
+        self.assertFalse(amap_switch.enabled())
+        self.assertFalse(self.runtime.submitted)
 
     async def test_ambiguous_phone_destination_or_wrong_receipt_never_launches_lightnav(self):
         self.socket.transcribe("turn", "请带我去图书馆")
@@ -561,6 +601,7 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
             rejected = await self.socket.result("wrong")
             self.assertEqual(rejected["error"], "phone_target_unconfirmed")
         self.assertFalse(self.runtime.submitted)
+        self.assertFalse(amap_switch.enabled())
 
     async def test_lightnav_failure_preserves_confirmed_phone_destination(self):
         def phone(place, *, request_id):
@@ -599,6 +640,7 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error"], "awaiting_user_instruction")
         self.assertTrue(result["phone_navigation"]["ok"])
         self.assertFalse(self.runtime.submitted)
+        self.assertFalse(amap_switch.enabled())
 
     async def test_navigation_displays_wait_recovery_and_failure_while_voice_stays_live(self):
         request_id = "voice-nav-1"

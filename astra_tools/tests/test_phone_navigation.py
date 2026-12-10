@@ -53,8 +53,10 @@ class PhoneNavigationTests(unittest.TestCase):
             return navigation_observation(record(payload), TOPIC)
         instruction, guidance = instruction_with_amap("去门口", True, current)
         self.assertEqual(instruction, "去门口\n高德步行导航当前路段：向前行走后右转（距本路段终点约 25 米）")
+        self.assertAlmostEqual(guidance.pop("location_age_s"), .2, delta=.05)
         self.assertEqual(guidance, dict(enabled=True, applied=True, state="navigating",
-                                       source="amap_web_walking", step_index=0))
+                                       source="amap_web_walking", step_index=0, step_count=3,
+                                       remaining_distance_m=125, distance_to_next_turn_m=25))
         payload["navigation"].update(instruction="", action="左转", assistant_action="上台阶",
                                      distance_to_next_turn_m=None, step_index=1)
         instruction, guidance = instruction_with_amap("去门口", True, current)
@@ -120,6 +122,63 @@ class PhoneNavigationTests(unittest.TestCase):
                 self.assertEqual(text, "去门口")
                 self.assertEqual(guidance["state"], "target_mismatch")
 
+    def test_only_fresh_confirmed_arrival_of_bound_destination_can_finish(self):
+        for target, age, ok, state in [
+                ("new", .1, True, "arrived"), ("old", .1, True, "target_mismatch"),
+                (None, .1, True, "target_mismatch"), ("new", 6, True, "unconfirmed_arrival"),
+                ("new", .1, False, "unconfirmed_arrival")]:
+            with self.subTest(target=target, age=age, ok=ok):
+                phone = dict(snapshot(), state="arrived", target_request_id=target,
+                             effective_location_age_seconds=age, ok=ok, navigable=False)
+                text, meta = instruction_with_amap(
+                    "去图书馆", True, lambda: navigation_observation(record(phone), TOPIC), "new")
+                self.assertEqual(text, "去图书馆")
+                self.assertEqual(meta["state"], state)
+                self.assertFalse(meta["applied"])
+                self.assertEqual(meta.get("arrival_confirmed", False), state == "arrived")
+
+    def test_bound_cardinal_step_waits_for_valid_heading_and_keeps_the_turn_at_the_junction(self):
+        phone = dict(snapshot(), target_request_id="library")
+        phone["navigation"]["instruction"] = "向西步行68米右转"
+        compass = dict(axis="rear_camera", heading_deg=90, reference="true_north", age_seconds=.2, accuracy=3)
+        current = lambda: navigation_observation(record(phone), TOPIC)
+        for data, heading_status in [
+                (None, "unavailable"), (dict(compass, age_seconds=4), "stale"),
+                (dict(compass, reference="magnetic_north"), "magnetic_north_only")]:
+            with self.subTest(heading_status=heading_status):
+                phone["compass"] = data
+                text, meta = instruction_with_amap("去图书馆", True, current, "library")
+                self.assertEqual(text, "去图书馆")
+                self.assertEqual(meta["state"], "waiting_heading")
+                self.assertEqual(meta["heading_status"], heading_status)
+                self.assertFalse(meta["applied"])
+                self.assertEqual(meta["map_bearing_deg"], 270)
+        phone["compass"] = compass
+        text, meta = instruction_with_amap("去图书馆", True, current, "library")
+        self.assertEqual(text, "掉头，再向前步行25米，在路口右转。\n总任务：去图书馆")
+        self.assertEqual(meta["map_instruction"], "向西步行68米右转")
+        self.assertTrue(meta["applied"])
+        phone["navigation"]["instruction"] = "穿过人行横道后左转"
+        phone["compass"] = None
+        self.assertTrue(instruction_with_amap("去图书馆", True, current, "library")[1]["applied"])
+
+    def test_bound_task_puts_immediate_signed_turn_first_and_keeps_road_and_user_constraints(self):
+        phone = dict(snapshot(), target_request_id="library")
+        phone["compass"] = {"axis": "rear_camera", "heading_deg": 138, "age_seconds": .2,
+                            "reference": "true_north", "accuracy": 3}
+        phone["navigation"].update(instruction="沿西湖路向西步行125米右转", distance_to_next_turn_m=75)
+        task = "沿步道到图书馆，并一直留在人行道上"
+        read = lambda: navigation_observation(record(phone), TOPIC)
+        text, meta = instruction_with_amap(task, True, read, "library")
+        self.assertEqual(text, "向右转约132度，再沿西湖路向前步行75米，在路口右转。\n总任务：" + task)
+        self.assertEqual(meta["turn_deg_clockwise"], 132)
+        phone["compass"]["heading_deg"] = 310
+        text, _ = instruction_with_amap(task, True, read, "library")
+        self.assertTrue(text.startswith("向左转约40度"))
+        phone["navigation"].update(instruction="穿过人行横道后步行125米左转", distance_to_next_turn_m=3)
+        text, _ = instruction_with_amap(task, True, read, "library")
+        self.assertEqual(text, "穿过人行横道后步行3米左转\n总任务：" + task)
+
     def test_standalone_preview_reads_same_route_contract_as_live_bridge(self):
         from agent_harness.config import Settings
         from agent_harness.lightnav_preview import attach_phone_navigation
@@ -133,10 +192,11 @@ class PhoneNavigationTests(unittest.TestCase):
         self.assertEqual(preview_route()["state"], "unavailable")
         for state in ("navigating", "stopped"):
             message = SimpleNamespace(data=json.dumps(dict(snapshot(), state=state)))
-            live._phone_navigation_cb(message)
-            ingest(message)
-            self.assertEqual(instruction_with_amap("goal", True, live.phone_navigation),
-                             instruction_with_amap("goal", True, preview_route))
+            with patch("time.monotonic_ns", return_value=1_000_000_000):
+                live._phone_navigation_cb(message)
+                ingest(message)
+                self.assertEqual(instruction_with_amap("goal", True, live.phone_navigation),
+                                 instruction_with_amap("goal", True, preview_route))
 
     def test_saved_route_identity_survives_without_loading_full_history(self):
         payload = snapshot()

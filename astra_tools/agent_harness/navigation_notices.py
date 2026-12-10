@@ -18,6 +18,8 @@ END_MESSAGES = {
 def notice_condition(receipt):
     state = receipt.get("state")
     reason = receipt.get("reason")
+    if state == "waiting_amap":
+        return "amap"
     if state == "waiting_localization":
         return "localization"
     if state == "waiting_frame" and reason == "inference_timeout":
@@ -70,6 +72,19 @@ class TaskNotices:
                 self._show(request_id, message)
             watch.issue = ()
             watch.localization_lost = False
+        elif condition == "amap":
+            # While paused, a fix can alternate between missing and stale on consecutive frames.
+            if watch.issue and watch.issue[0] == "amap" and (reason != "amap_model_stop" or watch.issue[1] == reason):
+                return
+            watch.issue = (condition, reason)
+            if reason == "amap_model_stop":
+                stopped = "LightNav 已请求暂停预览" if watch.preview else "LightNav 已请求停车，执行器已确认停止"
+                message = stopped + "。高德尚未确认到达，已保留任务，等待有效指引和新画面"
+            elif reason == "waiting_heading":
+                message = "等待手机更新机身朝向，已保留当前高德导航任务"
+            else:
+                message = with_reason("等待当前目的地的有效高德步行指引，已保留任务", reason)
+            self._show(request_id, message)
         elif condition:
             issue = (condition, reason if condition == "trajectory" else receipt.get("odometry_source"))
             if watch.issue == issue:
@@ -118,7 +133,10 @@ class TaskNotices:
         message = END_MESSAGES.get(state)
         if message:
             reason = receipt.get("reason")
-            if state == "completed" and watch.preview:
+            if state == "completed" and reason == "amap_arrived":
+                message = ("高德已确认到达目的地，航点预览已完成" if watch.preview else
+                           "高德已确认到达目的地，执行器已确认停止，任务已完成")
+            elif state == "completed" and watch.preview:
                 message = "航点预览已完成，LightNav 已请求停车"
             elif state == "stopped" and reason == "manual_takeover":
                 message = "任务已停止，手柄已接管"

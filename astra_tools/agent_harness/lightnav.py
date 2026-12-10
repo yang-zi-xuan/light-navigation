@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict, deque
+from contextlib import ExitStack
 from dataclasses import dataclass
 import ipaddress
 import json
@@ -119,6 +120,9 @@ class LightNavSession:
                 from websockets.sync.client import connect
             else:
                 connect = self.connector
+            # create_connection's TCP deadline must not become the background
+            # WebSocket reader's lifetime when the camera or route is idle.
+            sock.settimeout(None)
             self.connection = connect(self.url, sock=sock, open_timeout=self.timeout,
                                       close_timeout=1, compression=None, max_size=MAX_REQUEST_BYTES,
                                       **self._tls_options())
@@ -426,7 +430,8 @@ class LightNavNavigation:
                                  reason="localization_ready" if ready else status.get("reason", "localization_lost"))
             self.ready.notify_all()
 
-    def _stop(self, reason, expected=None, success_state="stopped", expected_revision=None, capture=0):
+    def _stop(self, reason, expected=None, success_state="stopped", expected_revision=None, capture=0,
+              retain_task=False, **details):
         # motion is held by the caller. Never wait for a ROS service under the condition lock.
         guarded_stop = bool(capture and expected_revision)
         with self.ready:
@@ -435,7 +440,7 @@ class LightNavNavigation:
             if expected_revision is not None and (expected_revision != self.localization_revision_ns or not self.localization_ready):
                 return {"ok": False, "reason": "localization_changed"}
             task = self.task or self.unconfirmed_task
-            if not guarded_stop:
+            if not guarded_stop and not retain_task:
                 self.task = None
                 self.pending_frame = None
                 if self.interrupt_episode:
@@ -455,7 +460,7 @@ class LightNavNavigation:
                 if (reply.get("reason") in {"localization_changed", "lightnav_tracker_cancel_unavailable"}
                         or self.localization_revision_ns != expected_revision):
                     return {"ok": False, "reason": "localization_changed"}
-            self.task = None
+            self.task = task if stopped and retain_task else None
             self.pending_frame = None
             self.ready.notify_all()
             if stopped:
@@ -463,7 +468,7 @@ class LightNavNavigation:
             self.unconfirmed_task = None if stopped else task
             if task:
                 self._record(task, success_state if stopped else "stop_unconfirmed",
-                             reason=reason, cancel_reply=reply)
+                             reason=reason, cancel_reply=reply, **details)
         return {"ok": stopped, "cancelled": stopped, **reply}
 
     def stop(self, reason):
@@ -513,7 +518,8 @@ class LightNavNavigation:
         with self.ready:
             while (not self.closed and self.task is task and self.localization_ready
                    and self.localization_revision_ns == revision):
-                self.inference_phase = "waiting_frame"
+                self.inference_phase = ("waiting_amap" if self.receipts[task.request_id]["state"] == "waiting_amap"
+                                        else "waiting_frame")
                 wait = earliest - time.monotonic()
                 if wait <= 0 and self.pending_frame is not None:
                     selected, self.pending_frame = self.pending_frame, None
@@ -523,7 +529,25 @@ class LightNavNavigation:
                 self.ready.wait(timeout=wait if wait > 0 else None)
         return None
 
-    def _commit(self, task, revision, seq, capture, prediction):
+    def _wait_for_amap(self, task, revision, reason, guidance):
+        # Caller owns motion. Keep the request but discard its remaining path.
+        with self.ready:
+            if self.task is not task or self.closed or self.blocked:
+                return "discarded"
+            if not self.localization_ready or self.localization_revision_ns != revision:
+                return "discarded_localization"
+            receipt = self.receipts[task.request_id]
+            if receipt["state"] == "waiting_amap" and self.curve is None:
+                if receipt.get("reason") != reason:
+                    self._record(task, "waiting_amap", reason=reason, amap_guidance=guidance,
+                                 cancel_reply=receipt.get("cancel_reply"))
+                self.inference_phase = "waiting_amap"
+                return "waiting_amap"
+        reply = self._stop(reason, expected=task, expected_revision=revision, success_state="waiting_amap",
+                           retain_task=True, amap_guidance=guidance)
+        return "waiting_amap" if reply["ok"] else reply.get("reason", "stop_unconfirmed")
+
+    def _commit(self, task, revision, seq, capture, prediction, *, required_guidance=None):
         # Infer from the newest image while its timestamp enters odometry history.
         # A fast reply can wait for one tracker heartbeat without holding motion.
         with self.ready:
@@ -554,6 +578,8 @@ class LightNavNavigation:
                     self.curve = curve
                     self._record(task, "submitted", sequence=seq, generation=self.generation)
                     return "published"
+            if required_guidance is not None:
+                return self._wait_for_amap(task, revision, "amap_model_stop", required_guidance)
             reply = self._stop("model_stop", expected=task, success_state="completed",
                                expected_revision=revision, capture=capture)
             if reply.get("reason") == "localization_changed":
@@ -562,7 +588,8 @@ class LightNavNavigation:
 
     def _episode(self, task, revision, transport):
         camera_model = NAVIGATION_CAMERAS[task.camera_source]
-        with transport as session:
+        with ExitStack() as connections:
+            session = None
             model_sequence = 0
             next_tick = 0.0
             while True:
@@ -570,14 +597,30 @@ class LightNavNavigation:
                 if frame is None:
                     return
                 capture, jpeg, frame_timing = frame
+                target = task.context.get("amap_target_request_id")
+                use_amap = amap_switch.enabled()
+                instruction, guidance = instruction_with_amap(task.instruction, use_amap, self.phone_navigation, target)
+                required = bool(use_amap and target)
+                if required and not guidance["applied"]:
+                    with self.motion:
+                        if guidance.get("arrival_confirmed"):
+                            self._stop("amap_arrived", expected=task, expected_revision=revision,
+                                       success_state="completed", amap_guidance=guidance)
+                            return
+                        self._wait_for_amap(task, revision, guidance["state"], guidance)
+                    # A location gap can outlast the server's idle timeout. Keep the task
+                    # locally and open a fresh model episode only when the route is usable.
+                    if session is not None:
+                        return
+                    next_tick = time.monotonic() + TRACKER_HEARTBEAT_S
+                    continue
+                if session is None:
+                    session = connections.enter_context(transport)
+                next_tick = time.monotonic() + session.waypoint_dt_s
                 task.inference_sequence += 1
                 seq = task.inference_sequence
                 model_sequence += 1
-                instruction, guidance = instruction_with_amap(
-                    task.instruction, amap_switch.enabled(), self.phone_navigation,
-                    task.context.get("amap_target_request_id"))
                 sent_ns = time.time_ns()
-                next_tick = time.monotonic() + session.waypoint_dt_s
                 record = dict(task.context, request_id=task.request_id, seq=seq, inference_sequence=seq,
                               model_sequence=model_sequence, localization_revision_ns=revision,
                               odometry_source=self.odometry_source if revision else None,
@@ -590,9 +633,10 @@ class LightNavNavigation:
                     record.update(prediction.response_metadata, seq=seq, received_ns=time.time_ns(), stop=prediction.stop,
                                   waypoint_dt_s=prediction.waypoint_dt_s,
                                   waypoints=[[p.x, p.y, p.yaw] for p in prediction.waypoints])
-                    record["outcome"] = self._commit(task, revision, seq, capture, prediction)
+                    record["outcome"] = self._commit(task, revision, seq, capture, prediction,
+                                                     required_guidance=guidance if required else None)
                     with self.ready:
-                        if (record["outcome"] in {"published", "model_stop"}
+                        if (record["outcome"] in {"published", "model_stop", "waiting_amap"}
                                 and self.localization_revision_ns == revision
                                 and (self.task is task or (self.task is None and record["outcome"] == "model_stop"))):
                             self.latest_prediction = {k: record[k] for k in ("request_id", "seq", "stop", "camera_source",

@@ -274,6 +274,42 @@ def spoken_walking_guidance(observation):
     return result
 
 
+# In map directions the step length is measured from the beginning of the
+# step. The phone's live remaining distance is the one relevant to this frame.
+_STEP_LENGTH = r"(?:(?:大约|约)?\s*\d+(?:\.\d+)?\s*(?:公里|千米|米))"
+_LEG_START = re.compile(r"\s*(?:出发[，,、]?\s*)?(?:步行|行走|行进|前进|直行|出发|走|行)\s*(?:" + _STEP_LENGTH + r")?")
+_WALK_LENGTH = re.compile(r"(步行|行走|行进|前进|直行|走|行)\s*" + _STEP_LENGTH)
+
+
+def _bound_step_text(text, direction, remaining):
+    distance = "" if remaining is None else f"{remaining:.0f}米"
+    if direction.get("body_relative"):
+        raw = direction["map_instruction"]
+        heading = _WALK_HEADING.search(raw)
+        motion = _LEG_START.match(raw, heading.end())
+        lead = raw[:heading.start()]
+        delta = direction["turn_deg_clockwise"]
+        if abs(delta) < 22.5:
+            turn = ""
+        elif abs(delta) == 180:
+            turn = "掉头，再"
+        else:
+            side = "右" if delta > 0 else "左"
+            turn = f"向{side}转约{abs(delta):.0f}度，再"
+        # Put the first maneuver before the road, while preserving all road
+        # names and instructions that follow the end of the current leg.
+        tail = raw[motion.end():].lstrip()
+        if re.match(r"(左转|右转|掉头)", tail):
+            tail = "，在路口" + tail
+        return (turn + lead + "向前步行" + distance + tail).rstrip("。") + "。"
+
+    if _WALK_LENGTH.search(text):
+        return _WALK_LENGTH.sub(lambda m: m[1] + distance, text, count=1)
+    if remaining is not None:
+        return text + f"（距本路段终点约 {remaining:.0f} 米）"
+    return text
+
+
 def instruction_with_amap(task, enabled, read_navigation, target_request_id=None):
     """Resolve the exact text for one model round from a validated phone observation."""
     guidance = {"enabled": enabled, "applied": False, "state": "disabled"}
@@ -285,16 +321,25 @@ def instruction_with_amap(task, enabled, read_navigation, target_request_id=None
     try:
         snapshot = read_navigation()
     except Exception:
-        # A failed auxiliary sensor read must not interrupt a visual navigation episode.
+        # Callers can keep visual navigation running or wait for a required map route.
         guidance["state"] = "read_error"
         return task, guidance
-    guidance["state"] = snapshot["state"]
-    if not snapshot["navigable"]:
-        if snapshot["state"] == "navigating" and not snapshot["fresh"]:
-            guidance["state"] = "stale"
+    if not isinstance(snapshot, dict) or not snapshot:
         return task, guidance
-    if target_request_id is not None and snapshot.get("target_request_id") != target_request_id:
+    state = snapshot.get("state", "unavailable")
+    guidance["state"] = state
+    if target_request_id and snapshot.get("target_request_id") != target_request_id:
         guidance["state"] = "target_mismatch"
+        return task, guidance
+    if state == "arrived" and target_request_id:
+        if snapshot.get("fresh") is True and snapshot.get("ok") is True:
+            guidance["arrival_confirmed"] = True
+        else:
+            guidance["state"] = "unconfirmed_arrival"
+        return task, guidance
+    if not snapshot.get("navigable"):
+        if state == "navigating" and not snapshot.get("fresh"):
+            guidance["state"] = "stale"
         return task, guidance
     nav = snapshot["navigation"]
     text = nav["instruction"].strip() or "，".join(
@@ -304,9 +349,23 @@ def instruction_with_amap(task, enabled, read_navigation, target_request_id=None
         return task, guidance
     text, direction = body_relative_instruction(text, snapshot.get("compass"))
     guidance.update(direction)
-    instruction = task + "\n高德步行导航当前路段：" + text
+    if target_request_id and direction.get("body_relative") is False:
+        guidance["state"] = "waiting_heading"
+        return task, guidance
     distance = nav["distance_to_next_turn_m"]
-    if distance is not None:
-        instruction += "（距本路段终点约 %.0f 米）" % distance
+    if target_request_id:
+        instruction = _bound_step_text(text, direction, distance) + "\n总任务：" + task
+    else:
+        instruction = task + "\n高德步行导航当前路段：" + text
+        if distance is not None:
+            instruction += "（距本路段终点约 %.0f 米）" % distance
     guidance.update(applied=True, source=snapshot["source"], step_index=int(nav["step_index"]))
+    if nav.get("step_count") is not None:
+        guidance["step_count"] = int(nav["step_count"])
+    for key in ("remaining_distance_m", "distance_to_next_turn_m"):
+        if nav.get(key) is not None:
+            guidance[key] = nav[key]
+    location_age = snapshot.get("effective_location_age_seconds")
+    if location_age is not None:
+        guidance["location_age_s"] = round(location_age, 3)
     return instruction, guidance

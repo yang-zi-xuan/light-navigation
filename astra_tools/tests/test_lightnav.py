@@ -90,6 +90,7 @@ class NativeTests(unittest.TestCase):
         with patch("socket.create_connection") as open_socket:
             open_socket.return_value.getpeername.return_value=("127.0.0.1",18050)
             with LightNavSession(connector=Mock(return_value=connection)) as client:
+                open_socket.return_value.settimeout.assert_called_once_with(None)
                 for seq in (1,2,3):
                     result=client.predict("full route", seq, bytes([seq]))
                     self.assertEqual(result.response_metadata["step"],seq)
@@ -326,6 +327,77 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.nav.query(previous)["state"],"superseded")
         self.assertEqual([(p.request_id,p.inference_sequence) for p in self.curves],[(current,1)])
         self.assertEqual(len(self.sessions),2)
+
+    def test_bound_route_waits_resumes_and_completes_only_on_confirmed_arrival(self):
+        route = {"target_request_id": "library", "state": "waiting_location", "navigable": False,
+                 "ok": False, "fresh": False, "source": "amap_web_walking"}
+        self.nav.phone_navigation = lambda: route.copy()
+        with patch("agent_harness.lightnav.amap_switch.enabled", return_value=True):
+            request = self.nav.navigate("去图书馆", amap_target_request_id="library")["request_id"]
+            self.frame(1, b"no current route")
+            wait_for(lambda: self.nav.query(request)["state"] == "waiting_amap")
+            self.assertFalse(self.calls)
+            self.assertEqual(self.sessions, [])
+            route.update(state="navigating", navigable=True, ok=True, fresh=True,
+                         navigation={"step_index": 0, "instruction": "沿步道前进", "remaining_distance_m": 250,
+                                     "distance_to_next_turn_m": 50})
+            self.frame(2, b"moving")
+            wait_for(lambda: len(self.curves) == 1)
+            self.frame(3, b"premature-stop")
+            wait_for(lambda: self.nav.query(request).get("reason") == "amap_model_stop")
+            self.assertIsNone(self.nav.curve)
+            self.assertEqual(self.nav.status()["active_request_id"], request)
+            self.assertTrue(self.nav.query(request)["cancel_reply"]["stopped"])
+            route.update(state="arrived", navigable=False, ok=True, target_request_id="another")
+            self.frame(4, b"wrong arrival")
+            wait_for(lambda: self.nav.query(request).get("reason") == "target_mismatch")
+            self.assertEqual(len(self.calls), 2)
+            route.update(state="navigating", navigable=True, target_request_id="library")
+            route["navigation"]["instruction"] = "到路口右转"
+            self.frame(5, b"valid again")
+            wait_for(lambda: len(self.curves) == 2)
+            self.assertIn("到路口右转", self.calls[-1][0])
+            route.update(state="arrived", navigable=False)
+            self.frame(6, b"arrived")
+            wait_for(lambda: self.nav.query(request)["state"] == "completed")
+        self.assertEqual(self.nav.query(request)["reason"], "amap_arrived")
+        self.assertIsNone(self.nav.status()["active_request_id"])
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len(self.stop_calls), 3)
+        self.assertEqual([local_seq for _, local_seq, _ in self.calls], [1, 2, 1])
+
+    def test_bound_route_passes_model_waypoints_even_when_opposite_to_guidance(self):
+        phone = {"state": "navigating", "target_request_id": "library", "source": "amap_web_walking",
+                 "navigable": True, "fresh": True,
+                 "navigation": {"step_index": 0, "instruction": "向西步行68米右转", "distance_to_next_turn_m": 55},
+                 "compass": {"axis": "rear_camera", "heading_deg": 90, "reference": "true_north", "age_seconds": .3}}
+        self.nav.phone_navigation = lambda: phone
+        with patch("agent_harness.lightnav.amap_switch.enabled", return_value=True):
+            request = self.nav.navigate("跟随高德", amap_target_request_id="library")["request_id"]
+            self.frame(1, b"model predicts forward while target is behind")
+            wait_for(lambda: len(self.curves) == 1)
+            self.assertEqual(self.curves[0].waypoints, (Pose2D(.3, 0., 0.),) * 10)
+            self.assertEqual(self.stop_calls, [])
+            self.assertEqual(self.nav.status()["active_request_id"], request)
+
+    def test_operator_can_leave_map_mode_or_take_over_while_waiting(self):
+        self.nav.phone_navigation = lambda: {"state": "waiting_location", "navigable": False,
+                                             "target_request_id": "library"}
+        with patch("agent_harness.lightnav.amap_switch.enabled", return_value=True) as switch:
+            request = self.nav.navigate("沿路前进", amap_target_request_id="library")["request_id"]
+            self.frame(1, b"waiting")
+            wait_for(lambda: self.nav.query(request)["state"] == "waiting_amap")
+            switch.return_value = False
+            self.frame(2, b"visual only")
+            wait_for(lambda: len(self.curves) == 1)
+            self.assertEqual(self.calls[0][0], "沿路前进")
+            switch.return_value = True
+            self.frame(3, b"waiting again")
+            wait_for(lambda: self.nav.query(request)["state"] == "waiting_amap")
+            self.assertIsNone(self.nav.curve)
+            self.assertTrue(self.nav.manual_takeover()["ok"])
+            self.assertEqual(self.nav.query(request)["reason"], "manual_takeover")
+            self.assertFalse(self.frame(4, b"late"))
 
     def test_switch_camera_starts_new_model_episode_and_filters_frames(self):
         old = self.nav.navigate("first")["request_id"]
