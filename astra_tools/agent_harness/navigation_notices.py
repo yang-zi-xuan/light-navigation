@@ -22,8 +22,8 @@ def notice_condition(receipt):
         return "amap"
     if state == "waiting_localization":
         return "localization"
-    if state == "waiting_frame" and reason == "inference_timeout":
-        return "inference_timeout"
+    if state == "waiting_frame" and reason in {"inference_timeout", "inference_disconnected"}:
+        return reason
     if state == "waiting_trajectory" and reason and reason != "trajectory_exhausted":
         return "trajectory"
     if state == "tracking":
@@ -96,6 +96,8 @@ class TaskNotices:
                 message = f"等待{source}恢复，已保留任务"
             elif condition == "inference_timeout":
                 message = "LightNav 推理超时，正在重连"
+            elif condition == "inference_disconnected":
+                message = "LightNav 连接中断，已保留任务，正在重连"
             elif reason in {"capture_pose_unavailable", "capture_outside_history"}:
                 message = "未找到与拍摄时刻匹配的位姿，正在等待新轨迹"
             else:

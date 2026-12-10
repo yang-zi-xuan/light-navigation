@@ -84,7 +84,8 @@ class NativeTests(unittest.TestCase):
                 result.update(horizon=10, waypoint_dt_s=.1, task="vlnce")
             if action == "next":
                 result.update(seq=data["seq"], actions={"actions": [[.1, .2, .3]] * 10, "step": data["seq"]},
-                              waypoint_dt_s=.1, stop=False, visible=True, pointing={"opos_px":[3,4]})
+                              waypoint_dt_s=.1, stop=False, visible=True, pointing={"opos_px":[3,4]},
+                              timings_ms={"queue_wait_ms": .25, "llm_ms": 280, "vit_ms": -1})
             return json.dumps({"action":action,"data":result})
         connection.recv.side_effect = recv
         with patch("socket.create_connection") as open_socket:
@@ -94,6 +95,11 @@ class NativeTests(unittest.TestCase):
                 for seq in (1,2,3):
                     result=client.predict("full route", seq, bytes([seq]))
                     self.assertEqual(result.response_metadata["step"],seq)
+                    self.assertEqual(result.response_metadata["server_queue_wait_ms"], .25)
+                    self.assertEqual(result.response_metadata["server_llm_ms"], 280)
+                    self.assertNotIn("server_vit_ms", result.response_metadata)
+                    self.assertGreaterEqual(result.response_metadata["client_send_ms"], 0)
+                    self.assertGreaterEqual(result.response_metadata["client_reply_wait_ms"], 0)
                     self.assertEqual(result.response_metadata["pointing"], {"opos_px":[3,4]})
                     self.assertEqual(result.waypoints[0],Pose2D(.1,.2,.3))
         self.assertEqual([r["action"] for r in requests],["login","reset","next","next","next"])
@@ -123,6 +129,18 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(packet[header_end:], jpeg)
         self.assertEqual(result.response_metadata["image_transport"], "binary_jpeg_v1")
         self.assertEqual(result.response_metadata["request_bytes"], len(packet))
+
+    def test_transport_retries_network_closure_but_leaves_protocol_errors_terminal(self):
+        from websockets.exceptions import ConnectionClosedError, InvalidMessage
+        from websockets.frames import Close
+        from agent_harness.lightnav import _retry_reason
+        self.assertEqual(_retry_reason(ConnectionClosedError(None, None)), "inference_disconnected")
+        self.assertIsNone(_retry_reason(ConnectionClosedError(None, Close(1002, "protocol error"))))
+        broken_handshake = InvalidMessage("connection closed before HTTP handshake")
+        broken_handshake.__cause__ = EOFError("EOF")
+        self.assertEqual(_retry_reason(broken_handshake), "inference_disconnected")
+        self.assertIsNone(_retry_reason(InvalidMessage("bad handshake")))
+        self.assertIsNone(_retry_reason(ssl.SSLCertVerificationError("bad certificate")))
 
     def test_setup_rejects_bad_login_or_reset_and_closes_the_connection(self):
         login = {"action": "login", "data": {"rc": 0, "task": "vlnce", "horizon": 10, "waypoint_dt_s": .1}}
@@ -504,7 +522,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(self.curves)
         self.assertFalse(self.nav.navigate("another")["ok"])
 
-    def test_single_rejection_leaves_reference_and_disconnect_ends_episode(self):
+    def test_single_rejection_leaves_reference_and_disconnect_restarts_episode(self):
         req=self.nav.navigate("go")["request_id"]
         self.frame(1,b"first");wait_for(lambda:self.curves)
         self.frame(2,b"invalid");wait_for(lambda:self.nav.query(req)["state"]=="waiting_trajectory")
@@ -514,8 +532,26 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(len(self.curves),1)
         self.assertFalse(self.stop_calls)
         self.frame(3,b"valid");wait_for(lambda:len(self.curves)==2)
-        self.frame(4,b"disconnect");wait_for(lambda:self.nav.query(req)["state"]=="interrupted")
-        self.assertEqual(len(self.stop_calls),1)
+        self.frame(4, b"disconnect")
+        wait_for(lambda: self.nav.query(req).get("reason") == "inference_disconnected")
+        self.assertEqual(self.rounds[-1][0]["outcome"], "inference_disconnected")
+        self.assertFalse(self.stop_calls)
+        self.frame(5, b"new")
+        wait_for(lambda: len(self.curves) == 3)
+        self.assertEqual(self.calls[-1], ("go", 1, b"\xff\xd8new"))
+        self.assertEqual(self.nav.query(req)["state"], "submitted")
+
+    def test_manual_takeover_while_reconnecting_discards_queued_frame(self):
+        req = self.nav.navigate("route")["request_id"]
+        self.frame(1, b"disconnect")
+        wait_for(lambda: self.nav.query(req).get("reason") == "inference_disconnected")
+        self.frame(2, b"queued")
+        self.nav.set_manual_blocked(True)
+        self.assertTrue(self.nav.manual_takeover()["stopped"])
+        self.assertEqual(self.nav.query(req)["reason"], "manual_takeover")
+        self.assertFalse(self.nav.add_frame("phone", 3, b"\xff\xd8late", 3))
+        self.assertFalse(self.curves)
+        self.assertEqual(len(self.sessions), 1)
 
     def test_quiet_query_replays_recovered_localization_even_after_replacement(self):
         self.nav.journal = Mock()

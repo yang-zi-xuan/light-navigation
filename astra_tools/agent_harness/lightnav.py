@@ -5,6 +5,7 @@ import base64
 from collections import OrderedDict, deque
 from contextlib import ExitStack
 from dataclasses import dataclass
+import errno
 import ipaddress
 import json
 import math
@@ -56,6 +57,25 @@ class Prediction:
 
 class ModelReplyError(ValueError):
     """A single unsuccessful prediction with a synchronized, reusable connection."""
+
+
+def _retry_reason(exc):
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "inference_timeout"
+    if isinstance(exc, (ConnectionError, EOFError)) or (
+            isinstance(exc, OSError) and exc.errno in (errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH)):
+        return "inference_disconnected"
+    if type(exc).__module__.startswith("websockets."):
+        from websockets.exceptions import ConnectionClosed, InvalidMessage
+        if isinstance(exc, ConnectionClosed):
+            # A missing close frame can follow loss of the hotspot. Protocol
+            # rejections from either side must still end the failed episode.
+            close = exc.rcvd or exc.sent
+            if close is None or close.code in (1000, 1001, 1006, 1011, 1012, 1013):
+                return "inference_disconnected"
+        if isinstance(exc, InvalidMessage) and isinstance(exc.__cause__, (EOFError, ConnectionError)):
+            return "inference_disconnected"
+    return None
 
 
 def _finite(value):
@@ -186,8 +206,11 @@ class LightNavSession:
         return response
 
     def predict(self, instruction, seq, jpeg):
+        start = time.monotonic()
         request_size = self._send("next", {"seq": seq, "instruction": instruction}, jpeg)
+        sent = time.monotonic()
         response = self._receive("next", seq)
+        received = time.monotonic()
         if type(response.get("seq")) is not int or response["seq"] != seq:
             raise RuntimeError("LightNav reply sequence mismatch")
         actions = response.get("actions")
@@ -200,6 +223,13 @@ class LightNavSession:
         metadata = {key: response.get(key) for key in ("seq", "latency_ms", "pointing", "visible")}
         metadata.update(step=actions.get("step"), image_transport="binary_jpeg_v1" if self.binary_images else "base64_json",
                         jpeg_bytes=len(jpeg), request_bytes=request_size)
+        metadata.update(client_send_ms=round((sent - start) * 1000, 3),
+                        client_reply_wait_ms=round((received - sent) * 1000, 3))
+        timings = response.get("timings_ms")
+        if isinstance(timings, dict):
+            for key in ("queue_wait_ms", "llm_ms", "vit_ms"):
+                if _finite(timings.get(key)) and timings[key] >= 0:
+                    metadata["server_" + key] = timings[key]
         return Prediction(tuple(Pose2D(*row) for row in rows), dt, response["stop"], metadata)
 
     def close(self):
@@ -626,7 +656,7 @@ class LightNavNavigation:
                               odometry_source=self.odometry_source if revision else None,
                               camera_source=task.camera_source, camera_model=camera_model,
                               task_instruction=task.instruction, instruction=instruction, amap_guidance=guidance,
-                              capture_stamp_ns=capture, sent_ns=sent_ns,
+                              capture_stamp_ns=capture, sent_ns=sent_ns, jpeg_bytes=len(jpeg),
                               pointing=None, visible=None, stop=None, waypoints=[], frame_timing=frame_timing)
                 try:
                     prediction = session.predict(instruction, model_sequence, jpeg)
@@ -658,7 +688,7 @@ class LightNavNavigation:
                         elif self.localization_revision_ns != revision or not self.localization_ready:
                             outcome = "discarded_localization"
                         else:
-                            outcome = "episode_interrupted"
+                            outcome = _retry_reason(exc) or "episode_interrupted"
                     record.update(outcome=outcome, error=type(exc).__name__)
                     raise
                 finally:
@@ -687,19 +717,22 @@ class LightNavNavigation:
                         continue
                     self.interrupt_episode = getattr(session, "interrupt", None)
                 self._episode(task, revision, session)
-            except (TimeoutError, socket.timeout):
-                # A timed-out reply may still be queued on the socket. A fresh model episode
-                # starts wire numbering at one, while the task and journal keep counting.
+            except Exception as exc:
+                reason = _retry_reason(exc)
+                if reason is None:
+                    with self.motion:
+                        self._stop("episode_interrupted:" + type(exc).__name__, expected=task,
+                                   success_state="interrupted", expected_revision=revision)
+                    continue
+                # A new socket and model episode consume the newest frame, even when
+                # the failed upload reached the server and only its reply was lost.
                 with self.ready:
                     if self.task is task and self.localization_ready and self.localization_revision_ns == revision:
                         self.inference_phase = "reconnecting"
-                        self._record(task, "waiting_frame", sequence=task.inference_sequence, reason="inference_timeout")
+                        self._record(task, "waiting_frame", sequence=task.inference_sequence,
+                                     reason=reason, error_type=type(exc).__name__)
                         self.ready.wait_for(lambda: self.closed or self.task is not task
                                            or self.localization_revision_ns != revision, timeout=0.5)
-            except Exception as exc:
-                with self.motion:
-                    self._stop("episode_interrupted:" + type(exc).__name__, expected=task,
-                               success_state="interrupted", expected_revision=revision)
             finally:
                 with self.ready:
                     self.interrupt_episode = None
