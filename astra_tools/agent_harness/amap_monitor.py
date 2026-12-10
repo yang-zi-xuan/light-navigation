@@ -1,11 +1,14 @@
 """Read-only operator view of the phone's current walking route."""
 import argparse
+import base64
+import hashlib
 import json
 import os
 import queue
 import threading
 import time
 from datetime import datetime, timezone
+from functools import partial
 from types import SimpleNamespace
 
 from . import amap_switch
@@ -101,6 +104,37 @@ class Monitor:
         }
 
 
+class MapMonitor:
+    """Stream the phone application's validated map pixels and their original capture age."""
+
+    def __init__(self):
+        self.read = _phone_reader().read_navigation_map
+        self.serial = os.getenv("ANDROID_SERIAL") or None
+        self.last_frame = None
+
+    def sample(self):
+        image = self.read(self.serial)
+        record = {
+            "read_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "source": "phone_navigation_map", "status": image["status"],
+            "ok": image["ok"], "fresh": image["fresh"],
+        }
+        if not (image["ok"] and image["fresh"]):
+            self.last_frame = None
+            return {**record, "kind": "unavailable"}
+        frame_id = hashlib.sha256(base64.b64decode(image["png_base64"], validate=True)).hexdigest()
+        record.update(frame_id=frame_id, mime_type=image["mime_type"], width=image["width"],
+                      height=image["height"], seq=image["seq"], age_ms=image["age_ms"])
+        context = (frame_id, image.get("session_id"), image.get("route_version"))
+        for key in ("session_id", "route_version"):
+            if image.get(key):
+                record[key] = image[key]
+        if context == self.last_frame:
+            return {**record, "kind": "heartbeat"}
+        self.last_frame = context
+        return {**record, "kind": "frame", "png_base64": image["png_base64"]}
+
+
 def format_line(sample):
     instruction = sample.get("instruction") or sample.get("detail") or "暂无实时路段"
     following = sample.get("next_instruction")
@@ -132,13 +166,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="查看手机此刻的步行指引")
     parser.add_argument("--jsonl", action="store_true")
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--map", action="store_true", help="输出手机高德地图原图 JSONL")
     args = parser.parse_args(argv)
-    monitor = Monitor()
+    read = MapMonitor().sample if args.map else partial(Monitor().sample, wait_plan=args.once)
     try:
         while True:
             started = time.monotonic()
-            sample = monitor.sample(wait_plan=args.once)
-            print(json.dumps(sample, ensure_ascii=False, allow_nan=False) if args.jsonl else format_line(sample),
+            sample = read()
+            print(json.dumps(sample, ensure_ascii=False, allow_nan=False) if args.jsonl or args.map else format_line(sample),
                   flush=True)
             if args.once:
                 return

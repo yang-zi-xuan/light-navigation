@@ -541,6 +541,7 @@ def parser():
     watch = amap_actions.add_parser("watch", help="watch the phone's live walking directions")
     watch.add_argument("--once", action="store_true", help="print one update and exit")
     watch.add_argument("--jsonl", action="store_true", help="write one JSON object per update")
+    watch.add_argument("--map", action="store_true", help="stream the phone map PNG as JSONL")
     amap_actions.add_parser("destination", help="start phone walking directions to a named place").add_argument("place")
     mcp = commands.add_parser("mcp")
     mcp.add_argument("server", choices=(*MCP_NAMES, "archive"))
@@ -592,6 +593,8 @@ def main(argv=None):
                     command.append("--once")
                 if args.jsonl:
                     command.append("--jsonl")
+                if args.map:
+                    command.append("--map")
                 exec_enrolled("background", command, tools_env(setup))
                 return 0
             if args.operation == "destination":

@@ -1,4 +1,8 @@
 """The live monitor must never label a saved route step as a current maneuver."""
+import base64
+import hashlib
+import io
+import json
 import unittest
 from unittest.mock import Mock, patch
 
@@ -6,6 +10,46 @@ from agent_harness import amap_monitor
 
 
 class MonitorTest(unittest.TestCase):
+    def test_validated_map_frames_get_fresh_heartbeats_and_resend_after_gap(self):
+        png = b"map pixels from the validated reader"
+        encoded = base64.b64encode(png).decode("ascii")
+        valid = dict(ok=True, fresh=True, status="ok", mime_type="image/png", width=32, height=24,
+                     seq=11, age_ms=100, png_base64=encoded, session_id="walk", route_version="v1")
+        stale = dict(ok=False, fresh=False, status="map_stale")
+        reader = Mock()
+        reader.read_navigation_map.side_effect = [
+            valid, dict(valid, seq=12, age_ms=50), stale, valid, dict(valid, session_id="new"),
+            dict(valid, session_id="new", route_version="v2"),
+        ]
+        with patch.object(amap_monitor, "_phone_reader", return_value=reader):
+            monitor = amap_monitor.MapMonitor()
+            frame, heartbeat, unavailable, recovered, session_changed, rerouted = [monitor.sample() for _ in range(6)]
+        self.assertEqual((frame["kind"], frame["frame_id"], frame["png_base64"]),
+                         ("frame", hashlib.sha256(png).hexdigest(), encoded))
+        self.assertEqual((heartbeat["kind"], heartbeat["frame_id"], heartbeat["age_ms"], heartbeat["seq"]),
+                         ("heartbeat", frame["frame_id"], 50, 12))
+        self.assertNotIn("png_base64", heartbeat)
+        self.assertFalse(unavailable["ok"] or unavailable["fresh"])
+        self.assertEqual(unavailable["status"], "map_stale")
+        self.assertNotIn("frame_id", unavailable)
+        self.assertNotIn("png_base64", unavailable)
+        self.assertEqual((recovered["kind"], recovered["png_base64"]), ("frame", encoded))
+        self.assertEqual((heartbeat["session_id"], heartbeat["route_version"]), ("walk", "v1"))
+        self.assertEqual((session_changed["kind"], session_changed["session_id"]), ("frame", "new"))
+        self.assertEqual((rerouted["kind"], rerouted["route_version"]), ("frame", "v2"))
+        reader.read_navigation.assert_not_called()
+
+    def test_map_once_returns_one_jsonl_record_even_if_phone_disconnected(self):
+        reader = Mock()
+        reader.read_navigation_map.return_value = dict(ok=False, fresh=False, status="disconnected")
+        with patch.object(amap_monitor, "_phone_reader", return_value=reader), patch("sys.stdout", new_callable=io.StringIO) as out:
+            amap_monitor.main(["--map", "--once", "--jsonl"])
+        self.assertEqual(len(out.getvalue().splitlines()), 1)
+        data = json.loads(out.getvalue())
+        self.assertEqual((data["kind"], data["source"], data["status"]),
+                         ("unavailable", "phone_navigation_map", "disconnected"))
+        reader.read_navigation_map.assert_called_once()
+
     def test_late_plan_is_not_used_after_route_change(self):
         reader = Mock()
         raw = {"schema_version": 1, "source": "amap_web_walking", "state": "waiting_location",
