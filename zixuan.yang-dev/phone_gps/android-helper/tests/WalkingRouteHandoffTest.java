@@ -24,14 +24,29 @@ public final class WalkingRouteHandoffTest {
         check(h.compare(2000, 8, 62, 60, 45, 2, 3, 2, Double.NaN) == WAIT);
         check(h.compare(2000, 8, 62, 60, 46, 3, 4, 4, Double.NaN) == WAIT);
         check(h.compare(4500, 8, 62, 60, 48, 5, 2, 5, Double.NaN) == WAIT);
-        check(h.compare(8100, 8, 62, 60, 51, 9, 3, 9, Double.NaN) == SWITCH);
+        check(h.compare(8100, 8, 62, 60, 51, 9, 3, 9, Double.NaN) == WAIT);
+        check(h.compare(11500, 8, 62, 60, 53, 12, 3, 12, Double.NaN) == SWITCH);
 
         // Reversing on the same physical road: offsets alone cannot choose a direction.
         h = new WalkingRouteHandoff(1000, 55, 0, 0);
         check(h.compare(3000, 6, 100, 54, 2, 1, 2, 1, Double.NaN) == WAIT);
         check(h.compare(7000, 6, 100, 47, 2, 8, 3, 8, Double.NaN) == WAIT);
         check(h.compare(10000, 6, 100, 45, 2, 10, 2, 10, Double.NaN) == WAIT);
-        check(h.compare(13000, 6, 100, 40, 2, 15, 2, 15, Double.NaN) == SWITCH);
+        check(h.compare(13000, 6, 100, 40, 2, 15, 2, 15, Double.NaN) == WAIT);
+        check(h.compare(16000, 6, 100, 37, 2, 19, 2, 19, Double.NaN) == SWITCH);
+
+        // At a fork the fix can drift towards the parallel candidate while stationary.
+        // Modest lateral gain needs measurable progress along the new geometry.
+        h = new WalkingRouteHandoff(0, 20, 0, 0);
+        h.observeProvider("gps");
+        for (int i = 1; i <= 5; i++)
+            check(h.compare(i * 3000L, 8, 20, 20, 34, 2, 15, 2, Double.NaN) == WAIT);
+        check(h.compare(18000, 8, 20, 20, 36, 10, 14, 12, Double.NaN) == WAIT);
+        h.observeProvider("network");
+        check(h.compare(21000, 8, 20, 20, 37, 14, 13, 14, Double.NaN) == WAIT);
+        check(h.compare(24000, 8, 20, 20, 40, 17, 12, 17, Double.NaN) == WAIT);
+        check(h.compare(27000, 8, 20, 20, 42, 20, 12, 20, Double.NaN) == WAIT);
+        check(h.compare(30000, 8, 20, 20, 44, 23, 12, 23, Double.NaN) == SWITCH);
 
         // Both too far away, including a snapped route start: no false first step.
         h = new WalkingRouteHandoff(0, 20, 0, 0);
@@ -40,14 +55,18 @@ public final class WalkingRouteHandoffTest {
         // Genuine approach eventually puts consecutive fixes on the candidate.
         check(h.compare(29000, 8, 20, 20, 65, 0, 16, 25, Double.NaN) == WAIT);
         check(h.compare(32000, 8, 20, 20, 65, 2, 10, 26, Double.NaN) == WAIT);
-        check(h.compare(35000, 8, 20, 20, 65, 5, 6, 29, Double.NaN) == SWITCH);
+        check(h.compare(35000, 8, 20, 20, 65, 5, 6, 29, Double.NaN) == WAIT);
+        check(h.compare(39000, 8, 20, 20, 65, 9, 6, 33, Double.NaN) == WAIT);
+        check(h.compare(42000, 8, 20, 20, 65, 12, 5, 36, Double.NaN) == WAIT);
+        check(h.compare(45000, 8, 20, 20, 65, 15, 4, 39, Double.NaN) == SWITCH);
 
         // A verified 40 m snap: the user can start the connector while stationary at the
         // plan origin, then follow the approach instruction until the road itself is reached.
         h = new WalkingRouteHandoff(0, 20, 0, 40);
         check(h.compare(3000, 10, 20, 20, 100, 0, 39, 1, 39) == WAIT);
         check(h.compare(6000, 10, 20, 20, 101, 0, 38, 2, 38) == WAIT);
-        check(h.compare(9000, 10, 20, 20, 99, 0, 41, 1, 41) == SWITCH);
+        check(h.compare(9000, 10, 20, 20, 99, 0, 41, 1, 41) == WAIT);
+        check(h.compare(12000, 10, 20, 20, 98, 0, 40, 1, 40) == SWITCH);
         h = new WalkingRouteHandoff(0, 20, 0, 40);
         for (int i = 1; i <= 5; i++)
             check(h.compare(i * 3000, 10, 20, 20, 48, 0, 40, 1, 40) == WAIT);

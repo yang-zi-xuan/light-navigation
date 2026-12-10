@@ -4,6 +4,14 @@ package org.robotworkspace.phonegps;
 final class WalkingRouteHandoff {
     enum Decision { WAIT, KEEP, SWITCH, REPLAN }
     private final WalkingRouteMatch.Evidence evidence = new WalkingRouteMatch.Evidence(3, 6000);
+    private final WalkingRouteMatch.Evidence switchEvidence = new WalkingRouteMatch.Evidence(4, 9000);
+    private String provider;
+    void observeProvider(String name) {
+        if (provider != null && !provider.equals(name)) {
+            evidence.reset(); switchEvidence.reset();
+        }
+        provider = name;
+    }
     private long lastFix;
     private final double initialOldArc, initialNewArc, entryLength;
 
@@ -37,7 +45,11 @@ final class WalkingRouteHandoff {
         boolean betterEntry = oldFar && !newNear && oldOffset - entryDistance >= Math.max(10, 1.5 * accuracy)
                 && onEntryConnector(distanceFromPlanOrigin, entryDistance, separation);
         Decision vote;
-        if (betterEntry || (newNear && ((oldFar && oldOffset - newOffset >= separation) || reverseTravel))) {
+        double gain = oldOffset - newOffset;
+        boolean forwardOnCandidate = newArc - initialNewArc >= separation && distanceFromPlanOrigin >= separation;
+        boolean distinctlyBetter = gain >= tolerance + margin && newOffset <= Math.max(5, accuracy);
+        if (betterEntry || (newNear && ((oldFar && gain >= separation && (forwardOnCandidate || distinctlyBetter))
+                || reverseTravel))) {
             vote = Decision.SWITCH;
         } else if (!behind && oldOffset <= tolerance && (!newNear || oldOffset <= newOffset + separation)) {
             vote = Decision.KEEP;
@@ -45,9 +57,14 @@ final class WalkingRouteHandoff {
             // We have left the area used for the candidate, so a new query can provide new geometry.
             vote = Decision.REPLAN;
         } else {
-            evidence.reset();
+            evidence.reset(); switchEvidence.reset();
             return Decision.WAIT;
         }
+        if (vote == Decision.SWITCH) {
+            evidence.reset();
+            return switchEvidence.observe(vote.ordinal(), fixMs) ? vote : Decision.WAIT;
+        }
+        switchEvidence.reset();
         return evidence.observe(vote.ordinal(), fixMs) ? vote : Decision.WAIT;
     }
 

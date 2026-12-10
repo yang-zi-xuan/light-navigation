@@ -27,7 +27,23 @@ final class WalkingRouteMatch {
     }
 
     final Evidence arrival = new Evidence(2, 0);
-    private final Evidence departure = new Evidence(3, 6000);
+    private final Evidence departure = new Evidence(4, 9000);
+    private final Evidence forwardJump = new Evidence(3, 6000);
+    private long lastAcceptedFixMs = -1;
+    private double acceptedAccuracy, jumpArc;
+    private String provider;
+
+    void observeProvider(String name) {
+        if (provider != null && !provider.equals(name)) {
+            departure.reset(); forwardJump.reset(); crossing.reset(); arrival.reset();
+        }
+        provider = name;
+    }
+
+    static boolean canHoldGuidance(long nowMs, long confirmedMs) {
+        return confirmedMs >= 0 && nowMs >= confirmedMs && nowMs - confirmedMs <= 5000;
+    }
+
     private final Evidence crossing = new Evidence(2, 1000);
     int step;
     double arc;
@@ -36,19 +52,37 @@ final class WalkingRouteMatch {
         return Math.max(5, Math.min(15, accuracy * 0.5));
     }
 
+    boolean behind(double rawArc, double accuracy) {
+        return arc - rawArc > Math.max(30, accuracy * 1.5) + uncertaintyMargin(accuracy);
+    }
+
     Deviation deviation(double crossTrack, double rawArc, double accuracy, long fixMs) {
         double margin = uncertaintyMargin(accuracy);
         boolean outside = crossTrack > Math.max(25, accuracy * 1.5) + margin;
-        boolean behind = arc - rawArc > Math.max(30, accuracy * 1.5) + margin;
+        boolean behind = behind(rawArc, accuracy);
         if (!outside && !behind) {
             departure.reset();
+            // A single fix can jump along the same straight road while its
+            // cross-track error remains zero. Verify it before latching arc.
+            double elapsed = Math.max(0, fixMs - lastAcceptedFixMs) / 1000.0;
+            if (lastAcceptedFixMs >= 0 && rawArc - arc > Math.max(12, acceptedAccuracy + accuracy + 3 * elapsed)) {
+                if (Math.abs(rawArc - jumpArc) > Math.max(12, accuracy * 2)) {
+                    forwardJump.reset();
+                    jumpArc = rawArc;
+                }
+                if (!forwardJump.observe(1, fixMs)) return Deviation.CHECKING;
+            }
+            forwardJump.reset();
             return Deviation.ON_ROUTE;
         }
+        forwardJump.reset();
         return departure.observe(behind ? 1 : 0, fixMs) ? Deviation.OFF_ROUTE : Deviation.CHECKING;
     }
 
     void advance(int rawStep, double rawArc, double currentEnd, double candidateStart,
                  double candidateEnd, double accuracy, long fixMs) {
+        lastAcceptedFixMs = fixMs;
+        acceptedAccuracy = accuracy;
         if (rawStep > step) {
             // Do not let a single fix across an intersection lock the matcher onto its next leg.
             double beyond = Math.min(Math.max(2, accuracy * 0.5), (candidateEnd - candidateStart) / 3);
