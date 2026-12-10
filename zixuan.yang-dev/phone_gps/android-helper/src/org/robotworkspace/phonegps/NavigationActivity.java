@@ -1035,14 +1035,7 @@ public final class NavigationActivity extends Activity {
         state = nextState; message = text; errorCode = code;
     }
 
-    private JSONObject snapshot() throws JSONException {
-        if ("guidance_held".equals(errorCode) && !canHoldRoad())
-            setState("waiting_location", "定位仍在核对，上次确认的路段指引已过期", "checking_deviation");
-        boolean held = "guidance_held".equals(errorCode);
-        // Keep the original fix, geometry, progress and age together. A suspect
-        // fix may trigger this snapshot but must not refresh the old guidance.
-        Location mapFix = held && confirmedRoad != null ? confirmedRoad.fix : this.mapFix;
-        AmapClient.Point mapPoint = held && confirmedRoad != null ? confirmedRoad.point : this.mapPoint;
+    private JSONObject snapshot(Location mapFix, AmapClient.Point mapPoint, boolean held) throws JSONException {
         RouteModel.Progress progress = this.progress;
         JSONObject value = new JSONObject().put("schema_version", 1).put("source", "amap_web_walking")
                 .put("routing_provider", "amap_jsapi")
@@ -1161,7 +1154,14 @@ public final class NavigationActivity extends Activity {
         try { coarseSnapshot = coarseModule == null ? null : coarseModule.snapshot(destination, destinationLabel); }
         catch (Exception failure) { coarseSnapshot = null; }
         updateCoarseUi();
-        String status = state + " · " + message;
+        if ("guidance_held".equals(errorCode) && !canHoldRoad())
+            setState("waiting_location", "定位仍在核对，上次确认的路段指引已过期", "checking_deviation");
+        boolean held = "guidance_held".equals(errorCode);
+        // One paired sample is used for the map marker, its uncertainty and the published JSON.
+        Location shownFix = held ? confirmedRoad.fix : mapFix;
+        AmapClient.Point shownPoint = held ? confirmedRoad.point : mapPoint;
+        String heldNotice = held ? String.format(Locale.CHINA, "\n沿用上次确认的位置与路段（%.1f秒前）", age(shownFix) / 1000.0) : "";
+        String status = state + " · " + message + heldNotice;
         status += "\n" + gpsStatusText();
         if (!routeName.isEmpty()) status += "\n路线：" + routeName + (routeSaved ? " · 已保存" : " · 未保存");
         statusView.setText(status);
@@ -1173,12 +1173,12 @@ public final class NavigationActivity extends Activity {
                 "历史 / 已停止路线预览\n约 %.0f m · 预计 %.1f 分钟\n点“开始导航”后，从当前手机定位重新规划。", route.distance, route.duration / 60));
         else guidanceView.setText("arrived".equals(state) ? "已到达目的地附近" : "当前无有效导航指引");
         RouteModel displayedRoute = requiresPlan ? null : route;
-        AmapClient.Point displayedCurrent = previewOnly || mapFix == null || age(mapFix) > MAX_FIX_AGE_MS ? null : mapPoint;
+        AmapClient.Point displayedCurrent = previewOnly || shownFix == null || age(shownFix) > MAX_FIX_AGE_MS ? null : shownPoint;
         List<AmapClient.Point> displayedWaypoints = waypoints.subList(Math.min(waypointCursor, waypoints.size()), waypoints.size());
         routeView.update(displayedRoute, displayedCurrent, destination, displayedWaypoints, previewOnly);
         if (phoneMapView != null) phoneMapView.update(displayedRoute, displayedCurrent, destination,
                 displayedWaypoints, previewOnly, displayedRoute == null ? null : committedPlanningOrigin,
-                displayedCurrent == null ? null : mapFix);
+                displayedCurrent == null ? null : shownFix);
         if (phoneMapView != null) phoneMapView.updateCoarse(coarseSnapshot);
         if (mapNavigationStatus != null) {
             String description;
@@ -1200,11 +1200,11 @@ public final class NavigationActivity extends Activity {
             else if (active) description = "暂无有效步行路线：" + message;
             else description = "仅浏览道路地图：尚无有效步行导航，默认中心不是当前位置。";
             if (!roadMapMode) description = "路线示意（没有道路底图）。\n" + description;
-            mapNavigationStatus.setText(description + "\n" + gpsStatusText());
+            mapNavigationStatus.setText(description + heldNotice + "\n" + gpsStatusText());
         }
         publishGpsSnapshot();
         try {
-            final JSONObject navigationSnapshot = snapshot();
+            final JSONObject navigationSnapshot = snapshot(shownFix, shownPoint, held);
             final String json = navigationSnapshot.toString();
             writer.execute(new Runnable() {
                 @Override public void run() {
