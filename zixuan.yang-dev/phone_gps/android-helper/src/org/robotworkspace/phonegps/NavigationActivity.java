@@ -100,7 +100,6 @@ public final class NavigationActivity extends Activity {
     private boolean active, listening, busy, destroyed, needReplan, apiFailed;
     private volatile long generation;
     private long seq, nextNetworkAttempt, nextPlanAllowed, convertedFixNanos;
-    private int arrivalFixes;
 
     private final LocationListener listener = new LocationListener() {
         @Override public void onLocationChanged(Location value) {
@@ -387,7 +386,7 @@ public final class NavigationActivity extends Activity {
         mapPoint = null; mapFix = null; lastFix = null;
         routeId = routeVersion = routeName = storageNotice = ""; routeSaved = false;
         waypointCursor = routeWaypointBase = 0; planningWaypointCount = requestedWaypoints.size();
-        convertedFixNanos = 0; nextNetworkAttempt = nextPlanAllowed = 0; arrivalFixes = 0;
+        convertedFixNanos = 0; nextNetworkAttempt = nextPlanAllowed = 0;
         destination = requestedDestination; destinationLabel = requestedName; waypoints = requestedWaypoints;
         sessionId = UUID.randomUUID().toString();
         longitude.setText(destination == null ? "" : Double.toString(destination.lon));
@@ -465,7 +464,7 @@ public final class NavigationActivity extends Activity {
         storageNotice = "";
         routeName = routeNameInput.getText().toString().trim();
         if (routeName.length() > 200) routeName = routeName.substring(0, 200);
-        convertedFixNanos = 0; nextNetworkAttempt = nextPlanAllowed = 0; arrivalFixes = 0;
+        convertedFixNanos = 0; nextNetworkAttempt = nextPlanAllowed = 0;
         destination = point; destinationLabel = destinationName.getText().toString().trim();
         if (routeName.isEmpty()) routeName = destinationLabel.isEmpty() ? "步行路线" : destinationLabel;
         sessionId = requestedSession == null || requestedSession.trim().isEmpty()
@@ -590,8 +589,8 @@ public final class NavigationActivity extends Activity {
                                 // The provider may snap the first walking point to its road network.
                                 // Anchor the initial gap to the fix actually used for the request.
                                 planned.approach = RouteApproach.fromPlan(RouteModel.distance(converted, planned.startPoint()),
-                                        planned.locate(converted, false).offRoute, routeTolerance(fix));
-                                route = planned; needReplan = false; arrivalFixes = 0;
+                                        planned.locate(converted).offRoute, routeTolerance(fix));
+                                route = planned; needReplan = false;
                                 requiresPlan = false; previewOnly = false;
                                 routeWaypointBase = requestWaypointBase;
                             }
@@ -624,37 +623,38 @@ public final class NavigationActivity extends Activity {
 
     private void updateProgress() {
         if (route == null || mapPoint == null) return;
-        RouteModel.Progress candidate = route.locate(mapPoint, false);
+        RouteModel.Progress candidate = route.locate(mapPoint);
         double threshold = routeTolerance(mapFix);
+        long fixMs = mapFix.getElapsedRealtimeNanos() / 1000000L;
         if (route.approach != null) {
             AmapClient.Point start = route.startPoint();
             if (route.approach.update(RouteModel.distance(mapPoint, start),
-                    RouteApproach.bearing(mapPoint.lon, mapPoint.lat, start.lon, start.lat), candidate.offRoute, threshold)) {
+                    RouteApproach.bearing(mapPoint.lon, mapPoint.lat, start.lon, start.lat), candidate.offRoute, threshold,
+                    mapFix.getAccuracy(), fixMs)) {
                 // No AMap road step or turn has been reached while approaching the polyline.
-                needReplan = false; arrivalFixes = 0; progress = candidate;
+                needReplan = false; route.match.arrival.reset(); progress = candidate;
                 setState("navigating", "正在接入高德步行路线起点", "");
                 return;
             }
             route.approach = null;
         }
-        boolean reversed = candidate.arc + Math.max(30, mapFix.getAccuracy() * 1.5) < route.matchedArc;
-        if (candidate.offRoute > threshold || reversed) {
-            needReplan = true; arrivalFixes = 0;
+        WalkingRouteMatch.Deviation deviation = route.match.deviation(
+                candidate.offRoute, candidate.arc, mapFix.getAccuracy(), fixMs);
+        if (deviation != WalkingRouteMatch.Deviation.ON_ROUTE) {
+            needReplan = deviation == WalkingRouteMatch.Deviation.OFF_ROUTE;
+            route.match.arrival.reset();
             progress = candidate;
-            setState("off_route", reversed ? "当前位置明显退离路线进度，等待重新规划"
-                    : String.format(Locale.CHINA, "偏离路线约 %.0f 米，等待重新规划", candidate.offRoute), "");
+            setState("off_route", needReplan ? "连续定位确认已偏离路线，等待重新规划" : "正在用新的定位确认是否偏离路线", "");
             return;
         }
         needReplan = false;
-        progress = route.locate(mapPoint, true);
+        progress = route.advance(candidate, mapFix.getAccuracy(), fixMs);
         for (int i = 0; i < route.waypointEnds.size(); i++) {
-            if (route.matchedArc < route.waypointEnds.get(i)) break;
+            if (route.match.arc < route.waypointEnds.get(i)) break;
             waypointCursor = Math.min(waypoints.size(), Math.max(waypointCursor, routeWaypointBase + i + 1));
         }
         double toDestination = RouteModel.distance(mapPoint, destination);
-        if (mapFix.getAccuracy() <= 20 && toDestination <= 15 && progress.remaining <= 25) arrivalFixes++;
-        else arrivalFixes = 0;
-        if (arrivalFixes >= 2) {
+        if (route.match.arrived(mapFix.getAccuracy(), toDestination, progress.remaining, fixMs)) {
             active = false;
             routeLocation.stop();
             setState("arrived", "已到达目的地附近（手机定位估计，请核对现场）", "");

@@ -6,6 +6,8 @@ import java.util.Locale;
 final class RouteApproach {
     private static final String[] DIRECTIONS = {"北", "东北", "东", "东南", "南", "西南", "西", "西北"};
     private double closest;
+    private final WalkingRouteMatch.Evidence join = new WalkingRouteMatch.Evidence(2, 1000);
+    private final WalkingRouteMatch.Evidence departure = new WalkingRouteMatch.Evidence(3, 6000);
     double distance, bearing;
 
     private RouteApproach(double gap) {
@@ -18,8 +20,14 @@ final class RouteApproach {
     }
 
     // Once false, the route matcher takes over (or triggers a genuine replan).
-    boolean update(double gapToStart, double bearingToStart, double offsetFromRoute, double tolerance) {
-        if (offsetFromRoute <= tolerance || gapToStart > closest + tolerance) return false;
+    boolean update(double gapToStart, double bearingToStart, double offsetFromRoute, double tolerance,
+                   double accuracy, long fixMs) {
+        if (offsetFromRoute <= tolerance) {
+            if (join.observe(1, fixMs)) return false;
+        } else join.reset();
+        if (gapToStart > closest + tolerance + WalkingRouteMatch.uncertaintyMargin(accuracy)) {
+            if (departure.observe(1, fixMs)) return false;
+        } else departure.reset();
         closest = Math.min(closest, gapToStart);
         distance = gapToStart;
         bearing = bearingToStart;

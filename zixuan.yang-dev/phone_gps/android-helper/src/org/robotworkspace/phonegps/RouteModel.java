@@ -53,7 +53,7 @@ final class RouteModel {
     final List<Segment> segments = new ArrayList<Segment>();
     final List<Double> waypointEnds = new ArrayList<Double>();
     double distance, duration, length;
-    double matchedArc;
+    final WalkingRouteMatch match = new WalkingRouteMatch();
 
     RouteApproach approach;
     AmapClient.Point startPoint() { return steps.get(0).points.get(0); }
@@ -132,12 +132,12 @@ final class RouteModel {
                 new JSONObject().put("paths", new JSONArray().put(path)));
     }
 
-    Progress locate(AmapClient.Point point, boolean advance) {
+    Progress locate(AmapClient.Point point) {
         double closest = Double.POSITIVE_INFINITY, arc = 0;
         Segment best = segments.get(0);
         // Prefer continuity at route crossings; a large jump triggers a replan instead of
         // silently jumping to a much later instruction on the same crossing.
-        double minArc = Math.max(0, matchedArc - 25), maxArc = matchedArc + 120;
+        double minArc = Math.max(0, match.arc - 25), maxArc = match.arc + 120;
         for (Segment segment : segments) {
             if (segment.start + segment.length < minArc || segment.start > maxArc) continue;
             double cos = Math.cos(Math.toRadians(point.lat));
@@ -151,12 +151,22 @@ final class RouteModel {
             double off = Math.hypot(ax + t * dx, ay + t * dy);
             if (off < closest) { closest = off; arc = segment.start + t * segment.length; best = segment; }
         }
-        if (advance) matchedArc = Math.max(matchedArc, arc);
-        double position = advance ? matchedArc : arc;
+        double position = arc;
         int index = best.step;
         for (int i = 0; i < steps.size(); i++) {
             if (position <= steps.get(i).end || i == steps.size() - 1) { index = i; break; }
         }
+        return progress(index, position, closest);
+    }
+
+    Progress advance(Progress projected, double accuracy, long fixMs) {
+        Step candidate = steps.get(projected.step);
+        match.advance(projected.step, projected.arc, steps.get(match.step).end,
+                candidate.start, candidate.end, accuracy, fixMs);
+        return progress(match.step, match.arc, projected.offRoute);
+    }
+
+    private Progress progress(int index, double position, double closest) {
         Step step = steps.get(index);
         double fraction = Math.max(0, Math.min(1, (length - position) / length));
         return new Progress(index, position, closest, distance * fraction, duration * fraction,
