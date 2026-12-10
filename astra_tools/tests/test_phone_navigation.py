@@ -87,6 +87,20 @@ class PhoneNavigationTests(unittest.TestCase):
                 self.assertEqual(details["bearing_basis"], "next_step_departure")
         self.assertEqual(instruction_with_amap("目标", True, lambda: view, "other")[1]["state"], "target_mismatch")
 
+    def test_later_bound_rounds_only_send_the_current_guidance(self):
+        for phone in (entry_snapshot(), dict(snapshot(), target_request_id="goal")):
+            view = navigation_observation(record(phone), TOPIC)
+            read = lambda: view
+            task = "去图书馆"
+            first, first_info = instruction_with_amap(task, True, read, "goal")
+            later, later_info = instruction_with_amap(task, True, read, "goal", include_task=False)
+            self.assertTrue(later_info["applied"])
+            self.assertEqual(first_info, later_info)
+            self.assertEqual(first, later + "\n总任务：" + task)
+            self.assertNotIn(task, later)
+            self.assertIn(task, instruction_with_amap(task, True, read, include_task=False)[0])
+            self.assertEqual(instruction_with_amap(task, False, read, "goal", include_task=False)[0], task)
+
     def test_junction_fallback_late_actions_unknown_bearing_and_final_segment(self):
         phone = snapshot()
         phone["target_request_id"] = "goal"

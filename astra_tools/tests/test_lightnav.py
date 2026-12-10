@@ -383,6 +383,33 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 3)
         self.assertEqual(len(self.stop_calls), 3)
         self.assertEqual([local_seq for _, local_seq, _ in self.calls], [1, 2, 1])
+        self.assertIn("去图书馆", self.calls[0][0])
+        for resumed_instruction, _, _ in self.calls[1:]:
+            self.assertNotIn("去图书馆", resumed_instruction)
+            self.assertNotIn("总任务", resumed_instruction)
+
+    def test_bound_route_sends_goal_once_per_task_across_transport_reconnect(self):
+        step = "在当前路口左转"
+        phone = {"state": "navigating", "target_request_id": "library", "source": "amap_web_walking",
+                 "navigable": True, "fresh": True, "navigation": {
+                     "step_index": 1, "instruction": step, "distance_to_next_turn_m": None}}
+        self.nav.phone_navigation = lambda: phone
+        with patch("agent_harness.lightnav.amap_switch.enabled", return_value=True):
+            request = self.nav.navigate("去图书馆", amap_target_request_id="library")["request_id"]
+            self.frame(1, b"start")
+            wait_for(lambda: len(self.rounds) == 1)
+            self.frame(2, b"disconnect")
+            wait_for(lambda: self.nav.query(request).get("reason") == "inference_disconnected")
+            self.frame(3, b"resume")
+            wait_for(lambda: len(self.rounds) == 3)
+            self.nav.navigate("去北门", amap_target_request_id="library")
+            self.frame(4, b"new task")
+            wait_for(lambda: len(self.rounds) == 4)
+        expected = [step + "\n总任务：去图书馆", step, step, step + "\n总任务：去北门"]
+        self.assertEqual([text for text, _, _ in self.calls], expected)
+        self.assertEqual([r["instruction"] for r, _ in self.rounds], expected)
+        self.assertEqual([r["task_instruction"] for r, _ in self.rounds], ["去图书馆"] * 3 + ["去北门"])
+        self.assertEqual([r["model_sequence"] for r, _ in self.rounds], [1, 2, 1, 1])
 
     def test_bound_route_passes_model_waypoints_even_when_opposite_to_guidance(self):
         phone = {"state": "navigating", "target_request_id": "library", "source": "amap_web_walking",

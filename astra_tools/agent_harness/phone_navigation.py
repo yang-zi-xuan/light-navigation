@@ -450,8 +450,8 @@ def _bound_step_text(text, direction, remaining):
     return text
 
 
-def instruction_with_amap(task, enabled, read_navigation, target_request_id=None):
-    """Resolve the exact text for one model round from a validated phone observation."""
+def instruction_with_amap(task, enabled, read_navigation, target_request_id=None, *, include_task=True):
+    """For a bound route, include the overall goal only on its first inference."""
     guidance = {"enabled": enabled, "applied": False, "state": "disabled"}
     if not enabled:
         return task, guidance
@@ -489,6 +489,7 @@ def instruction_with_amap(task, enabled, read_navigation, target_request_id=None
             guidance["state"] = "stale"
         return task, guidance
     nav = snapshot["navigation"]
+    task_suffix = "\n总任务：" + task if include_task or not target_request_id else ""
     if nav.get("phase") == "approaching_route":
         entry = _route_entry(nav, snapshot.get("compass"))
         guidance.update(phase=nav["phase"], source=snapshot["source"], **entry)
@@ -501,7 +502,7 @@ def instruction_with_amap(task, enabled, read_navigation, target_request_id=None
             text += f" 起点相对机身正前方的方位为 {angle:g}°（右为正，左为负）。"
         text += " 方位和直线距离仅用于定位起点，请根据画面选择可通行的接入路径。"
         guidance["applied"] = True
-        return text + "\n总任务：" + task, guidance
+        return text + task_suffix, guidance
     text = nav["instruction"].strip() or "，".join(
         action.strip() for action in (nav["action"], nav["assistant_action"]) if action.strip())
     junction = _junction_instruction(nav, snapshot.get("compass"))
@@ -518,7 +519,7 @@ def instruction_with_amap(task, enabled, read_navigation, target_request_id=None
         return task, guidance
     distance = nav["distance_to_next_turn_m"]
     if target_request_id:
-        instruction = (text if junction else _bound_step_text(text, direction, distance)) + "\n总任务：" + task
+        instruction = (text if junction else _bound_step_text(text, direction, distance)) + task_suffix
     else:
         instruction = task + "\n高德步行导航当前路段：" + text
         if distance is not None and not junction:

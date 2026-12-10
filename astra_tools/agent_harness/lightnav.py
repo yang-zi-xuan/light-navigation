@@ -629,7 +629,10 @@ class LightNavNavigation:
                 capture, jpeg, frame_timing = frame
                 target = task.context.get("amap_target_request_id")
                 use_amap = amap_switch.enabled()
-                instruction, guidance = instruction_with_amap(task.instruction, use_amap, self.phone_navigation, target)
+                instruction, guidance = instruction_with_amap(
+                    task.instruction, use_amap, self.phone_navigation, target,
+                    include_task=task.inference_sequence == 0,
+                )
                 required = bool(use_amap and target)
                 if required and not guidance["applied"]:
                     with self.motion:
