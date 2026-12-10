@@ -33,6 +33,42 @@ def snapshot():
     }
 
 
+def test_rear_camera_compass_ages_independently_of_gps():
+    raw = snapshot()
+    now = raw["updated_elapsed_realtime_ms"] / 1000
+    raw.update(state="waiting_location", location=None, map_location=None, navigation=None,
+               compass={"axis": "rear_camera", "heading_deg": 359.0, "reference": "true_north",
+                        "accuracy": 2, "sample_elapsed_realtime_ms": now * 1000 - 200})
+    result = reader.sanitize_snapshot(raw, now)
+    assert not result["navigable"]
+    assert result["compass"]["age_seconds"] == pytest.approx(.2)
+    assert reader.age_snapshot(result, 3)["compass"]["age_seconds"] == pytest.approx(3.2)
+    raw["compass"]["sample_elapsed_realtime_ms"] = (now + 2) * 1000
+    assert "compass" not in reader.sanitize_snapshot(raw, now)
+    raw["compass"]["sample_elapsed_realtime_ms"] = now * 1000
+    raw["compass"]["heading_deg"] = float("nan")
+    assert "compass" not in reader.sanitize_snapshot(raw, now)
+
+
+def test_poll_wakes_ros_publisher_immediately_and_honors_shutdown():
+    import threading
+    from unittest.mock import Mock
+    PhoneNavigationNode = isolated_phone_node("_poll")
+
+    reader = Mock()
+    reader.read_navigation.return_value = {"state": "navigating"}
+    node = SimpleNamespace(reader=reader, serial=None, max_snapshot_age_seconds=5,
+                           max_location_age_seconds=5, max_accuracy_m=50, _lock=threading.Lock(),
+                           _stopping=threading.Event(), _inflight=True, _ready=Mock())
+    PhoneNavigationNode._poll(node)
+    node._ready.trigger.assert_called_once_with()
+    assert node._result == reader.read_navigation.return_value
+    assert not node._inflight
+    node._stopping.set()
+    PhoneNavigationNode._poll(node)
+    node._ready.trigger.assert_called_once()
+
+
 def test_live_snapshot_preserves_guidance_and_uses_android_monotonic_clock():
     raw = snapshot()
     raw["updated_at_unix_ms"] = 1  # Host/phone wall-clock differences do not affect freshness.
@@ -332,23 +368,27 @@ def test_launch_switches_and_optional_exit_do_not_stop_other_sensors(tmp_path, n
                        for a in actions)
 
 
-def test_ros_publish_expiry_without_starting_ros_or_adb():
+def isolated_phone_node(method_name):
     source = ROOT / "sensor_hub/sensor_hub/phone_navigation_node.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef))
-    cls.body = [method for method in cls.body if isinstance(method, ast.FunctionDef) and method.name == "_tick"]
+    cls.body = [method for method in cls.body if isinstance(method, ast.FunctionDef) and method.name == method_name]
     tree.body = [cls]
-    sent = []
-    import threading
     env = {"Node": object, "time": SimpleNamespace(monotonic=lambda: 110.0), "json": json,
-           "String": lambda **kwargs: kwargs, "threading": threading}
+           "String": lambda **kwargs: kwargs}
     exec(compile(tree, str(source), "exec"), env)
+    return env["PhoneNavigationNode"]
+
+
+def test_ros_publish_expiry_without_starting_ros_or_adb():
+    import threading
+    sent = []
     node = SimpleNamespace(_lock=threading.Lock(), _inflight=True, _stopping=threading.Event(),
                            _result=reader.sanitize_snapshot(snapshot(), 101), _received_monotonic=100,
                            _next_poll=0, reader=reader, max_snapshot_age_seconds=5,
                            max_location_age_seconds=5, publisher=SimpleNamespace(publish=sent.append),
                            status_publisher=SimpleNamespace(publish=sent.append))
-    env["PhoneNavigationNode"]._tick(node)
+    isolated_phone_node("_publish_snapshot")._publish_snapshot(node)
     data, status = [json.loads(message["data"]) for message in sent]
     assert data["status"] == status["status"] == "stale"
     assert data["navigation"] is None and not data["navigable"]

@@ -380,6 +380,22 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
             read.assert_called_once()
             self.assertEqual(self.runtime.submitted, [])
 
+    async def test_saved_plan_keeps_future_bearings_and_labels_departure(self):
+        phone = {"available": True, "age_ms": 12, "snapshot_age_seconds": .1,
+                 "freshness_limit_ms": 5000, "state": "waiting_location", "ok": False,
+                 "destination": {"name": "图书馆"}, "route_id": "r1", "route_version": "a" * 64,
+                 "compass": {"axis": "rear_camera", "heading_deg": 90, "age_seconds": .2,
+                             "reference": "true_north", "accuracy": 3}}
+        plan = {"steps": [{"instruction": "向南步行45米右转"}, {"instruction": "向西步行34米右转"}],
+                "distance_m": 79, "step_count": 2, "duration_s": 100}
+        response = {"ok": True, "sensors": {"phone_navigation": phone}}
+        with patch.object(self.runtime, "rpc", new=AsyncMock(return_value=response)), \
+                patch("agent_harness.realtime.read_walking_plan", return_value=plan):
+            result = await self.session.read_amap_guidance()
+        self.assertFalse(result["guidance_available"])
+        self.assertEqual(result["planned_route"]["departure_from_current_heading"], "向右转，再步行45米后右转")
+        self.assertEqual(result["planned_route"]["steps"][1]["instruction"], "向西步行34米右转")
+
     async def test_voice_marks_previous_steps_with_age_only_during_location_gaps(self):
         phone = {"available": True, "age_ms": 20, "snapshot_age_seconds": .2,
                  "freshness_limit_ms": 5000, "destination": {"name": "图书馆"},

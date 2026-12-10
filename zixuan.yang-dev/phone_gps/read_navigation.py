@@ -273,11 +273,33 @@ def _sanitize_navigation_snapshot(raw, android_uptime_seconds, *, max_snapshot_a
         return failure_snapshot("invalid")
 
 
+def _read_compass(raw, uptime_seconds):
+    """Age the Android rear-camera heading in the sensor's CLOCK_BOOTTIME domain."""
+    if not isinstance(raw, dict) or raw.get("axis") != "rear_camera":
+        return None
+    reference = raw.get("reference")
+    if reference not in ("true_north", "magnetic_north"):
+        return None
+    try:
+        angle = _number(raw.get("heading_deg"))
+        accuracy = _integer(raw.get("accuracy"))
+        age = _number(uptime_seconds) - _number(raw.get("sample_elapsed_realtime_ms")) / 1000.0
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if angle >= 360 or accuracy not in (1, 2, 3) or age < -0.25:
+        return None
+    return {"heading_deg": angle, "reference": reference, "axis": "rear_camera",
+            "accuracy": accuracy, "age_seconds": max(0.0, age)}
+
+
 def sanitize_snapshot(raw, android_uptime_seconds, *, max_snapshot_age_seconds=5.0,
                       max_location_age_seconds=5.0, max_accuracy_m=50.0, coarse_enabled=None):
     result = _sanitize_navigation_snapshot(raw, android_uptime_seconds,
                                            max_snapshot_age_seconds=max_snapshot_age_seconds,
                                            max_location_age_seconds=max_location_age_seconds, max_accuracy_m=max_accuracy_m)
+    compass = _read_compass(raw.get("compass"), android_uptime_seconds) if isinstance(raw, dict) else None
+    if compass is not None:
+        result["compass"] = compass
     coarse = raw.get("coarse_location") if isinstance(raw, dict) else None
     result["coarse_location"] = (coarse_module.failure_snapshot("unavailable") if coarse is None and coarse_enabled is not False
                                  else coarse_module.sanitize_snapshot(coarse, android_uptime_seconds, enabled=coarse_enabled))
@@ -307,6 +329,8 @@ def age_snapshot(snapshot: dict, elapsed_seconds: float, *, max_snapshot_age_sec
         status = "stale_location"
     if status:
         result.update(status=status, message=MESSAGES[status], navigable=False, ok=False, navigation=None)
+    if "compass" in result:
+        result["compass"]["age_seconds"] += elapsed_seconds
     if "coarse_location" in result:
         result["coarse_location"] = coarse_module.age_snapshot(result["coarse_location"], elapsed_seconds)
     return result

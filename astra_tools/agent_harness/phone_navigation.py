@@ -30,6 +30,49 @@ def _text(value, limit=400):
     return value[:limit]
 
 
+# AMap's walking instructions give a compass octant for the current leg.
+_BEARINGS = {"北": 0, "东北": 45, "东": 90, "东南": 135, "南": 180, "西南": 225, "西": 270, "西北": 315}
+_WALK_HEADING = re.compile(r"(?:向|往|朝)(?:正)?(东北|东南|西南|西北|北|东|南|西)(?:方向|方)?"
+                           r"(?=\s*(?:步行|行走|行进|前进|直行|出发|走|行\d))")
+_TURNS = ("向前", "转向右前方，再", "向右转，再", "转向右后方，再", "掉头，再", "转向左后方，再", "向左转，再", "转向左前方，再")
+
+
+def _body_compass(value, elapsed=0.0):
+    if not isinstance(value, dict) or value.get("axis") != "rear_camera":
+        return None
+    age = _number(value.get("age_seconds"))
+    heading = _number(value.get("heading_deg"))
+    if (age is None or heading is None or heading >= 360 or value.get("reference") not in ("true_north", "magnetic_north")
+            or type(value.get("accuracy")) is not int or value["accuracy"] not in (1, 2, 3)):
+        return None
+    return {"heading_deg": heading, "axis": "rear_camera", "reference": value["reference"],
+            "age_seconds": age + elapsed, "accuracy": value["accuracy"]}
+
+
+def body_relative_instruction(text, compass):
+    """Convert the first leg's map bearing. A turn at its far end still applies there."""
+    match = _WALK_HEADING.search(text)
+    if not match or re.search(r"左转|右转|掉头|调头|然后|随后|接着|到达|[。；;]", text[:match.start()]):
+        return text, {}
+    bearing = _BEARINGS[match[1]]
+    details = {"map_instruction": text, "map_bearing_deg": bearing}
+    # The phone navigation bridge normally publishes one update per second.
+    if not compass:
+        return text, {**details, "body_relative": False, "heading_status": "unavailable"}
+    if compass["age_seconds"] > 3:
+        return text, {**details, "body_relative": False, "heading_status": "stale"}
+    if compass["reference"] != "true_north":
+        return text, {**details, "body_relative": False, "heading_status": "magnetic_north_only"}
+    heading = compass["heading_deg"]
+    delta = (bearing - heading + 180) % 360 - 180
+    sector = math.floor((delta + 22.5) / 45) % 8
+    suffix = re.sub(r"(?<=米)(?=左转|右转|掉头)", "后", text[match.end():], count=1)
+    return text[:match.start()] + _TURNS[sector] + suffix, {
+        **details, "body_relative": True, "heading_deg": round(heading, 2),
+        "heading_age_s": round(compass["age_seconds"], 3), "turn_deg_clockwise": round(delta, 2),
+    }
+
+
 def _position(value, coordinate_system):
     if not isinstance(value, dict) or str(value.get("coordinate_system", "")).lower() != coordinate_system:
         return None
@@ -100,6 +143,9 @@ def navigation_record_from_message(msg, topic):
                  "map_location": _position(payload.get("map_location"), "gcj02"),
                  "destination": _position(payload.get("destination"), "gcj02"),
                  "navigation": None}
+        compass = _body_compass(payload.get("compass"))
+        if compass:
+            clean["compass"] = compass
         for key, pattern in (("route_id", r"[A-Za-z0-9_-]{1,100}"),
                              ("route_version", r"[a-f0-9]{64}")):
             value = payload.get(key)
@@ -151,6 +197,8 @@ def navigation_observation(record, topic, freshness_ms=5000.0):
         result.update(error=record.get("error", "Invalid phone navigation message"), age_ms=delta_ms)
         return result
     result.update(payload)
+    if "compass" in payload:
+        result["compass"] = _body_compass(payload["compass"], delta_ms / 1000.0)
     result.update(sensor="phone_navigation", topic=topic, available=True, age_ms=delta_ms,
                   freshness_limit_ms=freshness_ms)
     for key in ["snapshot_age_seconds", "effective_location_age_seconds"]:
@@ -199,6 +247,9 @@ def spoken_walking_guidance(observation):
     state = observation["state"]
     status = observation.get("status") or state
     result = {"ok": True, "state": state, "status": status, "guidance_available": False}
+    compass = observation.get("compass")
+    if compass and compass["age_seconds"] <= 3:
+        result["compass"] = compass
     destination = observation.get("destination") or {}
     if destination.get("name"):
         result["destination"] = destination["name"]
@@ -209,7 +260,10 @@ def spoken_walking_guidance(observation):
         if state == "arrived":
             result["state"] = "unconfirmed_arrival"
     if observation.get("navigable") and observation.get("navigation"):
-        result.update(guidance_available=True, guidance=_spoken_route_step(observation["navigation"]))
+        step = _spoken_route_step(observation["navigation"])
+        if step.get("instruction"):
+            step["instruction"], _ = body_relative_instruction(step["instruction"], compass)
+        result.update(guidance_available=True, guidance=step)
     elif state in {"waiting_location", "navigating"}:
         previous = observation.get("last_confirmed_guidance")
         if previous and previous.get("navigation"):
@@ -248,6 +302,8 @@ def instruction_with_amap(task, enabled, read_navigation, target_request_id=None
     if not text:
         guidance["state"] = "missing_step_text"
         return task, guidance
+    text, direction = body_relative_instruction(text, snapshot.get("compass"))
+    guidance.update(direction)
     instruction = task + "\n高德步行导航当前路段：" + text
     distance = nav["distance_to_next_turn_m"]
     if distance is not None:

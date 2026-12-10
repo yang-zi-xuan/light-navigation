@@ -61,6 +61,35 @@ class PhoneNavigationTests(unittest.TestCase):
         self.assertEqual(instruction, "去门口\n高德步行导航当前路段：左转，上台阶")
         self.assertEqual(guidance["step_index"], 1)
 
+    def test_heading_is_clockwise_from_north_and_does_not_change_junction_turn(self):
+        cases = [(0, "向东", "向右转，再"), (90, "向西", "掉头，再"), (180, "向东", "向左转，再"),
+                 (359, "向正北方向", "向前"), (45, "朝东南方向", "向右转，再"),
+                 (315, "向北", "转向右前方，再")]
+        for heading, map_word, body_word in cases:
+            with self.subTest(heading=heading, word=map_word):
+                payload = snapshot()
+                payload["navigation"]["instruction"] = "沿西湖路" + map_word + "步行45米右转"
+                payload["compass"] = {"axis": "rear_camera", "heading_deg": heading, "age_seconds": .1,
+                                      "reference": "true_north", "accuracy": 3}
+                text, log = instruction_with_amap("去图书馆", True, lambda: navigation_observation(record(payload), TOPIC))
+                self.assertIn("沿西湖路" + body_word + "步行45米后右转", text)
+                self.assertTrue(log["body_relative"])
+                self.assertEqual(log["map_instruction"], payload["navigation"]["instruction"])
+
+    def test_compass_fallback_and_landmark_names(self):
+        compass = {"axis": "rear_camera", "heading_deg": 90, "age_seconds": .1,
+                   "reference": "true_north", "accuracy": 3}
+        for text, fields in [("向北步行20米", {"age_seconds": 8}), ("向北步行20米", {"accuracy": 0}),
+                             ("向北步行20米", {"reference": "magnetic_north"}),
+                             ("沿向东路直行到西门", {}), ("左转后向东步行20米", {})]:
+            with self.subTest(text=text, fields=fields):
+                payload = snapshot()
+                payload.update(compass={**compass, **fields})
+                payload["navigation"]["instruction"] = text
+                result, log = instruction_with_amap("任务", True, lambda: navigation_observation(record(payload), TOPIC))
+                self.assertIn(text, result)
+                self.assertFalse(log.get("body_relative", False))
+
     def test_unusable_or_disabled_guidance_preserves_exact_task(self):
         task = "Follow the path."
         missing_step = snapshot()

@@ -46,20 +46,28 @@ class PhoneNavigationNode(Node):
         self._inflight = False
         self._result = self.reader.failure_snapshot("missing_state")
         self._received_monotonic = time.monotonic()
-        self._next_poll = 0.0
-        self._timer = self.create_timer(1.0, self._tick)
+        self._last_publish = 0.0
+        self._ready = self.create_guard_condition(self._publish_snapshot)
+        self._poll_timer = self.create_timer(self.poll_seconds, self._request_poll)
+        self._heartbeat_timer = self.create_timer(1.0, self._heartbeat)
 
-    def _tick(self):
-        now = time.monotonic()
+    def _request_poll(self):
         with self._lock:
-            launch_poll = not self._inflight and now >= self._next_poll and not self._stopping.is_set()
-            if launch_poll:
-                self._inflight = True
-                self._next_poll = now + self.poll_seconds
+            if self._inflight or self._stopping.is_set():
+                return
+            self._inflight = True
+        threading.Thread(target=self._poll, name="phone-navigation-read", daemon=True).start()
+
+    def _heartbeat(self):
+        if time.monotonic() - self._last_publish >= 1.0:
+            self._publish_snapshot()
+
+    def _publish_snapshot(self):
+        now = time.monotonic()
+        self._last_publish = now
+        with self._lock:
             snapshot = self._result
             received = self._received_monotonic
-        if launch_poll:
-            threading.Thread(target=self._poll, name="phone-navigation-read", daemon=True).start()
         snapshot = self.reader.age_snapshot(snapshot, max(0.0, now - received),
                                              max_snapshot_age_seconds=self.max_snapshot_age_seconds,
                                              max_location_age_seconds=self.max_location_age_seconds)
@@ -86,10 +94,12 @@ class PhoneNavigationNode(Node):
             if not self._stopping.is_set():
                 self._result = result
                 self._received_monotonic = time.monotonic()
+                self._ready.trigger()
             self._inflight = False
 
     def destroy_node(self):
-        self._stopping.set()
+        with self._lock:
+            self._stopping.set()
         return super().destroy_node()
 
 

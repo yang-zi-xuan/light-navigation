@@ -9,6 +9,15 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_rear_camera_compass_bearing_and_tilt(tmp_path):
+    if not shutil.which("javac") or not shutil.which("java"):
+        pytest.skip("JDK required for the Android compass")
+    subprocess.run(["javac", "-d", str(tmp_path), str(ROOT / "src/org/robotworkspace/phonegps/RearCameraHeading.java"),
+                    str(ROOT / "tests/RearCameraHeadingTest.java")], check=True, timeout=30)
+    subprocess.run(["java", "-cp", str(tmp_path), "org.robotworkspace.phonegps.RearCameraHeadingTest"],
+                   check=True, timeout=10)
+
+
 def test_gps_fix_validity_boundaries_and_provider_failures(tmp_path):
     if not shutil.which("javac") or not shutil.which("java"):
         pytest.skip("JDK required for the Android GPS policy")

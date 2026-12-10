@@ -28,7 +28,7 @@ from .codex_tools import NAVIGATION_INSTRUCTION, TOOLS as NAVIGATION_TOOLS
 from .config import RGB_CAMERA_OPERATIONS
 from .g1_voice_protocol import TOOLS as VOICE_TOOLS
 from .navigation_notices import TaskNotices, with_reason
-from .phone_navigation import spoken_walking_guidance
+from .phone_navigation import body_relative_instruction, spoken_walking_guidance
 from .pocket_camera import active_pocket_camera
 from .realtime_diagnostics import AudioUploadWindow, ResponseTiming, SpeechTurn
 from .realtime_video import VideoWorker
@@ -167,6 +167,8 @@ def create_session(tools, voice, *, waypoints_only=False, video_source=None):
                          "这类询问只需读取。询问能否读取或整条路线时，直接报告手机已给出的目的地和"
                          "planned_route 中的全程、duration_text 或分段文字。已读到路线就明确告诉用户可以读取。"
                          "只问路线时直接介绍路线，询问实时进度时再解释定位状态。"
+                         "departure_from_current_heading 只表示从路线起点出发时、相对本次查询机身朝向的第一段。"
+                         "当前路段文字已经折算的左右对应机器人自身。"
                          "guidance_available 仅表示有实时路段进度；为真时可依此报告当前步骤和剩余距离。"
                          "询问当前进度时，如只有 last_confirmed_guidance，说清其距今时间。"
                          "若只有规划路线，可说明路线的第一步和总长，当前走到哪一步尚未确认。")
@@ -499,6 +501,10 @@ class Session:
         if phone.get("route_id") and phone.get("route_version"):
             plan = await asyncio.to_thread(read_walking_plan, phone["route_id"], phone["route_version"])
             if plan:
+                if plan["steps"] and result.get("compass"):
+                    departure, details = body_relative_instruction(plan["steps"][0]["instruction"], result["compass"])
+                    if details.get("body_relative"):
+                        plan["departure_from_current_heading"] = departure
                 result["planned_route"] = plan
         return result
 

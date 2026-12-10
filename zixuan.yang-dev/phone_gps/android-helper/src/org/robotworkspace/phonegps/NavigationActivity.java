@@ -79,6 +79,7 @@ public final class NavigationActivity extends Activity {
     private String destinationLabel = "";
     private volatile Location lastFix;
     private RouteLocationSource routeLocation;
+    private PhoneCompass compass;
     // Raw GPS belongs to the map activity, independently of a navigation target.
     private Location gpsFix;
     private String gpsRequestId = "navigation_gps", gpsProviderMode = "gps";
@@ -145,15 +146,24 @@ public final class NavigationActivity extends Activity {
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
+        JSONObject previousRoute = null;
+        if (getIntent().getBooleanExtra("resume_after_update", false)) {
+            try { previousRoute = new JSONObject(readBounded(new File(getFilesDir(), "navigation.json"), 1000000)); }
+            catch (Exception unreadable) { previousRoute = null; }
+            getIntent().removeExtra("resume_after_update");
+        }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         manager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
         routeLocation = new RouteLocationSource(manager);
+        compass = new PhoneCompass((android.hardware.SensorManager) getSystemService(Context.SENSOR_SERVICE));
         try { routeStore = new RouteStore(getFilesDir()); }
         catch (Exception ignored) { routeStore = null; }
         createUi();
         coarseModule = new CoarseLocationModule(this, api);
         loadKey(); showMapPanel(true);
-        handleIntent(getIntent()); ensureGpsSubscription(); handler.post(tick);
+        if (previousRoute != null) resumeAfterUpdate(previousRoute);
+        else handleIntent(getIntent());
+        ensureGpsSubscription(); handler.post(tick);
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -732,6 +742,31 @@ public final class NavigationActivity extends Activity {
         adoptRouteMetadata(record); publish();
     }
 
+    /** Carry the existing phone route over an explicitly requested APK upgrade. */
+    private void resumeAfterUpdate(JSONObject previous) {
+        try {
+            String stateBefore = previous.getString("state");
+            if (!previous.optBoolean("route_saved") || !("waiting_location".equals(stateBefore)
+                    || "navigating".equals(stateBefore) || "off_route".equals(stateBefore))) return;
+            String id = previous.getString("route_id");
+            JSONObject record = routeStore.load(id);
+            if (!record.getString("route_version").equals(previous.getString("route_version"))) return;
+            loadRoutePreview(id);
+            sessionId = previous.getString("session_id");
+            targetRequestId = previous.optString("target_request_id");
+            targetUpdateStatus = previous.optString("target_update_status");
+            targetWaypoints = previous.getJSONArray("target_waypoints");
+            JSONObject target = previous.getJSONObject("destination");
+            destinationLabel = target.getString("name");
+            destinationName.setText(destinationLabel);
+            if (targetRequestId.isEmpty()) adoptLegacyTarget(waypoints);
+            active = true; previewOnly = false;
+            beginLocation(); publish();
+        } catch (Exception unavailable) {
+            toast("更新后未能恢复原路线，请从路线历史中选择");
+        }
+    }
+
     private void deleteStoredRoute(String id) throws Exception {
         if (routeStore == null) throw new java.io.IOException("Store unavailable");
         routeStore.delete(id);
@@ -897,6 +932,9 @@ public final class NavigationActivity extends Activity {
                 .put("map_route_generation", phoneMapView == null ? 0 : phoneMapView.snapshotRouteGeneration())
                 .put("map_viewport", phoneMapView == null ? JSONObject.NULL : phoneMapView.snapshotViewport());
         value.put("coarse_location", coarseSnapshot == null ? JSONObject.NULL : coarseSnapshot);
+        AmapClient.Point routeOrigin = route == null || route.steps.isEmpty() || route.steps.get(0).points.isEmpty()
+                ? null : route.steps.get(0).points.get(0);
+        value.put("compass", compass.snapshot(lastFix == null ? mapFix : lastFix, routeOrigin));
         value.put("target_request_id", targetRequestId).put("target_waypoints", targetWaypoints);
         if (!targetUpdateStatus.isEmpty()) value.put("target_update_status", targetUpdateStatus);
         if (!routeId.isEmpty()) value.put("route_id", routeId);
@@ -1119,6 +1157,7 @@ public final class NavigationActivity extends Activity {
     @Override protected void onDestroy() {
         if (!destroyed) { stopNavigation("stopped", "导航页面已关闭"); destroyed = true; }
         if (coarseModule != null) coarseModule.destroy();
+        if (compass != null) compass.close();
         handler.removeCallbacksAndMessages(null); removeLocation(); publishGpsSnapshot();
         network.shutdownNow(); mapControls.shutdownNow(); writer.shutdown();
         if (phoneMapView != null) phoneMapView.destroy();
