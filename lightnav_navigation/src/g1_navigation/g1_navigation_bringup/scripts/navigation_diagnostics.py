@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Passively retain bounded, low-rate navigation evidence; never publish commands."""
 import json
 from logging.handlers import RotatingFileHandler
