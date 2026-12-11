@@ -48,3 +48,5 @@ X4 Air 的图像和视频都返回一张 2:1 等距柱状全景图。当前 G1 �
 | --- | --- |
 | `voice_listen` | `{"timeout_s":8}` 等待一句现场讲话。等待时间为 1–30 秒，默认 8 秒。回执的 `status:"heard"` 表示收到讲话，同时返回转写 `text` 和收音来源 `source`。 |
 | `voice_speak` | `{"text":"TEXT","request_id":"SPEECH_REQUEST_ID"}` 通过 G1 扬声器播报文字。`text` 最多 200 字符，`request_id` 最多 128 字符。每条播报用独立 ID，同一 ID 用于同一条播报的重试。`status:"accepted"` 表示播报已受理。 |
+
+[LightNav 0.5 架构与模型输入输出](docs/LIGHTNAV_ARCHITECTURE.md)
